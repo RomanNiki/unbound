@@ -1805,6 +1805,10 @@ pub(crate) fn dispatch_binary(
             let out = project_imports_stat_binary(blob)?;
             Ok(("{}".to_string(), out))
         }
+        "asset-main-types-batch" => {
+            let out = asset_main_types_batch_binary(request, blob)?;
+            Ok(("{}".to_string(), out))
+        }
         other => anyhow::bail!("unknown binary method `{other}`"),
     }
 }
@@ -2351,54 +2355,25 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .by_guid(Guid::parse(&r.guid).context("bad guid")?)
                 .context("no such asset")?;
             let (kind, _) = effective_kind(s, asset);
-            let answer = match kind {
-                "texture" => {
-                    if asset_importer(asset) == "IHVImageFormatImporter" {
-                        match unbound_assets::texture::ihv::peek_shape(&asset.file) {
-                            Some(unbound_assets::texture::TextureShape::Cube) => {
-                                json!({ "status": "texture", "shape": "cube" })
-                            }
-                            Some(unbound_assets::texture::TextureShape::Texture2D) => {
-                                json!({ "status": "texture", "shape": "2d" })
-                            }
-                            _ => json!({ "status": "default" }),
-                        }
-                    } else if !unbound_assets::texture::has_valid_image_header(&asset.file) {
-                        json!({ "status": "default" })
-                    } else {
-                        match unbound_assets::meta::peek_texture_meta_shape(&asset.file) {
-                            Some(unbound_assets::texture::TextureShape::Texture2D) => {
-                                json!({ "status": "texture", "shape": "2d" })
-                            }
-                            Some(unbound_assets::texture::TextureShape::Cube) => {
-                                json!({ "status": "texture", "shape": "cube" })
-                            }
-                            Some(unbound_assets::texture::TextureShape::Texture2DArray) => {
-                                json!({ "status": "texture", "shape": "2darray" })
-                            }
-                            Some(unbound_assets::texture::TextureShape::Texture3D) => {
-                                json!({ "status": "texture", "shape": "3d" })
-                            }
-                            None => json!({ "status": "fallback" }),
-                        }
-                    }
-                }
-                "yaml" => match unbound_assets::meta::peek_main_object(&asset.file) {
-                    unbound_assets::meta::MainObjectPeek::Found(h) => json!({
-                        "status": "object",
-                        "classId": h.class_id,
-                        "fileId": h.file_id,
-                        "scriptGuid": h.script_guid,
-                        "scriptFileId": h.script_file_id,
-                    }),
-                    unbound_assets::meta::MainObjectPeek::EmptyOrInvalid => {
-                        json!({ "status": "default" })
-                    }
-                    unbound_assets::meta::MainObjectPeek::Unsupported => {
-                        json!({ "status": "fallback" })
-                    }
-                },
-                _ => json!({ "status": "fallback" }),
+            let answer = match peek_main_type_for_asset(kind, asset) {
+                MainTypePeek::Default => json!({ "status": "default" }),
+                MainTypePeek::Texture2D => json!({ "status": "texture", "shape": "2d" }),
+                MainTypePeek::Cubemap => json!({ "status": "texture", "shape": "cube" }),
+                MainTypePeek::Texture2DArray => json!({ "status": "texture", "shape": "2darray" }),
+                MainTypePeek::Texture3D => json!({ "status": "texture", "shape": "3d" }),
+                MainTypePeek::Object {
+                    class_id,
+                    file_id,
+                    script_guid,
+                    script_file_id,
+                } => json!({
+                    "status": "object",
+                    "classId": class_id,
+                    "fileId": file_id,
+                    "scriptGuid": script_guid,
+                    "scriptFileId": script_file_id,
+                }),
+                MainTypePeek::Fallback => json!({ "status": "fallback" }),
             };
             Ok(answer.to_string())
         }
@@ -8122,6 +8097,191 @@ fn decode_bundle_base64(text: &str) -> Result<Vec<u8>> {
     }
 }
 
+enum MainTypePeek {
+    Fallback,
+    Default,
+    Texture2D,
+    Cubemap,
+    Texture2DArray,
+    Texture3D,
+    Object {
+        class_id: i32,
+        file_id: i64,
+        script_guid: Option<String>,
+        script_file_id: i64,
+    },
+}
+
+fn peek_main_type_for_asset(kind: &str, asset: &unbound_project::assetdb::Asset) -> MainTypePeek {
+    match kind {
+        "texture" => {
+            if asset_importer(asset) == "IHVImageFormatImporter" {
+                match unbound_assets::texture::ihv::peek_shape(&asset.file) {
+                    Some(unbound_assets::texture::TextureShape::Cube) => MainTypePeek::Cubemap,
+                    Some(unbound_assets::texture::TextureShape::Texture2D) => {
+                        MainTypePeek::Texture2D
+                    }
+                    _ => MainTypePeek::Default,
+                }
+            } else if !unbound_assets::texture::has_valid_image_header(&asset.file) {
+                MainTypePeek::Default
+            } else {
+                match unbound_assets::meta::peek_texture_meta_shape(&asset.file) {
+                    Some(unbound_assets::texture::TextureShape::Texture2D) => {
+                        MainTypePeek::Texture2D
+                    }
+                    Some(unbound_assets::texture::TextureShape::Cube) => MainTypePeek::Cubemap,
+                    Some(unbound_assets::texture::TextureShape::Texture2DArray) => {
+                        MainTypePeek::Texture2DArray
+                    }
+                    Some(unbound_assets::texture::TextureShape::Texture3D) => {
+                        MainTypePeek::Texture3D
+                    }
+                    None => MainTypePeek::Fallback,
+                }
+            }
+        }
+        "yaml" => match unbound_assets::meta::peek_main_object(&asset.file) {
+            unbound_assets::meta::MainObjectPeek::Found(h) => MainTypePeek::Object {
+                class_id: h.class_id,
+                file_id: h.file_id,
+                script_guid: h.script_guid,
+                script_file_id: h.script_file_id,
+            },
+            unbound_assets::meta::MainObjectPeek::EmptyOrInvalid => MainTypePeek::Default,
+            unbound_assets::meta::MainObjectPeek::Unsupported => MainTypePeek::Fallback,
+        },
+        _ => MainTypePeek::Fallback,
+    }
+}
+
+/// Binary `asset-main-types-batch` (`Native.CallBinary`): parallel header-only inspection of
+/// unloaded assets in `AssetDb`.
+/// - `mode == 0`: peeks main types for all `"texture"` and `"yaml"` assets (zero asset loads).
+/// - `mode == 1`: peeks `(script_guid, file_id)` for all `.asset` files (for `FindAssets("t:...")`).
+fn asset_main_types_batch_binary(request: &str, _blob: &[u8]) -> Result<Vec<u8>> {
+    #[derive(serde::Deserialize, Default)]
+    struct Request {
+        #[serde(default)]
+        mode: u8,
+    }
+    let r: Request = if request.is_empty() || request == "{}" {
+        Request::default()
+    } else {
+        serde_json::from_str(request)?
+    };
+    let s = state();
+    let db = s.db();
+    if r.mode == 1 {
+        let targets: Vec<(Guid, PathBuf)> = db
+            .iter()
+            .filter(|a| {
+                !a.is_folder
+                    && a.file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+            })
+            .map(|a| (a.guid, a.file.clone()))
+            .collect();
+        return Ok(encode_asset_scripts_batch(&targets));
+    }
+    let targets: Vec<(&'static str, unbound_project::assetdb::Asset)> = db
+        .iter()
+        .filter_map(|a| {
+            if a.is_folder {
+                return None;
+            }
+            let (kind, _) = effective_kind(s, a);
+            matches!(kind, "texture" | "yaml").then(|| (kind, a.clone()))
+        })
+        .collect();
+    Ok(encode_main_types_batch(&targets))
+}
+
+fn encode_main_types_batch(targets: &[(&'static str, unbound_project::assetdb::Asset)]) -> Vec<u8> {
+    use rayon::prelude::*;
+
+    let results: Vec<(Guid, MainTypePeek)> = if targets.len() >= 16 {
+        targets
+            .par_iter()
+            .map(|(kind, asset)| (asset.guid, peek_main_type_for_asset(kind, asset)))
+            .collect()
+    } else {
+        targets
+            .iter()
+            .map(|(kind, asset)| (asset.guid, peek_main_type_for_asset(kind, asset)))
+            .collect()
+    };
+
+    let mut out = Vec::with_capacity(4 + results.len() * 40);
+    out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+    for (guid, peek) in results {
+        let guid_hex = guid.to_string();
+        out.extend_from_slice(guid_hex.as_bytes());
+        match peek {
+            MainTypePeek::Fallback => out.push(0),
+            MainTypePeek::Default => out.push(1),
+            MainTypePeek::Texture2D => out.push(2),
+            MainTypePeek::Cubemap => out.push(3),
+            MainTypePeek::Texture2DArray => out.push(4),
+            MainTypePeek::Texture3D => out.push(5),
+            MainTypePeek::Object {
+                class_id,
+                script_guid,
+                script_file_id,
+                ..
+            } => {
+                out.push(6);
+                out.extend_from_slice(&class_id.to_le_bytes());
+                let sg = script_guid.as_deref().unwrap_or("");
+                let sg_bytes = sg.as_bytes();
+                let sg_len = sg_bytes.len().min(255);
+                out.push(sg_len as u8);
+                out.extend_from_slice(&sg_bytes[..sg_len]);
+                out.extend_from_slice(&script_file_id.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn encode_asset_scripts_batch(targets: &[(Guid, PathBuf)]) -> Vec<u8> {
+    use rayon::prelude::*;
+
+    let results: Vec<(Guid, String, i64)> = if targets.len() >= 16 {
+        targets
+            .par_iter()
+            .map(|(guid, file)| {
+                let (script, file_id) = read_asset_script_ref(file).unwrap_or_default();
+                (*guid, script, file_id)
+            })
+            .collect()
+    } else {
+        targets
+            .iter()
+            .map(|(guid, file)| {
+                let (script, file_id) = read_asset_script_ref(file).unwrap_or_default();
+                (*guid, script, file_id)
+            })
+            .collect()
+    };
+
+    let mut out = Vec::with_capacity(4 + results.len() * 48);
+    out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+    for (guid, script, file_id) in results {
+        let guid_hex = guid.to_string();
+        out.extend_from_slice(guid_hex.as_bytes());
+        out.push(7);
+        let sg_bytes = script.as_bytes();
+        let sg_len = sg_bytes.len().min(255);
+        out.push(sg_len as u8);
+        out.extend_from_slice(&sg_bytes[..sg_len]);
+        out.extend_from_slice(&file_id.to_le_bytes());
+    }
+    out
+}
+
 /// Binary `project-imports-stat` (`Native.CallBinary`): parallel file `stat` + SIMD BLAKE3
 /// content hashing for `UnityEditor.ProjectImports`, avoiding managed `FileInfo`/`SHA256` overhead
 /// and warming [`unbound_assets::AssetCache`] with the freshly computed BLAKE3 stamps.
@@ -11581,6 +11741,121 @@ mod tests {
         assert_eq!(
             &resp3[17..49],
             blake3::hash(b"changed content!").as_bytes().as_slice()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_main_types_batch_encodes_textures_yaml_and_scripts() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-o086-maintype-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mat_file = dir.join("Hero.mat");
+        std::fs::write(
+            &mat_file,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Hero\n",
+        )
+        .unwrap();
+        let so_file = dir.join("Cfg.asset");
+        let script_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        std::fs::write(
+            &so_file,
+            format!("%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}\n"),
+        )
+        .unwrap();
+        let empty_file = dir.join("Empty.asset");
+        std::fs::write(&empty_file, "").unwrap();
+
+        let g_mat = Guid(0x1111_1111_1111_1111_1111_1111_1111_1111);
+        let g_so = Guid(0x2222_2222_2222_2222_2222_2222_2222_2222);
+        let g_empty = Guid(0x3333_3333_3333_3333_3333_3333_3333_3333);
+
+        let make_asset = |guid: Guid, path: &str, file: PathBuf| unbound_project::assetdb::Asset {
+            guid,
+            path: path.into(),
+            file,
+            is_folder: false,
+            labels: Vec::new(),
+            importer: None,
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        };
+
+        let targets = vec![
+            (
+                "yaml",
+                make_asset(g_mat, "Assets/Hero.mat", mat_file.clone()),
+            ),
+            (
+                "yaml",
+                make_asset(g_so, "Assets/Cfg.asset", so_file.clone()),
+            ),
+            (
+                "yaml",
+                make_asset(g_empty, "Assets/Empty.asset", empty_file.clone()),
+            ),
+        ];
+        let blob = super::encode_main_types_batch(&targets);
+        assert_eq!(u32::from_le_bytes(blob[0..4].try_into().unwrap()), 3);
+        let mut pos = 4usize;
+
+        // Entry 0: Material (class 21)
+        assert_eq!(&blob[pos..pos + 32], g_mat.to_string().as_bytes());
+        pos += 32;
+        assert_eq!(blob[pos], 6);
+        pos += 1;
+        assert_eq!(
+            i32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()),
+            21
+        );
+        pos += 4;
+        assert_eq!(blob[pos], 0);
+        pos += 1 + 8;
+
+        // Entry 1: ScriptableObject (class 114 + script guid + fileID 11500000)
+        assert_eq!(&blob[pos..pos + 32], g_so.to_string().as_bytes());
+        pos += 32;
+        assert_eq!(blob[pos], 6);
+        pos += 1;
+        assert_eq!(
+            i32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()),
+            114
+        );
+        pos += 4;
+        let sg_len = blob[pos] as usize;
+        pos += 1;
+        assert_eq!(&blob[pos..pos + sg_len], script_guid.as_bytes());
+        pos += sg_len;
+        assert_eq!(
+            i64::from_le_bytes(blob[pos..pos + 8].try_into().unwrap()),
+            11500000
+        );
+        pos += 8;
+
+        // Entry 2: Empty YAML -> Default (tag 1)
+        assert_eq!(&blob[pos..pos + 32], g_empty.to_string().as_bytes());
+        pos += 32;
+        assert_eq!(blob[pos], 1);
+        pos += 1;
+        assert_eq!(pos, blob.len());
+
+        // Mode 1: script-only batch
+        let sblob = super::encode_asset_scripts_batch(&[(g_so, so_file)]);
+        assert_eq!(u32::from_le_bytes(sblob[0..4].try_into().unwrap()), 1);
+        assert_eq!(&sblob[4..36], g_so.to_string().as_bytes());
+        assert_eq!(sblob[36], 7);
+        assert_eq!(sblob[37], 32);
+        assert_eq!(&sblob[38..70], script_guid.as_bytes());
+        assert_eq!(
+            i64::from_le_bytes(sblob[70..78].try_into().unwrap()),
+            11500000
         );
 
         let _ = std::fs::remove_dir_all(&dir);

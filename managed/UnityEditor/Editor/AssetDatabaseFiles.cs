@@ -241,12 +241,14 @@ namespace UnityEditor
         {
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             InvalidateDependencyHash(asset?.Guid, path);
+            InvalidateMainTypeAndScriptForGuid(asset?.Guid);
             if (s_Entries == null) return;  // listed from the engine when first asked
             Entry replaced = null;
             if (s_ByPath.TryGetValue(path, out var old))
             {
                 replaced = old;
                 InvalidateDependencyHash(old.Guid, old.Path);
+                InvalidateMainTypeAndScriptForGuid(old.Guid);
                 InvalidateUnicodeIconPath(old.Path);
                 s_Entries.Remove(old);
                 s_ByPath.Remove(path);
@@ -459,6 +461,7 @@ namespace UnityEditor
                 var guid = AssetPathToGUID(path);
                 if (string.IsNullOrEmpty(guid)) continue;
                 InvalidateDependencyHash(guid, path);
+                InvalidateMainTypeAndScriptForGuid(guid);
                 // A folder has nothing to import again; scripts go to the compilation (and are not
                 // reported: SessionImports).
                 if (IsValidFolder(path))

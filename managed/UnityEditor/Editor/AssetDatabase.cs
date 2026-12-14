@@ -36,6 +36,129 @@ namespace UnityEditor
             public long ImporterFileId { get; set; }
             public bool ImporterOverride { get; set; }
             public bool InfoComplete { get; set; }
+
+            // Cached search metadata (populated lazily by SearchIndex, never serialized).
+            internal int ListIndex;
+            internal string FileName;
+            internal string RawFileName;
+            internal string ExtLower;
+            internal bool SearchMetaReady;
+
+            internal void EnsureSearchMeta()
+            {
+                if (SearchMetaReady) return;
+                var path = Path ?? "";
+                RawFileName = System.IO.Path.GetFileName(path);
+                FileName = Kind == "folder" ? RawFileName : System.IO.Path.GetFileNameWithoutExtension(path);
+                ExtLower = System.IO.Path.GetExtension(path).ToLowerInvariant();
+                SearchMetaReady = true;
+            }
+        }
+
+        sealed class SearchIndex
+        {
+            internal readonly long Version;
+            internal readonly Entry[] ByPathSorted;
+            internal readonly Entry[] AssetExtEntries;
+            internal readonly Dictionary<string, Entry[]> ByKind;
+            internal readonly Dictionary<string, Entry[]> ByExt;
+            internal readonly bool HasVfx;
+            internal readonly bool HasSpeedTree;
+
+            internal SearchIndex(long version, List<Entry> entries)
+            {
+                Version = version;
+                int n = entries.Count;
+                var nonRoot = new List<Entry>(n);
+                var assetExt = new List<Entry>();
+                var byKind = new Dictionary<string, List<Entry>>(StringComparer.Ordinal);
+                var byExt = new Dictionary<string, List<Entry>>(StringComparer.Ordinal);
+                bool hasVfx = false;
+                bool hasSpeedTree = false;
+                for (int i = 0; i < n; i++)
+                {
+                    var e = entries[i];
+                    e.ListIndex = i;
+                    e.EnsureSearchMeta();
+                    if (IsRootFolder(e.Path)) continue;
+                    nonRoot.Add(e);
+                    if (e.ExtLower == ".asset") assetExt.Add(e);
+                    if (e.Kind == "vfx") hasVfx = true;
+                    else if (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind) hasSpeedTree = true;
+                    if (!string.IsNullOrEmpty(e.Kind))
+                    {
+                        if (!byKind.TryGetValue(e.Kind, out var kl)) byKind[e.Kind] = kl = new List<Entry>();
+                        kl.Add(e);
+                    }
+                    if (!string.IsNullOrEmpty(e.ExtLower))
+                    {
+                        if (!byExt.TryGetValue(e.ExtLower, out var el)) byExt[e.ExtLower] = el = new List<Entry>();
+                        el.Add(e);
+                    }
+                }
+                var sorted = nonRoot.ToArray();
+                Array.Sort(sorted, static (a, b) => string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase));
+                ByPathSorted = sorted;
+                AssetExtEntries = assetExt.ToArray();
+                ByKind = new Dictionary<string, Entry[]>(byKind.Count, StringComparer.Ordinal);
+                foreach (var kv in byKind) ByKind[kv.Key] = kv.Value.ToArray();
+                ByExt = new Dictionary<string, Entry[]>(byExt.Count, StringComparer.Ordinal);
+                foreach (var kv in byExt) ByExt[kv.Key] = kv.Value.ToArray();
+                HasVfx = hasVfx;
+                HasSpeedTree = hasSpeedTree;
+            }
+        }
+
+        readonly struct MainTypePeekEntry
+        {
+            internal readonly byte Tag; // 0=Fallback, 1=Default, 2=Tex2D, 3=Cube, 4=Tex2DArray, 5=Tex3D, 6=Object
+            internal readonly int ClassId;
+            internal readonly string ScriptGuid;
+            internal readonly long ScriptFileId;
+
+            internal MainTypePeekEntry(byte tag, int classId = 0, string scriptGuid = null, long scriptFileId = 0)
+            {
+                Tag = tag;
+                ClassId = classId;
+                ScriptGuid = scriptGuid;
+                ScriptFileId = scriptFileId;
+            }
+        }
+
+        static SearchIndex s_SearchIndex;
+        static readonly Dictionary<string, MainTypePeekEntry> s_MainTypeCache =
+            new Dictionary<string, MainTypePeekEntry>(StringComparer.OrdinalIgnoreCase);
+        static bool s_MainTypeBatchLoaded;
+        static int s_SingleMainTypeMisses;
+        static bool s_ScriptBatchLoaded;
+        static int s_SingleScriptMisses;
+
+        static void ClearMainTypeAndScriptCaches()
+        {
+            s_MainTypeCache.Clear();
+            s_MainTypeBatchLoaded = false;
+            s_SingleMainTypeMisses = 0;
+            s_ScriptOfAsset.Clear();
+            s_ScriptBatchLoaded = false;
+            s_SingleScriptMisses = 0;
+        }
+
+        static void InvalidateMainTypeAndScriptForGuid(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            s_MainTypeCache.Remove(guid);
+            s_ScriptOfAsset.Remove(guid);
+        }
+
+        static SearchIndex EnsureSearchIndex()
+        {
+            var entries = Entries;
+            long ver = PathTableVersion;
+            var idx = s_SearchIndex;
+            if (idx != null && idx.Version == ver) return idx;
+            idx = new SearchIndex(ver, entries);
+            s_SearchIndex = idx;
+            return idx;
         }
 
         static List<Entry> s_Entries;
@@ -87,7 +210,7 @@ namespace UnityEditor
             s_Entries = null;
             s_ByGuid = null;
             s_ByPath = null;
-            s_ScriptOfAsset.Clear();
+            ClearMainTypeAndScriptCaches();
             s_OfflinePackageRoots = null;
             if (!Native.IsReady)
             {
@@ -218,6 +341,7 @@ namespace UnityEditor
                 }
             }
             s_OfflinePackageRoots = pkgRoots;
+            ClearMainTypeAndScriptCaches();
             s_Entries = list;
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
@@ -273,6 +397,7 @@ namespace UnityEditor
             var previous = s_ByPath;
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
+            ClearMainTypeAndScriptCaches();
             s_Entries = JsonSerializer.Deserialize<List<Entry>>(json, s_Json) ?? new List<Entry>();
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
@@ -348,7 +473,7 @@ namespace UnityEditor
             BumpPathTableVersion();
             s_Entries = null;
             s_UnicodeIconPaths = null;
-            s_ScriptOfAsset.Clear();
+            ClearMainTypeAndScriptCaches();
             s_DependencyHashes.Clear();
             ScriptedImports.InvalidateRegistrationCache();
             ScriptedImporterArtifactCache.ClearSessionMemo();
@@ -375,7 +500,7 @@ namespace UnityEditor
             {
                 (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
                 s_UnicodeIconPaths = null;
-                s_ScriptOfAsset.Clear();
+                ClearMainTypeAndScriptCaches();
                 s_DependencyHashes.Clear();
                 BumpPathTableVersion();
             }
@@ -603,28 +728,131 @@ namespace UnityEditor
         /// when running managed unit tests without the native runtime.</summary>
         internal static Func<string, string> PeekMainTypeForTests;
 
-        static bool TryPeekMainType(string guid, out string json)
+        static bool TryPeekMainTypeEntry(string guid, out MainTypePeekEntry entry)
         {
             if (PeekMainTypeForTests != null)
             {
-                json = PeekMainTypeForTests(guid);
-                return !string.IsNullOrEmpty(json);
+                string json = PeekMainTypeForTests(guid);
+                return TryParseMainTypeJson(json, out entry);
             }
+            if (s_MainTypeCache.TryGetValue(guid, out entry))
+                return true;
             if (!Native.IsReady)
             {
-                json = null;
+                entry = default;
                 return false;
+            }
+            if (!s_MainTypeBatchLoaded && Native.HasCallBinary && ++s_SingleMainTypeMisses >= 16)
+            {
+                PopulateMainTypesBatchNative(mode: 0);
+                if (s_MainTypeCache.TryGetValue(guid, out entry))
+                    return true;
             }
             try
             {
-                json = Native.Call("asset-main-type", JsonSerializer.Serialize(new { guid }));
-                return !string.IsNullOrEmpty(json);
+                string json = Native.Call("asset-main-type", JsonSerializer.Serialize(new { guid }));
+                if (TryParseMainTypeJson(json, out entry))
+                {
+                    s_MainTypeCache[guid] = entry;
+                    if (entry.Tag == 6 && entry.ClassId == EngineTypes.MonoBehaviourId)
+                        s_ScriptOfAsset[guid] = (entry.ScriptGuid, entry.ScriptFileId);
+                    return true;
+                }
             }
-            catch (Exception)
+            catch (Exception) { }
+            entry = default;
+            return false;
+        }
+
+        static bool TryParseMainTypeJson(string json, out MainTypePeekEntry entry)
+        {
+            entry = default;
+            if (string.IsNullOrEmpty(json)) return false;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
+            if (status == "default")
             {
-                json = null;
-                return false;
+                entry = new MainTypePeekEntry(1);
+                return true;
             }
+            if (status == "texture")
+            {
+                var shape = root.TryGetProperty("shape", out var sh) ? sh.GetString() : null;
+                byte tag = shape switch
+                {
+                    "2d" => 2,
+                    "cube" => 3,
+                    "2darray" => 4,
+                    "3d" => 5,
+                    _ => 0,
+                };
+                entry = new MainTypePeekEntry(tag);
+                return true;
+            }
+            if (status == "object")
+            {
+                int classId = root.GetProperty("classId").GetInt32();
+                string scriptGuid = root.TryGetProperty("scriptGuid", out var sg) && sg.ValueKind == JsonValueKind.String ? sg.GetString() : null;
+                long scriptFileId = root.TryGetProperty("scriptFileId", out var sf) ? sf.GetInt64() : 0;
+                entry = new MainTypePeekEntry(6, classId, scriptGuid, scriptFileId);
+                return true;
+            }
+            entry = new MainTypePeekEntry(0);
+            return true;
+        }
+
+        static void PopulateMainTypesBatchNative(byte mode)
+        {
+            if (mode == 0) s_MainTypeBatchLoaded = true;
+            else s_ScriptBatchLoaded = true;
+            try
+            {
+                Native.CallBinary("asset-main-types-batch", mode == 0 ? "{\"mode\":0}" : "{\"mode\":1}", ReadOnlySpan<byte>.Empty, out var blob);
+                if (blob == null || blob.Length < 4) return;
+                var span = blob.AsSpan();
+                int count = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(0, 4));
+                int pos = 4;
+                for (int i = 0; i < count; i++)
+                {
+                    if (pos + 33 > span.Length) break;
+                    string guid = Encoding.ASCII.GetString(span.Slice(pos, 32));
+                    pos += 32;
+                    byte tag = span[pos++];
+                    if (tag == 6)
+                    {
+                        if (pos + 5 > span.Length) break;
+                        int classId = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span.Slice(pos, 4));
+                        pos += 4;
+                        int sgLen = span[pos++];
+                        if (pos + sgLen + 8 > span.Length) break;
+                        string scriptGuid = sgLen > 0 ? Encoding.ASCII.GetString(span.Slice(pos, sgLen)) : null;
+                        pos += sgLen;
+                        long scriptFileId = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(span.Slice(pos, 8));
+                        pos += 8;
+                        s_MainTypeCache[guid] = new MainTypePeekEntry(6, classId, scriptGuid, scriptFileId);
+                        if (classId == EngineTypes.MonoBehaviourId)
+                            s_ScriptOfAsset[guid] = (scriptGuid, scriptFileId);
+                    }
+                    else if (tag == 7)
+                    {
+                        if (pos + 1 > span.Length) break;
+                        int sgLen = span[pos++];
+                        if (pos + sgLen + 8 > span.Length) break;
+                        string scriptGuid = sgLen > 0 ? Encoding.ASCII.GetString(span.Slice(pos, sgLen)) : null;
+                        pos += sgLen;
+                        long scriptFileId = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(span.Slice(pos, 8));
+                        pos += 8;
+                        long effectiveFileId = scriptFileId != 0 ? scriptFileId : (!string.IsNullOrEmpty(scriptGuid) ? MonoScript.ScriptFileId : 0);
+                        s_ScriptOfAsset[guid] = (scriptGuid, effectiveFileId);
+                    }
+                    else
+                    {
+                        s_MainTypeCache[guid] = new MainTypePeekEntry(tag);
+                    }
+                }
+            }
+            catch (Exception) { }
         }
 
         static bool TryGetMainTypeUnloaded(string path, out Type type)
@@ -690,30 +918,22 @@ namespace UnityEditor
             if (cached != null && cached.GetType() != typeof(TextureImporter) && cached.GetType() != typeof(IHVImageFormatImporter))
                 return false;
 
-            if (TryPeekMainType(e.Guid, out var json))
+            if (TryPeekMainTypeEntry(e.Guid, out var peek))
             {
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
-                if (status == "default")
+                if (peek.Tag == 1)
                 {
                     type = typeof(DefaultAsset);
                     return true;
                 }
-                if (status == "texture")
+                type = peek.Tag switch
                 {
-                    var shape = root.TryGetProperty("shape", out var sh) ? sh.GetString() : null;
-                    type = shape switch
-                    {
-                        "2d" => typeof(Texture2D),
-                        "cube" => typeof(Cubemap),
-                        "2darray" => typeof(Texture2DArray),
-                        "3d" => typeof(Texture3D),
-                        _ => null,
-                    };
-                    return type != null;
-                }
-                return false;
+                    2 => typeof(Texture2D),
+                    3 => typeof(Cubemap),
+                    4 => typeof(Texture2DArray),
+                    5 => typeof(Texture3D),
+                    _ => null,
+                };
+                return type != null;
             }
 
             if (AssetImporter.GetAtPath(path) is TextureImporter t && t.GetType() == typeof(TextureImporter))
@@ -739,29 +959,23 @@ namespace UnityEditor
         static bool TryMainYamlTypeUnloaded(string path, Entry e, out Type type)
         {
             type = null;
-            if (TryPeekMainType(e.Guid, out var json))
+            if (TryPeekMainTypeEntry(e.Guid, out var peek))
             {
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
-                if (status == "default")
+                if (peek.Tag == 1)
                 {
                     type = typeof(DefaultAsset);
                     return true;
                 }
-                if (status == "object")
+                if (peek.Tag == 6)
                 {
-                    int classId = root.GetProperty("classId").GetInt32();
-                    if (classId == EngineTypes.MonoBehaviourId)
+                    if (peek.ClassId == EngineTypes.MonoBehaviourId)
                     {
-                        string scriptGuid = root.TryGetProperty("scriptGuid", out var sg) && sg.ValueKind == JsonValueKind.String ? sg.GetString() : null;
-                        long scriptFileId = root.TryGetProperty("scriptFileId", out var sf) ? sf.GetInt64() : 0;
-                        type = !string.IsNullOrEmpty(scriptGuid) && scriptFileId != 0
-                            ? GameDomain.ResolveScript(scriptGuid, scriptFileId)
+                        type = !string.IsNullOrEmpty(peek.ScriptGuid) && peek.ScriptFileId != 0
+                            ? GameDomain.ResolveScript(peek.ScriptGuid, peek.ScriptFileId)
                             : null;
                         return true;
                     }
-                    type = EngineTypeForUnloadedClassId(classId);
+                    type = EngineTypeForUnloadedClassId(peek.ClassId);
                     return type != null;
                 }
                 return false;
@@ -1074,21 +1288,230 @@ namespace UnityEditor
                     folders = searchInFolders.Select(f => f.TrimEnd('/') + "/").ToArray();
                 }
             }
-            var result = new List<string>();
-            foreach (var e in Entries)
+            var index = EnsureSearchIndex();
+            string[] typesArr = types.Count > 0 ? new string[types.Count] : null;
+            for (int i = 0; i < types.Count; i++) typesArr[i] = types[i].ToLowerInvariant();
+            string[] namesArr = names.Count > 0 ? names.ToArray() : null;
+            string[] labelsArr = labels.Count > 0 ? labels.ToArray() : null;
+            var globsArr = globs.Count > 0 ? globs.ToArray() : null;
+
+            if (folders != null)
             {
-                // The Assets folder and package roots are listed, but no search finds them
-                // (tests/projects/defaultasset folder.assetsRoot.listed, packagefolders find.*).
-                if (IsRootFolder(e.Path)) continue;
-                if (folders != null && !folders.Any(f => e.Path.StartsWith(f, StringComparison.OrdinalIgnoreCase))) continue;
-                var fileName = e.Kind == "folder" ? System.IO.Path.GetFileName(e.Path) : System.IO.Path.GetFileNameWithoutExtension(e.Path);
-                if (names.Any(n => fileName.IndexOf(n, StringComparison.OrdinalIgnoreCase) < 0)) continue;
-                if (labels.Count > 0 && (e.Labels == null || !labels.Any(l => e.Labels.Contains(l, StringComparer.OrdinalIgnoreCase)))) continue;
-                if (types.Count > 0 && !types.Any(t => MatchesType(e, t))) continue;
-                if (globs.Any(g => !g.Pattern.IsMatch(g.WholePath ? e.Path : System.IO.Path.GetFileName(e.Path)))) continue;
-                result.Add(e.Guid);
+                var sorted = index.ByPathSorted;
+                if (folders.Length == 1)
+                {
+                    FindRangeByPrefix(sorted, folders[0], out int lo, out int hi);
+                    if (lo >= hi) return Array.Empty<string>();
+                    var matched = new List<Entry>();
+                    for (int i = lo; i < hi; i++)
+                    {
+                        var e = sorted[i];
+                        if (MatchesFilter(e, namesArr, labelsArr, typesArr, globsArr))
+                            matched.Add(e);
+                    }
+                    if (matched.Count == 0) return Array.Empty<string>();
+                    if (matched.Count > 1) matched.Sort(static (a, b) => a.ListIndex.CompareTo(b.ListIndex));
+                    var guids = new string[matched.Count];
+                    for (int i = 0; i < matched.Count; i++) guids[i] = matched[i].Guid;
+                    return guids;
+                }
+                else
+                {
+                    var matched = new List<Entry>();
+                    HashSet<int> seen = null;
+                    for (int f = 0; f < folders.Length; f++)
+                    {
+                        FindRangeByPrefix(sorted, folders[f], out int lo, out int hi);
+                        for (int i = lo; i < hi; i++)
+                        {
+                            var e = sorted[i];
+                            if (!MatchesFilter(e, namesArr, labelsArr, typesArr, globsArr)) continue;
+                            if ((seen ??= new HashSet<int>()).Add(e.ListIndex))
+                                matched.Add(e);
+                        }
+                    }
+                    if (matched.Count == 0) return Array.Empty<string>();
+                    if (matched.Count > 1) matched.Sort(static (a, b) => a.ListIndex.CompareTo(b.ListIndex));
+                    var guids = new string[matched.Count];
+                    for (int i = 0; i < matched.Count; i++) guids[i] = matched[i].Guid;
+                    return guids;
+                }
             }
-            return result.ToArray();
+
+            if (typesArr != null && typesArr.Length == 1 && TryPickTypeBucket(index, typesArr[0], out var bucket))
+            {
+                if (bucket == null || bucket.Length == 0) return Array.Empty<string>();
+                var result = new List<string>();
+                for (int i = 0; i < bucket.Length; i++)
+                {
+                    var e = bucket[i];
+                    if (MatchesFilter(e, namesArr, labelsArr, typesArr, globsArr))
+                        result.Add(e.Guid);
+                }
+                return result.ToArray();
+            }
+
+            {
+                var entries = Entries;
+                var result = new List<string>();
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var e = entries[i];
+                    // The Assets folder and package roots are listed, but no search finds them
+                    // (tests/projects/defaultasset folder.assetsRoot.listed, packagefolders find.*).
+                    if (IsRootFolder(e.Path)) continue;
+                    if (MatchesFilter(e, namesArr, labelsArr, typesArr, globsArr))
+                        result.Add(e.Guid);
+                }
+                return result.ToArray();
+            }
+        }
+
+        static void FindRangeByPrefix(Entry[] sorted, string prefix, out int lo, out int hi)
+        {
+            int left = 0, right = sorted.Length;
+            while (left < right)
+            {
+                int mid = left + ((right - left) >> 1);
+                if (string.Compare(sorted[mid].Path, prefix, StringComparison.OrdinalIgnoreCase) < 0)
+                    left = mid + 1;
+                else
+                    right = mid;
+            }
+            lo = left;
+            int end = lo;
+            while (end < sorted.Length && sorted[end].Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                end++;
+            hi = end;
+        }
+
+        static bool TryPickTypeBucket(SearchIndex index, string lowerType, out Entry[] bucket)
+        {
+            switch (lowerType)
+            {
+                case "prefab":
+                    index.ByExt.TryGetValue(".prefab", out bucket);
+                    return true;
+                case "scene":
+                case "sceneasset":
+                    index.ByExt.TryGetValue(".unity", out bucket);
+                    return true;
+                case "texture":
+                case "texture2d":
+                case "sprite":
+                    index.ByKind.TryGetValue("texture", out bucket);
+                    return true;
+                case "material":
+                    if (!index.HasVfx) { index.ByExt.TryGetValue(".mat", out bucket); return true; }
+                    bucket = null; return false;
+                case "audioclip":
+                    index.ByKind.TryGetValue("audio", out bucket);
+                    return true;
+                case "animationclip":
+                    index.ByExt.TryGetValue(".anim", out bucket);
+                    return true;
+                case "animatorcontroller":
+                case "runtimeanimatorcontroller":
+                    index.ByExt.TryGetValue(".controller", out bucket);
+                    return true;
+                case "textasset":
+                    index.ByKind.TryGetValue("text", out bucket);
+                    return true;
+                case "shader":
+                    if (!index.HasVfx) { index.ByKind.TryGetValue("shader", out bucket); return true; }
+                    bucket = null; return false;
+                case "computeshader":
+                    if (!index.HasVfx) { index.ByKind.TryGetValue("compute", out bucket); return true; }
+                    bucket = null; return false;
+                case "visualeffectobject":
+                case "visualeffectasset":
+                case "visualeffectsubgraph":
+                    index.ByKind.TryGetValue("vfx", out bucket);
+                    return true;
+                case "visualeffectsubgraphoperator":
+                    index.ByExt.TryGetValue(UnityEditor.VFX.VisualEffectSubgraphOperator.Extension, out bucket);
+                    return true;
+                case "visualeffectsubgraphblock":
+                    index.ByExt.TryGetValue(UnityEditor.VFX.VisualEffectSubgraphBlock.Extension, out bucket);
+                    return true;
+                case "font":
+                    index.ByKind.TryGetValue("font", out bucket);
+                    return true;
+                case "model":
+                case "mesh":
+                    index.ByKind.TryGetValue("model", out bucket);
+                    return true;
+                case "monoscript":
+                case "script":
+                    index.ByKind.TryGetValue("script", out bucket);
+                    return true;
+                case "folder":
+                    index.ByKind.TryGetValue("folder", out bucket);
+                    return true;
+                case "gameobject":
+                case "spriteatlas":
+                case "defaultasset":
+                case "object":
+                    bucket = null;
+                    return false;
+                default:
+                    // Any other type filter is a ScriptableObject / custom MonoBehaviour asset (`.asset` only).
+                    bucket = index.AssetExtEntries;
+                    return true;
+            }
+        }
+
+        static bool MatchesFilter(
+            Entry e,
+            string[] names,
+            string[] labels,
+            string[] lowerTypes,
+            (System.Text.RegularExpressions.Regex Pattern, bool WholePath)[] globs)
+        {
+            if (names != null)
+            {
+                var fileName = e.FileName;
+                for (int i = 0; i < names.Length; i++)
+                    if (fileName.IndexOf(names[i], StringComparison.OrdinalIgnoreCase) < 0) return false;
+            }
+            if (labels != null)
+            {
+                var entryLabels = e.Labels;
+                if (entryLabels == null || entryLabels.Length == 0) return false;
+                bool anyLabel = false;
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    var want = labels[i];
+                    for (int j = 0; j < entryLabels.Length; j++)
+                    {
+                        if (string.Equals(entryLabels[j], want, StringComparison.OrdinalIgnoreCase))
+                        {
+                            anyLabel = true;
+                            break;
+                        }
+                    }
+                    if (anyLabel) break;
+                }
+                if (!anyLabel) return false;
+            }
+            if (lowerTypes != null)
+            {
+                bool anyType = false;
+                for (int i = 0; i < lowerTypes.Length; i++)
+                {
+                    if (MatchesLowerType(e, lowerTypes[i])) { anyType = true; break; }
+                }
+                if (!anyType) return false;
+            }
+            if (globs != null)
+            {
+                for (int i = 0; i < globs.Length; i++)
+                {
+                    var g = globs[i];
+                    if (!g.Pattern.IsMatch(g.WholePath ? e.Path : e.RawFileName)) return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>A `glob:` pattern: `**` any path, `*` any name characters, `?` one; a pattern
@@ -1113,10 +1536,10 @@ namespace UnityEditor
             return (new System.Text.RegularExpressions.Regex(regex.ToString(), System.Text.RegularExpressions.RegexOptions.IgnoreCase), pattern.Contains('/'));
         }
 
-        static bool MatchesType(Entry e, string type)
+        static bool MatchesLowerType(Entry e, string lowerType)
         {
-            var ext = System.IO.Path.GetExtension(e.Path).ToLowerInvariant();
-            switch (type.ToLowerInvariant())
+            var ext = e.ExtLower;
+            switch (lowerType)
             {
                 case "prefab": return ext == ".prefab";
                 // SpeedTree 7 and 8 trees are GameObjects (corrupt .spm files import as DefaultAsset).
@@ -1155,9 +1578,9 @@ namespace UnityEditor
             if (ext != ".asset") return false;
             // A ScriptableObject asset: compare with its script class and base classes.
             var scriptType = ScriptTypeOfAsset(e.Guid);
-            if (type.Equals("ScriptableObject", StringComparison.OrdinalIgnoreCase)) return scriptType != null;
+            if (lowerType == "scriptableobject") return scriptType != null;
             for (var t = scriptType; t != null; t = t.BaseType)
-                if (t.Name.Equals(type, StringComparison.OrdinalIgnoreCase) || (t.FullName ?? "").Equals(type, StringComparison.OrdinalIgnoreCase)) return true;
+                if (t.Name.Equals(lowerType, StringComparison.OrdinalIgnoreCase) || (t.FullName ?? "").Equals(lowerType, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 
@@ -1185,9 +1608,18 @@ namespace UnityEditor
                 if (!Native.IsReady)
                 {
                     scriptRef = ReadScriptRefFromAssetFile(guid);
+                    s_ScriptOfAsset[guid] = scriptRef;
                 }
                 else
                 {
+                    if (!s_ScriptBatchLoaded && Native.HasCallBinary && ++s_SingleScriptMisses >= 8)
+                    {
+                        PopulateMainTypesBatchNative(mode: 1);
+                        if (s_ScriptOfAsset.TryGetValue(guid, out scriptRef))
+                            return string.IsNullOrEmpty(scriptRef.Guid) || scriptRef.FileId == 0
+                                ? null
+                                : GameDomain.ResolveScript(scriptRef.Guid, scriptRef.FileId);
+                    }
                     using var doc = JsonDocument.Parse(Native.Call("asset-script", JsonSerializer.Serialize(new { guid })));
                     var root = doc.RootElement;
                     string scriptGuid = root.TryGetProperty("script", out var sg) && sg.ValueKind == JsonValueKind.String ? sg.GetString() : null;
@@ -1195,8 +1627,8 @@ namespace UnityEditor
                         ? sf.GetInt64()
                         : (!string.IsNullOrEmpty(scriptGuid) ? MonoScript.ScriptFileId : 0);
                     scriptRef = (scriptGuid, scriptFileId);
+                    s_ScriptOfAsset[guid] = scriptRef;
                 }
-                s_ScriptOfAsset[guid] = scriptRef;
             }
             return string.IsNullOrEmpty(scriptRef.Guid) || scriptRef.FileId == 0
                 ? null
@@ -2042,7 +2474,7 @@ namespace UnityEditor
         static void ImportNow(string guid)
         {
             string path = GUIDToAssetPath(guid);
-            s_ScriptOfAsset.Remove(guid);
+            InvalidateMainTypeAndScriptForGuid(guid);
             InvalidateDependencyHash(guid, path);
             if (Compat.EditorWindowGuiMeasured && Kind(path) == "script")
                 ReimportScriptMetadata(path, guid);
