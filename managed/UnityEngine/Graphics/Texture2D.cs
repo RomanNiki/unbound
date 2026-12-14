@@ -1410,11 +1410,12 @@ namespace UnityEngine
                 m_SourceFormat = blocks;
                 m_SourceMips = info.MipCount;
             }
-            m_WrapModeW = (TextureWrapMode)info.WrapW;
-            filterMode = (FilterMode)info.FilterMode;
-            wrapModeU = (TextureWrapMode)info.WrapU;
-            wrapModeV = (TextureWrapMode)info.WrapV;
-            anisoLevel = info.AnisoLevel;
+            ApplyImportSampler(
+                (FilterMode)info.FilterMode,
+                (TextureWrapMode)info.WrapU,
+                (TextureWrapMode)info.WrapV,
+                (TextureWrapMode)info.WrapW,
+                info.AnisoLevel);
             ReadSamplerMetadata();
             m_IgnoreMipmapLimit = info.IgnoreMipmapLimit != 0;
             m_MipmapLimitGroupName = null;

@@ -67,9 +67,15 @@ namespace Unbound.Runtime
         {
             if (CoverageOn) CoverageRead = true;
             if (Kind != YKind.Scalar) return fallback;
-            return long.TryParse(Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v :
-                ulong.TryParse(Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out var u) ? unchecked((long)u) :
-                double.TryParse(Scalar, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? (long)d : fallback;
+            var s = Scalar;
+            if (s != null && s.Length == 1)
+            {
+                int digit = s[0] - '0';
+                if ((uint)digit <= 9u) return digit;
+            }
+            return long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v :
+                ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var u) ? unchecked((long)u) :
+                double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? (long)d : fallback;
         }
 
         internal int AsInt(int fallback = 0) => unchecked((int)AsLong(fallback));
@@ -81,13 +87,19 @@ namespace Unbound.Runtime
         {
             if (CoverageOn) CoverageRead = true;
             if (Kind != YKind.Scalar) return fallback;
-            switch (Scalar)
+            var s = Scalar;
+            if (s != null && s.Length == 1)
+            {
+                int digit = s[0] - '0';
+                if ((uint)digit <= 9u) return digit;
+            }
+            switch (s)
             {
                 case "Infinity": case "inf": return double.PositiveInfinity;
                 case "-Infinity": case "-inf": return double.NegativeInfinity;
                 case "NaN": case "nan": return double.NaN;
             }
-            return double.TryParse(Scalar, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+            return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : fallback;
         }
 
         internal float AsFloat(float fallback = 0f) => (float)AsDouble(fallback);
@@ -253,6 +265,7 @@ namespace Unbound.Runtime
                 var strings = stringCount == 0 ? Array.Empty<string>() : new string[stringCount];
                 for (uint i = 0; i < stringCount; i++)
                     strings[i] = reader.ReadString();
+                var scalarNodes = stringCount == 0 ? Array.Empty<YNode>() : new YNode[stringCount];
                 uint count = reader.ReadU32();
                 var docs = new List<YDocument>((int)count);
                 for (uint i = 0; i < count; i++)
@@ -264,7 +277,7 @@ namespace Unbound.Runtime
                         Stripped = reader.ReadU8() != 0,
                         TypeName = reader.ReadTableString(strings),
                     };
-                    doc.Body = reader.ReadIndexedNode(strings);
+                    doc.Body = reader.ReadIndexedNode(strings, scalarNodes);
                     docs.Add(doc);
                 }
                 return docs;
@@ -352,7 +365,7 @@ namespace Unbound.Runtime
                 return table[idx];
             }
 
-            internal YNode ReadIndexedNode(string[] table)
+            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes)
             {
                 var kind = ReadU8();
                 switch (kind)
@@ -360,14 +373,18 @@ namespace Unbound.Runtime
                     case (byte)YKind.Null:
                         return YNode.Null;
                     case (byte)YKind.Scalar:
-                        return new YNode { Kind = YKind.Scalar, Scalar = ReadTableString(table) };
+                    {
+                        uint idx = ReadU32();
+                        if (idx >= (uint)table.Length) throw new FormatException("bad string table index");
+                        return scalarNodes[idx] ??= new YNode { Kind = YKind.Scalar, Scalar = table[idx] };
+                    }
                     case 4:
                         return new YNode { Kind = YKind.Scalar, Scalar = ReadString() };
                     case (byte)YKind.Seq:
                     {
                         uint n = ReadU32();
                         var items = n == 0 ? Array.Empty<YNode>() : new YNode[n];
-                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table);
+                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table, scalarNodes);
                         return new YNode { Kind = YKind.Seq, Items = items };
                     }
                     case (byte)YKind.Map:
@@ -378,7 +395,7 @@ namespace Unbound.Runtime
                         for (uint i = 0; i < n; i++)
                         {
                             keys[i] = ReadTableString(table);
-                            values[i] = ReadIndexedNode(table);
+                            values[i] = ReadIndexedNode(table, scalarNodes);
                         }
                         return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
                     }

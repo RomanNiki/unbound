@@ -120,6 +120,17 @@ namespace UnityEngine
         /// or flushing the command stream (the new filter travels in the binary stream command).</summary>
         internal void SetFilterModeInStream(FilterMode mode) => m_FilterMode = mode;
 
+        /// <summary>Applies all imported sampler properties together and emits one native update.</summary>
+        internal void ApplyImportSampler(FilterMode filter, TextureWrapMode wrapU, TextureWrapMode wrapV, TextureWrapMode wrapW, int aniso)
+        {
+            m_FilterMode = filter;
+            m_WrapModeU = wrapU;
+            m_WrapModeV = wrapV;
+            m_WrapModeW = wrapW;
+            m_AnisoLevel = aniso;
+            OnSamplerChanged();
+        }
+
         /// <summary>The engine's own change of the mip bias (a supersampled screen capture's), no
         /// edit of an asset.</summary>
         internal void SetMipMapBiasQuietly(float bias)

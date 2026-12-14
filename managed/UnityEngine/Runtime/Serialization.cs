@@ -79,6 +79,9 @@ namespace Unbound.Runtime
         internal Shape Shape;
         internal Type ElementType;
         internal Shape ElementShape;
+        internal Delegate FastSetter;
+        internal bool FastSetterInitialized;
+        internal bool FastSetterIsInt32Enum;
     }
 
     /// <summary>
@@ -762,6 +765,147 @@ namespace Unbound.Runtime
             }
         }
 
+        static bool NeedsFillMissing(Shape shape) => shape switch
+        {
+            Shape.Array or Shape.List or Shape.String or
+            Shape.AnimationCurve or Shape.Gradient or Shape.RectOffset or
+            Shape.GuiStyleState or Shape.Composite => true,
+            _ => false,
+        };
+
+        static bool NeedsExistingValue(Shape shape) => shape switch
+        {
+            Shape.RenderingLayerMask or Shape.SphericalHarmonicsL2 or
+            Shape.GuiStyleState or Shape.Composite or Shape.Unsupported => true,
+            _ => false,
+        };
+
+        static Delegate GetFastSetter(SerializedMember member)
+        {
+            if (member.FastSetterInitialized) return member.FastSetter;
+            member.FastSetterInitialized = true;
+            if (!RuntimeFeature.IsDynamicCodeSupported) return null;
+            var field = member.Field;
+            var declaring = field.DeclaringType;
+            if (declaring == null || declaring.IsValueType || field.IsInitOnly || field.IsLiteral) return null;
+            var fieldType = field.FieldType;
+            Type valueParam = member.Shape switch
+            {
+                Shape.Bool => typeof(bool),
+                Shape.Int => typeof(int),
+                Shape.Long => typeof(long),
+                Shape.Float => typeof(float),
+                Shape.Double => typeof(double),
+                Shape.String => typeof(string),
+                Shape.Vector2 => typeof(Vector2),
+                Shape.Vector3 => typeof(Vector3),
+                Shape.Vector4 => typeof(Vector4),
+                Shape.Quaternion => typeof(Quaternion),
+                Shape.Color => typeof(Color),
+                Shape.Color32 => typeof(Color32),
+                Shape.Rect => typeof(Rect),
+                Shape.Enum when Enum.GetUnderlyingType(fieldType) == typeof(int) => typeof(int),
+                Shape.UnityObject or Shape.Array or Shape.List or Shape.AnimationCurve or Shape.Gradient or Shape.RectOffset or Shape.ManagedReference => typeof(object),
+                Shape.Composite or Shape.GuiStyleState when !fieldType.IsValueType => typeof(object),
+                _ => null,
+            };
+            if (valueParam == null) return null;
+            try
+            {
+                var dm = new DynamicMethod(
+                    "UnboundSet_" + declaring.Name + "_" + field.Name,
+                    typeof(void),
+                    new[] { typeof(object), valueParam },
+                    restrictedSkipVisibility: true);
+                var il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, declaring);
+                il.Emit(OpCodes.Ldarg_1);
+                if (valueParam == typeof(object) && fieldType != typeof(object))
+                    il.Emit(OpCodes.Castclass, fieldType);
+                il.Emit(OpCodes.Stfld, field);
+                il.Emit(OpCodes.Ret);
+                var del = dm.CreateDelegate(typeof(Action<,>).MakeGenericType(typeof(object), valueParam));
+                if (member.Shape == Shape.Enum) member.FastSetterIsInt32Enum = true;
+                member.FastSetter = del;
+                return del;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        bool TryReadAndSetFast(object target, SerializedMember member, YNode node)
+        {
+            var del = GetFastSetter(member);
+            if (del == null) return false;
+            switch (member.Shape)
+            {
+                case Shape.Bool:
+                    ((Action<object, bool>)del)(target, node.AsBool());
+                    return true;
+                case Shape.Int:
+                    ((Action<object, int>)del)(target, (int)node.AsLong());
+                    return true;
+                case Shape.Long:
+                    ((Action<object, long>)del)(target, node.AsLong());
+                    return true;
+                case Shape.Float:
+                    ((Action<object, float>)del)(target, node.AsFloat());
+                    return true;
+                case Shape.Double:
+                    ((Action<object, double>)del)(target, node.AsDouble());
+                    return true;
+                case Shape.String:
+                    ((Action<object, string>)del)(target, node.Kind == YKind.Scalar ? node.Scalar : "");
+                    return true;
+                case Shape.Enum when member.FastSetterIsInt32Enum:
+                    ((Action<object, int>)del)(target, (int)node.AsLong());
+                    return true;
+                case Shape.UnityObject:
+                {
+                    var fieldType = member.Field.FieldType;
+                    var reference = node.AsRef();
+                    Object resolved;
+                    if (reference.IsNull) resolved = Unassigned(fieldType);
+                    else
+                    {
+                        var obj = m_Resolver.Resolve(reference, fieldType);
+                        resolved = (object)obj != null && fieldType.IsInstanceOfType(obj) ? obj : null;
+                    }
+                    ((Action<object, object>)del)(target, resolved);
+                    return true;
+                }
+                case Shape.Vector2:
+                    ((Action<object, Vector2>)del)(target, new Vector2(node.Float("x"), node.Float("y")));
+                    return true;
+                case Shape.Vector3:
+                    ((Action<object, Vector3>)del)(target, new Vector3(node.Float("x"), node.Float("y"), node.Float("z")));
+                    return true;
+                case Shape.Vector4:
+                    ((Action<object, Vector4>)del)(target, new Vector4(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w")));
+                    return true;
+                case Shape.Quaternion:
+                    ((Action<object, Quaternion>)del)(target, new Quaternion(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w", 1f)));
+                    return true;
+                case Shape.Color:
+                    ((Action<object, Color>)del)(target, new Color(node.Float("r"), node.Float("g"), node.Float("b"), node.Float("a")));
+                    return true;
+                case Shape.Color32:
+                {
+                    uint rgba = (uint)node.Long("rgba");
+                    ((Action<object, Color32>)del)(target, new Color32((byte)(rgba & 0xff), (byte)((rgba >> 8) & 0xff), (byte)((rgba >> 16) & 0xff), (byte)(rgba >> 24)));
+                    return true;
+                }
+                case Shape.Rect:
+                    ((Action<object, Rect>)del)(target, new Rect(node.Float("x"), node.Float("y"), node.Float("width"), node.Float("height")));
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         void ReadMembers(object target, Type type, YNode map, int depth, bool guiStatePayload, YNode modLayers)
         {
             foreach (var member in SerializationRules.Members(type, guiStatePayload))
@@ -772,21 +916,32 @@ namespace Unbound.Runtime
                 {
                     // A reference the data does not name is unassigned all the same
                     // (tests/projects/objecterrors `unassigned.keyless`).
-                    if (member.Shape == Shape.UnityObject && Unassigned(member.Field.FieldType) is { } placeholder
-                        && ReferenceEquals(member.Field.GetValue(target), null))
-                        member.Field.SetValue(target, placeholder);
-                    else FillMissing(target, member, depth);
+                    if (member.Shape == Shape.UnityObject)
+                    {
+                        if (Unassigned(member.Field.FieldType) is { } placeholder
+                            && ReferenceEquals(member.Field.GetValue(target), null))
+                            member.Field.SetValue(target, placeholder);
+                    }
+                    else if (NeedsFillMissing(member.Shape))
+                    {
+                        FillMissing(target, member, depth);
+                    }
                     continue;
                 }
                 try
                 {
-                    var existing = member.Field.GetValue(target);
+                    if (TryReadAndSetFast(target, member, node))
+                        continue;
+                    var existing = NeedsExistingValue(member.Shape) ? member.Field.GetValue(target) : null;
                     var value = member.Shape == Shape.ManagedReference
                         ? ReadManagedReference(node)
                         : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
                             ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
                             : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
-                    member.Field.SetValue(target, value);
+                    if (GetFastSetter(member) is Action<object, object> objSetter)
+                        objSetter(target, value);
+                    else
+                        member.Field.SetValue(target, value);
                 }
                 catch (Exception e)
                 {
@@ -801,6 +956,7 @@ namespace Unbound.Runtime
         /// constructed (their own fields filled alike), curves and gradients default ones.</summary>
         internal static void FillMissing(object target, SerializedMember member, int depth)
         {
+            if (!NeedsFillMissing(member.Shape)) return;
             try
             {
                 var value = member.Field.GetValue(target);

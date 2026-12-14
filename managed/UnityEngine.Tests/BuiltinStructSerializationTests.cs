@@ -207,5 +207,124 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(holder); }
         }
+
+        enum FastSampleEnum { Zero = 0, One = 1, Two = 2 }
+
+        [Serializable]
+        class FastNestedComposite
+        {
+            public int count = 7;
+            public string label;
+        }
+
+        class FastSetterHolder : ScriptableObject
+        {
+            public bool flag = true;
+            public int count = 11;
+            public long big = 22L;
+            public float ratio = 1.5f;
+            public double precise = 2.25;
+            public string text;
+            public FastSampleEnum mode = FastSampleEnum.One;
+            public Vector2 v2 = new Vector2(1, 2);
+            public Vector3 v3 = new Vector3(1, 2, 3);
+            public Vector4 v4 = new Vector4(1, 2, 3, 4);
+            public Quaternion rot = Quaternion.identity;
+            public Color col = Color.white;
+            public Color32 col32 = new Color32(1, 2, 3, 4);
+            public Rect rect = new Rect(1, 2, 3, 4);
+            public Object objRef;
+            public int[] numbers;
+            public List<string> names;
+            public AnimationCurve curve;
+            public FastNestedComposite nested;
+        }
+
+        [Fact]
+        public void YamlReaderFastSettersAndFillMissingPreserveAllFieldKinds()
+        {
+            var holder = ScriptableObject.CreateInstance<FastSetterHolder>();
+            try
+            {
+                // Populating all typed fields exercises fast zero-boxing setters.
+                const string fullYaml = @"MonoBehaviour:
+  flag: 0
+  count: -42
+  big: 9876543210
+  ratio: 3.25
+  precise: -6.5
+  text: hello
+  mode: 2
+  v2: {x: 4, y: 5}
+  v3: {x: 6, y: 7, z: 8}
+  v4: {x: 9, y: 10, z: 11, w: 12}
+  rot: {x: 0, y: 0.5, z: 0, w: 0.5}
+  col: {r: 0.25, g: 0.5, b: 0.75, a: 1}
+  col32:
+    serializedVersion: 2
+    rgba: 4281545523
+  rect:
+    serializedVersion: 2
+    x: 10
+    y: 20
+    width: 30
+    height: 40
+  numbers:
+  - 3
+  - 6
+  names:
+  - a
+  - b
+  nested:
+    count: 99
+    label: inside
+";
+                new YamlReader(null).ReadScriptObject(holder, TestYaml.DocumentBody(fullYaml));
+                Assert.False(holder.flag);
+                Assert.Equal(-42, holder.count);
+                Assert.Equal(9876543210L, holder.big);
+                Assert.Equal(3.25f, holder.ratio);
+                Assert.Equal(-6.5, holder.precise);
+                Assert.Equal("hello", holder.text);
+                Assert.Equal(FastSampleEnum.Two, holder.mode);
+                Assert.Equal(new Vector2(4, 5), holder.v2);
+                Assert.Equal(new Vector3(6, 7, 8), holder.v3);
+                Assert.Equal(new Vector4(9, 10, 11, 12), holder.v4);
+                Assert.Equal(new Quaternion(0, 0.5f, 0, 0.5f), holder.rot);
+                Assert.Equal(new Color(0.25f, 0.5f, 0.75f, 1f), holder.col);
+                Assert.Equal(new Color32(0x33, 0x33, 0x33, 0xFF), holder.col32);
+                Assert.Equal(new Rect(10, 20, 30, 40), holder.rect);
+                Assert.Equal(new[] { 3, 6 }, holder.numbers);
+                Assert.Equal(new[] { "a", "b" }, holder.names);
+                Assert.NotNull(holder.curve);
+                Assert.Equal(99, holder.nested.count);
+                Assert.Equal("inside", holder.nested.label);
+            }
+            finally { Object.DestroyImmediate(holder); }
+
+            // Missing fields: primitives/structs keep their ctor defaults while null strings,
+            // arrays, lists, AnimationCurves, and nested composites are filled cleanly.
+            var emptyHolder = ScriptableObject.CreateInstance<FastSetterHolder>();
+            try
+            {
+                new YamlReader(null).ReadScriptObject(emptyHolder, TestYaml.DocumentBody("MonoBehaviour:\n  m_Name: empty\n"));
+                Assert.True(emptyHolder.flag);
+                Assert.Equal(11, emptyHolder.count);
+                Assert.Equal(22L, emptyHolder.big);
+                Assert.Equal(1.5f, emptyHolder.ratio);
+                Assert.Equal(2.25, emptyHolder.precise);
+                Assert.Equal(FastSampleEnum.One, emptyHolder.mode);
+                Assert.Equal("", emptyHolder.text);
+                Assert.NotNull(emptyHolder.numbers);
+                Assert.Empty(emptyHolder.numbers);
+                Assert.NotNull(emptyHolder.names);
+                Assert.Empty(emptyHolder.names);
+                Assert.NotNull(emptyHolder.curve);
+                Assert.NotNull(emptyHolder.nested);
+                Assert.Equal(7, emptyHolder.nested.count);
+                Assert.Equal("", emptyHolder.nested.label);
+            }
+            finally { Object.DestroyImmediate(emptyHolder); }
+        }
     }
 }

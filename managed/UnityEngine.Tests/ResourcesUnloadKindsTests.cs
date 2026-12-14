@@ -1063,5 +1063,83 @@ Font:
             Assert.Single(docs1);
             Assert.Equal("Legacy", docs1[0].Body.Str("m_Name"));
         }
+
+        [Fact]
+        public unsafe void YBinaryUyb2InternsScalarNodesAndFieldCoverageClonesBeforeTracking()
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                System.Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+                WriteU32(ms, (uint)utf8.Length);
+                ms.Write(utf8);
+            }
+
+            byte[] uyb2;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write("UYB2"u8);
+                // [0]="GameObject", [1]="a", [2]="b", [3]="0"
+                WriteU32(ms, 4);
+                WriteStr(ms, "GameObject");
+                WriteStr(ms, "a");
+                WriteStr(ms, "b");
+                WriteStr(ms, "0");
+                WriteU32(ms, 1);
+                WriteI32(ms, 1);
+                WriteI64(ms, 42);
+                ms.WriteByte(0);
+                WriteU32(ms, 0);
+                ms.WriteByte(3); // Map
+                WriteU32(ms, 2);
+                WriteU32(ms, 1); ms.WriteByte(1); WriteU32(ms, 3); // a: 0
+                WriteU32(ms, 2); ms.WriteByte(1); WriteU32(ms, 3); // b: 0
+                uyb2 = ms.ToArray();
+            }
+
+            List<YDocument> docs;
+            fixed (byte* ptr = uyb2) docs = YBinary.DecodeDocuments(ptr, uyb2.Length);
+            var body = docs[0].Body;
+            // Untracked UYB2 maps share the immutable interned scalar YNode instance.
+            Assert.True(ReferenceEquals(body.Values[0], body.Values[1]));
+
+            // FieldCoverage.Track must clone scalar entries so reading "a" does not mark "b" read.
+            FieldCoverage.Track(body);
+            Assert.False(ReferenceEquals(body.Values[0], body.Values[1]));
+            _ = body.Int("a");
+            Assert.True(body.Values[0].CoverageRead);
+            Assert.False(body.Values[1].CoverageRead);
+
+            // Single-digit fast path in AsLong / AsDouble matches multi-digit, negative, and fallback.
+            for (int d = 0; d <= 9; d++)
+            {
+                var n = YNode.MakeScalar(d.ToString());
+                Assert.Equal((long)d, n.AsLong(-1));
+                Assert.Equal((double)d, n.AsDouble(-1.0));
+            }
+            Assert.Equal(-7L, YNode.MakeScalar("-7").AsLong(0));
+            Assert.Equal(123456789012L, YNode.MakeScalar("123456789012").AsLong(0));
+            Assert.Equal(42L, YNode.MakeScalar("not-a-number").AsLong(42));
+            Assert.Equal(3.5, YNode.MakeScalar("3.5").AsDouble(0.0));
+            Assert.Equal(-0.25, YNode.MakeScalar("-0.25").AsDouble(0.0));
+            Assert.Equal(9.5, YNode.MakeScalar("bad").AsDouble(9.5));
+        }
     }
 }

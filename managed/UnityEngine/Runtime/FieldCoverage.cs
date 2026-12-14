@@ -206,7 +206,23 @@ namespace Unbound.Runtime
             if (ReferenceEquals(node, YNode.Null)) return;
             node.CoverageOn = true;
             node.CoverageRead = false;
-            foreach (var child in node.Values ?? node.Items ?? Array.Empty<YNode>()) Track(child);
+            var children = node.Values ?? node.Items;
+            if (children == null) return;
+            for (int i = 0; i < children.Length; i++)
+            {
+                var child = children[i];
+                if (child.Kind == YKind.Scalar)
+                {
+                    // YBinary interns immutable scalar YNodes across a file; clone per leaf when
+                    // coverage tracking is enabled so CoverageRead stays isolated per occurrence.
+                    child = new YNode { Kind = YKind.Scalar, Scalar = child.Scalar, CoverageOn = true };
+                    children[i] = child;
+                }
+                else
+                {
+                    Track(child);
+                }
+            }
         }
 
         internal static void Leaves(YNode node, string path, List<string> consumed, bool parentRead = false)
