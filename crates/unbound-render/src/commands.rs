@@ -563,6 +563,15 @@ pub enum Command {
         handle: u64,
         is_render_target: bool,
     },
+    /// Composites a crisp screen-space selection silhouette outline from `mask` (R = primary
+    /// selection, G = child selection) over `target` (0: current screen) without modifying depth.
+    SelectionOutline {
+        target: u64,
+        mask: u64,
+        primary_color: [f32; 4],
+        child_color: [f32; 4],
+        thickness: f32,
+    },
     /// A native plugin's rendering callback (NativeApi 41): it runs when the work before it is
     /// done, with the current target bound for the plugin, before the work after it.
     Plugin(PluginCall),
@@ -994,6 +1003,8 @@ mod op {
     /// Desaturates and dims the color attachment of a render target without modifying depth.
     pub const DESATURATE_TARGET: u8 = 49;
     pub const PUBLISH_EDITOR_PREVIEW: u8 = 50;
+    /// Composites a screen-space selection silhouette outline from a mask texture onto a target.
+    pub const SELECTION_OUTLINE: u8 = 51;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1890,6 +1901,13 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 handle: r.u64()?,
                 is_render_target: r.u8()? != 0,
             },
+            op::SELECTION_OUTLINE => Command::SelectionOutline {
+                target: r.texture("SelectionOutline target")?,
+                mask: r.texture("SelectionOutline mask")?,
+                primary_color: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+                child_color: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+                thickness: r.f32()?,
+            },
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
         out.commands.push(command);
@@ -2493,6 +2511,20 @@ impl Writer {
                 self.bytes.push(op::PUBLISH_EDITOR_PREVIEW);
                 self.u64(*handle);
                 self.bytes.push(u8::from(*is_render_target));
+            }
+            Command::SelectionOutline {
+                target,
+                mask,
+                primary_color,
+                child_color,
+                thickness,
+            } => {
+                self.bytes.push(op::SELECTION_OUTLINE);
+                self.u64(*target);
+                self.u64(*mask);
+                self.floats(primary_color);
+                self.floats(child_color);
+                self.floats(&[*thickness]);
             }
             Command::Draw(d) => {
                 let props = batch.properties(d.properties);
@@ -3491,6 +3523,26 @@ mod tests {
         assert_eq!(w.bytes[0], op::PUBLISH_EDITOR_PREVIEW);
         assert_eq!(w.bytes.len(), 1 + 8 + 1);
         let decoded = parse(&w.bytes).expect("publish editor preview decode");
+        assert_eq!(decoded, CommandBatch::from(vec![cmd]));
+        for end in 1..w.bytes.len() {
+            assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+        }
+    }
+
+    #[test]
+    fn selection_outline_round_trip_and_truncation_rejection() {
+        let cmd = Command::SelectionOutline {
+            target: 0,
+            mask: 99,
+            primary_color: [1.0, 0.42, 0.0, 0.96],
+            child_color: [0.37, 0.61, 1.0, 0.85],
+            thickness: 2.0,
+        };
+        let mut w = Writer::default();
+        w.write(&cmd);
+        assert_eq!(w.bytes[0], op::SELECTION_OUTLINE);
+        assert_eq!(w.bytes.len(), 1 + 8 + 8 + 16 + 16 + 4);
+        let decoded = parse(&w.bytes).expect("selection outline decode");
         assert_eq!(decoded, CommandBatch::from(vec![cmd]));
         for end in 1..w.bytes.len() {
             assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");

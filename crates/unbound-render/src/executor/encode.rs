@@ -483,6 +483,13 @@ impl UnityRenderer {
         let desaturate_uniform =
             (desaturate_count > 0).then(|| self.ensure_desaturate_uniform(desaturate_count));
         let mut desaturate_slot = 0u32;
+        let outline_count = passes
+            .iter()
+            .filter(|op| matches!(op, Op::SelectionOutline(_)))
+            .count() as u32;
+        let outline_uniform =
+            (outline_count > 0).then(|| self.ensure_selection_outline_uniform(outline_count));
+        let mut outline_slot = 0u32;
         let mut op_idx = 0usize;
         while op_idx < passes.len() {
             if matches!(passes[op_idx], Op::Dispatch(_)) {
@@ -648,6 +655,53 @@ impl UnityRenderer {
                         label: Some("unbound desaturate"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &d.dst_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: self
+                            .gpu
+                            .vulkan_timing
+                            .as_mut()
+                            .and_then(|t| t.render_pass_timestamp_writes()),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rp.set_pipeline(&pipeline);
+                    rp.set_bind_group(0, &group, &[offset]);
+                    rp.draw(0..3, 0..1);
+                    continue;
+                }
+                Op::SelectionOutline(o) => {
+                    let (uniform, stride, cap) = outline_uniform.as_ref().unwrap();
+                    let offset = outline_slot * *stride;
+                    outline_slot += 1;
+                    let (pipeline, layout) = self.selection_outline_pipeline(o.format, o.samples);
+                    let mut param_bytes = [0u8; 64];
+                    for (i, f) in o.params.iter().enumerate() {
+                        param_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+                    }
+                    self.gpu
+                        .queue
+                        .write_buffer(uniform, u64::from(offset), &param_bytes);
+                    let group = self.selection_outline_bind_group(
+                        o.mask_handle,
+                        o.mask_generation,
+                        &o.mask_view,
+                        o.format,
+                        o.samples,
+                        &layout,
+                        uniform,
+                        *cap,
+                    );
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("unbound selection outline"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &o.dst_view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {

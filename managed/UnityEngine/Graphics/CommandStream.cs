@@ -63,7 +63,9 @@ namespace Unbound.Runtime
             // Desaturates and dims the color attachment of a render target without touching depth.
             DesaturateTargetOp = 49,
             // Publishes a Texture2D or RenderTexture handle into the Editor preview GPU slot.
-            PublishEditorPreviewOp = 50;
+            PublishEditorPreviewOp = 50,
+            // Composites a crisp screen-space selection silhouette outline from a mask onto a target.
+            SelectionOutlineOp = 51;
 
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
@@ -2324,6 +2326,29 @@ namespace Unbound.Runtime
             U8(PublishEditorPreviewOp);
             U64(textureHandle);
             U8(isRenderTarget ? (byte)1 : (byte)0);
+        }
+
+        /// <summary>Composites a screen-space selection silhouette outline from <paramref name="mask"/>
+        /// (R = primary selected, G = child of selected) onto <paramref name="target"/> (0: current screen)
+        /// without modifying depth.</summary>
+        internal static void SelectionOutline(ulong target, ulong mask, Color primaryColor, Color childColor, float thickness)
+        {
+            if (mask == 0) return;
+            if (target == 0) ScreenWrites++;
+            TrackTexture(target);
+            TrackTexture(mask);
+            U8(SelectionOutlineOp);
+            U64(target);
+            U64(mask);
+            F32(primaryColor.r);
+            F32(primaryColor.g);
+            F32(primaryColor.b);
+            F32(primaryColor.a);
+            F32(childColor.r);
+            F32(childColor.g);
+            F32(childColor.b);
+            F32(childColor.a);
+            F32(thickness);
         }
     }
 }

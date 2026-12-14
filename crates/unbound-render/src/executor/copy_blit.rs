@@ -465,6 +465,89 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub(super) struct SelectionOutlineOp {
+    pub(super) mask_handle: u64,
+    pub(super) mask_generation: u64,
+    pub(super) mask_view: wgpu::TextureView,
+    pub(super) dst_view: wgpu::TextureView,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) samples: u32,
+    pub(super) params: [f32; 16],
+}
+
+const SELECTION_OUTLINE_WGSL: &str = r#"
+struct SelectionOutlineParams {
+    primary_color: vec4<f32>,
+    child_color: vec4<f32>,
+    outline_info: vec4<f32>,
+    dst_size: vec4<f32>,
+};
+
+@group(0) @binding(0) var mask_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: SelectionOutlineParams;
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+fn sample_mask(coord: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
+    let c = clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+    return textureLoad(mask_tex, c, 0).rg;
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(max(1, i32(params.outline_info.z)), max(1, i32(params.outline_info.w)));
+    let dst = vec2<f32>(max(1.0, params.dst_size.x), max(1.0, params.dst_size.y));
+    let uv = pos.xy / dst;
+    let sample_v = select(uv.y, 1.0 - uv.y, params.outline_info.y > 0.5);
+    let center_coord = vec2<i32>(
+        clamp(i32(uv.x * f32(dims.x)), 0, dims.x - 1),
+        clamp(i32(sample_v * f32(dims.y)), 0, dims.y - 1),
+    );
+    let center = sample_mask(center_coord, dims);
+    if (center.r > 0.5) {
+        discard;
+    }
+
+    let radius = clamp(i32(round(params.outline_info.x)), 1, 4);
+    let max_dist = max(1.0, params.outline_info.x);
+    var min_primary = 100.0;
+    var min_child = 100.0;
+
+    for (var dy = -radius; dy <= radius; dy = dy + 1) {
+        for (var dx = -radius; dx <= radius; dx = dx + 1) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            let d = length(vec2<f32>(f32(dx), f32(dy)));
+            if (d > max_dist + 0.5) {
+                continue;
+            }
+            let m = sample_mask(center_coord + vec2<i32>(dx, dy), dims);
+            if (m.r > 0.5) {
+                min_primary = min(min_primary, d);
+            } else if (m.g > 0.5) {
+                min_child = min(min_child, d);
+            }
+        }
+    }
+
+    if (min_primary <= max_dist + 0.5) {
+        let aa = clamp(max_dist + 0.5 - min_primary, 0.0, 1.0);
+        return vec4<f32>(params.primary_color.rgb, params.primary_color.a * aa);
+    }
+    if (center.g <= 0.5 && min_child <= max_dist + 0.5) {
+        let aa = clamp(max_dist + 0.5 - min_child, 0.0, 1.0);
+        return vec4<f32>(params.child_color.rgb, params.child_color.a * aa);
+    }
+    discard;
+}
+"#;
+
 /// A depth buffer drawn into another of its size (`CopyDepth`): each destination sample takes the
 /// source's sample of its index (equal sample counts) or its only or first one.
 pub(super) struct DepthBlit {
@@ -1874,6 +1957,285 @@ impl UnityRenderer {
             self.shaders.desaturate_bind_group =
                 Some((scratch_id, format, uniform_cap, bg.clone()));
         }
+        bg
+    }
+
+    pub(super) fn plan_selection_outline(
+        &mut self,
+        target: u64,
+        mask: u64,
+        primary_color: [f32; 4],
+        child_color: [f32; 4],
+        thickness: f32,
+    ) -> Option<SelectionOutlineOp> {
+        if mask == 0 {
+            return None;
+        }
+        let color_space = self.targets.color_space;
+        let (mask_view, mask_gen, mask_w, mask_h) = {
+            let m = self.resources.textures.get(&mask)?;
+            if m.width == 0 || m.height == 0 || m.samples > 1 {
+                return None;
+            }
+            (m.view.clone(), m.generation, m.width, m.height)
+        };
+        let (dst_view, dst_format, dst_samples, dst_w, dst_h) = if target == 0 {
+            let s = self.ensure_screen(self.targets.screen_slot);
+            let (view, fmt) = s.view(color_space);
+            (view.clone(), fmt, 1u32, s.width, s.height)
+        } else {
+            let t = self.resources.textures.get(&target)?;
+            if t.width == 0 || t.height == 0 {
+                return None;
+            }
+            let raw_fmt = t.texture.format();
+            let samples = t.samples.max(1);
+            let (view, fmt) = if samples > 1 {
+                let (lin_v, srgb_v) = t.msaa.as_ref()?;
+                if color_space == 1 {
+                    if let Some(sv) = srgb_v {
+                        (sv.clone(), raw_fmt.add_srgb_suffix())
+                    } else {
+                        (lin_v.clone(), raw_fmt)
+                    }
+                } else {
+                    (lin_v.clone(), raw_fmt)
+                }
+            } else if color_space == 1 {
+                if let Some(sv) = &t.srgb_view {
+                    (sv.clone(), raw_fmt.add_srgb_suffix())
+                } else {
+                    (t.view.clone(), raw_fmt)
+                }
+            } else {
+                (t.view.clone(), raw_fmt)
+            };
+            (view, fmt, samples, t.width, t.height)
+        };
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let flip_y = self.gpu.conventions.top_down(true)
+            && self.stored_as_screen(mask) != self.stored_as_screen(target);
+        let to_target_space = |c: [f32; 4]| -> [f32; 4] {
+            if dst_format.is_srgb() {
+                let s2l = |v: f32| {
+                    let x = v.clamp(0.0, 1.0);
+                    if x <= 0.04045 {
+                        x / 12.92
+                    } else {
+                        ((x + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                [s2l(c[0]), s2l(c[1]), s2l(c[2]), c[3].clamp(0.0, 1.0)]
+            } else {
+                [
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    c[3].clamp(0.0, 1.0),
+                ]
+            }
+        };
+        let p_col = to_target_space(primary_color);
+        let c_col = to_target_space(child_color);
+        let thick = if thickness.is_finite() {
+            thickness.clamp(1.0, 4.0)
+        } else {
+            2.0
+        };
+        Some(SelectionOutlineOp {
+            mask_handle: mask,
+            mask_generation: mask_gen,
+            mask_view,
+            dst_view,
+            format: dst_format,
+            samples: dst_samples,
+            params: [
+                p_col[0],
+                p_col[1],
+                p_col[2],
+                p_col[3],
+                c_col[0],
+                c_col[1],
+                c_col[2],
+                c_col[3],
+                thick,
+                if flip_y { 1.0 } else { 0.0 },
+                mask_w as f32,
+                mask_h as f32,
+                dst_w as f32,
+                dst_h as f32,
+                0.0,
+                0.0,
+            ],
+        })
+    }
+
+    pub(super) fn ensure_selection_outline_uniform(
+        &mut self,
+        min_slots: u32,
+    ) -> (wgpu::Buffer, u32, u32) {
+        let needed = min_slots.max(1);
+        let align = self
+            .gpu
+            .device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(64);
+        let stride = 64u32.div_ceil(align) * align;
+        let recreate = self
+            .shaders
+            .selection_outline_uniform
+            .as_ref()
+            .is_none_or(|(_, s, cap)| *s != stride || *cap < needed);
+        if recreate {
+            let cap = needed.next_power_of_two().max(16);
+            let buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unbound selection outline params"),
+                size: u64::from(stride) * u64::from(cap),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.shaders.selection_outline_uniform = Some((buf, stride, cap));
+            self.shaders.selection_outline_bind_group = None;
+        }
+        let (buf, stride, cap) = self.shaders.selection_outline_uniform.as_ref().unwrap();
+        (buf.clone(), *stride, *cap)
+    }
+
+    pub(super) fn selection_outline_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let key = (format, samples.max(1));
+        if let Some((p, l)) = self.shaders.selection_outline_pipelines.get(&key) {
+            return (p.clone(), l.clone());
+        }
+        let device = &self.gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound selection outline"),
+            source: wgpu::ShaderSource::Wgsl(SELECTION_OUTLINE_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unbound selection outline"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("unbound selection outline"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("unbound selection outline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: samples.max(1),
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: self
+                .gpu
+                .pipeline_cache
+                .as_deref()
+                .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
+        });
+        self.shaders
+            .selection_outline_pipelines
+            .insert(key, (pipeline.clone(), layout.clone()));
+        (pipeline, layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn selection_outline_bind_group(
+        &mut self,
+        mask_handle: u64,
+        mask_generation: u64,
+        mask_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        uniform_cap: u32,
+    ) -> wgpu::BindGroup {
+        if let Some((mh, mg, fmt, s, cap, bg)) = self.shaders.selection_outline_bind_group.as_ref()
+            && *mh == mask_handle
+            && *mg == mask_generation
+            && *fmt == format
+            && *s == samples
+            && *cap == uniform_cap
+        {
+            return bg.clone();
+        }
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unbound selection outline"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(mask_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniform,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(64),
+                        }),
+                    },
+                ],
+            });
+        self.shaders.selection_outline_bind_group = Some((
+            mask_handle,
+            mask_generation,
+            format,
+            samples,
+            uniform_cap,
+            bg.clone(),
+        ));
         bg
     }
 

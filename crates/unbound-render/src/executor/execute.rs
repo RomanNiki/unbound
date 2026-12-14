@@ -2024,6 +2024,28 @@ impl UnityRenderer {
                         open = false;
                         preview_publish = Some((handle, is_render_target));
                     }
+                    &Command::SelectionOutline {
+                        target,
+                        mask,
+                        primary_color,
+                        child_color,
+                        thickness,
+                    } => {
+                        self.mark_pending_texture(target);
+                        if mask != 0 {
+                            self.mark_pending_texture(mask);
+                        }
+                        open = false;
+                        if let Some(op) = self.plan_selection_outline(
+                            target,
+                            mask,
+                            primary_color,
+                            child_color,
+                            thickness,
+                        ) {
+                            passes.push(Op::SelectionOutline(op));
+                        }
+                    }
                 }
             }
             if end_frame && trace_render() {

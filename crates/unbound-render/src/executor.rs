@@ -323,6 +323,7 @@ enum Op {
     DepthCopy(DepthCopy),
     DepthBlit(DepthBlit),
     Desaturate(DesaturateOp),
+    SelectionOutline(SelectionOutlineOp),
     Dispatch(compute::DispatchOp),
     BufferCopy(compute::BufferCopyOp),
     /// A coalesced CPU-to-GPU buffer write copied from the submission's staging buffer in order.
@@ -655,6 +656,15 @@ struct ShaderAndBindingCache {
     desaturate_uniform: Option<(wgpu::Buffer, u32, u32)>,
     /// Cached bind group for `DesaturateTarget` keyed by `(scratch_id, format, uniform_capacity)`.
     desaturate_bind_group: Option<(u64, wgpu::TextureFormat, u32, wgpu::BindGroup)>,
+    /// Screen-space selection outline composite pipelines keyed by `(dst_format, sample_count)`.
+    selection_outline_pipelines:
+        HashMap<(wgpu::TextureFormat, u32), (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// Dynamic-offset uniform buffer carrying 64-byte `SelectionOutlineParams` slots:
+    /// `(buffer, stride_bytes, capacity_slots)`.
+    selection_outline_uniform: Option<(wgpu::Buffer, u32, u32)>,
+    /// Cached bind group for `SelectionOutline` keyed by `(mask_handle, mask_gen, format, samples, uniform_cap)`.
+    selection_outline_bind_group:
+        Option<(u64, u64, wgpu::TextureFormat, u32, u32, wgpu::BindGroup)>,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
     bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
     /// Main-texture bind groups of render targets' depth elements, by texture and color space,
