@@ -98,6 +98,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static void CloseGuiPrefabStage(bool restoreContext = false)
     {
+        ClearSceneDragPreviewState();
         bool hadStage = HasActiveGuiPrefabStage || StageNavigationManager.instance.currentStage is not MainStage;
         if (hadStage)
         {
@@ -611,6 +612,7 @@ public static unsafe partial class EditorGuiNativeBridge
         string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
         string? openedFromInstanceId = pos < req.Length ? ReadOptStr(req, ref pos) : null;
         byte modeByte = pos < req.Length ? ReadU8(req, ref pos) : (byte)0; // 0=Auto, 1=Isolation, 2=InContext
+        ClearSceneDragPreviewState();
         bool saveCurrentBeforeOpen = pos < req.Length && ReadBool(req, ref pos);
 
         if (!AssetDatabase.AssetPathExists(assetPath))
@@ -716,6 +718,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpPrefabEditClose(ReadOnlySpan<byte> req, ref int pos)
     {
+        ClearSceneDragPreviewState();
         bool saveBeforeExit = pos < req.Length && ReadBool(req, ref pos);
         var snm = StageNavigationManager.instance;
         if (snm.currentStage is MainStage)
@@ -739,6 +742,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpStageNavigateTo(ReadOnlySpan<byte> req, ref int pos)
     {
+        ClearSceneDragPreviewState();
         int targetIndex = (int)ReadU32(req, ref pos);
         bool saveBeforeExit = pos < req.Length && ReadBool(req, ref pos);
         var snm = StageNavigationManager.instance;

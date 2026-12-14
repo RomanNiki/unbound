@@ -601,5 +601,223 @@ namespace UnityEngine.Tests
             Assert.Same(originalMat, floorRenderer.sharedMaterial);
             Assert.NotNull(cam);
         }
+
+        [Fact]
+        public void SceneHeadlight_OverridesGlobalsClearsSceneLightsAndProvidesNeutralProbe()
+        {
+            var sunGo = new GameObject("E013TestSun");
+            m_CreatedObjects.Add(sunGo);
+            var sun = sunGo.AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.color = new Color(1f, 0.1f, 0.05f, 1f);
+            sun.intensity = 2.5f;
+            sun.shadows = LightShadows.Soft;
+            sunGo.transform.rotation = Quaternion.Euler(45f, 30f, 0f);
+
+            var ptGo = new GameObject("E013TestPoint");
+            m_CreatedObjects.Add(ptGo);
+            var pt = ptGo.AddComponent<Light>();
+            pt.type = LightType.Point;
+            pt.intensity = 3f;
+            pt.range = 20f;
+
+            var cam = ConfigureViewCamera(new Vector3(0f, 3f, -6f), Vector3.zero);
+            bool prevHeadlight = LightingGlobals.UseSceneHeadlight;
+            var prevDir = LightingGlobals.SceneHeadlightDirection;
+            try
+            {
+                // Control: with Scene Lighting ON (headlight false), ForwardLights sees the scene lights
+                // and LightingGlobals collects the red sun light color.
+                LightingGlobals.UseSceneHeadlight = false;
+                ForwardLights.BeginCamera(cam);
+                Assert.NotNull(ForwardLights.Main);
+                Assert.NotEmpty(ForwardLights.Lights);
+
+                var globalsOn = new List<(string Name, Vector4 Value)>();
+                var kwsOn = new List<string>();
+                LightingGlobals.Collect(globalsOn, kwsOn);
+                var lightColorOn = globalsOn.Find(p => p.Name == "_LightColor0").Value;
+
+                // Headlight ON (SceneLighting = false): ForwardLights suppresses scene lights,
+                // LightingGlobals emits the neutral camera-attached headlight + neutral SH probe.
+                LightingGlobals.UseSceneHeadlight = true;
+                LightingGlobals.SceneHeadlightDirection = -cam.transform.forward;
+                ForwardLights.BeginCamera(cam);
+                Assert.Null(ForwardLights.Main);
+                Assert.Empty(ForwardLights.Lights);
+
+                var globalsOff = new List<(string Name, Vector4 Value)>();
+                var kwsOff = new List<string>();
+                LightingGlobals.Collect(globalsOff, kwsOff);
+                var lightPosOff = globalsOff.Find(p => p.Name == "_WorldSpaceLightPos0").Value;
+                var lightColorOff = globalsOff.Find(p => p.Name == "_LightColor0").Value;
+
+                Vector3 expectedDir = (-cam.transform.forward).normalized;
+                Assert.Equal(expectedDir.x, lightPosOff.x, 3);
+                Assert.Equal(expectedDir.y, lightPosOff.y, 3);
+                Assert.Equal(expectedDir.z, lightPosOff.z, 3);
+                Assert.Equal(0f, lightPosOff.w, 3);
+                // Neutral white-grey headlight differs sharply from the bright red scene sun.
+                Assert.Equal(lightColorOff.x, lightColorOff.y, 3);
+                Assert.Equal(lightColorOff.y, lightColorOff.z, 3);
+                Assert.True(lightColorOff.x > 0.2f);
+                Assert.True(Mathf.Abs(lightColorOn.x - lightColorOff.x) > 0.1f || Mathf.Abs(lightColorOn.z - lightColorOff.z) > 0.1f);
+
+                // SceneHeadlightAmbientProbe must carry non-zero neutral ambient energy.
+                LightingGlobals.SceneHeadlightAmbientProbe.ShaderConstants(
+                    out var shAr, out var shAg, out var shAb, out _, out _, out _, out _);
+                Assert.True(shAr.w > 0.01f && Mathf.Abs(shAr.w - shAg.w) < 1e-4f && Mathf.Abs(shAg.w - shAb.w) < 1e-4f);
+            }
+            finally
+            {
+                LightingGlobals.UseSceneHeadlight = prevHeadlight;
+                LightingGlobals.SceneHeadlightDirection = prevDir;
+                ForwardLights.BeginCamera(cam);
+            }
+        }
+
+        [Fact]
+        public void SceneViewportOverride_ControlsMarqueeAndDragCommitAspectProjection()
+        {
+            var cam = ConfigureViewCamera(new Vector3(0f, 0f, -10f), Vector3.zero);
+            // Match the live Scene View camera's full-viewport rect so aspect tracks Screen temporary size.
+            cam.rect = new Rect(0f, 0f, 1f, 1f);
+            cam.ResetAspect();
+            // At distance 10, fov 60 deg (halfH = 5.7735): x = +9.0 projects to u ~ 0.695 in a wide
+            // 4:1 (1600x400) viewport, and to u ~ 2.06 (well outside) in a narrow 1:2 (200x400) viewport.
+            var sideObj = CreateCube("SideAspectTarget", new Vector3(9.0f, 0f, 0f), Vector3.one * 0.6f);
+
+            int prevW = EditModeView.SceneViewportWidth;
+            int prevH = EditModeView.SceneViewportHeight;
+            try
+            {
+                // Wide Scene viewport: marquee over [0.60..0.85, 0.35..0.65] MUST capture SideAspectTarget.
+                EditModeView.SceneViewportWidth = 1600;
+                EditModeView.SceneViewportHeight = 400;
+                Selection.objects = Array.Empty<Object>();
+                byte[] wideMarquee = BuildReq(w =>
+                {
+                    w.Write(0.60f); w.Write(0.35f); w.Write(0.85f); w.Write(0.65f); w.Write((byte)0);
+                });
+                AssertOpOk(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneMarqueeSelect, wideMarquee));
+                Assert.Contains(sideObj, Selection.gameObjects);
+
+                // Narrow Scene viewport: the exact same normalized UV marquee MUST NOT capture SideAspectTarget.
+                EditModeView.SceneViewportWidth = 200;
+                EditModeView.SceneViewportHeight = 400;
+                Selection.objects = Array.Empty<Object>();
+                AssertOpOk(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneMarqueeSelect, wideMarquee));
+                Assert.DoesNotContain(sideObj, Selection.gameObjects);
+            }
+            finally
+            {
+                EditModeView.SceneViewportWidth = prevW;
+                EditModeView.SceneViewportHeight = prevH;
+            }
+        }
+
+        [Fact]
+        public void SceneDragCommit_UsesCommitUvClearsOnErrorAndPreservesMultiMaterialSecondarySlots()
+        {
+            var cam = ConfigureViewCamera(new Vector3(0f, 8f, -10f), Vector3.zero);
+            var floor = CreateCube("CommitUvFloor", new Vector3(0f, -0.5f, 0f), new Vector3(30f, 1f, 30f));
+            var renderer = floor.GetComponent<MeshRenderer>()!;
+
+            var shader = ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/E013SlotMat\" { Properties { _Color (\"Color\", Color) = (1,1,1,1) } SubShader { Pass {} } }",
+                false);
+            m_CreatedObjects.Add(shader);
+            var matSlot0 = new Material(shader) { name = "Slot0Orig" };
+            var matSlot1 = new Material(shader) { name = "Slot1Orig" };
+            var matDrop = new Material(shader) { name = "SlotDropMat" };
+            m_CreatedObjects.Add(matSlot0);
+            m_CreatedObjects.Add(matSlot1);
+            m_CreatedObjects.Add(matDrop);
+            renderer.sharedMaterials = new[] { matSlot0, matSlot1 };
+
+            string matPath = "Assets/SlotDropMat.mat";
+            AssetDatabase.CreateAsset(matDrop, matPath);
+            m_CreatedAssetPaths.Add(matPath);
+
+            string prefabPath = "Assets/UvCommitCube.prefab";
+            string prefabGuid = Guid.NewGuid().ToString("N");
+            var prefabFile = new LoadedFile { Path = prefabPath, Guid = prefabGuid };
+            using (ObjectRegistry.AsAssets())
+            {
+                var pRoot = new GameObject("UvCommitCube", bare: true) { m_IsActive = true, m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var t = (Transform)ComponentFactory.Create(typeof(Transform), pRoot, deserializing: true);
+                t.IsPersistentAsset = true;
+                t.localPosition = Vector3.zero;
+                t.localRotation = Quaternion.identity;
+                t.localScale = Vector3.one;
+                pRoot.m_Transform = t;
+                pRoot.m_Components.Add(t);
+                prefabFile.Objects[100] = pRoot;
+                prefabFile.Objects[101] = t;
+                prefabFile.MainObject = pRoot;
+                prefabFile.Roots.Add(pRoot);
+                m_CreatedObjects.Add(pRoot);
+            }
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+            m_LoadedFiles.Add(prefabFile);
+            m_CreatedAssetPaths.Add(prefabPath);
+            Assert.True(PrefabAssets.Save(prefabFile));
+            File.WriteAllText(Path.Combine(m_Project, prefabPath + ".meta"), $"fileFormatVersion: 2\nguid: {prefabGuid}\n");
+            AssetDatabase.Refresh();
+
+            // 1. Preview at left UV (u=0.25), then commit at right UV (u=0.75): committed object must land on +X (honoring commit UV, not cached preview UV).
+            byte[] previewLeft = BuildReq(w => { WriteUtf8(w, prefabPath); w.Write(0.25f); w.Write(0.5f); w.Write((byte)0); });
+            byte[] commitRight = BuildReq(w => { WriteUtf8(w, prefabPath); w.Write(0.75f); w.Write(0.5f); });
+            AssertOpOk(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneDragPreview, previewLeft));
+            AssertOpOk(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneDragCommit, commitRight));
+            var placed = Selection.activeGameObject;
+            Assert.NotNull(placed);
+            Assert.True(placed!.transform.position.x > 0.5f, $"Expected commit UV u=0.75 to place on +X, got {placed.transform.position}");
+            Undo.PerformUndo();
+
+            // 2. Preview on multi-material renderer modifies only slot 0, preserving slot 1, matching commit.
+            byte[] previewMat = BuildReq(w => { WriteUtf8(w, matPath); w.Write(0.5f); w.Write(0.5f); w.Write((byte)0); });
+            AssertOpOk(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneDragPreview, previewMat));
+            Assert.Equal("SlotDropMat", renderer.sharedMaterials[0].name);
+            Assert.Same(matSlot1, renderer.sharedMaterials[1]);
+
+            // 3. Invalid commit path still clears preview material so nothing leaks on error.
+            byte[] badCommit = BuildReq(w => { WriteUtf8(w, "../escape.mat"); w.Write(0.5f); w.Write(0.5f); });
+            byte[] badResp = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneDragCommit, badCommit);
+            Assert.NotEqual(0, badResp[4]); // status != 0 (error)
+            Assert.Same(matSlot0, renderer.sharedMaterials[0]);
+            Assert.Same(matSlot1, renderer.sharedMaterials[1]);
+            Assert.NotNull(cam);
+        }
+
+        [Fact]
+        public void SceneAudio_SyncsBackingSceneViewAndTogglesEditModePreviewSources()
+        {
+            var cam = ConfigureViewCamera(new Vector3(0f, 2f, -5f), Vector3.zero);
+            var sv = EditModeView.SyncBackingSceneView(cam);
+            Assert.NotNull(sv);
+
+            var audioGo = new GameObject("E013SceneAudioSource");
+            m_CreatedObjects.Add(audioGo);
+            var src = audioGo.AddComponent<AudioSource>();
+            var clip = AudioClip.Create("E013Tone", 1024, 1, 44100, false);
+            m_CreatedObjects.Add(clip);
+            src.clip = clip;
+            src.playOnAwake = true;
+            src.loop = true;
+            src.Stop();
+
+            EditModeView.SceneAudio = false;
+            Assert.False(sv!.audioPlay);
+            Assert.False(src.isPlaying);
+
+            EditModeView.SceneAudio = true;
+            Assert.True(sv.audioPlay);
+            Assert.True(src.isPlaying);
+
+            EditModeView.SceneAudio = false;
+            Assert.False(sv.audioPlay);
+            Assert.False(src.isPlaying);
+        }
     }
 }

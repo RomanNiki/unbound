@@ -2548,3 +2548,194 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn selection_outline_renders_primary_and_child_on_single_sample_and_msaa_and_skips_invalid() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+    let compiled = compiled::CompiledPrograms::new(None);
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let w = 16usize;
+    let h = 16usize;
+    // Build a 16x16 mask:
+    // - Primary (red=255) square at x in 3..=5, y in 6..=8
+    // - Child (green=255) square at x in 10..=12, y in 6..=8
+    let mut mask_rgba = vec![0u8; w * h * 4];
+    for y in 6..=8 {
+        for x in 3..=5 {
+            let idx = (y * w + x) * 4;
+            mask_rgba[idx] = 255;
+            mask_rgba[idx + 3] = 255;
+        }
+        for x in 10..=12 {
+            let idx = (y * w + x) * 4;
+            mask_rgba[idx + 1] = 255;
+            mask_rgba[idx + 3] = 255;
+        }
+    }
+
+    let mask_h = 9801u64;
+    let rt_1x = 9802u64;
+    let rt_4x = 9803u64;
+    let non_rt_tex = 9804u64;
+    renderer.apply(Upload::UploadTexture(
+        mask_h,
+        owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            mip_count: 1,
+            layers: 1,
+            data: mask_rgba,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_1x,
+        owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_4x,
+        owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            render_target: true,
+            samples: 4,
+            ..Default::default()
+        },
+    ));
+    // Sampled-only texture lacking RENDER_ATTACHMENT must be safely skipped (no validation panic).
+    renderer.apply(Upload::UploadTexture(
+        non_rt_tex,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            mip_count: 1,
+            layers: 1,
+            data: vec![0u8; 4 * 4 * 4],
+            ..Default::default()
+        },
+    ));
+
+    let orange = [1.0, 0.42, 0.0, 1.0];
+    let blue = [0.2, 0.55, 1.0, 1.0];
+    for (label, target) in [("1x", rt_1x), ("4x_msaa", rt_4x)] {
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: target,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: 1,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::SelectionOutline {
+                    target,
+                    mask: mask_h,
+                    primary_color: orange,
+                    child_color: blue,
+                    thickness: 1.5,
+                },
+            ]
+            .into(),
+        );
+        // Read the full 16x16 resolved target and inspect primary outline, primary interior,
+        // child outline, and background pixels.
+        let pixels = renderer
+            .read_pixels(target, [0, 0, w as i32, h as i32], false)
+            .expect("read back outline target");
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Neighbor of primary square (x=2, y=7) must be orange (high R, medium G, low B).
+        let primary_edge = px(2, 7);
+        assert!(
+            primary_edge[0] > 200 && primary_edge[1] > 70 && primary_edge[2] < 30,
+            "{label}: expected orange primary outline at (2,7), got {primary_edge:?}"
+        );
+        // Interior of primary square (x=4, y=7) must remain untouched black background.
+        let primary_inside = px(4, 7);
+        assert!(
+            primary_inside[0] < 10 && primary_inside[1] < 10 && primary_inside[2] < 10,
+            "{label}: expected untouched interior at (4,7), got {primary_inside:?}"
+        );
+        // Neighbor of child square (x=9, y=7) must be blue (low R, high B).
+        let child_edge = px(9, 7);
+        assert!(
+            child_edge[2] > 200 && child_edge[0] < 80,
+            "{label}: expected blue child outline at (9,7), got {child_edge:?}"
+        );
+        // Far background (x=0, y=0) must remain black.
+        let bg = px(0, 0);
+        assert!(
+            bg[0] < 10 && bg[1] < 10 && bg[2] < 10,
+            "{label}: expected black background at (0,0), got {bg:?}"
+        );
+    }
+
+    // Invalid targets (non-RT texture lacking RENDER_ATTACHMENT, or MSAA texture used as mask)
+    // must be ignored cleanly without wgpu validation errors.
+    renderer.execute(
+        vec![
+            Command::SelectionOutline {
+                target: non_rt_tex,
+                mask: mask_h,
+                primary_color: orange,
+                child_color: blue,
+                thickness: 2.0,
+            },
+            Command::SelectionOutline {
+                target: rt_1x,
+                mask: rt_4x,
+                primary_color: orange,
+                child_color: blue,
+                thickness: 2.0,
+            },
+        ]
+        .into(),
+    );
+}

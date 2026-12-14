@@ -62,6 +62,13 @@ namespace Unbound.Runtime
         /// light casting shadows).</summary>
         static void RenderShadows(Camera camera, CameraContext context, int width, int height, bool deferred = false)
         {
+            if (LightingGlobals.UseSceneHeadlight)
+            {
+                s_ScreenShadows = false;
+                s_ScreenShadowMask = null;
+                GfxStream.GlobalVector("_WorldSpaceLightPos0", LightingGlobals.SceneHeadlightLightPos);
+                return;
+            }
             bool collectScreenSpace = deferred || GraphicsSettings.UsesScreenSpaceShadows;
             RenderAdditionalShadows(camera, context, width, height, collectScreenSpace);
             RenderMainLightShadows(camera, context, width, height, collectScreenSpace);

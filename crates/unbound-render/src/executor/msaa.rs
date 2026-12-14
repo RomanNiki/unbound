@@ -161,6 +161,12 @@ impl UnityRenderer {
         }
     }
 
+    pub(super) fn mark_msaa_texture_written(&mut self, texture: &wgpu::Texture) {
+        if let Some(history) = self.targets.resolve_history.get_mut(texture) {
+            history.dirty = true;
+        }
+    }
+
     pub(super) fn mark_msaa_written(&mut self, target: &Target) {
         for image in
             std::iter::once(&target.texture).chain(target.extra.iter().map(|extra| &extra.texture))

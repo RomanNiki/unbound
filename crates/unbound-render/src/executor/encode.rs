@@ -703,7 +703,7 @@ impl UnityRenderer {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &o.dst_view,
                             depth_slice: None,
-                            resolve_target: None,
+                            resolve_target: o.resolve_view.as_ref(),
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Load,
                                 store: wgpu::StoreOp::Store,

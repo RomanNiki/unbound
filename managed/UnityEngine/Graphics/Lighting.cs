@@ -1668,6 +1668,9 @@ namespace Unbound.Runtime
         /// <summary>Cached neutral studio ambient SH probe for isolated Prefab Stage rendering.</summary>
         internal static UnityEngine.Rendering.SphericalHarmonicsL2 PrefabIsolationAmbientProbe => s_PrefabIsolationAmbientProbe;
 
+        /// <summary>Cached neutral ambient SH probe for Scene View camera-headlight rendering.</summary>
+        internal static UnityEngine.Rendering.SphericalHarmonicsL2 SceneHeadlightAmbientProbe => s_SceneHeadlightAmbientProbe;
+
         internal static void Collect(List<(string Name, Vector4 Value)> into, List<string> keywords)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;

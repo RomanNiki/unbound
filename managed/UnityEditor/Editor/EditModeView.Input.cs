@@ -55,6 +55,7 @@ namespace Unbound.Editor
             s_HasLastMousePos = false;
             s_MarqueeActive = false;
             s_HoverHandle = GizmoHandle.None;
+            StopSceneAudioPreview();
             ResetPlayModeTrackingOnly();
         }
 
@@ -366,7 +367,9 @@ namespace Unbound.Editor
             // 4. MMB Pan start.
             if (mmbDown)
             {
-                if (s_DragMode == ViewportDragMode.Gizmo) EndGizmoDrag();
+                if (s_DragMode == ViewportDragMode.Gizmo || s_DragMode == ViewportDragMode.VertexSnap) EndGizmoDrag();
+                ClearVertexSnapState();
+                s_MarqueeActive = false;
                 s_DragMode = ViewportDragMode.Pan;
                 s_PanMouseButton = 2;
                 s_HoverHandle = GizmoHandle.None;

@@ -89,6 +89,9 @@ namespace UnityEditor
         [global::System.Obsolete("m_SceneLighting has been deprecated. Use sceneLighting instead (UnityUpgradable) -> UnityEditor.SceneView.sceneLighting", true)]
         public bool m_SceneLighting = Compat.DefaultConstructorStateMeasured;
 
+        [global::System.Obsolete("m_AudioPlay has been deprecated. Use audioPlay instead (UnityUpgradable) -> audioPlay")]
+        public bool m_AudioPlay;
+
         [SerializeField] bool m_SceneIsLit;
         [SerializeField] bool m_Gizmos;
         [SerializeField] SceneViewGrid m_Grid;
@@ -255,13 +258,16 @@ namespace UnityEditor
                 s_SceneViews.Add(this);
         }
 
-        internal void ApplyEditModeSettings(bool showSkybox, bool showImageEffects, bool sceneLighting, bool is2DMode, DrawCameraMode drawMode)
+        internal void ApplyEditModeSettings(bool showSkybox, bool showImageEffects, bool sceneLighting, bool is2DMode, DrawCameraMode drawMode, bool audioPlay = false)
         {
             m_SceneViewState ??= new SceneViewState();
             m_SceneViewState.showSkybox = showSkybox;
             m_SceneViewState.showImageEffects = showImageEffects;
             m_SceneIsLit = sceneLighting;
             m_2DMode = is2DMode;
+#pragma warning disable CS0618
+            m_AudioPlay = audioPlay;
+#pragma warning restore CS0618
             if (m_CameraMode.drawMode != drawMode || string.IsNullOrEmpty(m_CameraMode.name))
                 m_CameraMode = GetBuiltinCameraMode(drawMode);
         }
@@ -311,6 +317,13 @@ namespace UnityEditor
         internal void SetEditModeSceneLighting(bool sceneLighting)
         {
             m_SceneIsLit = sceneLighting;
+        }
+
+        internal void SetEditModeAudioPlay(bool audioPlay)
+        {
+#pragma warning disable CS0618
+            m_AudioPlay = audioPlay;
+#pragma warning restore CS0618
         }
 
         internal void SetEditModeIs2D(bool is2DMode)
@@ -516,6 +529,32 @@ namespace UnityEditor
                     return true;
             }
             return s_UserDefinedModes.Contains(mode);
+        }
+
+        public bool audioPlay
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.audioPlay");
+                    return default;
+                }
+#pragma warning disable CS0618
+                return m_AudioPlay;
+#pragma warning restore CS0618
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.audioPlay");
+                    return;
+                }
+#pragma warning disable CS0618
+                m_AudioPlay = value;
+#pragma warning restore CS0618
+            }
         }
 
         public bool sceneLighting

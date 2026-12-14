@@ -800,11 +800,20 @@ namespace Unbound.Editor
         {
             var cam = EnsureCamera();
             if (cam == null || cam.m_Destroyed) return 0;
-            float x0 = Mathf.Clamp01(Mathf.Min(uMin, uMax));
-            float x1 = Mathf.Clamp01(Mathf.Max(uMin, uMax));
-            float y0 = Mathf.Clamp01(Mathf.Min(vMin, vMax));
-            float y1 = Mathf.Clamp01(Mathf.Max(vMin, vMax));
-            return SelectObjectsInMarqueeCore(cam, x0, y0, x1, y1, mode);
+            bool overrideSize = SceneViewportWidth >= 64 && SceneViewportHeight >= 64;
+            var prevSize = overrideSize ? Screen.PushTemporarySize(SceneViewportWidth, SceneViewportHeight) : default;
+            try
+            {
+                float x0 = Mathf.Clamp01(Mathf.Min(uMin, uMax));
+                float x1 = Mathf.Clamp01(Mathf.Max(uMin, uMax));
+                float y0 = Mathf.Clamp01(Mathf.Min(vMin, vMax));
+                float y1 = Mathf.Clamp01(Mathf.Max(vMin, vMax));
+                return SelectObjectsInMarqueeCore(cam, x0, y0, x1, y1, mode);
+            }
+            finally
+            {
+                if (overrideSize) Screen.PopTemporarySize(prevSize);
+            }
         }
 
         internal static int SelectObjectsInMarqueeScreen(Camera cam, Vector2 startScreen, Vector2 endScreen, int mode)

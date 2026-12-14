@@ -527,8 +527,6 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static string? s_SceneDragAssetPath;
     static GameObject? s_SceneDragGhost;
-    static Vector3 s_SceneDragLastWorldPos;
-    static bool s_SceneDragHasLastWorldPos;
     static Renderer? s_SceneDragMatRenderer;
     static Material[]? s_SceneDragOriginalMaterials;
     static readonly HashSet<int> s_SceneDragIgnoreIds = new HashSet<int>(16);
@@ -583,7 +581,6 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         RestoreSceneDragMaterialPreview();
         s_SceneDragAssetPath = null;
-        s_SceneDragHasLastWorldPos = false;
     }
 
     static void RestoreSceneDragMaterialPreview()
@@ -669,165 +666,176 @@ public static unsafe partial class EditorGuiNativeBridge
 
         string assetPath = ValidateGuiReadPath(rawPath);
         var cam = EditModeView.EnsureCamera();
-
-        if (IsSceneDragPrefabOrModel(assetPath))
+        bool overrideSize = EditModeView.SceneViewportWidth >= 64 && EditModeView.SceneViewportHeight >= 64;
+        var prevSize = overrideSize ? Screen.PushTemporarySize(EditModeView.SceneViewportWidth, EditModeView.SceneViewportHeight) : default;
+        try
         {
-            RestoreSceneDragMaterialPreview();
-            if (!string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal)
-                || s_SceneDragGhost == null || s_SceneDragGhost.m_Destroyed)
-            {
-                ClearSceneDragPreviewState();
-                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
-                if (prefab == null) return null;
-                var ghost = Object.Instantiate(prefab);
-                if (ghost == null) return null;
-                ghost.name = $"__UnboundDragPreview_{prefab.name}";
-                PlaceInActiveStageScene(ghost);
-                MarkSubtreeHideAndDontSave(ghost.transform);
-                s_SceneDragGhost = ghost;
-                s_SceneDragAssetPath = assetPath;
-            }
-            s_SceneDragIgnoreIds.Clear();
-            CollectSubtreeIdsInto(s_SceneDragGhost.transform, s_SceneDragIgnoreIds);
-            Vector3 targetPos = ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, s_SceneDragIgnoreIds);
-            s_SceneDragGhost.transform.position = targetPos;
-            s_SceneDragLastWorldPos = targetPos;
-            s_SceneDragHasLastWorldPos = true;
-            return BinVal.Obj(new Dictionary<string, BinVal>
-            {
-                ["kind"] = BinVal.Str("prefab"),
-                ["position"] = Vec3Arr(targetPos),
-            });
-        }
-
-        if (IsSceneDragMaterial(assetPath))
-        {
-            if (s_SceneDragGhost != null)
-            {
-                if (!s_SceneDragGhost.m_Destroyed) Object.DestroyImmediate(s_SceneDragGhost);
-                s_SceneDragGhost = null;
-            }
-            var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath);
-            if (mat == null)
+            if (IsSceneDragPrefabOrModel(assetPath))
             {
                 RestoreSceneDragMaterialPreview();
-                return null;
-            }
-            var hovered = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
-            if (!ReferenceEquals(hovered, s_SceneDragMatRenderer))
-            {
-                RestoreSceneDragMaterialPreview();
-                if (hovered != null)
+                if (!string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal)
+                    || s_SceneDragGhost == null || s_SceneDragGhost.m_Destroyed)
                 {
-                    s_SceneDragMatRenderer = hovered;
-                    var orig = hovered.sharedMaterials;
-                    s_SceneDragOriginalMaterials = orig != null ? (Material[])orig.Clone() : Array.Empty<Material>();
-                    var previewMats = new Material[Math.Max(1, s_SceneDragOriginalMaterials.Length)];
-                    for (int i = 0; i < previewMats.Length; i++) previewMats[i] = mat;
+                    ClearSceneDragPreviewState();
+                    var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                    if (prefab == null) return null;
+                    var ghost = Object.Instantiate(prefab);
+                    if (ghost == null) return null;
+                    ghost.name = $"__UnboundDragPreview_{prefab.name}";
+                    PlaceInActiveStageScene(ghost);
+                    MarkSubtreeHideAndDontSave(ghost.transform);
+                    s_SceneDragGhost = ghost;
+                    s_SceneDragAssetPath = assetPath;
+                }
+                s_SceneDragIgnoreIds.Clear();
+                CollectSubtreeIdsInto(s_SceneDragGhost.transform, s_SceneDragIgnoreIds);
+                Vector3 targetPos = ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, s_SceneDragIgnoreIds);
+                s_SceneDragGhost.transform.position = targetPos;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["kind"] = BinVal.Str("prefab"),
+                    ["position"] = Vec3Arr(targetPos),
+                });
+            }
+
+            if (IsSceneDragMaterial(assetPath))
+            {
+                if (s_SceneDragGhost != null)
+                {
+                    if (!s_SceneDragGhost.m_Destroyed) Object.DestroyImmediate(s_SceneDragGhost);
+                    s_SceneDragGhost = null;
+                }
+                var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath);
+                if (mat == null)
+                {
+                    RestoreSceneDragMaterialPreview();
+                    return null;
+                }
+                var hovered = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
+                if (!ReferenceEquals(hovered, s_SceneDragMatRenderer))
+                {
+                    RestoreSceneDragMaterialPreview();
+                    if (hovered != null)
+                    {
+                        s_SceneDragMatRenderer = hovered;
+                        var orig = hovered.sharedMaterials;
+                        s_SceneDragOriginalMaterials = orig != null ? (Material[])orig.Clone() : Array.Empty<Material>();
+                        var previewMats = s_SceneDragOriginalMaterials.Length > 0
+                            ? (Material[])s_SceneDragOriginalMaterials.Clone()
+                            : new Material[1];
+                        previewMats[0] = mat;
+                        hovered.sharedMaterials = previewMats;
+                    }
+                }
+                else if (hovered != null && !string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal))
+                {
+                    var previewMats = s_SceneDragOriginalMaterials != null && s_SceneDragOriginalMaterials.Length > 0
+                        ? (Material[])s_SceneDragOriginalMaterials.Clone()
+                        : new Material[1];
+                    previewMats[0] = mat;
                     hovered.sharedMaterials = previewMats;
                 }
+                s_SceneDragAssetPath = assetPath;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["kind"] = BinVal.Str("material"),
+                    ["targetId"] = hovered != null && hovered.m_GameObject != null
+                        ? BinVal.Str(MakeObjectHandle(hovered.m_GameObject))
+                        : BinVal.Null,
+                });
             }
-            else if (hovered != null && !string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal))
-            {
-                int count = Math.Max(1, s_SceneDragOriginalMaterials?.Length ?? 1);
-                var previewMats = new Material[count];
-                for (int i = 0; i < count; i++) previewMats[i] = mat;
-                hovered.sharedMaterials = previewMats;
-            }
-            s_SceneDragAssetPath = assetPath;
-            return BinVal.Obj(new Dictionary<string, BinVal>
-            {
-                ["kind"] = BinVal.Str("material"),
-                ["targetId"] = hovered != null && hovered.m_GameObject != null
-                    ? BinVal.Str(MakeObjectHandle(hovered.m_GameObject))
-                    : BinVal.Null,
-            });
-        }
 
-        ClearSceneDragPreviewState();
-        return null;
+            ClearSceneDragPreviewState();
+            return null;
+        }
+        finally
+        {
+            if (overrideSize) Screen.PopTemporarySize(prevSize);
+        }
     }
 
     static BinVal? OpSceneDragCommit(ReadOnlySpan<byte> req, ref int pos)
     {
+        ClearSceneDragPreviewState();
         RequireEditModeOp("scene_drag_commit");
         string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos));
         float viewportU = ReadF32(req, ref pos);
         float viewportV = ReadF32(req, ref pos);
 
         var cam = EditModeView.EnsureCamera();
-
-        if (IsSceneDragPrefabOrModel(assetPath))
+        bool overrideSize = EditModeView.SceneViewportWidth >= 64 && EditModeView.SceneViewportHeight >= 64;
+        var prevSize = overrideSize ? Screen.PushTemporarySize(EditModeView.SceneViewportWidth, EditModeView.SceneViewportHeight) : default;
+        try
         {
-            Vector3 dropPos;
-            bool hadPos = s_SceneDragHasLastWorldPos && string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal);
-            Vector3 cachedPos = s_SceneDragLastWorldPos;
-            ClearSceneDragPreviewState();
-            dropPos = hadPos ? cachedPos : ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, ignoreIds: null);
-
-            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath)
-                ?? throw new GuiOpError("not_found", $"Prefab or model asset '{assetPath}' could not be loaded.");
-
-            Undo.IncrementCurrentGroup();
-            int group = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName($"Instantiate {prefab.name}");
-
-            GameObject? inst = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
-            if (inst == null)
+            if (IsSceneDragPrefabOrModel(assetPath))
             {
-                inst = Object.Instantiate(prefab);
-                inst.name = prefab.name;
+                Vector3 dropPos = ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, ignoreIds: null);
+
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath)
+                    ?? throw new GuiOpError("not_found", $"Prefab or model asset '{assetPath}' could not be loaded.");
+
+                Undo.IncrementCurrentGroup();
+                int group = Undo.GetCurrentGroup();
+                Undo.SetCurrentGroupName($"Instantiate {prefab.name}");
+
+                GameObject? inst = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
+                if (inst == null)
+                {
+                    inst = Object.Instantiate(prefab);
+                    inst.name = prefab.name;
+                }
+                PlaceInActiveStageScene(inst);
+                inst.transform.position = dropPos;
+                Undo.RegisterCreatedObjectUndo(inst, $"Instantiate {prefab.name}");
+                Undo.CollapseUndoOperations(group);
+
+                MarkObjectStageOrSceneDirty(inst);
+                Selection.activeGameObject = inst;
+                EditModeView.UpdatePivotFromSelection();
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["kind"] = BinVal.Str("prefab"),
+                    ["id"] = BinVal.Str(MakeObjectHandle(inst)),
+                    ["position"] = Vec3Arr(dropPos),
+                });
             }
-            PlaceInActiveStageScene(inst);
-            inst.transform.position = dropPos;
-            Undo.RegisterCreatedObjectUndo(inst, $"Instantiate {prefab.name}");
-            Undo.CollapseUndoOperations(group);
 
-            MarkObjectStageOrSceneDirty(inst);
-            Selection.activeGameObject = inst;
-            EditModeView.UpdatePivotFromSelection();
-            return BinVal.Obj(new Dictionary<string, BinVal>
+            if (IsSceneDragMaterial(assetPath))
             {
-                ["kind"] = BinVal.Str("prefab"),
-                ["id"] = BinVal.Str(MakeObjectHandle(inst)),
-                ["position"] = Vec3Arr(dropPos),
-            });
-        }
+                var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath)
+                    ?? throw new GuiOpError("not_found", $"Material asset '{assetPath}' could not be loaded.");
+                var targetRenderer = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
+                if (targetRenderer == null || targetRenderer.m_Destroyed)
+                    return null;
 
-        if (IsSceneDragMaterial(assetPath))
+                Undo.IncrementCurrentGroup();
+                int group = Undo.GetCurrentGroup();
+                Undo.SetCurrentGroupName($"Assign Material {mat.name}");
+                Undo.RecordObject(targetRenderer, $"Assign Material {mat.name}");
+                targetRenderer.sharedMaterial = mat;
+                PrefabUtility.RecordPrefabInstancePropertyModifications(targetRenderer);
+                EditorUtility.SetDirty(targetRenderer);
+                Undo.CollapseUndoOperations(group);
+
+                if (targetRenderer.m_GameObject != null)
+                    MarkObjectStageOrSceneDirty(targetRenderer.m_GameObject);
+
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["kind"] = BinVal.Str("material"),
+                    ["targetId"] = targetRenderer.m_GameObject != null
+                        ? BinVal.Str(MakeObjectHandle(targetRenderer.m_GameObject))
+                        : BinVal.Null,
+                    ["material"] = BinVal.Str(assetPath),
+                });
+            }
+
+            return null;
+        }
+        finally
         {
-            RestoreSceneDragMaterialPreview();
-            s_SceneDragAssetPath = null;
-            var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath)
-                ?? throw new GuiOpError("not_found", $"Material asset '{assetPath}' could not be loaded.");
-            var targetRenderer = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
-            if (targetRenderer == null || targetRenderer.m_Destroyed)
-                return null;
-
-            Undo.IncrementCurrentGroup();
-            int group = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName($"Assign Material {mat.name}");
-            Undo.RecordObject(targetRenderer, $"Assign Material {mat.name}");
-            targetRenderer.sharedMaterial = mat;
-            PrefabUtility.RecordPrefabInstancePropertyModifications(targetRenderer);
-            EditorUtility.SetDirty(targetRenderer);
-            Undo.CollapseUndoOperations(group);
-
-            if (targetRenderer.m_GameObject != null)
-                MarkObjectStageOrSceneDirty(targetRenderer.m_GameObject);
-
-            return BinVal.Obj(new Dictionary<string, BinVal>
-            {
-                ["kind"] = BinVal.Str("material"),
-                ["targetId"] = targetRenderer.m_GameObject != null
-                    ? BinVal.Str(MakeObjectHandle(targetRenderer.m_GameObject))
-                    : BinVal.Null,
-                ["material"] = BinVal.Str(assetPath),
-            });
+            if (overrideSize) Screen.PopTemporarySize(prevSize);
         }
-
-        ClearSceneDragPreviewState();
-        return null;
     }
 
     static void MarkObjectStageOrSceneDirty(GameObject go)

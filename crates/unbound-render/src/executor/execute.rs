@@ -2043,6 +2043,9 @@ impl UnityRenderer {
                             child_color,
                             thickness,
                         ) {
+                            if let Some(ref tex) = op.target_texture {
+                                self.mark_msaa_texture_written(tex);
+                            }
                             passes.push(Op::SelectionOutline(op));
                         }
                     }

@@ -470,6 +470,8 @@ pub(super) struct SelectionOutlineOp {
     pub(super) mask_generation: u64,
     pub(super) mask_view: wgpu::TextureView,
     pub(super) dst_view: wgpu::TextureView,
+    pub(super) resolve_view: Option<wgpu::TextureView>,
+    pub(super) target_texture: Option<wgpu::Texture>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) samples: u32,
     pub(super) params: [f32; 16],
@@ -1974,44 +1976,91 @@ impl UnityRenderer {
         let color_space = self.targets.color_space;
         let (mask_view, mask_gen, mask_w, mask_h) = {
             let m = self.resources.textures.get(&mask)?;
-            if m.width == 0 || m.height == 0 || m.samples > 1 {
+            let mask_fmt = m.texture.format();
+            if m.width == 0
+                || m.height == 0
+                || m.samples > 1
+                || !m
+                    .texture
+                    .usage()
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                || mask_fmt.has_depth_aspect()
+                || mask_fmt.has_stencil_aspect()
+            {
+                tracing::warn!(
+                    mask,
+                    samples = m.samples,
+                    format = ?mask_fmt,
+                    usage = ?m.texture.usage(),
+                    "SelectionOutline skipped: mask must be a single-sample color texture with TEXTURE_BINDING"
+                );
                 return None;
             }
             (m.view.clone(), m.generation, m.width, m.height)
         };
-        let (dst_view, dst_format, dst_samples, dst_w, dst_h) = if target == 0 {
-            let s = self.ensure_screen(self.targets.screen_slot);
-            let (view, fmt) = s.view(color_space);
-            (view.clone(), fmt, 1u32, s.width, s.height)
-        } else {
-            let t = self.resources.textures.get(&target)?;
-            if t.width == 0 || t.height == 0 {
-                return None;
-            }
-            let raw_fmt = t.texture.format();
-            let samples = t.samples.max(1);
-            let (view, fmt) = if samples > 1 {
-                let (lin_v, srgb_v) = t.msaa.as_ref()?;
-                if color_space == 1 {
-                    if let Some(sv) = srgb_v {
-                        (sv.clone(), raw_fmt.add_srgb_suffix())
+        let (dst_view, resolve_view, target_texture, dst_format, dst_samples, dst_w, dst_h) =
+            if target == 0 {
+                let s = self.ensure_screen(self.targets.screen_slot);
+                let (view, fmt) = s.view(color_space);
+                (view.clone(), None, None, fmt, 1u32, s.width, s.height)
+            } else {
+                let t = self.resources.textures.get(&target)?;
+                let raw_fmt = t.texture.format();
+                if t.width == 0
+                    || t.height == 0
+                    || !t
+                        .texture
+                        .usage()
+                        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                    || raw_fmt.has_depth_aspect()
+                    || raw_fmt.has_stencil_aspect()
+                {
+                    tracing::warn!(
+                        target,
+                        format = ?raw_fmt,
+                        usage = ?t.texture.usage(),
+                        "SelectionOutline skipped: target must be a color texture with RENDER_ATTACHMENT"
+                    );
+                    return None;
+                }
+                let samples = t.samples.max(1);
+                let (view, resolve, tex, fmt) = if samples > 1 {
+                    let (lin_v, srgb_v) = t.msaa.as_ref()?;
+                    if color_space == 1 {
+                        if let (Some(sv), Some(rv)) = (srgb_v, &t.srgb_view) {
+                            (
+                                sv.clone(),
+                                Some(rv.clone()),
+                                Some(t.texture.clone()),
+                                raw_fmt.add_srgb_suffix(),
+                            )
+                        } else {
+                            (
+                                lin_v.clone(),
+                                Some(t.view.clone()),
+                                Some(t.texture.clone()),
+                                raw_fmt,
+                            )
+                        }
                     } else {
-                        (lin_v.clone(), raw_fmt)
+                        (
+                            lin_v.clone(),
+                            Some(t.view.clone()),
+                            Some(t.texture.clone()),
+                            raw_fmt,
+                        )
+                    }
+                } else if color_space == 1 {
+                    if let Some(sv) = &t.srgb_view {
+                        (sv.clone(), None, None, raw_fmt.add_srgb_suffix())
+                    } else {
+                        (t.view.clone(), None, None, raw_fmt)
                     }
                 } else {
-                    (lin_v.clone(), raw_fmt)
-                }
-            } else if color_space == 1 {
-                if let Some(sv) = &t.srgb_view {
-                    (sv.clone(), raw_fmt.add_srgb_suffix())
-                } else {
-                    (t.view.clone(), raw_fmt)
-                }
-            } else {
-                (t.view.clone(), raw_fmt)
+                    (t.view.clone(), None, None, raw_fmt)
+                };
+                (view, resolve, tex, fmt, samples, t.width, t.height)
             };
-            (view, fmt, samples, t.width, t.height)
-        };
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
@@ -2049,6 +2098,8 @@ impl UnityRenderer {
             mask_generation: mask_gen,
             mask_view,
             dst_view,
+            resolve_view,
+            target_texture,
             format: dst_format,
             samples: dst_samples,
             params: [

@@ -193,10 +193,75 @@ namespace Unbound.Editor
                     s_SceneView.SetEditModeSceneLighting(value);
             }
         }
+        static readonly List<AudioSource> s_SceneAudioPreviewSources = new List<AudioSource>(8);
+
         internal static bool SceneAudio
         {
             get => s_SceneAudio;
-            set => s_SceneAudio = value;
+            set
+            {
+                bool changed = s_SceneAudio != value;
+                s_SceneAudio = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeAudioPlay(value);
+                if (changed && !EditorSession.IsPlaying)
+                {
+                    if (value) StartSceneAudioPreview();
+                    else StopSceneAudioPreview();
+                }
+            }
+        }
+
+        static void StartSceneAudioPreview()
+        {
+            StopSceneAudioPreview();
+            var scenes = SceneRegistry.Loaded;
+            for (int si = 0; si < scenes.Count; si++)
+            {
+                var sc = scenes[si];
+                if (sc == null || !sc.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(sc)) continue;
+                var roots = sc.Roots;
+                for (int ri = 0; ri < roots.Count; ri++)
+                {
+                    var root = roots[ri];
+                    if (root != null && !root.m_Destroyed)
+                        StartSceneAudioPreviewRecursive(root.m_Transform);
+                }
+            }
+            if (s_SceneAudioPreviewSources.Count > 0)
+                AudioSystem.Update();
+        }
+
+        static void StartSceneAudioPreviewRecursive(Transform t)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is AudioSource src && !src.m_Destroyed && src.enabled
+                    && src.playOnAwake && src.clip != null && !src.isPlaying)
+                {
+                    src.Play();
+                    s_SceneAudioPreviewSources.Add(src);
+                }
+            }
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                StartSceneAudioPreviewRecursive(children[i]);
+        }
+
+        internal static void StopSceneAudioPreview()
+        {
+            if (s_SceneAudioPreviewSources.Count == 0) return;
+            for (int i = 0; i < s_SceneAudioPreviewSources.Count; i++)
+            {
+                var src = s_SceneAudioPreviewSources[i];
+                if (src != null && !src.m_Destroyed)
+                    src.Stop();
+            }
+            s_SceneAudioPreviewSources.Clear();
+            AudioSystem.Update();
         }
         internal static float FlySpeed
         {
@@ -404,7 +469,8 @@ namespace Unbound.Editor
                     s_ShowPostProcessing,
                     s_SceneLighting,
                     s_Is2DMode,
-                    CurrentDrawCameraMode());
+                    CurrentDrawCameraMode(),
+                    s_SceneAudio);
             }
             float halfFovRad = Mathf.Clamp(cam.fieldOfView, 5f, 170f) * 0.5f * Mathf.Deg2Rad;
             float viewSize = cam.orthographic ? cam.orthographicSize : Mathf.Max(0.25f, s_PivotDistance * Mathf.Sin(halfFovRad));
@@ -414,6 +480,7 @@ namespace Unbound.Editor
 
         internal static void DisposeBackingSceneView()
         {
+            StopSceneAudioPreview();
             if (s_SceneView != null && !s_SceneView.m_Destroyed)
                 Object.DestroyImmediate(s_SceneView, true);
             s_SceneView = null;
@@ -568,6 +635,8 @@ namespace Unbound.Editor
 
         internal static void RenderFrame()
         {
+            if (s_SceneAudio && !EditorSession.IsPlaying && s_SceneAudioPreviewSources.Count > 0)
+                AudioSystem.Update();
             if (!Native.IsReady) return;
             if (RenderBothViewports)
             {

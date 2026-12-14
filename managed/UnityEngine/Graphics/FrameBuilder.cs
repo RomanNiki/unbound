@@ -1506,6 +1506,7 @@ namespace Unbound.Runtime
                         {
                             if (isSingleEditorCam)
                             {
+                                GL.wireframe = prevWireframe;
                                 var editCam = cameras[0];
                                 var savedGizmoState = GfxStream.Current;
                                 GfxStream.SetTarget(TextureHandles.Of(target));
@@ -4882,14 +4883,21 @@ namespace Unbound.Runtime
             // Check Built-in ForwardLights eligibility (non-shadowed additional lights, no shadowmask mixing).
             var main = ForwardLights.Main;
             if (BakedLighting.MixesShadowmask(main)) return false;
-            bool synthStudioMain = main == null && LightingGlobals.UsePrefabIsolationEnvironment;
+            bool synthHeadlight = LightingGlobals.UseSceneHeadlight;
+            bool synthStudioMain = !synthHeadlight && main == null && LightingGlobals.UsePrefabIsolationEnvironment;
             var extraLights = ForwardLights.Lights;
-            int totalLights = ((main != null || synthStudioMain) ? 1 : 0) + extraLights.Count;
+            int totalLights = ((main != null || synthHeadlight || synthStudioMain) ? 1 : 0) + extraLights.Count;
             if (s_NativeBuiltinLightsScratch.Length < totalLights)
                 s_NativeBuiltinLightsScratch = new NativeBuiltinLight[Math.Max(totalLights, s_NativeBuiltinLightsScratch.Length * 2)];
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             int builtCount = 0;
-            if (main != null)
+            if (synthHeadlight)
+            {
+                s_NativeBuiltinLightsScratch[builtCount++] = BuildSyntheticDirectionalLight(
+                    LightingGlobals.SceneHeadlightLightPos,
+                    LightingGlobals.SceneHeadlightColor(linear));
+            }
+            else if (main != null)
             {
                 // If main light has a restricted culling mask or probe occlusion channel, fallback handles per-layer/per-object scaling.
                 if (main.cullingMask != -1 || main.bakingOutput.occlusionMaskChannel >= 0) return false;
@@ -4897,7 +4905,9 @@ namespace Unbound.Runtime
             }
             else if (synthStudioMain)
             {
-                s_NativeBuiltinLightsScratch[builtCount++] = BuildPrefabIsolationStudioLight(linear);
+                s_NativeBuiltinLightsScratch[builtCount++] = BuildSyntheticDirectionalLight(
+                    LightingGlobals.PrefabIsolationStudioLightPos,
+                    LightingGlobals.PrefabIsolationStudioLightColor(linear));
             }
             for (int i = 0; i < extraLights.Count; i++)
             {
@@ -4930,9 +4940,11 @@ namespace Unbound.Runtime
                 EnsureNativeSortingGroupsSynced();
                 SyncNativeDrawStringIds(PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.OcclusionProbe | PerObjectData.ReflectionProbes, isBuiltinForward: true);
 
-                var ambientProbe = LightingGlobals.UsePrefabIsolationEnvironment
-                    ? LightingGlobals.PrefabIsolationAmbientProbe
-                    : RenderSettings.ambientProbe;
+                var ambientProbe = synthHeadlight
+                    ? LightingGlobals.SceneHeadlightAmbientProbe
+                    : LightingGlobals.UsePrefabIsolationEnvironment
+                        ? LightingGlobals.PrefabIsolationAmbientProbe
+                        : RenderSettings.ambientProbe;
                 ambientProbe.ShaderConstants(
                     out s_AmbientShScratch[0], out s_AmbientShScratch[1], out s_AmbientShScratch[2],
                     out s_AmbientShScratch[3], out s_AmbientShScratch[4], out s_AmbientShScratch[5],
@@ -5055,9 +5067,8 @@ namespace Unbound.Runtime
             }
         }
 
-        static NativeBuiltinLight BuildPrefabIsolationStudioLight(bool linear)
+        static NativeBuiltinLight BuildSyntheticDirectionalLight(Vector4 lightDir, Color color)
         {
-            var lightDir = LightingGlobals.PrefabIsolationStudioLightPos;
             var fwd = new Vector3(-lightDir.x, -lightDir.y, -lightDir.z);
             return new NativeBuiltinLight
             {
@@ -5077,7 +5088,7 @@ namespace Unbound.Runtime
                     RenderModeBias = 0,
                 },
                 WorldToLight = Matrix4x4.identity,
-                Color = (Vector4)LightingGlobals.PrefabIsolationStudioLightColor(linear),
+                Color = (Vector4)color,
                 OcclusionSelector = ForwardLights.OcclusionMaskSelectorVector(null),
                 Forward = fwd,
                 Range = 10f,
