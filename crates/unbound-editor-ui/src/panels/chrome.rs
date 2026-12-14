@@ -48,6 +48,7 @@ pub fn show_menu_bar(
     let dynamic_by_root = state.dynamic_menus_by_root.clone();
 
     let cmd = shortcuts::cmd_label();
+    let alt = shortcuts::alt_label();
 
     egui::Panel::top("editor_menubar")
         .show_separator_line(false)
@@ -69,8 +70,8 @@ pub fn show_menu_bar(
 
                 // ── File ──────────────────────────────────────────────────────────────────────
                 ui.menu_button("File", |ui| {
-                    ui.set_min_width(210.0);
-                    if ui.button("New Scene").clicked() {
+                    ui.set_min_width(225.0);
+                    if menu_item_shortcut(ui, "New Scene", &format!("{cmd}+N"), true) {
                         bridge.send_command(
                             NativeGuiCommand::SceneNew {
                                 setup: "DefaultGameObjects".into(),
@@ -92,6 +93,11 @@ pub fn show_menu_bar(
                         );
                         ui.close();
                     }
+                    if menu_item_shortcut(ui, "Open Scene...", &format!("{cmd}+O"), true) {
+                        state.open_scene_modal_open = true;
+                        state.open_scene_modal_search.clear();
+                        ui.close();
+                    }
                     if ui.button("Open Project / Hub...").clicked() {
                         state.reopen_launcher_requested = true;
                         state.quit_requested = true;
@@ -100,6 +106,11 @@ pub fn show_menu_bar(
                     ui.separator();
                     if menu_item_shortcut(ui, "Save", &format!("{cmd}+S"), true) {
                         crate::app::trigger_save_active_stage(state, bridge);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Save As...", &format!("{cmd}+Shift+S"), true) {
+                        state.save_scene_as_modal =
+                            Some(crate::app::default_save_scene_path(state));
                         ui.close();
                     }
                     if ui.button("Save All").clicked() {
@@ -247,6 +258,15 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
+                    if menu_item_shortcut(ui, "Select All", &format!("{cmd}+A"), true) {
+                        crate::app::trigger_select_all_hierarchy(state, bridge);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Deselect All", "Shift+D", has_sel) {
+                        crate::app::trigger_deselect_all(state, bridge);
+                        ui.close();
+                    }
+                    ui.separator();
                     let play_label = if state.status.is_playing {
                         "Stop Play"
                     } else {
@@ -388,7 +408,7 @@ pub fn show_menu_bar(
                         }
                     });
                     ui.separator();
-                    if ui.button("Refresh").clicked() {
+                    if menu_item_shortcut(ui, "Refresh", &format!("{cmd}+R"), true) {
                         bridge.send_command(
                             NativeGuiCommand::AssetRefresh,
                             "Refresh Assets",
@@ -422,16 +442,36 @@ pub fn show_menu_bar(
                             NativeGuiCommand::GameObjectCreate {
                                 name: "GameObject".into(),
                                 primitive: None,
+                                parent_id: None,
+                                scene: None,
+                                position: None,
+                                local_euler: None,
+                                components: Vec::new(),
+                                light_type: None,
+                                select: true,
+                                undo_group_name: None,
+                            },
+                            "Create Empty",
+                            RefreshFlags::new(true, true, false),
+                        );
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Create Empty Child", &format!("{alt}+Shift+N"), true)
+                    {
+                        bridge.send_command(
+                            NativeGuiCommand::GameObjectCreate {
+                                name: "GameObject".into(),
+                                primitive: None,
                                 parent_id: parent_id.clone(),
                                 scene: None,
                                 position: None,
                                 local_euler: None,
                                 components: Vec::new(),
                                 light_type: None,
-                                select: false,
-                                undo_group_name: None,
+                                select: true,
+                                undo_group_name: Some("Create Empty Child".into()),
                             },
-                            "Create Empty",
+                            "Create Empty Child",
                             RefreshFlags::new(true, true, false),
                         );
                         ui.close();
@@ -531,24 +571,38 @@ pub fn show_menu_bar(
 
                     ui.separator();
                     let has_sel = state.active_selection_id.is_some();
+                    if menu_item_shortcut(ui, "Align With View", &format!("{cmd}+Shift+F"), has_sel)
+                    {
+                        crate::app::trigger_align_with_view(state, bridge);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Move To View", &format!("{cmd}+{alt}+F"), has_sel) {
+                        crate::app::trigger_move_to_view(state, bridge);
+                        ui.close();
+                    }
                     if ui
-                        .add_enabled(has_sel, egui::Button::new("Align With View"))
+                        .add_enabled(has_sel, egui::Button::new("Align View to Selected"))
                         .clicked()
                     {
-                        if let Some(id) = state.active_selection_id.clone() {
+                        if let Some(tf) = state.inspected_transform.as_ref() {
                             bridge.send_command(
-                                NativeGuiCommand::TransformSet {
-                                    id,
-                                    space: "world".into(),
-                                    position: Some(state.scene_cam_pos),
-                                    local_position: None,
-                                    euler_angles: Some(state.scene_cam_euler),
-                                    local_euler_angles: None,
-                                    local_scale: None,
-                                    undo_group_name: None,
+                                NativeGuiCommand::EditorCameraSet {
+                                    patch: Box::new(EditorCameraPatch {
+                                        position: Some(tf.world_position),
+                                        euler_angles: Some(tf.world_euler_angles),
+                                        ..Default::default()
+                                    }),
                                 },
-                                "Align With View",
-                                RefreshFlags::new(false, true, false),
+                                "Align View to Selected",
+                                RefreshFlags::NONE,
+                            );
+                        } else if let Some(id) = state.active_selection_id.clone() {
+                            bridge.send_command(
+                                NativeGuiCommand::EditorCameraFocus {
+                                    target_id: Some(id),
+                                },
+                                "Align View to Selected",
+                                RefreshFlags::NONE,
                             );
                         }
                         ui.close();
@@ -633,17 +687,23 @@ pub fn show_menu_bar(
                 ui.menu_button("Window", |ui| {
                     ui.set_min_width(200.0);
                     ui.menu_button("General", |ui| {
-                        for tab in [
-                            EditorTab::Hierarchy,
-                            EditorTab::Scene,
-                            EditorTab::Game,
-                            EditorTab::Inspector,
-                            EditorTab::Project,
-                            EditorTab::Console,
-                            EditorTab::Progress,
-                            EditorTab::Search,
-                        ] {
-                            if ui.button(tab.title()).clicked() {
+                        ui.set_min_width(195.0);
+                        let general_tabs = [
+                            (EditorTab::Scene, Some(format!("{cmd}+1"))),
+                            (EditorTab::Game, Some(format!("{cmd}+2"))),
+                            (EditorTab::Inspector, Some(format!("{cmd}+3"))),
+                            (EditorTab::Hierarchy, Some(format!("{cmd}+4"))),
+                            (EditorTab::Project, Some(format!("{cmd}+5"))),
+                            (EditorTab::Console, Some(format!("{cmd}+Shift+C"))),
+                            (EditorTab::Progress, None),
+                            (EditorTab::Search, Some(format!("{cmd}+K"))),
+                        ];
+                        for (tab, sc) in general_tabs {
+                            let clicked = match sc.as_deref() {
+                                Some(s) => menu_item_shortcut(ui, &tab.title(), s, true),
+                                None => ui.button(tab.title()).clicked(),
+                            };
+                            if clicked {
                                 layout.focus_or_open(tab);
                                 ui.close();
                             }
@@ -722,34 +782,18 @@ pub fn show_menu_bar(
                     }
                     ui.separator();
                     ui.menu_button("Layouts", |ui| {
-                        for preset in LayoutPreset::ALL {
-                            let active = layout.active_preset == preset;
-                            let label = if active {
-                                format!("[x] {}", preset.display_name())
-                            } else {
-                                format!("   {}", preset.display_name())
-                            };
-                            if ui.button(label).clicked() {
-                                state.pending_layout_preset = Some(preset);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Save Layout").clicked() {
-                            state.pending_save_layout = true;
-                            ui.close();
-                        }
-                        if ui.button("Reset Layout").clicked() {
-                            state.pending_reset_layout = true;
-                            ui.close();
-                        }
+                        ui.set_min_width(185.0);
+                        render_layouts_menu_contents(ui, state, layout);
                     });
                     ui.separator();
-                    for (name, prev) in [("Next Window", false), ("Previous Window", true)] {
-                        if ui.button(name).clicked() {
-                            layout.cycle_window(prev);
-                            ui.close();
-                        }
+                    if menu_item_shortcut(ui, "Next Window", &format!("{cmd}+Tab"), true) {
+                        layout.cycle_window(false);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Previous Window", &format!("{cmd}+Shift+Tab"), true)
+                    {
+                        layout.cycle_window(true);
+                        ui.close();
                     }
                     append_dynamic_subtree(ui, &dynamic_by_root, "Window", bridge);
                 });
@@ -814,19 +858,45 @@ pub fn show_menu_bar(
                 let rows = [
                     ("View / Move / Rotate / Scale", "Q / W / E / R"),
                     ("Rect / Transform Tool", "T / Y"),
-                    ("Toggle Pivot / Center", "Z"),
-                    ("Toggle Local / Global", "X"),
-                    ("Frame Selected", "F"),
-                    ("Lock Camera to Selected", "Shift+F"),
-                    ("Play / Stop", &format!("{cmd}+P")),
-                    ("Pause / Resume", &format!("{cmd}+Shift+P")),
-                    ("Step Frame", &format!("{cmd}+Alt+P")),
-                    ("Quick Search", &format!("{cmd}+K")),
-                    ("Save All Scenes", &format!("{cmd}+S")),
-                    ("Undo / Redo", &format!("{cmd}+Z / {cmd}+Shift+Z")),
-                    ("Create Empty GameObject", &format!("{cmd}+Shift+N")),
-                    ("Duplicate Selected", &format!("{cmd}+D")),
-                    ("Maximize Hovered Panel", "Shift+Space"),
+                    ("Toggle Pivot / Local-Global", "Z / X"),
+                    ("Toggle 2D View / Overlays", "2 / `"),
+                    ("Frame / Lock View to Selected", "F / Shift+F"),
+                    (
+                        "Align With View / Move To View",
+                        &format!("{cmd}+Shift+F / {cmd}+{alt}+F"),
+                    ),
+                    (
+                        "Grid Snap / Size / Push & Reset",
+                        "\\  /  [ ]  /  Shift+[ ]",
+                    ),
+                    ("Visibility / Isolate / Picking", "H / Shift+H / L"),
+                    ("Select All / Deselect All", &format!("{cmd}+A / Shift+D")),
+                    (
+                        "Toggle Active / Empty Child",
+                        &format!("{alt}+Shift+A / {alt}+Shift+N"),
+                    ),
+                    ("Open Prefab / Exit Stage", "P / Esc"),
+                    (
+                        "Save / Save As / New / Open",
+                        &format!("{cmd}+S / +Shift+S / +N / +O"),
+                    ),
+                    ("Refresh Assets", &format!("{cmd}+R")),
+                    (
+                        "Play / Pause / Step",
+                        &format!("{cmd}+P / +Shift+P / +{alt}+P"),
+                    ),
+                    (
+                        "Quick Search / Maximize Panel",
+                        &format!("{cmd}+K / Shift+Space"),
+                    ),
+                    (
+                        "Focus Panels (Scene..Console)",
+                        &format!("{cmd}+1..5 / {cmd}+Shift+C"),
+                    ),
+                    (
+                        "Next / Previous Window",
+                        &format!("{cmd}+Tab / {cmd}+Shift+Tab"),
+                    ),
                 ];
                 egui::Grid::new("help_shortcuts_grid")
                     .num_columns(2)
@@ -1025,32 +1095,17 @@ pub fn show_toolbar(
                         }
                     });
 
-                    // Layout preset dropdown
+                    // Layout preset & named custom layout dropdown
+                    let active_layout_label = layout.active_display_name().to_string();
                     widgets::toolbar_menu(
                         ui,
                         &theme,
                         (full_rect.width() > 900.).then_some(IconKind::Layout),
-                        layout.active_preset.display_name(),
+                        &active_layout_label,
                         true,
                         |ui| {
-                            ui.set_min_width(140.0);
-                            for preset in LayoutPreset::ALL {
-                                let active = layout.active_preset == preset;
-                                let label = preset.display_name();
-                                if ui.selectable_label(active, label).clicked() {
-                                    state.pending_layout_preset = Some(preset);
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Save Layout").clicked() {
-                                state.pending_save_layout = true;
-                                ui.close();
-                            }
-                            if ui.button("Reset Layout").clicked() {
-                                state.pending_reset_layout = true;
-                                ui.close();
-                            }
+                            ui.set_min_width(175.0);
+                            render_layouts_menu_contents(ui, state, layout);
                         },
                     );
 
@@ -1136,7 +1191,8 @@ pub fn show_toolbar(
 
 /// Renders the bottom Status Bar:
 /// - Left: Latest Console log line (clickable to focus Console) or brief status toast
-/// - Right: console counts or the current background operation.
+/// - Right: Console counts (clicking opens Console) + live Background Task progress bar
+///   (asset import/prewarm, script compile, async shaders, player build) with zero per-frame allocs.
 pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut EditorDockLayout) {
     let theme = state.theme.clone();
 
@@ -1146,6 +1202,9 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
     {
         state.status_toast = None;
     }
+
+    let bg_active = state.status_bg_progress.active;
+    let right_reserve = if bg_active { 390.0 } else { 184.0 };
 
     egui::Panel::bottom("editor_statusbar")
         .show_separator_line(false)
@@ -1159,7 +1218,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                let message_w = (ui.available_width() - 184.).max(40.);
+                let message_w = (ui.available_width() - right_reserve).max(40.);
                 ui.allocate_ui_with_layout(
                     vec2(message_w, 20.),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1218,9 +1277,55 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                         }
                     },
                 );
-                if state.status.phase.is_busy() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Right zone: Console severity counts + live background task progress bar.
+                let err_count = state.console_counts.errors + state.console_counts.exceptions;
+                let warn_count = state.console_counts.warnings;
+                let log_count = state.console_counts.logs;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 7.;
+                    for (icon, count, color) in [
+                        (IconKind::Error, err_count, theme.sem_err),
+                        (IconKind::Warning, warn_count, theme.sem_warn),
+                        (IconKind::Info, log_count, theme.text_2),
+                    ] {
+                        let mut cnt_buf = [0u8; 8];
+                        let cnt_text = format_status_count(count, &mut cnt_buf);
+                        let resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(42., 20.),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(40.);
+                                    ui.label(RichText::new(cnt_text).size(12.).color(theme.text_2));
+                                    widgets::icon_widget(ui, 17., icon, color);
+                                },
+                            )
+                            .response
+                            .interact(Sense::click());
+                        if resp.clicked() {
+                            layout.focus_or_open(EditorTab::Console);
+                        }
+                    }
+
+                    if state.status_bg_progress.active {
+                        ui.add_space(4.0);
+                        let bar_resp = paint_status_progress_pill(
+                            ui,
+                            &theme,
+                            state.status_bg_progress.task_label.as_str(),
+                            state.status_bg_progress.determinate,
+                            state.status_bg_progress.fraction,
+                        );
+                        if bar_resp.clicked() {
+                            state.status_progress_popup_open = !state.status_progress_popup_open;
+                        }
+                        if !state.status_bg_progress.detail_label.is_empty() {
+                            bar_resp.on_hover_text(state.status_bg_progress.detail_label.as_str());
+                        } else {
+                            bar_resp.on_hover_text("Click to inspect Background Tasks");
+                        }
+                    } else if state.status.phase.is_busy() {
                         let busy_text = match state.status.phase {
                             SessionPhase::Compiling => "Compiling...",
                             SessionPhase::ReloadingDomain => "Reloading...",
@@ -1231,58 +1336,114 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                         };
                         ui.label(RichText::new(busy_text).size(12.).color(theme.text_2));
                         ui.add(egui::Spinner::new().size(12.0));
-                    });
-                } else {
-                    let counts = &state.console_counts;
-                    let pending_shaders = unbound_app::render::async_shader_config::pending_count();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.;
-                        for (icon, count, color) in [
-                            (
-                                IconKind::Error,
-                                counts.errors + counts.exceptions,
-                                theme.sem_err,
-                            ),
-                            (IconKind::Warning, counts.warnings, theme.sem_warn),
-                            (IconKind::Info, counts.logs, theme.text_2),
-                        ] {
-                            let resp = ui
-                                .allocate_ui_with_layout(
-                                    vec2(42., 20.),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(40.);
-                                        ui.label(
-                                            RichText::new(if count > 999 {
-                                                "999+".into()
-                                            } else {
-                                                count.to_string()
-                                            })
-                                            .size(12.)
-                                            .color(theme.text_2),
-                                        );
-                                        widgets::icon_widget(ui, 17., icon, color);
-                                    },
-                                )
-                                .response
-                                .interact(Sense::click());
-                            if resp.clicked() {
-                                layout.focus_or_open(EditorTab::Console);
-                            }
-                        }
-                        if pending_shaders > 0 {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!("Shaders ({pending_shaders})"))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(0, 215, 225)),
-                            );
-                            ui.add(egui::Spinner::new().size(11.0));
-                        }
-                    });
-                }
+                    }
+                });
             });
         });
+}
+
+fn format_status_count(count: usize, buf: &mut [u8; 8]) -> &str {
+    use std::io::Write as _;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    if count > 999 {
+        let _ = cur.write_all(b"999+");
+    } else {
+        let _ = write!(cur, "{count}");
+    }
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or("0")
+}
+
+fn paint_status_progress_pill(
+    ui: &mut Ui,
+    theme: &crate::theme::Theme,
+    label: &str,
+    determinate: bool,
+    fraction: f32,
+) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Compact Unity-style progress bar
+            let (bar_rect, bar_resp) = ui.allocate_exact_size(vec2(68.0, 8.0), Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, CornerRadius::same(4), theme.border);
+            if determinate {
+                let fill_w = (bar_rect.width() * fraction.clamp(0.0, 1.0)).max(2.0);
+                let fill_rect =
+                    egui::Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
+                painter.rect_filled(fill_rect, CornerRadius::same(4), theme.sem_prefab);
+            } else {
+                let t = ui.input(|i| i.time) as f32;
+                let phase = (t * 0.85) % 1.0;
+                let seg_w = bar_rect.width() * 0.36;
+                let travel = bar_rect.width() - seg_w;
+                let x = bar_rect.min.x + travel * phase;
+                let fill_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, bar_rect.min.y),
+                    vec2(seg_w, bar_rect.height()),
+                );
+                painter.rect_filled(fill_rect, CornerRadius::same(4), theme.sem_prefab);
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+            let lbl_resp = ui.add(
+                egui::Label::new(RichText::new(label).size(11.5).color(theme.text_2))
+                    .truncate()
+                    .sense(Sense::click()),
+            );
+            bar_resp.union(lbl_resp)
+        })
+        .inner;
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_layouts_menu_contents(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    layout: &mut EditorDockLayout,
+) {
+    for preset in LayoutPreset::ALL {
+        let active = layout.active_custom_layout.is_none() && layout.active_preset == preset;
+        if ui.selectable_label(active, preset.display_name()).clicked() {
+            state.pending_layout_preset = Some(preset);
+            ui.close();
+        }
+    }
+    if !layout.custom_layouts.is_empty() {
+        ui.separator();
+        for name in layout.custom_layouts.clone() {
+            let active = layout.active_custom_layout.as_deref() == Some(name.as_str());
+            if ui.selectable_label(active, &name).clicked() {
+                state.pending_load_custom_layout = Some(name);
+                ui.close();
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("Save Layout...").clicked() {
+        let default_name = layout
+            .active_custom_layout
+            .clone()
+            .unwrap_or_else(|| "My Layout".into());
+        state.save_layout_modal = Some(default_name);
+        ui.close();
+    }
+    if !layout.custom_layouts.is_empty() {
+        ui.menu_button("Delete Layout", |ui| {
+            ui.set_min_width(140.0);
+            for name in layout.custom_layouts.clone() {
+                if ui.button(&name).clicked() {
+                    state.pending_delete_custom_layout = Some(name);
+                    ui.close();
+                }
+            }
+        });
+    }
+    ui.separator();
+    if ui.button("Revert Factory Settings").clicked() {
+        state.pending_reset_layout = true;
+        ui.close();
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────────────────────
@@ -1562,15 +1723,26 @@ fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
                 });
             }
             MenuEntry::Leaf(name, item, _) => {
-                let label = if item.checked {
-                    format!("[x] {name}")
+                let clean_name = if item.display_label.is_empty() {
+                    name
                 } else {
-                    name.to_string()
+                    item.display_label.as_str()
                 };
-                if ui
-                    .add_enabled(item.enabled, egui::Button::new(label))
-                    .clicked()
-                {
+                let clicked = if item.checked {
+                    let checked_label = format!("[x] {clean_name}");
+                    if item.shortcut_display.is_empty() {
+                        ui.add_enabled(item.enabled, egui::Button::new(checked_label))
+                            .clicked()
+                    } else {
+                        menu_item_shortcut(ui, &checked_label, &item.shortcut_display, item.enabled)
+                    }
+                } else if item.shortcut_display.is_empty() {
+                    ui.add_enabled(item.enabled, egui::Button::new(clean_name))
+                        .clicked()
+                } else {
+                    menu_item_shortcut(ui, clean_name, &item.shortcut_display, item.enabled)
+                };
+                if clicked {
                     bridge.send_command(
                         NativeGuiCommand::MenuExecute {
                             path: item.path.clone(),

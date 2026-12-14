@@ -2864,8 +2864,10 @@ fn zero_json_static_guard_for_scene_view_and_chrome() {
             include_str!("panels/gizmo_overlay.rs"),
         ),
         ("panels/chrome.rs", include_str!("panels/chrome.rs")),
+        ("panels/console.rs", include_str!("panels/console.rs")),
         ("panels/hierarchy.rs", include_str!("panels/hierarchy.rs")),
         ("panels/project.rs", include_str!("panels/project.rs")),
+        ("shortcuts.rs", include_str!("shortcuts.rs")),
         ("thumbnails.rs", include_str!("thumbnails.rs")),
         ("app.rs", include_str!("app.rs")),
     ];
@@ -2937,4 +2939,221 @@ fn scene_overlays_marquee_and_custom_game_presets() {
     });
     app.sync_from_shared_and_bridge(false);
     assert!(!app.maximized_for_play);
+}
+
+#[test]
+fn e015_error_pause_shortcuts_dynamic_menu_and_status_progress() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Seed Hierarchy & selection
+    let go_a = crate::state::GameObjectNode {
+        id: "go:1:10".into(),
+        instance_id: 10,
+        name: "Player".into(),
+        path: "Player".into(),
+        active_self: true,
+        active_in_hierarchy: true,
+        ..Default::default()
+    };
+    let go_b = crate::state::GameObjectNode {
+        id: "go:1:20".into(),
+        instance_id: 20,
+        name: "Enemy".into(),
+        path: "Enemy".into(),
+        active_self: true,
+        active_in_hierarchy: true,
+        ..Default::default()
+    };
+    app.state.scenes = vec![crate::state::SceneTree {
+        name: "Sample".into(),
+        path: "Assets/Scenes/Sample.unity".into(),
+        is_loaded: true,
+        is_active: true,
+        roots: vec![go_a, go_b],
+        ..Default::default()
+    }];
+    app.state.active_selection_id = Some("go:1:10".into());
+    app.state.selected_ids = vec!["go:1:10".into()];
+    app.state.scene_cam_pos = [1.0, 2.0, 3.0];
+    app.state.scene_cam_euler = [10.0, 20.0, 30.0];
+    app.state.scene_cam_pivot = [4.0, 5.0, 6.0];
+    app.state.dynamic_menus = vec![DynamicMenuItem {
+        path: "Tools/Run Check".into(),
+        display_label: "Run Check".into(),
+        priority: 10,
+        enabled: true,
+        checked: false,
+        is_builtin: false,
+        shortcut_modifiers: unbound_runtime::editor_gui_ffi::MENU_MOD_COMMAND
+            | unbound_runtime::editor_gui_ffi::MENU_MOD_SHIFT,
+        shortcut_key: 11,
+        shortcut_display: shortcuts::format_menu_shortcut_chord(
+            unbound_runtime::editor_gui_ffi::MENU_MOD_COMMAND
+                | unbound_runtime::editor_gui_ffi::MENU_MOD_SHIFT,
+            11,
+        ),
+    }];
+
+    let drain_cmds = |b: &EditorBridge| -> Vec<NativeGuiCommand> {
+        let mut out = Vec::new();
+        while let Some(q) = b.pop_native_command() {
+            out.push(q.command);
+        }
+        out
+    };
+
+    // 1. Error Pause: Log/Warning must NOT pause; Error/Exception MUST dispatch PlayPause.
+    app.state.console_error_pause = true;
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+    });
+    app.sync_shared_and_responses(false);
+    let _ = drain_cmds(&bridge);
+
+    shared.push_log_level(unbound_mcp::ConsoleLevel::Log, "Info line");
+    shared.push_log_level(unbound_mcp::ConsoleLevel::Warning, "Warn line");
+    app.sync_shared_and_responses(false);
+    assert!(
+        drain_cmds(&bridge).is_empty(),
+        "Log and Warning must NOT trigger Error Pause"
+    );
+
+    shared.push_log_level(unbound_mcp::ConsoleLevel::Error, "NullReferenceException");
+    app.sync_shared_and_responses(false);
+    let pause_cmds = drain_cmds(&bridge);
+    assert!(
+        pause_cmds.contains(&NativeGuiCommand::PlayPause),
+        "Error during Play Mode with Error Pause ON must emit PlayPause, got {pause_cmds:?}"
+    );
+
+    // Return to Edit Mode for authoring shortcuts (preserve active selection in snapshot)
+    shared.update_snapshot(|snap| {
+        snap.is_playing = false;
+        snap.is_paused = false;
+        snap.selected_ids = vec!["go:1:10".into()];
+        snap.active_selection_id = Some("go:1:10".into());
+    });
+    app.sync_shared_and_responses(false);
+    let _ = drain_cmds(&bridge);
+
+    // 2. Execute E015 shortcuts and verify typed Zero-JSON commands
+    app.execute_shortcuts(&[
+        ShortcutAction::Toggle2DMode,
+        ShortcutAction::AlignWithView,
+        ShortcutAction::MoveToView,
+        ShortcutAction::ToggleGridSnapping,
+        ShortcutAction::IncreaseGridSize,
+        ShortcutAction::DecreaseGridSize,
+        ShortcutAction::PushGridToSelected,
+        ShortcutAction::ResetGrid,
+        ShortcutAction::ToggleActiveSelf,
+        ShortcutAction::CreateEmptyChild,
+        ShortcutAction::ToggleVisibilitySelected,
+        ShortcutAction::TogglePickingSelected,
+        ShortcutAction::RefreshAssets,
+        ShortcutAction::SelectAll,
+        ShortcutAction::ExecuteDynamicMenu(0),
+        ShortcutAction::FocusConsole,
+    ]);
+    let cmds = drain_cmds(&bridge);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        NativeGuiCommand::TransformSet {
+            position: Some([1.0, 2.0, 3.0]),
+            euler_angles: Some([10.0, 20.0, 30.0]),
+            ..
+        }
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        NativeGuiCommand::TransformSet {
+            position: Some([4.0, 5.0, 6.0]),
+            euler_angles: None,
+            ..
+        }
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        NativeGuiCommand::MultiGameObjectModify {
+            active: Some(false),
+            ..
+        }
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, NativeGuiCommand::SceneVisibilitySet { action: 2, .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, NativeGuiCommand::ScenePickingSet { action: 2, .. }))
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, NativeGuiCommand::AssetRefresh))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        NativeGuiCommand::MenuExecute { path } if path == "Tools/Run Check"
+    )));
+    assert!(app.layout.is_tab_visible(&EditorTab::Console));
+
+    // Deselect All clears selection
+    app.execute_shortcuts(&[ShortcutAction::DeselectAll]);
+    assert!(app.state.selected_ids.is_empty());
+    assert!(app.state.active_selection_id.is_none());
+
+    // Escape exits Prefab Stage when active and no modals are open
+    shared.update_snapshot(|snap| {
+        snap.prefab_stage_asset_path = Some("Assets/Prefabs/Hero.prefab".into());
+        snap.prefab_stage_dirty = false;
+    });
+    app.sync_shared_and_responses(false);
+    let _ = drain_cmds(&bridge);
+    app.execute_shortcuts(&[ShortcutAction::ExitPrefabStage]);
+    let exit_cmds = drain_cmds(&bridge);
+    assert!(
+        exit_cmds.contains(&NativeGuiCommand::PrefabEditClose {
+            save_before_exit: false
+        }),
+        "Escape in clean Prefab Stage must emit PrefabEditClose, got {exit_cmds:?}"
+    );
+
+    // 3. Status Bar live background progress reflects PrewarmProgressHandle
+    let prewarm = unbound_runtime::prewarm::PrewarmProgress::new();
+    prewarm.phase.store(
+        unbound_runtime::prewarm::PrewarmPhase::TexturesAndAtlases as u8,
+        std::sync::atomic::Ordering::Release,
+    );
+    prewarm
+        .total
+        .store(100, std::sync::atomic::Ordering::Release);
+    prewarm
+        .completed
+        .store(42, std::sync::atomic::Ordering::Release);
+    if let Ok(mut cur) = prewarm.current_asset.lock() {
+        *cur = "Assets/Textures/Hero.png".into();
+    }
+    app.set_prewarm_progress(Some(prewarm));
+    app.sync_shared_and_responses(false);
+    assert!(app.state.status_bg_progress.active);
+    assert!(app.state.status_bg_progress.determinate);
+    assert_eq!(app.state.status_bg_progress.task_label, "Importing 42/100");
+    assert_eq!(
+        app.state.status_bg_progress.detail_label,
+        "Assets/Textures/Hero.png"
+    );
+
+    // Render cleanly across presets with live Status Bar progress
+    app.layout
+        .apply_preset(crate::layout::LayoutPreset::TwoByThree);
+    let _ = stable_frame(&mut app);
+    app.layout.apply_preset(crate::layout::LayoutPreset::Tall);
+    let _ = stable_frame(&mut app);
 }

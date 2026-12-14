@@ -748,6 +748,13 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             shift,
                         );
                         if let Some(act) = nav {
+                            match &act {
+                                HierarchyAction::SelectSingle(id)
+                                | HierarchyAction::RangeSelect(id) => {
+                                    state.hierarchy_scroll_to_id = Some(id.clone());
+                                }
+                                _ => {}
+                            }
                             actions.push(act);
                         }
                     }

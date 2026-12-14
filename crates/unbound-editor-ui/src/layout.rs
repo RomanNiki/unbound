@@ -5,7 +5,7 @@
 use egui_dock::{DockState, NodeIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Every standard Unity Editor window + arbitrary custom C# `EditorWindow` tabs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,10 +109,13 @@ pub(crate) enum DockAction {
     Split(EditorTab, egui_dock::Split),
 }
 
-/// Manages the live `egui_dock::DockState<EditorTab>`, maximize-on-hover state, and disk persistence.
+/// Manages the live `egui_dock::DockState<EditorTab>`, built-in & custom named layouts,
+/// maximize-on-hover state, and disk persistence under Unbound's user config directory.
 pub struct EditorDockLayout {
     pub dock_state: DockState<EditorTab>,
     pub active_preset: LayoutPreset,
+    pub active_custom_layout: Option<String>,
+    pub custom_layouts: Vec<String>,
     pub maximized_tab: Option<EditorTab>,
     pub saved_before_maximize: Option<DockState<EditorTab>>,
     pub hovered_tab: Option<EditorTab>,
@@ -126,10 +129,13 @@ impl Default for EditorDockLayout {
 
 impl EditorDockLayout {
     pub fn new() -> Self {
+        let custom_layouts = Self::list_custom_layouts();
         if let Some(loaded) = Self::load_from_disk() {
             return Self {
                 dock_state: loaded,
                 active_preset: LayoutPreset::Default,
+                active_custom_layout: None,
+                custom_layouts,
                 maximized_tab: None,
                 saved_before_maximize: None,
                 hovered_tab: None,
@@ -138,16 +144,25 @@ impl EditorDockLayout {
         Self {
             dock_state: build_preset(LayoutPreset::Default),
             active_preset: LayoutPreset::Default,
+            active_custom_layout: None,
+            custom_layouts,
             maximized_tab: None,
             saved_before_maximize: None,
             hovered_tab: None,
         }
     }
 
+    pub fn active_display_name(&self) -> &str {
+        self.active_custom_layout
+            .as_deref()
+            .unwrap_or_else(|| self.active_preset.display_name())
+    }
+
     pub fn apply_preset(&mut self, preset: LayoutPreset) {
         self.maximized_tab = None;
         self.saved_before_maximize = None;
         self.active_preset = preset;
+        self.active_custom_layout = None;
         self.dock_state = build_preset(preset);
     }
 
@@ -394,7 +409,120 @@ impl EditorDockLayout {
         crate::theme::ThemeSpec::default_config_dir().join("layout.json")
     }
 
-    pub fn save_to_disk(&self) -> anyhow::Result<()> {
+    pub fn layouts_dir() -> PathBuf {
+        crate::theme::ThemeSpec::default_config_dir().join("layouts")
+    }
+
+    /// Validates and sanitizes a user-supplied custom layout name so it can never escape the
+    /// Unbound user config `layouts/` directory.
+    pub fn sanitize_layout_name(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        if trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) || c.is_control()
+        }) {
+            return None;
+        }
+        let capped: String = trimmed.chars().take(64).collect();
+        if LayoutPreset::ALL
+            .iter()
+            .any(|p| p.display_name().eq_ignore_ascii_case(&capped))
+        {
+            return None;
+        }
+        Some(capped)
+    }
+
+    pub fn list_custom_layouts() -> Vec<String> {
+        Self::list_custom_layouts_in(&Self::layouts_dir())
+    }
+
+    pub fn list_custom_layouts_in(dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && Self::sanitize_layout_name(stem).is_some()
+            {
+                names.push(stem.to_string());
+            }
+        }
+        names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        names
+    }
+
+    pub fn refresh_custom_layouts(&mut self) {
+        self.custom_layouts = Self::list_custom_layouts();
+    }
+
+    pub fn save_custom_layout(&mut self, name: &str) -> anyhow::Result<String> {
+        let dir = Self::layouts_dir();
+        let saved = self.save_custom_layout_in(&dir, name)?;
+        self.custom_layouts = Self::list_custom_layouts_in(&dir);
+        Ok(saved)
+    }
+
+    pub fn save_custom_layout_in(&mut self, dir: &Path, name: &str) -> anyhow::Result<String> {
+        let clean = Self::sanitize_layout_name(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid layout name (must be non-empty, avoid path characters, and not overwrite built-in presets)"
+            )
+        })?;
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{clean}.json"));
+        self.write_dock_to_path(&path)?;
+        self.active_custom_layout = Some(clean.clone());
+        Ok(clean)
+    }
+
+    pub fn load_custom_layout(&mut self, name: &str) -> anyhow::Result<()> {
+        let dir = Self::layouts_dir();
+        self.load_custom_layout_in(&dir, name)
+    }
+
+    pub fn load_custom_layout_in(&mut self, dir: &Path, name: &str) -> anyhow::Result<()> {
+        let clean = Self::sanitize_layout_name(name)
+            .ok_or_else(|| anyhow::anyhow!("Invalid custom layout name"))?;
+        let path = dir.join(format!("{clean}.json"));
+        let dock = Self::read_dock_from_path(&path)
+            .ok_or_else(|| anyhow::anyhow!("Could not load custom layout '{clean}'"))?;
+        self.maximized_tab = None;
+        self.saved_before_maximize = None;
+        self.dock_state = dock;
+        self.active_custom_layout = Some(clean);
+        Ok(())
+    }
+
+    pub fn delete_custom_layout(&mut self, name: &str) -> anyhow::Result<()> {
+        let dir = Self::layouts_dir();
+        self.delete_custom_layout_in(&dir, name)?;
+        self.custom_layouts = Self::list_custom_layouts_in(&dir);
+        Ok(())
+    }
+
+    pub fn delete_custom_layout_in(&mut self, dir: &Path, name: &str) -> anyhow::Result<()> {
+        let clean = Self::sanitize_layout_name(name)
+            .ok_or_else(|| anyhow::anyhow!("Invalid custom layout name"))?;
+        let path = dir.join(format!("{clean}.json"));
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        if self.active_custom_layout.as_deref() == Some(clean.as_str()) {
+            self.active_custom_layout = None;
+        }
+        Ok(())
+    }
+
+    fn write_dock_to_path(&self, path: &Path) -> anyhow::Result<()> {
         let mut state_to_save = self
             .saved_before_maximize
             .as_ref()
@@ -406,7 +534,6 @@ impl EditorDockLayout {
         // egui_dock leaves unrendered leaf rects as Rect::NOTHING (+/-inf), which JSON encodes as null.
         // Replace any null rect coordinates with 0.0 so layout files always deserialize cleanly.
         sanitize_dock_json(&mut json_val);
-        let path = Self::layout_file_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -415,13 +542,20 @@ impl EditorDockLayout {
         Ok(())
     }
 
-    pub fn load_from_disk() -> Option<DockState<EditorTab>> {
-        let path = Self::layout_file_path();
+    fn read_dock_from_path(path: &Path) -> Option<DockState<EditorTab>> {
         let raw = std::fs::read_to_string(path).ok()?;
         let mut dock: DockState<EditorTab> = serde_json::from_str(&raw).ok()?;
         strip_custom_windows(&mut dock);
         dock.iter_all_tabs().next()?;
         Some(dock)
+    }
+
+    pub fn save_to_disk(&self) -> anyhow::Result<()> {
+        self.write_dock_to_path(&Self::layout_file_path())
+    }
+
+    pub fn load_from_disk() -> Option<DockState<EditorTab>> {
+        Self::read_dock_from_path(&Self::layout_file_path())
     }
 }
 
@@ -608,6 +742,8 @@ mod tests {
         let mut layout = EditorDockLayout {
             dock_state: build_preset(LayoutPreset::Default),
             active_preset: LayoutPreset::Default,
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
             maximized_tab: None,
             saved_before_maximize: None,
             hovered_tab: Some(EditorTab::Inspector),
@@ -624,6 +760,8 @@ mod tests {
         let mut layout = EditorDockLayout {
             dock_state: build_preset(LayoutPreset::Default),
             active_preset: LayoutPreset::Default,
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
             maximized_tab: None,
             saved_before_maximize: None,
             hovered_tab: None,
@@ -656,6 +794,8 @@ mod tests {
         let mut layout = EditorDockLayout {
             dock_state: build_preset(LayoutPreset::Default),
             active_preset: LayoutPreset::Default,
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
             maximized_tab: None,
             saved_before_maximize: None,
             hovered_tab: None,
@@ -688,5 +828,59 @@ mod tests {
         // strip_custom_windows removes all ephemeral CustomWindow tabs while keeping standard tabs.
         strip_custom_windows(&mut layout.dock_state);
         assert_eq!(layout.dock_state.iter_all_tabs().count(), base_tabs);
+    }
+
+    #[test]
+    fn custom_named_layouts_save_list_load_delete_and_sanitize() {
+        assert_eq!(
+            EditorDockLayout::sanitize_layout_name("  My Coding  ").as_deref(),
+            Some("My Coding")
+        );
+        assert_eq!(EditorDockLayout::sanitize_layout_name(""), None);
+        assert_eq!(EditorDockLayout::sanitize_layout_name("../escape"), None);
+        assert_eq!(EditorDockLayout::sanitize_layout_name("Default"), None);
+        assert_eq!(EditorDockLayout::sanitize_layout_name("2 by 3"), None);
+
+        let dir = std::env::temp_dir().join(format!("unbound-layouts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut layout = EditorDockLayout {
+            dock_state: build_preset(LayoutPreset::TwoByThree),
+            active_preset: LayoutPreset::TwoByThree,
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: None,
+        };
+        layout.focus_or_open(EditorTab::Profiler);
+        let saved = layout
+            .save_custom_layout_in(&dir, "Profiling Setup")
+            .unwrap();
+        assert_eq!(saved, "Profiling Setup");
+        assert_eq!(layout.active_display_name(), "Profiling Setup");
+        assert_eq!(
+            EditorDockLayout::list_custom_layouts_in(&dir),
+            vec!["Profiling Setup".to_string()]
+        );
+
+        // Switch away to Tall, then load custom layout back and verify Profiler is restored.
+        layout.apply_preset(LayoutPreset::Tall);
+        assert_eq!(layout.active_display_name(), "Tall");
+        assert!(layout.dock_state.find_tab(&EditorTab::Profiler).is_none());
+
+        layout
+            .load_custom_layout_in(&dir, "Profiling Setup")
+            .unwrap();
+        assert_eq!(layout.active_display_name(), "Profiling Setup");
+        assert!(layout.dock_state.find_tab(&EditorTab::Profiler).is_some());
+
+        // Delete custom layout and verify it disappears.
+        layout
+            .delete_custom_layout_in(&dir, "Profiling Setup")
+            .unwrap();
+        assert!(EditorDockLayout::list_custom_layouts_in(&dir).is_empty());
+        assert_eq!(layout.active_custom_layout, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

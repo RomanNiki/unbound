@@ -137,6 +137,7 @@ pub struct EditorApp {
     dock_targets: Vec<(EditorTab, usize, bool)>,
     bridge: Arc<EditorBridge>,
     native_response_scratch: Vec<NativeGuiResponse>,
+    shortcut_actions_scratch: Vec<ShortcutAction>,
     last_runtime_stats_poll: Instant,
     last_hierarchy_completed: Instant,
     last_hierarchy_duration: Duration,
@@ -223,6 +224,20 @@ impl EditorApp {
             }
             state.inspector_dirty = true;
         }
+        let mut layout = EditorDockLayout::new();
+        if let Ok(preset_env) = std::env::var("UNBOUND_EDIT_LAYOUT") {
+            let preset = match preset_env.trim().to_ascii_lowercase().as_str() {
+                "default" => Some(crate::layout::LayoutPreset::Default),
+                "2by3" | "2 by 3" | "two_by_three" => Some(crate::layout::LayoutPreset::TwoByThree),
+                "4split" | "4 split" | "four_split" => Some(crate::layout::LayoutPreset::FourSplit),
+                "tall" => Some(crate::layout::LayoutPreset::Tall),
+                "wide" => Some(crate::layout::LayoutPreset::Wide),
+                _ => None,
+            };
+            if let Some(p) = preset {
+                layout.apply_preset(p);
+            }
+        }
         let now = Instant::now();
         Self {
             ctx,
@@ -232,11 +247,12 @@ impl EditorApp {
             game_viewport_target: None,
             asset_preview_target: None,
             state,
-            layout: EditorDockLayout::new(),
+            layout,
             lock_tabs: false,
             dock_targets: Vec::new(),
             bridge,
             native_response_scratch: Vec::with_capacity(32),
+            shortcut_actions_scratch: Vec::with_capacity(16),
             last_runtime_stats_poll: now - Duration::from_secs(5),
             last_hierarchy_completed: now - Duration::from_secs(5),
             last_hierarchy_duration: Duration::ZERO,
@@ -420,6 +436,12 @@ impl EditorApp {
             self.state.project_thumbnails.invalidate_all();
             self.state.project_sub_assets.clear();
             self.state.project_sub_assets_in_flight.clear();
+            if self.state.console_clear_on_recompile {
+                let _ = self.bridge.shared().console_clear();
+                self.state.console_entries.clear();
+                self.state.console_selected_seq = None;
+                self.state.console_counts = self.bridge.shared().console_counts();
+            }
         }
 
         // Handle Play Mode entry / exit focus & layout transitions cleanly.
@@ -490,6 +512,18 @@ impl EditorApp {
             }
             if let Some(gp) = cam.get("gridPlane").and_then(|v| v.as_i64()) {
                 self.state.scene_grid_plane = (gp.clamp(0, 2)) as u8;
+            }
+            if let Some(go) = cam.get("gridOffset") {
+                self.state.scene_grid_offset = parse_vec3(go, self.state.scene_grid_offset);
+            }
+            if let Some(ms) = cam.get("moveSnap").and_then(|v| v.as_f64()) {
+                self.state.scene_snap_step = (ms as f32).clamp(0.05, 64.0);
+            }
+            if let Some(se) = cam.get("snapEnabled").and_then(|v| v.as_bool()) {
+                self.state.scene_snap_enabled = se;
+            }
+            if let Some(ep) = cam.get("consoleErrorPause").and_then(|v| v.as_bool()) {
+                self.state.console_error_pause = ep;
             }
             if let Some(on) = cam.get("showSelectionOutline").and_then(|v| v.as_bool()) {
                 self.state.scene_show_selection_outline = on;
@@ -673,6 +707,104 @@ impl EditorApp {
             self.apply_native_response(resp);
         }
         self.native_response_scratch = native_responses;
+
+        // 4. Refresh live bottom Status Bar background-task snapshot (zero per-frame allocs).
+        self.refresh_status_background_progress();
+    }
+
+    fn refresh_status_background_progress(&mut self) {
+        use std::fmt::Write as _;
+        use unbound_mcp::SessionPhase;
+        use unbound_runtime::prewarm::PrewarmPhase;
+
+        let bg = &mut self.state.status_bg_progress;
+        bg.active = false;
+        bg.determinate = false;
+        bg.fraction = 0.0;
+        bg.prewarm_active = false;
+        bg.prewarm_completed = 0;
+        bg.prewarm_total = 0;
+        bg.build_active = false;
+        bg.phase_busy = self.state.status.phase.is_busy();
+        bg.pending_shaders = unbound_app::render::async_shader_config::pending_count() as usize;
+        bg.task_label.clear();
+        bg.detail_label.clear();
+
+        if let Some(handle) = self.prewarm_modal.handle() {
+            let phase = handle.phase();
+            if !matches!(
+                phase,
+                PrewarmPhase::Idle | PrewarmPhase::Done | PrewarmPhase::Cancelled
+            ) && !handle.is_paused()
+            {
+                let completed = handle.completed.load(Ordering::Acquire);
+                let total = handle.total.load(Ordering::Acquire);
+                if phase == PrewarmPhase::Indexing || (total > 0 && completed < total) {
+                    bg.prewarm_active = true;
+                    bg.prewarm_completed = completed;
+                    bg.prewarm_total = total;
+                    bg.active = true;
+                    if total > 0 {
+                        bg.determinate = true;
+                        bg.fraction =
+                            ((completed.min(total)) as f32 / (total as f32)).clamp(0.0, 1.0);
+                        let _ = write!(
+                            &mut bg.task_label,
+                            "Importing {}/{}",
+                            completed.min(total),
+                            total
+                        );
+                    } else {
+                        bg.task_label.push_str(phase.label());
+                    }
+                    if let Ok(asset) = handle.current_asset.try_lock()
+                        && !asset.is_empty()
+                    {
+                        bg.detail_label.push_str(&asset);
+                    }
+                }
+            }
+        }
+
+        if let Some(job) = &self.state.build_job
+            && job.result.is_none()
+        {
+            bg.build_active = true;
+            if !bg.active {
+                bg.active = true;
+                let _ = write!(&mut bg.task_label, "Building {}...", job.platform);
+                let _ = write!(
+                    &mut bg.detail_label,
+                    "Player build ({}) — {:.1}s elapsed",
+                    job.platform,
+                    job.elapsed.as_secs_f32()
+                );
+            }
+        }
+
+        if bg.phase_busy && !bg.active {
+            bg.active = true;
+            let text = match self.state.status.phase {
+                SessionPhase::Compiling => "Compiling Scripts...",
+                SessionPhase::ReloadingDomain => "Reloading Domain...",
+                SessionPhase::EnteringPlay => "Entering Play Mode...",
+                SessionPhase::ExitingPlay => "Exiting Play Mode...",
+                SessionPhase::Starting => "Starting Editor...",
+                _ => "Working...",
+            };
+            bg.task_label.push_str(text);
+        }
+
+        if bg.pending_shaders > 0 && !bg.active {
+            bg.active = true;
+            let _ = write!(&mut bg.task_label, "Shaders ({})", bg.pending_shaders);
+            let _ = write!(
+                &mut bg.detail_label,
+                "Compiling {} async shader variant{}...",
+                bg.pending_shaders,
+                if bg.pending_shaders == 1 { "" } else { "s" }
+            );
+        }
     }
 
     fn dispatch_bridge_requests(&mut self) {
@@ -1545,8 +1677,8 @@ impl EditorApp {
         }
     }
 
-    fn execute_shortcuts(&mut self, actions: Vec<ShortcutAction>) {
-        for action in actions {
+    fn execute_shortcuts(&mut self, actions: &[ShortcutAction]) {
+        for &action in actions {
             match action {
                 ShortcutAction::SetTool(tool) => {
                     self.state.active_tool = tool;
@@ -1583,6 +1715,24 @@ impl EditorApp {
                         RefreshFlags::NONE,
                     );
                 }
+                ShortcutAction::Toggle2DMode => {
+                    self.state.scene_2d_mode = !self.state.scene_2d_mode;
+                    self.state.scene_orthographic = self.state.scene_2d_mode;
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                is_2d: Some(self.state.scene_2d_mode),
+                                ..Default::default()
+                            }),
+                        },
+                        if self.state.scene_2d_mode {
+                            "Enable 2D View"
+                        } else {
+                            "Disable 2D View"
+                        },
+                        RefreshFlags::NONE,
+                    );
+                }
                 ShortcutAction::FrameSelected => {
                     if let Some(id) = self.state.active_selection_id.clone() {
                         self.bridge.send_command(
@@ -1611,6 +1761,92 @@ impl EditorApp {
                         RefreshFlags::NONE,
                     );
                 }
+                ShortcutAction::AlignWithView => {
+                    trigger_align_with_view(&mut self.state, &self.bridge);
+                }
+                ShortcutAction::MoveToView => {
+                    trigger_move_to_view(&mut self.state, &self.bridge);
+                }
+                ShortcutAction::ToggleGridSnapping => {
+                    self.state.scene_snap_enabled = !self.state.scene_snap_enabled;
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                snap_enabled: Some(self.state.scene_snap_enabled),
+                                ..Default::default()
+                            }),
+                        },
+                        if self.state.scene_snap_enabled {
+                            "Grid Snapping On"
+                        } else {
+                            "Grid Snapping Off"
+                        },
+                        RefreshFlags::NONE,
+                    );
+                }
+                ShortcutAction::DecreaseGridSize => {
+                    self.state.scene_snap_step =
+                        (self.state.scene_snap_step * 0.5).clamp(0.0625, 64.0);
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                move_snap: Some(self.state.scene_snap_step),
+                                ..Default::default()
+                            }),
+                        },
+                        "Decrease Grid Size",
+                        RefreshFlags::NONE,
+                    );
+                    self.state
+                        .toast(format!("Grid size: {:.4}", self.state.scene_snap_step));
+                }
+                ShortcutAction::IncreaseGridSize => {
+                    self.state.scene_snap_step =
+                        (self.state.scene_snap_step * 2.0).clamp(0.0625, 64.0);
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                move_snap: Some(self.state.scene_snap_step),
+                                ..Default::default()
+                            }),
+                        },
+                        "Increase Grid Size",
+                        RefreshFlags::NONE,
+                    );
+                    self.state
+                        .toast(format!("Grid size: {:.4}", self.state.scene_snap_step));
+                }
+                ShortcutAction::PushGridToSelected => {
+                    if self.state.active_selection_id.is_some() {
+                        self.bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: Box::new(EditorCameraPatch {
+                                    push_grid_to_selected: Some(true),
+                                    ..Default::default()
+                                }),
+                            },
+                            "Push Grid to Selected",
+                            RefreshFlags::NONE,
+                        );
+                        self.state.toast("Grid pushed to selected object");
+                    }
+                }
+                ShortcutAction::ResetGrid => {
+                    self.state.scene_grid_offset = [0.0, 0.0, 0.0];
+                    self.state.scene_snap_step = 0.25;
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                grid_offset: Some([0.0, 0.0, 0.0]),
+                                move_snap: Some(0.25),
+                                ..Default::default()
+                            }),
+                        },
+                        "Reset Grid",
+                        RefreshFlags::NONE,
+                    );
+                    self.state.toast("Grid reset");
+                }
                 ShortcutAction::Undo => {
                     self.bridge.send_command(
                         NativeGuiCommand::Undo { steps: 1 },
@@ -1628,6 +1864,31 @@ impl EditorApp {
                 ShortcutAction::SaveScene => {
                     trigger_save_active_stage(&mut self.state, &self.bridge);
                 }
+                ShortcutAction::SaveSceneAs => {
+                    self.state.save_scene_as_modal = Some(default_save_scene_path(&self.state));
+                }
+                ShortcutAction::NewScene => {
+                    self.bridge.send_command(
+                        NativeGuiCommand::SceneNew {
+                            setup: "DefaultGameObjects".into(),
+                            mode: "Single".into(),
+                        },
+                        "New Scene",
+                        RefreshFlags::new(true, true, false),
+                    );
+                }
+                ShortcutAction::OpenScene => {
+                    self.state.open_scene_modal_open = true;
+                    self.state.open_scene_modal_search.clear();
+                }
+                ShortcutAction::RefreshAssets => {
+                    self.bridge.send_command(
+                        NativeGuiCommand::AssetRefresh,
+                        "Refresh Assets",
+                        RefreshFlags::new(true, true, true),
+                    );
+                    self.state.toast("Refreshing assets...");
+                }
                 ShortcutAction::OpenPrefabInContext => {
                     if let Some(active_id) = self.state.active_selection_id.clone()
                         && let Some(node) = self.state.find_gameobject(&active_id).cloned()
@@ -1642,6 +1903,64 @@ impl EditorApp {
                                 opened_from_instance_id: Some(node.id),
                                 mode: 2,
                             },
+                        );
+                    }
+                }
+                ShortcutAction::ExitPrefabStage => {
+                    let any_modal_or_drag = self.state.quick_search_open
+                        || self.state.add_component_open
+                        || self.state.object_picker.is_some()
+                        || self.state.pending_children_confirm.is_some()
+                        || self.state.pending_prefab_stage_exit.is_some()
+                        || self.state.save_scene_as_modal.is_some()
+                        || self.state.open_scene_modal_open
+                        || self.state.save_layout_modal.is_some()
+                        || self.state.project_create_modal.is_some()
+                        || self.state.hierarchy_rename.is_some()
+                        || self.state.hierarchy_drag_id.is_some()
+                        || self.state.project_drag_asset.is_some();
+                    if !any_modal_or_drag && self.state.status.prefab_stage_asset_path.is_some() {
+                        request_prefab_stage_exit(
+                            &mut self.state,
+                            &self.bridge,
+                            PrefabStageExitAction::CloseBack,
+                        );
+                    }
+                }
+                ShortcutAction::SelectAll => {
+                    trigger_select_all_hierarchy(&mut self.state, &self.bridge);
+                }
+                ShortcutAction::DeselectAll => {
+                    trigger_deselect_all(&mut self.state, &self.bridge);
+                }
+                ShortcutAction::ToggleActiveSelf => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if let Some(first_id) = self
+                        .state
+                        .active_selection_id
+                        .as_deref()
+                        .or_else(|| ids.first().map(String::as_str))
+                        && let Some(node) = self.state.find_gameobject(first_id)
+                    {
+                        let next_active = !node.active_self;
+                        self.bridge.send_command(
+                            NativeGuiCommand::MultiGameObjectModify {
+                                ids,
+                                name: None,
+                                active: Some(next_active),
+                                tag: None,
+                                layer: None,
+                                static_flags_set_mask: 0,
+                                static_flags_clear_mask: 0,
+                                apply_to_children: false,
+                                undo_group_name: Some("Toggle Active".into()),
+                            },
+                            "Toggle Active",
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 }
@@ -1718,6 +2037,24 @@ impl EditorApp {
                         );
                     }
                 }
+                ShortcutAction::ToggleVisibilitySelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.bridge.send_command(
+                            NativeGuiCommand::SceneVisibilitySet {
+                                action: 2, // Toggle
+                                include_descendants: true,
+                                ids,
+                            },
+                            "Toggle Visibility",
+                            RefreshFlags::new(true, false, false),
+                        );
+                    }
+                }
                 ShortcutAction::ToggleIsolateSelected => {
                     let ids: Vec<String> = if self.state.selected_ids.is_empty() {
                         self.state.active_selection_id.clone().into_iter().collect()
@@ -1746,6 +2083,24 @@ impl EditorApp {
                         );
                     }
                 }
+                ShortcutAction::TogglePickingSelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.bridge.send_command(
+                            NativeGuiCommand::ScenePickingSet {
+                                action: 2, // Toggle
+                                include_descendants: true,
+                                ids,
+                            },
+                            "Toggle Picking",
+                            RefreshFlags::new(true, false, false),
+                        );
+                    }
+                }
                 ShortcutAction::DeleteSelected => {
                     for id in self.state.selected_ids.clone() {
                         self.bridge.send_command(
@@ -1763,7 +2118,31 @@ impl EditorApp {
                     }
                 }
                 ShortcutAction::CreateEmpty => {
+                    self.bridge.send_command(
+                        NativeGuiCommand::GameObjectCreate {
+                            name: "GameObject".into(),
+                            primitive: None,
+                            parent_id: None,
+                            scene: None,
+                            position: None,
+                            local_euler: None,
+                            components: Vec::new(),
+                            light_type: None,
+                            select: true,
+                            undo_group_name: None,
+                        },
+                        "Create Empty",
+                        RefreshFlags::new(true, true, false),
+                    );
+                }
+                ShortcutAction::CreateEmptyChild => {
                     let parent_id = self.state.active_selection_id.clone();
+                    if let Some(pid) = parent_id.as_ref()
+                        && self.state.hierarchy_expanded.insert(pid.clone())
+                    {
+                        self.state.hierarchy_expanded_version =
+                            self.state.hierarchy_expanded_version.wrapping_add(1);
+                    }
                     self.bridge.send_command(
                         NativeGuiCommand::GameObjectCreate {
                             name: "GameObject".into(),
@@ -1774,10 +2153,10 @@ impl EditorApp {
                             local_euler: None,
                             components: Vec::new(),
                             light_type: None,
-                            select: false,
-                            undo_group_name: None,
+                            select: true,
+                            undo_group_name: Some("Create Empty Child".into()),
                         },
-                        "Create Empty",
+                        "Create Empty Child",
                         RefreshFlags::new(true, true, false),
                     );
                 }
@@ -1826,6 +2205,48 @@ impl EditorApp {
                 ShortcutAction::ToggleSceneOverlays => {
                     self.state.scene_overlays.visible = !self.state.scene_overlays.visible;
                 }
+                ShortcutAction::FocusScene => {
+                    self.layout.focus_or_open(EditorTab::Scene);
+                    self.state.active_viewport_kind = ActiveViewportKind::Scene;
+                    self.state.scene_viewport_focused = true;
+                    self.state.game_viewport_focused = false;
+                }
+                ShortcutAction::FocusGame => {
+                    self.layout.focus_or_open(EditorTab::Game);
+                    self.state.active_viewport_kind = ActiveViewportKind::Game;
+                    self.state.game_viewport_focused = true;
+                    self.state.scene_viewport_focused = false;
+                }
+                ShortcutAction::FocusInspector => {
+                    self.layout.focus_or_open(EditorTab::Inspector);
+                }
+                ShortcutAction::FocusHierarchy => {
+                    self.layout.focus_or_open(EditorTab::Hierarchy);
+                }
+                ShortcutAction::FocusProject => {
+                    self.layout.focus_or_open(EditorTab::Project);
+                }
+                ShortcutAction::FocusConsole => {
+                    self.layout.focus_or_open(EditorTab::Console);
+                }
+                ShortcutAction::NextWindow => {
+                    self.layout.cycle_window(false);
+                }
+                ShortcutAction::PreviousWindow => {
+                    self.layout.cycle_window(true);
+                }
+                ShortcutAction::ExecuteDynamicMenu(idx) => {
+                    if let Some(item) = self.state.dynamic_menus.get(idx)
+                        && item.enabled
+                    {
+                        let path = item.path.clone();
+                        self.bridge.send_command(
+                            NativeGuiCommand::MenuExecute { path: path.clone() },
+                            path,
+                            RefreshFlags::new(true, true, true),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1837,6 +2258,24 @@ impl EditorApp {
         }
         if let Some(preset) = self.state.pending_layout_preset.take() {
             self.layout.apply_preset(preset);
+        }
+        if let Some(name) = self.state.pending_load_custom_layout.take() {
+            match self.layout.load_custom_layout(&name) {
+                Ok(()) => self.state.toast(format!("Loaded layout '{name}'")),
+                Err(err) => self.state.toast(format!("Load layout failed: {err}")),
+            }
+        }
+        if let Some(name) = self.state.pending_save_custom_layout.take() {
+            match self.layout.save_custom_layout(&name) {
+                Ok(saved) => self.state.toast(format!("Saved layout '{saved}'")),
+                Err(err) => self.state.toast(format!("Save layout failed: {err}")),
+            }
+        }
+        if let Some(name) = self.state.pending_delete_custom_layout.take() {
+            match self.layout.delete_custom_layout(&name) {
+                Ok(()) => self.state.toast(format!("Deleted layout '{name}'")),
+                Err(err) => self.state.toast(format!("Delete layout failed: {err}")),
+            }
         }
         if self.state.pending_save_layout {
             self.state.pending_save_layout = false;
@@ -2509,8 +2948,13 @@ impl EditorOverlay for EditorApp {
         let has_active_modal_or_overlay = self.prewarm_modal.should_display()
             || !self.state.custom_windows.is_empty()
             || self.state.build_job.is_some()
+            || self.state.status_bg_progress.active
+            || self.state.status_progress_popup_open
             || !self.state.pending_open_tabs.is_empty()
             || self.state.pending_layout_preset.is_some()
+            || self.state.pending_load_custom_layout.is_some()
+            || self.state.pending_save_custom_layout.is_some()
+            || self.state.pending_delete_custom_layout.is_some()
             || self.state.pending_save_layout
             || self.state.pending_reset_layout
             || self.state.quick_search_open
@@ -2518,6 +2962,9 @@ impl EditorOverlay for EditorApp {
             || self.state.object_picker.is_some()
             || self.state.pending_children_confirm.is_some()
             || self.state.pending_prefab_stage_exit.is_some()
+            || self.state.save_scene_as_modal.is_some()
+            || self.state.open_scene_modal_open
+            || self.state.save_layout_modal.is_some()
             || self.state.project_create_modal.is_some();
         let has_active_drag = self.state.viewport_pointer_dragging
             || self.state.active_live_drag.is_some()
@@ -2632,6 +3079,9 @@ impl EditorApp {
         let modal_blocking = self.state.quick_search_open
             || self.state.add_component_open
             || self.state.object_picker.is_some()
+            || self.state.save_scene_as_modal.is_some()
+            || self.state.open_scene_modal_open
+            || self.state.save_layout_modal.is_some()
             || self.prewarm_modal.should_display();
 
         let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
@@ -2753,7 +3203,8 @@ impl EditorApp {
         self.state.scene_viewport_hovered = false;
         self.state.game_viewport_hovered = false;
 
-        let mut shortcut_actions = Vec::new();
+        let mut shortcut_actions = std::mem::take(&mut self.shortcut_actions_scratch);
+        shortcut_actions.clear();
         let mut closed_custom_windows = Vec::new();
         let mut tabs_to_close = Vec::new();
         let mut tab_to_maximize = None;
@@ -2778,11 +3229,13 @@ impl EditorApp {
                     || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
             if !self.prewarm_modal.should_display() {
-                shortcut_actions = shortcuts::collect_shortcuts(
+                shortcuts::collect_shortcuts_into(
                     &egui_ctx,
                     self.rmb_held,
                     hier_focused,
                     game_owns_input,
+                    &self.state.dynamic_menus,
+                    &mut shortcut_actions,
                 );
             }
 
@@ -2838,6 +3291,10 @@ impl EditorApp {
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_prefab_unsaved_exit_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_save_scene_as_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_open_scene_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_save_layout_modal(&egui_ctx, &mut self.state);
+            show_background_tasks_popup(&egui_ctx, &mut self.state);
             self.prewarm_modal.show_modal(&egui_ctx, &self.state.theme);
             let pointer_down = egui_ctx.input(|i| i.pointer.any_down());
             panels::property_drawers::finish_live_drag_if_pointer_up(
@@ -2884,7 +3341,9 @@ impl EditorApp {
             self.state.custom_windows.retain(|w| w.window_id != wid);
         }
 
-        self.execute_shortcuts(shortcut_actions);
+        self.execute_shortcuts(&shortcut_actions);
+        shortcut_actions.clear();
+        self.shortcut_actions_scratch = shortcut_actions;
         self.apply_pending_layout_actions();
 
         full_output
@@ -3332,38 +3791,15 @@ pub fn parse_assets(v: &Value) -> Vec<AssetEntry> {
         .collect()
 }
 
-pub fn parse_dynamic_menus(v: &Value) -> Vec<DynamicMenuItem> {
-    let Some(arr) = v.get("items").and_then(|i| i.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let path = item.get("path").and_then(|x| x.as_str())?.to_string();
-            Some(DynamicMenuItem {
-                path,
-                priority: item
-                    .get("priority")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(1000) as i32,
-                enabled: item
-                    .get("enabled")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(true),
-                checked: item
-                    .get("checked")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false),
-            })
-        })
-        .collect()
-}
-
 fn group_dynamic_menus_by_root(
     items: &[DynamicMenuItem],
 ) -> std::collections::BTreeMap<String, Vec<DynamicMenuItem>> {
     let mut by_root: std::collections::BTreeMap<String, Vec<DynamicMenuItem>> =
         std::collections::BTreeMap::new();
     for item in items {
+        if item.is_builtin {
+            continue;
+        }
         let trimmed = item.path.trim_start_matches('/');
         let Some((root, rest)) = trimmed.split_once('/') else {
             continue;
@@ -3441,6 +3877,115 @@ pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &Editor
         );
         state.toast("Scene saved");
     }
+}
+
+pub(crate) fn default_save_scene_path(state: &EditorState) -> String {
+    if let Some(active) = state
+        .scenes
+        .iter()
+        .find(|s| s.is_active && !s.path.is_empty())
+    {
+        active.path.clone()
+    } else if let Some(first) = state.scenes.first() {
+        if !first.path.is_empty() {
+            first.path.clone()
+        } else {
+            let name = if first.name.is_empty() {
+                "NewScene"
+            } else {
+                first.name.as_str()
+            };
+            format!("Assets/Scenes/{name}.unity")
+        }
+    } else {
+        "Assets/Scenes/NewScene.unity".into()
+    }
+}
+
+pub(crate) fn trigger_align_with_view(state: &mut EditorState, bridge: &EditorBridge) {
+    if let Some(id) = state.active_selection_id.clone() {
+        bridge.send_command(
+            NativeGuiCommand::TransformSet {
+                id,
+                space: "world".into(),
+                position: Some(state.scene_cam_pos),
+                local_position: None,
+                euler_angles: Some(state.scene_cam_euler),
+                local_euler_angles: None,
+                local_scale: None,
+                undo_group_name: Some("Align With View".into()),
+            },
+            "Align With View",
+            RefreshFlags::new(false, true, false),
+        );
+    }
+}
+
+pub(crate) fn trigger_move_to_view(state: &mut EditorState, bridge: &EditorBridge) {
+    if let Some(id) = state.active_selection_id.clone() {
+        bridge.send_command(
+            NativeGuiCommand::TransformSet {
+                id,
+                space: "world".into(),
+                position: Some(state.scene_cam_pivot),
+                local_position: None,
+                euler_angles: None,
+                local_euler_angles: None,
+                local_scale: None,
+                undo_group_name: Some("Move To View".into()),
+            },
+            "Move To View",
+            RefreshFlags::new(false, true, false),
+        );
+    }
+}
+
+pub(crate) fn trigger_select_all_hierarchy(state: &mut EditorState, bridge: &EditorBridge) {
+    let mut ids = state.hierarchy_flat_cache.visible_ids.clone();
+    if ids.is_empty() {
+        fn collect_all(nodes: &[crate::state::GameObjectNode], out: &mut Vec<String>) {
+            for n in nodes {
+                out.push(n.id.clone());
+                collect_all(&n.children, out);
+            }
+        }
+        for scene in &state.scenes {
+            collect_all(&scene.roots, &mut ids);
+        }
+    }
+    if !ids.is_empty() {
+        let active = ids.first().cloned();
+        state.selected_ids = ids.clone();
+        state.active_selection_id = active.clone();
+        state.selected_asset_path = None;
+        state.inspector_dirty = true;
+        bridge.send_command(
+            NativeGuiCommand::EditorSelectionSet {
+                clear: false,
+                ids,
+                active_id: active,
+            },
+            "Select All",
+            RefreshFlags::new(false, true, false),
+        );
+    }
+}
+
+pub(crate) fn trigger_deselect_all(state: &mut EditorState, bridge: &EditorBridge) {
+    state.selected_ids.clear();
+    state.active_selection_id = None;
+    state.selected_asset_path = None;
+    state.selected_sub_asset = None;
+    state.inspector_dirty = true;
+    bridge.send_command(
+        NativeGuiCommand::EditorSelectionSet {
+            clear: true,
+            ids: Vec::new(),
+            active_id: None,
+        },
+        "Deselect All",
+        RefreshFlags::new(false, true, false),
+    );
 }
 
 /// Returns the dirty editable prefab stage names that `action` will pop or replace.
@@ -3663,6 +4208,238 @@ fn show_prefab_unsaved_exit_modal(
     if close_modal {
         state.pending_prefab_stage_exit = None;
     }
+}
+
+fn show_save_scene_as_modal(ctx: &egui::Context, state: &mut EditorState, bridge: &EditorBridge) {
+    let Some(mut path_buf) = state.save_scene_as_modal.clone() else {
+        return;
+    };
+    let mut close = false;
+    let mut commit = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    egui::Window::new("Save Scene As")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.label("Scene asset path (must end with .unity):");
+            ui.add_space(4.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut path_buf)
+                    .desired_width(340.0)
+                    .hint_text("Assets/Scenes/NewScene.unity"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                commit = true;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let valid = !path_buf.trim().is_empty();
+                    if ui.add_enabled(valid, egui::Button::new("Save")).clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+    if commit {
+        let mut clean = path_buf.trim().replace('\\', "/");
+        if !clean.starts_with("Assets/") {
+            clean = format!("Assets/{}", clean.trim_start_matches('/'));
+        }
+        if !clean.to_ascii_lowercase().ends_with(".unity") {
+            clean.push_str(".unity");
+        }
+        bridge.send_command(
+            NativeGuiCommand::SceneSave {
+                scene: None,
+                path: Some(clean.clone()),
+            },
+            "Save Scene As",
+            RefreshFlags::new(true, false, true),
+        );
+        state.toast(format!("Saved scene to {clean}"));
+        state.save_scene_as_modal = None;
+    } else if close {
+        state.save_scene_as_modal = None;
+    } else {
+        state.save_scene_as_modal = Some(path_buf);
+    }
+}
+
+fn show_open_scene_modal(ctx: &egui::Context, state: &mut EditorState, bridge: &EditorBridge) {
+    if !state.open_scene_modal_open {
+        return;
+    }
+    let mut open = state.open_scene_modal_open;
+    let mut chosen: Option<String> = None;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
+    egui::Window::new("Open Scene")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(380.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.open_scene_modal_search)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Filter scenes..."),
+            );
+            ui.add_space(6.0);
+            let q = state.open_scene_modal_search.trim().to_ascii_lowercase();
+            let mut found = 0usize;
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for asset in &state.assets {
+                        if asset.is_folder || !asset.path.to_ascii_lowercase().ends_with(".unity") {
+                            continue;
+                        }
+                        if !q.is_empty() && !asset.path.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        found += 1;
+                        if ui.selectable_label(false, &asset.path).clicked() {
+                            chosen = Some(asset.path.clone());
+                        }
+                    }
+                    if found == 0 {
+                        ui.label(
+                            egui::RichText::new("No .unity scenes match").color(state.theme.text_3),
+                        );
+                    }
+                });
+        });
+
+    if let Some(path) = chosen {
+        bridge.send_command(
+            NativeGuiCommand::SceneOpen {
+                path: path.clone(),
+                mode: "Single".into(),
+            },
+            format!("Open {path}"),
+            RefreshFlags::new(true, true, false),
+        );
+        state.open_scene_modal_open = false;
+    } else {
+        state.open_scene_modal_open = open;
+    }
+}
+
+fn show_save_layout_modal(ctx: &egui::Context, state: &mut EditorState) {
+    let Some(mut name_buf) = state.save_layout_modal.clone() else {
+        return;
+    };
+    let mut close = false;
+    let mut commit = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    let valid = crate::layout::EditorDockLayout::sanitize_layout_name(&name_buf).is_some();
+    egui::Window::new("Save Layout")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            ui.label("Custom layout name:");
+            ui.add_space(4.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut name_buf)
+                    .desired_width(280.0)
+                    .hint_text("My Layout"),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                commit = true;
+            }
+            if !name_buf.trim().is_empty() && !valid {
+                ui.colored_label(
+                    state.theme.sem_warn,
+                    "Avoid path characters or built-in preset names.",
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(valid, egui::Button::new("Save")).clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+    if commit {
+        state.pending_save_custom_layout = Some(name_buf);
+        state.save_layout_modal = None;
+    } else if close {
+        state.save_layout_modal = None;
+    } else {
+        state.save_layout_modal = Some(name_buf);
+    }
+}
+
+fn show_background_tasks_popup(ctx: &egui::Context, state: &mut EditorState) {
+    if !state.status_progress_popup_open {
+        return;
+    }
+    let mut open = state.status_progress_popup_open;
+    let mut open_progress_tab = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open = false;
+    }
+    egui::Window::new("Background Tasks")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -30.0))
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            let bg = &state.status_bg_progress;
+            if !bg.active {
+                ui.label(
+                    egui::RichText::new("No background tasks running.").color(state.theme.text_3),
+                );
+            } else {
+                ui.label(egui::RichText::new(&bg.task_label).strong());
+                if bg.determinate {
+                    ui.add(egui::ProgressBar::new(bg.fraction).show_percentage());
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("In progress...");
+                    });
+                }
+                if !bg.detail_label.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&bg.detail_label)
+                            .size(11.0)
+                            .color(state.theme.text_2),
+                    );
+                }
+            }
+            ui.separator();
+            if ui.button("Open Progress Window").clicked() {
+                open_progress_tab = true;
+            }
+        });
+    if open_progress_tab {
+        state.open_tab(EditorTab::Progress);
+        open = false;
+    }
+    state.status_progress_popup_open = open;
 }
 
 #[cfg(test)]

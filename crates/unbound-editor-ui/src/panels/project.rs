@@ -1030,6 +1030,39 @@ fn show_two_column_body(
         Stroke::new(crate::theme::DIVIDER, theme.bg),
     );
 
+    // Arrow-key navigation inside the Two-Column sidebar folder tree when hovered.
+    let sidebar_hovered = ui
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| edge.contains(p));
+    if sidebar_hovered
+        && rename_state.is_none()
+        && state.project_create_modal.is_none()
+        && !ui.ctx().egui_wants_keyboard_input()
+    {
+        let (down, up, right, left) = ui.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::ArrowLeft),
+            )
+        });
+        if (down || up || right || left)
+            && let Some(act) = navigate_project_sidebar_arrow(
+                &state.project_folder_children,
+                &state.assets,
+                &state.project_expanded_folders,
+                &state.project_current_folder,
+                down,
+                up,
+                right,
+                left,
+            )
+        {
+            actions.push(act);
+        }
+    }
+
     // Right content area: inline create/rename bars + grid/list view of visible assets.
     let is_list_mode = state.project_icon_size <= LIST_VIEW_THRESHOLD;
     egui::CentralPanel::default()
@@ -1090,6 +1123,41 @@ fn show_two_column_body(
                 let sel_path = state.selected_asset_path.as_deref();
                 let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
                 let frame_no = state.project_frame_counter;
+                let content_hovered = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| panel_rect.contains(p));
+                if content_hovered
+                    && rename_state.is_none()
+                    && state.project_create_modal.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
+                {
+                    let (down, up, right, left, enter) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowRight),
+                            i.key_pressed(Key::ArrowLeft),
+                            i.key_pressed(Key::Enter),
+                        )
+                    });
+                    if (down || up || right || left || enter)
+                        && let Some(act) = navigate_project_items_arrow(
+                            &display_items,
+                            1,
+                            sel_path,
+                            sel_sub_id,
+                            &state.project_expanded_sub_assets,
+                            search_active,
+                            down,
+                            up,
+                            right,
+                            left,
+                            enter,
+                        )
+                    {
+                        actions.push(act);
+                    }
+                }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_out = scroll.show_rows(ui, LIST_ROW_H, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1216,6 +1284,42 @@ fn show_two_column_body(
                 let sel_path = state.selected_asset_path.as_deref();
                 let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
                 let frame_no = state.project_frame_counter;
+
+                let content_hovered = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| panel_rect.contains(p));
+                if content_hovered
+                    && rename_state.is_none()
+                    && state.project_create_modal.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
+                {
+                    let (down, up, right, left, enter) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowRight),
+                            i.key_pressed(Key::ArrowLeft),
+                            i.key_pressed(Key::Enter),
+                        )
+                    });
+                    if (down || up || right || left || enter)
+                        && let Some(act) = navigate_project_items_arrow(
+                            &display_items,
+                            cols,
+                            sel_path,
+                            sel_sub_id,
+                            &state.project_expanded_sub_assets,
+                            search_active,
+                            down,
+                            up,
+                            right,
+                            left,
+                            enter,
+                        )
+                    {
+                        actions.push(act);
+                    }
+                }
 
                 ui.spacing_mut().item_spacing = vec2(gap, gap);
                 let scroll_out = scroll.show_rows(ui, tile_h, num_rows, |ui, row_range| {
@@ -1525,6 +1629,37 @@ fn show_one_column_body(
                 );
                 let flat_rows = &state.project_one_col_cache.rows;
                 let total_rows = flat_rows.len();
+                let panel_hovered = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| panel_rect.contains(p));
+                if panel_hovered
+                    && rename_state.is_none()
+                    && state.project_create_modal.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
+                {
+                    let (down, up, right, left, enter) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowRight),
+                            i.key_pressed(Key::ArrowLeft),
+                            i.key_pressed(Key::Enter),
+                        )
+                    });
+                    if (down || up || right || left || enter)
+                        && let Some(act) = navigate_project_one_col_arrow(
+                            flat_rows,
+                            state.selected_asset_path.as_deref(),
+                            down,
+                            up,
+                            right,
+                            left,
+                            enter,
+                        )
+                    {
+                        actions.push(act);
+                    }
+                }
                 let mut ctx = OneColTreeCtx {
                     theme,
                     selected_path: state.selected_asset_path.as_deref(),
@@ -4348,6 +4483,278 @@ fn make_copy_path(source: &str, existing: &[AssetEntry]) -> String {
     format!("{source}.copy")
 }
 
+/// Flattens visible sidebar folders in tree order for arrow-key navigation.
+fn collect_visible_sidebar_folders(
+    folder: &str,
+    folder_children: &BTreeMap<String, Vec<String>>,
+    expanded: &HashSet<String>,
+    out: &mut Vec<(String, bool, bool)>,
+) {
+    let children = folder_children
+        .get(folder)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_children = !children.is_empty();
+    let is_expanded = expanded.contains(folder);
+    out.push((folder.to_string(), has_children, is_expanded));
+    if has_children && is_expanded {
+        for child in children {
+            collect_visible_sidebar_folders(child, folder_children, expanded, out);
+        }
+    }
+}
+
+/// Unity 6000.0 Project Browser Two-Column sidebar folder arrow-key navigation:
+/// `Up`/`Down` moves between visible folders; `Right` expands collapsed folders or enters first
+/// child; `Left` collapses expanded folders or jumps to parent folder.
+#[allow(clippy::too_many_arguments)]
+fn navigate_project_sidebar_arrow(
+    folder_children: &BTreeMap<String, Vec<String>>,
+    assets: &[AssetEntry],
+    expanded: &HashSet<String>,
+    current_folder: &str,
+    down: bool,
+    up: bool,
+    right: bool,
+    left: bool,
+) -> Option<ProjectAction> {
+    let roots = project_roots(folder_children, assets);
+    let mut flat = Vec::with_capacity(folder_children.len().max(4));
+    for root in roots {
+        collect_visible_sidebar_folders(root, folder_children, expanded, &mut flat);
+    }
+    if flat.is_empty() {
+        return None;
+    }
+    let Some(cur_idx) = flat.iter().position(|(p, _, _)| p == current_folder) else {
+        return Some(ProjectAction::NavigateFolder(flat[0].0.clone()));
+    };
+    if down {
+        let next = (cur_idx + 1).min(flat.len() - 1);
+        return Some(ProjectAction::NavigateFolder(flat[next].0.clone()));
+    }
+    if up {
+        let prev = cur_idx.saturating_sub(1);
+        return Some(ProjectAction::NavigateFolder(flat[prev].0.clone()));
+    }
+    let (cur_path, has_children, is_expanded) = &flat[cur_idx];
+    if right {
+        if *has_children && !*is_expanded {
+            return Some(ProjectAction::ToggleFolderExpand(cur_path.clone()));
+        }
+        if *has_children && *is_expanded && cur_idx + 1 < flat.len() {
+            return Some(ProjectAction::NavigateFolder(flat[cur_idx + 1].0.clone()));
+        }
+    } else if left {
+        if *has_children && *is_expanded {
+            return Some(ProjectAction::ToggleFolderExpand(cur_path.clone()));
+        }
+        if let Some((parent, _)) = cur_path.rsplit_once('/') {
+            return Some(ProjectAction::NavigateFolder(parent.to_string()));
+        }
+    }
+    None
+}
+
+/// Unity 6000.0 Project Browser One-Column tree arrow-key navigation (`Up`/`Down`/`Left`/`Right`/`Enter`).
+fn navigate_project_one_col_arrow(
+    rows: &[OneColFlatRow],
+    selected_path: Option<&str>,
+    down: bool,
+    up: bool,
+    right: bool,
+    left: bool,
+    enter: bool,
+) -> Option<ProjectAction> {
+    if rows.is_empty() {
+        return None;
+    }
+    fn row_path(r: &OneColFlatRow) -> &str {
+        match r {
+            OneColFlatRow::Folder { path, .. } => path.as_str(),
+            OneColFlatRow::File { entry, .. } => entry.path.as_str(),
+        }
+    }
+    let select_row = |r: &OneColFlatRow| -> ProjectAction {
+        match r {
+            OneColFlatRow::Folder { path, .. } => ProjectAction::SelectAsset {
+                path: path.clone(),
+                sync_folder: Some(path.clone()),
+            },
+            OneColFlatRow::File { entry, .. } => ProjectAction::SelectAsset {
+                path: entry.path.clone(),
+                sync_folder: Some(entry.parent_folder.clone()),
+            },
+        }
+    };
+
+    let Some(cur_path) = selected_path else {
+        return Some(select_row(&rows[0]));
+    };
+    let Some(cur_idx) = rows.iter().position(|r| row_path(r) == cur_path) else {
+        return Some(select_row(&rows[0]));
+    };
+
+    if down {
+        let next = (cur_idx + 1).min(rows.len() - 1);
+        return Some(select_row(&rows[next]));
+    }
+    if up {
+        let prev = cur_idx.saturating_sub(1);
+        return Some(select_row(&rows[prev]));
+    }
+
+    match &rows[cur_idx] {
+        OneColFlatRow::Folder {
+            path,
+            has_children,
+            is_expanded,
+            ..
+        } => {
+            if right {
+                if *has_children && !*is_expanded {
+                    return Some(ProjectAction::ToggleFolderExpand(path.clone()));
+                }
+                if *has_children && *is_expanded && cur_idx + 1 < rows.len() {
+                    return Some(select_row(&rows[cur_idx + 1]));
+                }
+            } else if left {
+                if *has_children && *is_expanded {
+                    return Some(ProjectAction::ToggleFolderExpand(path.clone()));
+                }
+                if let Some((parent, _)) = path.rsplit_once('/') {
+                    return Some(ProjectAction::SelectAsset {
+                        path: parent.to_string(),
+                        sync_folder: Some(parent.to_string()),
+                    });
+                }
+            } else if enter && *has_children {
+                return Some(ProjectAction::ToggleFolderExpand(path.clone()));
+            }
+        }
+        OneColFlatRow::File { entry, .. } => {
+            if left && !entry.parent_folder.is_empty() {
+                return Some(ProjectAction::SelectAsset {
+                    path: entry.parent_folder.clone(),
+                    sync_folder: Some(entry.parent_folder.clone()),
+                });
+            }
+            if enter {
+                return Some(ProjectAction::OpenAsset {
+                    asset: entry.clone(),
+                    from_search: false,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Unity 6000.0 Project Browser Two-Column content pane arrow-key navigation (both list mode
+/// `cols == 1` and dense icon grid `cols > 1`, including sub-asset expand/collapse on `Right`/`Left`).
+#[allow(clippy::too_many_arguments)]
+fn navigate_project_items_arrow(
+    items: &ProjectDisplayList<'_>,
+    cols: usize,
+    selected_path: Option<&str>,
+    selected_sub_id: Option<i32>,
+    expanded_sub_assets: &HashSet<String>,
+    search_active: bool,
+    down: bool,
+    up: bool,
+    right: bool,
+    left: bool,
+    enter: bool,
+) -> Option<ProjectAction> {
+    let len = items.len();
+    if len == 0 {
+        return None;
+    }
+    let cols = cols.max(1);
+    let select_item = |item: ProjectDisplayItem<'_>| -> ProjectAction {
+        match item {
+            ProjectDisplayItem::Main(asset) => ProjectAction::SelectAsset {
+                path: asset.path.clone(),
+                sync_folder: None,
+            },
+            ProjectDisplayItem::SubAsset(sub) => ProjectAction::SelectSubAsset(sub.clone()),
+        }
+    };
+
+    let cur_idx = (0..len).position(|i| match items.get(i) {
+        ProjectDisplayItem::Main(asset) => {
+            selected_sub_id.is_none() && selected_path == Some(asset.path.as_str())
+        }
+        ProjectDisplayItem::SubAsset(sub) => {
+            selected_sub_id == Some(sub.instance_id)
+                && selected_path == Some(sub.asset_path.as_str())
+        }
+    });
+
+    let Some(idx) = cur_idx else {
+        return Some(select_item(items.get(0)));
+    };
+
+    if enter {
+        if let ProjectDisplayItem::Main(asset) = items.get(idx) {
+            return Some(ProjectAction::OpenAsset {
+                asset: asset.clone(),
+                from_search: search_active,
+            });
+        }
+        return None;
+    }
+
+    if cols == 1 {
+        if down {
+            return Some(select_item(items.get((idx + 1).min(len - 1))));
+        }
+        if up {
+            return Some(select_item(items.get(idx.saturating_sub(1))));
+        }
+        if right {
+            if let ProjectDisplayItem::Main(asset) = items.get(idx)
+                && asset.has_sub_assets
+                && !expanded_sub_assets.contains(&asset.path)
+            {
+                return Some(ProjectAction::ToggleSubAssets(asset.path.clone()));
+            }
+            if idx + 1 < len {
+                return Some(select_item(items.get(idx + 1)));
+            }
+        } else if left {
+            match items.get(idx) {
+                ProjectDisplayItem::Main(asset)
+                    if asset.has_sub_assets && expanded_sub_assets.contains(&asset.path) =>
+                {
+                    return Some(ProjectAction::ToggleSubAssets(asset.path.clone()));
+                }
+                ProjectDisplayItem::SubAsset(sub) => {
+                    return Some(ProjectAction::SelectAsset {
+                        path: sub.asset_path.clone(),
+                        sync_folder: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let next = if right {
+            (idx + 1).min(len - 1)
+        } else if left {
+            idx.saturating_sub(1)
+        } else if down {
+            (idx + cols).min(len - 1)
+        } else if up {
+            idx.saturating_sub(cols)
+        } else {
+            return None;
+        };
+        return Some(select_item(items.get(next)));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4741,5 +5148,150 @@ mod tests {
                 &payload, "Material"
             )
         );
+    }
+
+    #[test]
+    fn project_browser_arrow_navigation_supports_one_col_sidebar_and_grid() {
+        // 1. One-Column tree: Up/Down/Right expand/Left collapse/parent jump
+        let rows = vec![
+            OneColFlatRow::Folder {
+                path: "Assets".into(),
+                depth: 0,
+                has_children: true,
+                is_expanded: true,
+            },
+            OneColFlatRow::Folder {
+                path: "Assets/Scripts".into(),
+                depth: 1,
+                has_children: true,
+                is_expanded: false,
+            },
+            OneColFlatRow::File {
+                entry: make_entry("Assets/Main.unity", "UnityEditor.SceneAsset", false),
+                depth: 1,
+            },
+        ];
+        // Down from Assets -> selects Assets/Scripts
+        assert!(matches!(
+            navigate_project_one_col_arrow(&rows, Some("Assets"), true, false, false, false, false),
+            Some(ProjectAction::SelectAsset { ref path, .. }) if path == "Assets/Scripts"
+        ));
+        // Right on collapsed Assets/Scripts -> expands it
+        assert!(matches!(
+            navigate_project_one_col_arrow(
+                &rows,
+                Some("Assets/Scripts"),
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(ProjectAction::ToggleFolderExpand(ref p)) if p == "Assets/Scripts"
+        ));
+        // Left on Assets/Main.unity -> selects parent Assets
+        assert!(matches!(
+            navigate_project_one_col_arrow(
+                &rows,
+                Some("Assets/Main.unity"),
+                false,
+                false,
+                false,
+                true,
+                false
+            ),
+            Some(ProjectAction::SelectAsset { ref path, .. }) if path == "Assets"
+        ));
+        // Left on expanded Assets -> collapses it
+        assert!(matches!(
+            navigate_project_one_col_arrow(&rows, Some("Assets"), false, false, false, true, false),
+            Some(ProjectAction::ToggleFolderExpand(ref p)) if p == "Assets"
+        ));
+
+        // 2. Two-Column grid navigation (3 columns, 5 items)
+        let entries = vec![
+            make_entry("Assets/A.mat", "UnityEngine.Material", false),
+            make_entry("Assets/B.mat", "UnityEngine.Material", false),
+            make_entry("Assets/C.mat", "UnityEngine.Material", false),
+            make_entry("Assets/D.mat", "UnityEngine.Material", false),
+            make_entry("Assets/E.mat", "UnityEngine.Material", false),
+        ];
+        let expanded = HashSet::new();
+        let subs = std::collections::HashMap::new();
+        let list = ProjectDisplayList::from_entries(&entries, &expanded, &subs);
+        // Right from A -> B
+        assert!(matches!(
+            navigate_project_items_arrow(
+                &list,
+                3,
+                Some("Assets/A.mat"),
+                None,
+                &expanded,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(ProjectAction::SelectAsset { ref path, .. }) if path == "Assets/B.mat"
+        ));
+        // Down from B (idx 1) with 3 cols -> E (idx 4)
+        assert!(matches!(
+            navigate_project_items_arrow(
+                &list,
+                3,
+                Some("Assets/B.mat"),
+                None,
+                &expanded,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(ProjectAction::SelectAsset { ref path, .. }) if path == "Assets/E.mat"
+        ));
+        // Up from E (idx 4) with 3 cols -> B (idx 1)
+        assert!(matches!(
+            navigate_project_items_arrow(
+                &list,
+                3,
+                Some("Assets/E.mat"),
+                None,
+                &expanded,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            Some(ProjectAction::SelectAsset { ref path, .. }) if path == "Assets/B.mat"
+        ));
+
+        // 3. Two-Column sidebar folder navigation
+        let mut fc: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        fc.insert(
+            "Assets".into(),
+            vec!["Assets/Art".into(), "Assets/Code".into()],
+        );
+        fc.insert("Assets/Art".into(), vec!["Assets/Art/Textures".into()]);
+        fc.insert("Assets/Code".into(), Vec::new());
+        let mut exp_folders = HashSet::new();
+        exp_folders.insert("Assets".into());
+        assert!(matches!(
+            navigate_project_sidebar_arrow(&fc, &entries, &exp_folders, "Assets", true, false, false, false),
+            Some(ProjectAction::NavigateFolder(ref p)) if p == "Assets/Art"
+        ));
+        assert!(matches!(
+            navigate_project_sidebar_arrow(&fc, &entries, &exp_folders, "Assets/Art", false, false, true, false),
+            Some(ProjectAction::ToggleFolderExpand(ref p)) if p == "Assets/Art"
+        ));
+        assert!(matches!(
+            navigate_project_sidebar_arrow(&fc, &entries, &exp_folders, "Assets/Code", false, false, false, true),
+            Some(ProjectAction::NavigateFolder(ref p)) if p == "Assets"
+        ));
     }
 }

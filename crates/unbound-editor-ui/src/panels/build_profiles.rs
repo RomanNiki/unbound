@@ -149,7 +149,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                         settings_card(ui, &t, "Player Settings", |ui| {
                             platform_defines(ui, &t, s, b)
                         });
-                        settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s));
+                        settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s, b));
                     });
                     if s.build_job.is_some()
                         && ui
@@ -362,7 +362,7 @@ fn all_enabled_scenes_must_exist() {
     assert!(scene_error(&list).is_some());
 }
 
-fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState) {
+fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
     let o = &mut s.build_options;
     let platform = s.build_selected_platform.as_str();
     match platform {
@@ -438,6 +438,12 @@ fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState) {
         })
         .inner;
     if build {
+        if s.console_clear_on_build {
+            let _ = b.shared().console_clear();
+            s.console_entries.clear();
+            s.console_selected_seq = None;
+            s.console_counts = b.shared().console_counts();
+        }
         match Job::launch(s.status.project_path.as_ref(), platform, o) {
             Ok(job) => {
                 s.build_job = Some(job);
