@@ -25,6 +25,7 @@ namespace UnityEngine
         internal bool m_UsedByMeshFilter;
         internal ulong m_Handle;
         internal static int s_AnyVersion;
+        internal int m_ContentVersion;
         internal bool m_Dirty = true;
         int m_FullUploadedVertexCount = -1;
         bool m_DeformedOnlyDirty;
@@ -97,6 +98,7 @@ namespace UnityEngine
 
         internal void MarkIndicesDirtyForFullUpload()
         {
+            m_ContentVersion++;
             m_Dirty = true;
             m_DeformedOnlyDirty = false;
         }
@@ -301,6 +303,7 @@ namespace UnityEngine
                 m_HasStreamedSubMeshCounts = false;
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
+            m_ContentVersion++;
             m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true;
             if (vertices) m_NativeSkinReadbackPending = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;
@@ -2073,6 +2076,7 @@ namespace UnityEngine
         {
             m_StreamVertexCount = streaming ? vertexCount : -1;
             m_StreamIndexCount = streaming ? indexCount : -1;
+            m_ContentVersion++;
             m_Dirty = true;
             m_DeformedOnlyDirty = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;
@@ -2168,6 +2172,7 @@ namespace UnityEngine
             m_HasStreamedSubMeshCounts = true;
             m_PositionsVersion++;
             m_IndicesVersion++;
+            m_ContentVersion++;
             m_Dirty = true;
             m_DeformedOnlyDirty = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;

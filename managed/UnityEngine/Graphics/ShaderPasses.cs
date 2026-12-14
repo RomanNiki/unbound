@@ -129,7 +129,7 @@ namespace Unbound.Runtime
             if (name == null) return null;
             var key = (name, Shader.globalRenderPipeline);
             if (s_Cache.TryGetValue(key, out var info)) return info;
-            if (s_CallForTests == null && !Native.IsReady) return null;
+            if (s_CallForTests == null && !Native.IsReady && Native.CallOverride == null) return null;
             try
             {
                 // The pipeline tag may still be in the stream.
@@ -180,7 +180,7 @@ namespace Unbound.Runtime
                 // Cache failed lookups when connected to a live runtime (e.g. headless NullBackend
                 // where `shader-passes` has no renderer) so repeated draw-path queries do not throw
                 // and unwind every frame until ShaderPassInfo.InvalidateCache() runs.
-                if (s_CallForTests == null && Native.IsReady)
+                if (s_CallForTests == null && Native.IsReady && Native.CallOverride == null)
                     s_Cache[key] = null;
                 return null;
             }

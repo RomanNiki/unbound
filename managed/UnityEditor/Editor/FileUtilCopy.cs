@@ -288,16 +288,24 @@ namespace UnityEditor
         static string GetProjectRelativeViaSymlink(string path, string project, StringComparison comparison)
         {
             if (!Path.IsPathRooted(path)) return "";
+            string nativeProject = Path.DirectorySeparatorChar == '/'
+                ? project
+                : project.Replace('/', Path.DirectorySeparatorChar);
             string physicalProject;
-            try { physicalProject = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(project)).Replace('\\', '/'); }
+            try { physicalProject = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(nativeProject)).Replace('\\', '/'); }
             catch (Exception) { return ""; }
             string physicalPrefix = physicalProject + "/";
             if (path.StartsWith(physicalPrefix, comparison))
                 return path.Substring(physicalPrefix.Length);
 
-            // Walk slash-delimited prefixes of `path` (without collapsing `..` in the tail) to see
-            // if a symlinked ancestor prefix resolves to `physicalProject`.
-            int search = 1;
+            // Walk slash-delimited prefixes of `path` (starting past the volume/UNC root and without
+            // collapsing `..` in the tail) to see if a symlinked ancestor resolves to `physicalProject`.
+            string nativePath = Path.DirectorySeparatorChar == '/'
+                ? path
+                : path.Replace('/', Path.DirectorySeparatorChar);
+            string root = Path.GetPathRoot(nativePath);
+            int search = !string.IsNullOrEmpty(root) ? root.Length : 1;
+            while (search < path.Length && path[search] == '/') search++;
             while (search < path.Length)
             {
                 int slash = path.IndexOf('/', search);
@@ -307,10 +315,13 @@ namespace UnityEditor
                     || (segLen == 2 && path[search] == '.' && path[search + 1] == '.'))
                     break;
                 string prefix = path.Substring(0, slash);
-                if (!Directory.Exists(prefix)) break;
+                string nativePrefix = Path.DirectorySeparatorChar == '/'
+                    ? prefix
+                    : prefix.Replace('/', Path.DirectorySeparatorChar);
+                if (!Directory.Exists(nativePrefix)) break;
                 try
                 {
-                    string resolved = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(prefix)).Replace('\\', '/');
+                    string resolved = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(nativePrefix)).Replace('\\', '/');
                     if (string.Equals(resolved, physicalProject, comparison))
                         return path.Substring(slash + 1);
                 }
