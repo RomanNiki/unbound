@@ -1587,7 +1587,6 @@ namespace Unbound.Runtime
                     }
                     foreach (var method in methods)
                     {
-                        if (method.ContainsGenericParameters) continue;
                         bool hasAttr = false;
                         try
                         {
@@ -1605,11 +1604,19 @@ namespace Unbound.Runtime
                             continue;
                         }
                         if (!hasAttr) continue;
+                        try
+                        {
+                            if (method.ContainsGenericParameters) continue;
+                            if (method.GetParameters().Length != 0) continue;
+                        }
+                        catch (Exception)
+                        {
+                            continue;
+                        }
                         RuntimeInitializeOnLoadMethodAttribute attribute;
                         try { attribute = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>(); }
                         catch (Exception) { continue; }
                         if (attribute == null) continue;
-                        if (method.GetParameters().Length != 0) continue;
                         if (!byLoadType.TryGetValue(attribute.loadType, out var list))
                             byLoadType[attribute.loadType] = list = new List<MethodInfo>();
                         list.Add(method);

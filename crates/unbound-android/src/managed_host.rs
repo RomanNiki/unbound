@@ -1601,6 +1601,20 @@ pub extern "C" fn unbound_android_world_api() -> *const c_void {
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 
+/// Ensures `opt` is present in a comma-separated `MONO_DEBUG` option string without duplicating it.
+pub(crate) fn merge_mono_debug_option(existing: Option<&str>, opt: &str) -> String {
+    let mut parts: Vec<&str> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.iter().any(|p| *p == opt) {
+        parts.push(opt);
+    }
+    parts.join(",")
+}
+
 // -----------------------------------------------------------------------------
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
@@ -1812,6 +1826,22 @@ mod android_coreclr {
         } else {
             "Android".to_string()
         }
+    }
+
+    /// Enables `explicit-null-checks` in `MONO_DEBUG` before initializing `.NET`'s Android MonoVM
+    /// (`libcoreclr.so`) so managed null dereferences emit explicit branch checks instead of raising
+    /// hardware `SIGSEGV`. Native SDK crash handlers loaded at runtime can replace or preempt the
+    /// process `SIGSEGV` handler, which otherwise turns caught `NullReferenceException`s into fatal
+    /// native crashes.
+    fn configure_mono_explicit_null_checks() {
+        let existing = std::env::var("MONO_DEBUG").ok();
+        let merged = super::merge_mono_debug_option(existing.as_deref(), "explicit-null-checks");
+        if let Ok(val) = CString::new(merged.as_str()) {
+            unsafe {
+                libc::setenv(c"MONO_DEBUG".as_ptr(), val.as_ptr(), 1);
+            }
+        }
+        crate::android_log_info(&format!("Unbound: MONO_DEBUG={merged}"));
     }
 
     /// Configures OpenSSL's CA certificate directory on Android (Android 14+ moved root CAs to
@@ -2045,6 +2075,8 @@ mod android_coreclr {
             screen_height: u32,
         ) -> Result<Self> {
             prepare_thread();
+            crate::jni_bridge::ensure_looper_prepared();
+            configure_mono_explicit_null_checks();
             configure_android_tls_certs();
             let data_dir = extract_apk_payload(app, manifest)?;
             let managed_dir = data_dir.join("managed");
@@ -2133,6 +2165,7 @@ mod android_coreclr {
                 CString::new("APP_NI_PATHS")?,
                 CString::new("NATIVE_DLL_SEARCH_DIRECTORIES")?,
                 CString::new("System.Globalization.Invariant")?,
+                CString::new("System.Globalization.PredefinedCulturesOnly")?,
             ];
             let vals_c = [
                 CString::new(tpa_str)?,
@@ -2140,6 +2173,7 @@ mod android_coreclr {
                 CString::new(managed_dir_str.as_str())?,
                 CString::new(native_search)?,
                 CString::new("true")?,
+                CString::new("false")?,
             ];
             let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
             let val_ptrs: Vec<*const c_char> = vals_c.iter().map(|s| s.as_ptr()).collect();
@@ -2912,5 +2946,28 @@ mod tests {
         assert_eq!(gpu_json["deviceId"], 0x4305);
         assert_eq!(gpu_json["memoryMb"], 4096);
         crate::unified_render::set_gpu_identity(None);
+    }
+
+    #[test]
+    fn merge_mono_debug_option_appends_without_duplicating() {
+        assert_eq!(
+            merge_mono_debug_option(None, "explicit-null-checks"),
+            "explicit-null-checks"
+        );
+        assert_eq!(
+            merge_mono_debug_option(Some(""), "explicit-null-checks"),
+            "explicit-null-checks"
+        );
+        assert_eq!(
+            merge_mono_debug_option(Some("casts, mdb-optimizations"), "explicit-null-checks"),
+            "casts,mdb-optimizations,explicit-null-checks"
+        );
+        assert_eq!(
+            merge_mono_debug_option(
+                Some("casts, explicit-null-checks , gdb"),
+                "explicit-null-checks"
+            ),
+            "casts,explicit-null-checks,gdb"
+        );
     }
 }

@@ -593,8 +593,10 @@ public static unsafe class AndroidEntry
             ProjectInfo.UnboundDirectoryPath = cfg.DataDir;
             ProjectInfo.AssetsPath = Path.Combine(cfg.DataDir, "assets", "Assets");
             ProjectInfo.PersistentDataPath = Path.Combine(cfg.DataDir, "persistent");
+            ProjectInfo.TemporaryCachePathOverride = Path.Combine(cfg.DataDir, "cache");
             ProjectInfo.ReadOnly = true;
             Directory.CreateDirectory(ProjectInfo.PersistentDataPath);
+            Directory.CreateDirectory(ProjectInfo.TemporaryCachePathOverride);
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
 
             ConfigureAndroidGpuIdentity(cfg);

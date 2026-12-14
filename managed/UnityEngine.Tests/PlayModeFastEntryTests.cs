@@ -412,6 +412,12 @@ namespace UnityEngine.Tests
 
             [DerivedRuntimeInit(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
             static void OnAfterAssembliesLoaded() => Calls++;
+
+            [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
+            static void GenericIgnored<T>() => Calls += 100;
+
+            [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
+            static void ParameterizedIgnored(int x) => Calls += 1000 + x;
         }
 
         [Fact]

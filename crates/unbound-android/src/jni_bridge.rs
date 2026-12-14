@@ -749,6 +749,65 @@ mod android_impl {
         }
     }
 
+    /// Prepares an `android.os.Looper` on the current thread if none is attached yet, matching
+    /// Unity's main thread so Android Java plugins invoked from C# can construct `Handler`s.
+    pub(super) fn ensure_looper_prepared_impl() -> bool {
+        let Some(env) = current_env() else {
+            return false;
+        };
+        unsafe {
+            let looper_cls = env_fn!(env, FindClass)(env, c"android/os/Looper".as_ptr());
+            if looper_cls.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                env_fn!(env, ExceptionClear)(env);
+                return false;
+            }
+            let my_looper_id = env_fn!(env, GetStaticMethodID)(
+                env,
+                looper_cls,
+                c"myLooper".as_ptr(),
+                c"()Landroid/os/Looper;".as_ptr(),
+            );
+            if !my_looper_id.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
+                let existing = env_fn!(env, CallStaticObjectMethodA)(
+                    env,
+                    looper_cls,
+                    my_looper_id,
+                    std::ptr::null(),
+                );
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                } else if !existing.is_null() {
+                    env_fn!(env, DeleteLocalRef)(env, existing);
+                    env_fn!(env, DeleteLocalRef)(env, looper_cls);
+                    return true;
+                }
+            } else {
+                env_fn!(env, ExceptionClear)(env);
+            }
+            let prepare_id = env_fn!(env, GetStaticMethodID)(
+                env,
+                looper_cls,
+                c"prepare".as_ptr(),
+                c"()V".as_ptr(),
+            );
+            let ok = if !prepare_id.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
+                env_fn!(env, CallStaticVoidMethodA)(env, looper_cls, prepare_id, std::ptr::null());
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                    false
+                } else {
+                    crate::android_log_info("Unbound: prepared Android Looper on main thread");
+                    true
+                }
+            } else {
+                env_fn!(env, ExceptionClear)(env);
+                false
+            };
+            env_fn!(env, DeleteLocalRef)(env, looper_cls);
+            ok
+        }
+    }
+
     // -------------------------------------------------------------------------
     // C-ABI hooks exported from libunbound.so for managed UnityEngine.AndroidJNI
     // -------------------------------------------------------------------------
@@ -1997,6 +2056,17 @@ pub fn vibrate_device(duration_ms: i64) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub fn vibrate_device(_duration_ms: i64) -> bool {
+    false
+}
+
+/// Ensures an `android.os.Looper` is prepared on the current thread (no-op if already prepared).
+#[cfg(target_os = "android")]
+pub fn ensure_looper_prepared() -> bool {
+    android_impl::ensure_looper_prepared_impl()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn ensure_looper_prepared() -> bool {
     false
 }
 
