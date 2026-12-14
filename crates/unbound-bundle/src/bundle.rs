@@ -1347,6 +1347,9 @@ fn prepare_documents_with(
         if doc.class_id == 48 {
             slim_shader(&mut doc.body);
         }
+        if doc.class_id == 213 {
+            inline_sprite(&mut doc.body);
+        }
     }
     Ok(())
 }
@@ -1601,6 +1604,64 @@ fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
             Value::Scalar((bytes.len() / 2).to_string()),
         );
         set(vertex, "_typelessdata", Value::Scalar(bytes));
+    }
+}
+
+/// Normalizes a binary-bundle `Sprite` (class 213) to the YAML layout `Sprite.ReadSerialized`
+/// reads: moves `m_RD.m_VertexData.m_DataSize` hex bytes into `_typelessdata` with a byte count
+/// in `m_DataSize` (just like `inline_mesh`), and populates YAML-only `serializedVersion` fields
+/// omitted by binary TypeTree serialization.
+fn inline_sprite(body: &mut Value) {
+    let Value::Map(map) = body else { return };
+    if let Some(Value::Map(rect)) = get_mut(map, "m_Rect") {
+        set_if_missing(rect, "serializedVersion", Value::Scalar("2".into()));
+    }
+    if let Some(Value::Seq(bones)) = get_mut(map, "m_Bones") {
+        for bone in bones {
+            if let Value::Map(bmap) = bone
+                && let Some(Value::Map(color)) = get_mut(bmap, "color")
+            {
+                set_if_missing(color, "serializedVersion", Value::Scalar("2".into()));
+            }
+        }
+    }
+    if let Some(Value::Map(rd)) = get_mut(map, "m_RD") {
+        set_if_missing(rd, "serializedVersion", Value::Scalar("3".into()));
+        if let Some(Value::Map(trect)) = get_mut(rd, "textureRect") {
+            set_if_missing(trect, "serializedVersion", Value::Scalar("2".into()));
+        }
+        if let Some(Value::Seq(submeshes)) = get_mut(rd, "m_SubMeshes") {
+            for sub in submeshes {
+                if let Value::Map(smap) = sub {
+                    set_if_missing(smap, "serializedVersion", Value::Scalar("2".into()));
+                }
+            }
+        }
+        if let Some(Value::Map(vertex)) = get_mut(rd, "m_VertexData") {
+            set_if_missing(vertex, "serializedVersion", Value::Scalar("3".into()));
+            if vertex.get("_typelessdata").is_none() {
+                let bytes = match vertex.get("m_DataSize") {
+                    Some(Value::Scalar(h)) => h.clone(),
+                    _ => String::new(),
+                };
+                set(
+                    vertex,
+                    "m_DataSize",
+                    Value::Scalar((bytes.len() / 2).to_string()),
+                );
+                set(vertex, "_typelessdata", Value::Scalar(bytes));
+            }
+        }
+    }
+}
+
+fn get_mut<'a>(map: &'a mut Map, key: &str) -> Option<&'a mut Value> {
+    map.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn set_if_missing(map: &mut Map, key: &str, value: Value) {
+    if map.get(key).is_none() {
+        map.0.push((key.to_string(), value));
     }
 }
 
@@ -2409,5 +2470,109 @@ mod crc_tests {
                 assert_eq!(doc.type_name, full_doc.type_name);
             }
         }
+    }
+
+    #[test]
+    fn inline_sprite_normalizes_binary_sprite_layout() {
+        let mut rect = Map::default();
+        rect.0.push(("x".into(), Value::Scalar("0".into())));
+        rect.0.push(("width".into(), Value::Scalar("64".into())));
+
+        let mut color = Map::default();
+        color
+            .0
+            .push(("rgba".into(), Value::Scalar("4294967295".into())));
+        let mut bone = Map::default();
+        bone.0.push(("color".into(), Value::Map(color)));
+
+        let mut trect = Map::default();
+        trect.0.push(("x".into(), Value::Scalar("0".into())));
+        let mut sub = Map::default();
+        sub.0.push(("indexCount".into(), Value::Scalar("6".into())));
+        let mut vd = Map::default();
+        vd.0.push(("m_VertexCount".into(), Value::Scalar("4".into())));
+        vd.0.push(("m_DataSize".into(), Value::Scalar("001122334455".into())));
+
+        let mut rd = Map::default();
+        rd.0.push(("textureRect".into(), Value::Map(trect)));
+        rd.0.push(("m_SubMeshes".into(), Value::Seq(vec![Value::Map(sub)])));
+        rd.0.push(("m_VertexData".into(), Value::Map(vd)));
+
+        let mut body = Map::default();
+        body.0.push(("m_Rect".into(), Value::Map(rect)));
+        body.0
+            .push(("m_Bones".into(), Value::Seq(vec![Value::Map(bone)])));
+        body.0.push(("m_RD".into(), Value::Map(rd)));
+        let mut val = Value::Map(body);
+
+        inline_sprite(&mut val);
+
+        let Value::Map(m) = &val else {
+            panic!("expected map")
+        };
+        let Value::Map(r) = m.get("m_Rect").unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.get("serializedVersion"), Some(&Value::Scalar("2".into())));
+        let Value::Seq(bones) = m.get("m_Bones").unwrap() else {
+            panic!()
+        };
+        let Value::Map(b0) = &bones[0] else { panic!() };
+        let Value::Map(c0) = b0.get("color").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            c0.get("serializedVersion"),
+            Some(&Value::Scalar("2".into()))
+        );
+        let Value::Map(rd_m) = m.get("m_RD").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rd_m.get("serializedVersion"),
+            Some(&Value::Scalar("3".into()))
+        );
+        let Value::Map(tr) = rd_m.get("textureRect").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            tr.get("serializedVersion"),
+            Some(&Value::Scalar("2".into()))
+        );
+        let Value::Seq(subs) = rd_m.get("m_SubMeshes").unwrap() else {
+            panic!()
+        };
+        let Value::Map(s0) = &subs[0] else { panic!() };
+        assert_eq!(
+            s0.get("serializedVersion"),
+            Some(&Value::Scalar("2".into()))
+        );
+        let Value::Map(vd_m) = rd_m.get("m_VertexData").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            vd_m.get("serializedVersion"),
+            Some(&Value::Scalar("3".into()))
+        );
+        assert_eq!(vd_m.get("m_DataSize"), Some(&Value::Scalar("6".into())));
+        assert_eq!(
+            vd_m.get("_typelessdata"),
+            Some(&Value::Scalar("001122334455".into()))
+        );
+
+        // Idempotent when called twice.
+        inline_sprite(&mut val);
+        let Value::Map(m2) = &val else { panic!() };
+        let Value::Map(rd2) = m2.get("m_RD").unwrap() else {
+            panic!()
+        };
+        let Value::Map(vd2) = rd2.get("m_VertexData").unwrap() else {
+            panic!()
+        };
+        assert_eq!(vd2.get("m_DataSize"), Some(&Value::Scalar("6".into())));
+        assert_eq!(
+            vd2.get("_typelessdata"),
+            Some(&Value::Scalar("001122334455".into()))
+        );
     }
 }
