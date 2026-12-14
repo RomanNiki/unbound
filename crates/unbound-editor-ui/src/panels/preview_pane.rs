@@ -10,6 +10,7 @@ use crate::{
     panels::asset_inspectors::format_bytes,
     state::{AssetPreviewState, EditorState},
     theme::Theme,
+    widgets::{self, IconKind},
 };
 use egui::{Color32, CursorIcon, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
@@ -102,23 +103,41 @@ pub fn show(
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let arrow = if state.asset_preview.expanded {
-                    "▾"
+                let text = ui.painter().layout_no_wrap(
+                    file_name.to_owned(),
+                    egui::FontId::proportional(11.0),
+                    theme.text,
+                );
+                let toggle_w = (17.0 + text.size().x + 6.0).min(ui.available_width().max(48.0));
+                let (toggle_rect, toggle_resp) =
+                    ui.allocate_exact_size(Vec2::new(toggle_w, 20.0), Sense::click());
+                if toggle_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(toggle_rect, theme.small_radius(), theme.hover);
+                }
+                let chevron = if state.asset_preview.expanded {
+                    IconKind::ChevronDown
                 } else {
-                    "▸"
+                    IconKind::ChevronRight
                 };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("{arrow} {file_name}"))
-                                .size(11.0)
-                                .strong()
-                                .color(theme.text),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
+                widgets::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(toggle_rect.left() + 8.0, toggle_rect.center().y),
+                        Vec2::splat(11.0),
+                    ),
+                    chevron,
+                    theme.text_2,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        toggle_rect.left() + 17.0,
+                        toggle_rect.center().y - text.size().y * 0.5,
+                    ),
+                    text,
+                    theme.text,
+                );
+                if toggle_resp.clicked() {
                     state.asset_preview.expanded = !state.asset_preview.expanded;
                     if state.asset_preview.expanded {
                         state.asset_preview.dirty = true;
@@ -155,9 +174,12 @@ pub fn show(
         return;
     }
 
-    // 3. Preview Body Canvas + Stats Footer
-    let body_h = (state.asset_preview.height - 28.0).max(68.0);
-    let canvas_h = (body_h - 22.0).max(48.0);
+    // 3. Preview Body Canvas + Stats Footer (always reserve 24px for the stats footer bar).
+    let remaining_h = ui
+        .available_height()
+        .min((state.asset_preview.height - 32.0).max(72.0))
+        .max(72.0);
+    let canvas_h = (remaining_h - 24.0).max(48.0);
 
     egui::Frame::NONE
         .fill(Color32::from_rgb(30, 32, 36))

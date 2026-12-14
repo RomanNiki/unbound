@@ -1621,6 +1621,7 @@ public static unsafe partial class EditorGuiNativeBridge
             }
             else if (entry.Editor is MaterialEditor materialEditor)
             {
+                materialEditor.firstInspectedEditor = true;
                 cmds = EditorGuiStream.Record(
                     materialEditor.GetInstanceID(),
                     events,

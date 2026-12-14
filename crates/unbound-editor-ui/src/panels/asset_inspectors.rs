@@ -11,11 +11,11 @@ use crate::{
     theme::Theme,
     widgets::{self, IconKind},
 };
-use egui::{Color32, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use unbound_runtime::editor_gui_ubi1::{
     AsmdefData, AudioImporterData, ImporterApplyAction, MaterialAssetData, MaterialShaderPropValue,
-    ModelImporterData, NativeImporterData, NativeImporterPayload, PrefabAssetData, SceneAssetData,
-    ScriptTextData, TextureImporterData,
+    ModelImporterData, NativeImporterPayload, PrefabAssetData, SceneAssetData, ScriptTextData,
+    TextureImporterData,
 };
 
 /// Returns `true` when the currently edited importer draft differs from the last clean snapshot.
@@ -1333,16 +1333,51 @@ fn show_material_inspector(
             } else {
                 mat.shader_name.as_str()
             };
-            let btn = egui::Button::new(
-                RichText::new(format!("{btn_label} ▾"))
-                    .size(11.0)
-                    .color(theme.text),
-            )
-            .fill(theme.elevated)
-            .stroke(Stroke::new(1.0, theme.border_strong))
-            .corner_radius(theme.small_radius())
-            .min_size(Vec2::new(ui.available_width().max(120.0), 22.0));
-            if ui.add(btn).clicked() {
+            let btn_w = ui.available_width().max(120.0);
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(Vec2::new(btn_w, 22.0), Sense::click());
+            let btn_fill = if btn_resp.hovered() || *picker_open {
+                theme.hover
+            } else {
+                theme.elevated
+            };
+            ui.painter().rect(
+                btn_rect,
+                theme.small_radius(),
+                btn_fill,
+                Stroke::new(1.0, theme.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            let text_clip = Rect::from_min_max(
+                Pos2::new(btn_rect.left() + 8.0, btn_rect.top()),
+                Pos2::new(
+                    (btn_rect.right() - 20.0).max(btn_rect.left() + 8.0),
+                    btn_rect.bottom(),
+                ),
+            );
+            let galley = ui.painter().layout_no_wrap(
+                btn_label.to_owned(),
+                egui::FontId::proportional(11.0),
+                theme.text,
+            );
+            ui.painter().with_clip_rect(text_clip).galley(
+                Pos2::new(
+                    text_clip.left(),
+                    btn_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                theme.text,
+            );
+            widgets::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(btn_rect.right() - 11.0, btn_rect.center().y),
+                    Vec2::splat(11.0),
+                ),
+                IconKind::ChevronDown,
+                theme.text_2,
+            );
+            if btn_resp.clicked() {
                 *picker_open = !*picker_open;
                 if *picker_open && shader_catalog.is_empty() {
                     bridge.request_native(NativeGuiRequest::ShaderListGet);
@@ -2099,6 +2134,7 @@ mod tests {
     use crate::{bridge::EditorBridge, theme::ThemePreset};
     use std::sync::Arc;
     use unbound_mcp::SharedState;
+    use unbound_runtime::editor_gui_ubi1::NativeImporterData;
     use unbound_runtime::editor_gui_ubi1::{TextureImporterData, TexturePlatformOverride};
 
     #[test]
