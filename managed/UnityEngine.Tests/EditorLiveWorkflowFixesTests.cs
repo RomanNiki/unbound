@@ -441,5 +441,164 @@ namespace UnityEngine.Tests
                 Screen.Update(prevW, prevH);
             }
         }
+
+        [Fact]
+        public void UiToolkitScaleWithScreenSizeSyncsForOffscreenGameViewTargetAndRestores()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            int prevW = Screen.width, prevH = Screen.height;
+            var screenSettings = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            screenSettings.name = "ScreenPanel";
+            screenSettings.scaleMode = UnityEngine.UIElements.PanelScaleMode.ScaleWithScreenSize;
+            screenSettings.referenceResolution = new Vector2Int(1920, 1080);
+            screenSettings.screenMatchMode = UnityEngine.UIElements.PanelScreenMatchMode.MatchWidthOrHeight;
+            screenSettings.match = 0.5f;
+
+            var rtSettings = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            rtSettings.name = "OffscreenPanel";
+            var offscreenRt = new RenderTexture(256, 128, 0);
+            rtSettings.targetTexture = offscreenRt;
+            rtSettings.scaleMode = UnityEngine.UIElements.PanelScaleMode.ConstantPixelSize;
+
+            var docGo = new GameObject("UiDoc");
+            var rtDocGo = new GameObject("RtUiDoc");
+            RenderTexture captureTarget = null;
+            try
+            {
+                Screen.Update(738, 376);
+                var doc = docGo.AddComponent<UnityEngine.UIElements.UIDocument>();
+                doc.panelSettings = screenSettings;
+                doc.rootVisualElement.style.flexGrow = 1f;
+                var full = new UnityEngine.UIElements.VisualElement();
+                full.style.width = UnityEngine.UIElements.Length.Percent(100f);
+                full.style.height = UnityEngine.UIElements.Length.Percent(100f);
+                doc.rootVisualElement.Add(full);
+
+                var rtDoc = rtDocGo.AddComponent<UnityEngine.UIElements.UIDocument>();
+                rtDoc.panelSettings = rtSettings;
+
+                UnityEngine.UIElements.UIElementsRuntimeUtility.UpdatePanels();
+                var panel = screenSettings.panel;
+                var rtPanel = rtSettings.panel;
+
+                Assert.Equal(738f, panel.visualTree.layout.width * panel.scaledPixelsPerPoint, 1);
+                Assert.Equal(376f, panel.visualTree.layout.height * panel.scaledPixelsPerPoint, 1);
+                Assert.Equal(256f, rtPanel.visualTree.layout.width, 1);
+                Assert.Equal(128f, rtPanel.visualTree.layout.height, 1);
+
+                float capturedScale = 0f;
+                Vector2 capturedRootSize = Vector2.zero;
+                Vector2 capturedChildSize = Vector2.zero;
+                Vector2 capturedRtSize = Vector2.zero;
+                full.RegisterCallback<UnityEngine.UIElements.GeometryChangedEvent>(_ =>
+                {
+                    if (Screen.width == 1280 && Screen.height == 720)
+                    {
+                        capturedScale = panel.scaledPixelsPerPoint;
+                        capturedRootSize = panel.visualTree.layout.size;
+                        capturedChildSize = full.layout.size;
+                        capturedRtSize = rtPanel.visualTree.layout.size;
+                    }
+                });
+
+                captureTarget = new RenderTexture(1280, 720, 24);
+                FrameBuilder.RenderCamerasToTarget(new System.Collections.Generic.List<Camera>(), captureTarget, drawOverlayCanvases: true);
+
+                // During the 1280x720 offscreen capture, the screen panel must rescale to 1280/1920
+                // so its 1920x1080 root fills 100% of the 1280x720 target (not top-left 738x376).
+                Assert.Equal(1280f / 1920f, capturedScale, 4);
+                Assert.Equal(1920f, capturedRootSize.x, 1);
+                Assert.Equal(1080f, capturedRootSize.y, 1);
+                Assert.Equal(1920f, capturedChildSize.x, 1);
+                Assert.Equal(1080f, capturedChildSize.y, 1);
+                Assert.Equal(1280f, capturedChildSize.x * capturedScale, 1);
+                Assert.Equal(720f, capturedChildSize.y * capturedScale, 1);
+
+                // Negative control: an offscreen RenderTexture panel keeps its targetTexture size.
+                Assert.Equal(256f, capturedRtSize.x, 1);
+                Assert.Equal(128f, capturedRtSize.y, 1);
+
+                // After RenderCamerasToTarget returns, Screen and panel layout restore to 738x376.
+                Assert.Equal(738, Screen.width);
+                Assert.Equal(376, Screen.height);
+                Assert.Equal(738f, panel.visualTree.layout.width * panel.scaledPixelsPerPoint, 1);
+                Assert.Equal(376f, panel.visualTree.layout.height * panel.scaledPixelsPerPoint, 1);
+            }
+            finally
+            {
+                if (captureTarget != null) Object.DestroyImmediate(captureTarget);
+                Object.DestroyImmediate(docGo);
+                Object.DestroyImmediate(rtDocGo);
+                Object.DestroyImmediate(screenSettings);
+                Object.DestroyImmediate(rtSettings);
+                Object.DestroyImmediate(offscreenRt);
+                UnityEngine.UIElements.UIElementsRuntimeUtility.RemoveUnusedPanels();
+                Screen.Update(prevW, prevH);
+            }
+        }
+
+        [Fact]
+        public void UiToolkitPanelSettingsSwapDuringGeometryChangedLaysOutNewPanelForTarget()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            int prevW = Screen.width, prevH = Screen.height;
+            var portrait = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            portrait.name = "PortraitPanel";
+            portrait.scaleMode = UnityEngine.UIElements.PanelScaleMode.ScaleWithScreenSize;
+            portrait.referenceResolution = new Vector2Int(1080, 1920);
+            portrait.match = 0.5f;
+
+            var landscape = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            landscape.name = "LandscapePanel";
+            landscape.scaleMode = UnityEngine.UIElements.PanelScaleMode.ScaleWithScreenSize;
+            landscape.referenceResolution = new Vector2Int(1920, 1080);
+            landscape.match = 0.5f;
+
+            var docGo = new GameObject("ResponsiveUiDoc");
+            RenderTexture captureTarget = null;
+            try
+            {
+                Screen.Update(360, 640);
+                var doc = docGo.AddComponent<UnityEngine.UIElements.UIDocument>();
+                doc.panelSettings = portrait;
+                UnityEngine.UIElements.UIElementsRuntimeUtility.UpdatePanels();
+
+                float landscapeScale = 0f;
+                Vector2 landscapeRootSize = Vector2.zero;
+                doc.rootVisualElement.RegisterCallback<UnityEngine.UIElements.GeometryChangedEvent>(_ =>
+                {
+                    if (Screen.width > Screen.height && doc.panelSettings != landscape)
+                        doc.panelSettings = landscape;
+                });
+
+                captureTarget = new RenderTexture(1280, 720, 24);
+                var prev = Screen.PushTemporarySize(1280, 720);
+                try
+                {
+                    FrameBuilder.OverlayPanels.SyncScreenLayout();
+                    Assert.Same(landscape, doc.panelSettings);
+                    landscapeScale = landscape.panel.scaledPixelsPerPoint;
+                    landscapeRootSize = landscape.panel.visualTree.layout.size;
+                }
+                finally
+                {
+                    Screen.PopTemporarySize(prev);
+                    FrameBuilder.OverlayPanels.SyncScreenLayout();
+                }
+
+                Assert.Equal(1280f / 1920f, landscapeScale, 4);
+                Assert.Equal(1920f, landscapeRootSize.x, 1);
+                Assert.Equal(1080f, landscapeRootSize.y, 1);
+            }
+            finally
+            {
+                if (captureTarget != null) Object.DestroyImmediate(captureTarget);
+                Object.DestroyImmediate(docGo);
+                Object.DestroyImmediate(portrait);
+                Object.DestroyImmediate(landscape);
+                UnityEngine.UIElements.UIElementsRuntimeUtility.RemoveUnusedPanels();
+                Screen.Update(prevW, prevH);
+            }
+        }
     }
 }

@@ -1302,6 +1302,7 @@ namespace Unbound.Runtime
                 CanvasSystem.DriveRootRects();
                 Canvas.ForceUpdateCanvases();
                 CanvasSystem.UpdateDepths();
+                OverlayPanels?.SyncScreenLayout();
                 if (cameras.Count == 0)
                 {
                     GL.Clear(true, true, new Color(0.14f, 0.16f, 0.20f, 1f));
@@ -1446,6 +1447,8 @@ namespace Unbound.Runtime
                         Canvas.ForceUpdateCanvases();
                         CanvasSystem.UpdateDepths();
                     }
+                    if (drawOverlayCanvases)
+                        OverlayPanels?.SyncScreenLayout();
                     if (cameras.Count == 0)
                     {
                         RenderTexture.active = target;
@@ -1510,6 +1513,8 @@ namespace Unbound.Runtime
                         Canvas.ForceUpdateCanvases();
                         CanvasSystem.UpdateDepths();
                     }
+                    if (resizedScreen)
+                        OverlayPanels?.SyncScreenLayout();
                 }
                 GfxStream.Flush();
                 Immediate.Queued.Clear();
@@ -1711,7 +1716,11 @@ namespace Unbound.Runtime
             try
             {
                 if (target != null && ui)
+                {
                     Canvas.ForceUpdateCanvases();
+                    if (resizedScreen)
+                        OverlayPanels?.SyncScreenLayout();
+                }
 
                 int rtW = target != null ? target.width : Screen.width;
                 int rtH = target != null ? target.height : Screen.height;
@@ -1783,7 +1792,11 @@ namespace Unbound.Runtime
                 if (resizedScreen)
                 {
                     Screen.PopTemporarySize(prevScreenSize);
-                    if (ui) Canvas.ForceUpdateCanvases();
+                    if (ui)
+                    {
+                        Canvas.ForceUpdateCanvases();
+                        OverlayPanels?.SyncScreenLayout();
+                    }
                 }
             }
         }
@@ -1797,6 +1810,10 @@ namespace Unbound.Runtime
             /// <summary>Draws the panels not drawn yet whose sorting order is below
             /// <paramref name="maxPriority"/>, into the current target or the screen.</summary>
             void RenderBefore(float maxPriority, bool intoCurrentTarget);
+            /// <summary>Re-applies PanelSettings and validates layout for screen-space runtime
+            /// panels so their scale and root rect match the current <see cref="Screen.width"/>
+            /// and <see cref="Screen.height"/>.</summary>
+            void SyncScreenLayout();
         }
 
         internal static IOverlayPanels OverlayPanels;

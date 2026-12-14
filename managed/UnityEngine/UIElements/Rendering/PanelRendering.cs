@@ -618,6 +618,64 @@ namespace Unbound.UIElements
             s_Properties[s_GradientSettingsId] = gradientSettings != null ? gradientSettings : Texture2D.blackTexture;
         }
 
+        static readonly List<Panel> s_SyncScratch = new List<Panel>();
+        static bool s_SyncingScreenLayout;
+
+        /// <summary>Re-applies <see cref="PanelSettings"/> and validates layout for screen-space
+        /// runtime panels so their scale and root bounds match the current <see cref="Screen.width"/>
+        /// and <see cref="Screen.height"/> (e.g. offscreen Game View captures or Edit Game View).</summary>
+        internal static void SyncScreenPanelsLayout()
+        {
+            if (s_SyncingScreenLayout) return;
+            s_SyncingScreenLayout = true;
+            try
+            {
+                // Up to two passes: a GeometryChangedEvent listener may swap UIDocument.panelSettings
+                // during pass 1, attaching another screen panel that also needs layout at the new size.
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    var sorted = UIElementsRuntimeUtility.GetSortedPlayerPanels();
+                    if (sorted.Count == 0) break;
+                    s_SyncScratch.Clear();
+                    s_SyncScratch.AddRange(sorted);
+                    int countBefore = sorted.Count;
+                    for (int i = 0; i < s_SyncScratch.Count; i++)
+                    {
+                        if (s_SyncScratch[i] is not BaseRuntimePanel panel || panel.disposed || panel.drawsInCameras || panel.targetTexture != null)
+                            continue;
+                        if (panel.ownerObject is PanelSettings settings)
+                            settings.ApplyPanelSettings();
+                        panel.ValidateLayout();
+                    }
+                    var after = UIElementsRuntimeUtility.GetSortedPlayerPanels();
+                    bool needsSecondPass = after.Count != countBefore;
+                    if (!needsSecondPass)
+                    {
+                        for (int i = 0; i < after.Count; i++)
+                        {
+                            if (!ReferenceEquals(after[i], s_SyncScratch[i]))
+                            {
+                                needsSecondPass = true;
+                                break;
+                            }
+                            if (after[i] is BaseRuntimePanel p && !p.disposed && !p.drawsInCameras
+                                && p.targetTexture == null && p.visualTree.yogaNode.IsDirty)
+                            {
+                                needsSecondPass = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!needsSecondPass) break;
+                }
+            }
+            finally
+            {
+                s_SyncScratch.Clear();
+                s_SyncingScreenLayout = false;
+            }
+        }
+
         /// <summary>Screen panels among the overlay canvases (Unity's Canvas.externRenderOverlaysBefore):
         /// before a canvas, the panels of a lower sorting order not drawn yet.</summary>
         sealed class OverlayPanels : FrameBuilder.IOverlayPanels
@@ -635,6 +693,8 @@ namespace Unbound.UIElements
             }
 
             public void Begin() => m_Next = 0;
+
+            public void SyncScreenLayout() => SyncScreenPanelsLayout();
 
             public void RenderBefore(float maxPriority, bool intoCurrentTarget)
             {
