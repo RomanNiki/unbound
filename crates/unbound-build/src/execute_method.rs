@@ -14,7 +14,9 @@ use unbound_project::Project;
 
 use crate::build_android::{AndroidBuildArgs, build_android_with_runtime};
 use crate::build_desktop::{DesktopBuildArgs, DesktopTarget, build_desktop_with_runtime};
-use crate::build_ios::{IosBuildArgs, build_ios_with_runtime};
+use crate::build_ios::{
+    IosBuildArgs, IosXcodeFinalizePlan, finalize_ios_xcode_project, generate_ios_xcode_project,
+};
 
 /// Unity `UnityEditor.BuildTarget` numeric enum values (matching Unity 6000.0.71f1).
 pub const BUILD_TARGET_STANDALONE_OSX: i32 = 2;
@@ -62,10 +64,6 @@ impl<'a> RuntimeHandle<'a> {
             Self::Shared(rt) => Some(*rt),
             Self::Owned(slot) => slot.as_ref(),
         }
-    }
-
-    pub fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(_))
     }
 }
 
@@ -228,6 +226,7 @@ struct NativeBuildCallbackContext<'a> {
     project_root: PathBuf,
     runtime: &'a unbound_host::ManagedRuntime,
     overrides: BuildContextOverrides,
+    deferred_ios_builds: std::cell::RefCell<Vec<IosXcodeFinalizePlan>>,
 }
 
 type SetBuildPlayerCallbackFn =
@@ -238,10 +237,10 @@ struct NativeBuildCallbackGuard<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> NativeBuildCallbackGuard<'a> {
-    fn register(
+impl<'b> NativeBuildCallbackGuard<'b> {
+    fn register<'a>(
         runtime: &'a unbound_host::ManagedRuntime,
-        ctx: &'a mut NativeBuildCallbackContext<'a>,
+        ctx: &'b mut NativeBuildCallbackContext<'a>,
     ) -> Result<Self> {
         let set_fn: SetBuildPlayerCallbackFn = unsafe {
             runtime.function(
@@ -404,12 +403,16 @@ fn handle_native_build_player_request(
                 extra_scripting_defines: req.extra_scripting_defines,
                 no_build_player_handler: true,
             };
-            build_ios_with_runtime(&ios_args, RuntimeHandle::Shared(ctx.runtime), true)?;
-            let total_size = compute_path_size(&out_path);
+            let plan =
+                generate_ios_xcode_project(&ios_args, RuntimeHandle::Shared(ctx.runtime), true)?
+                    .ok_or_else(|| anyhow!("iOS Xcode project generation did not return a plan"))?;
+            let xcode_dir = plan.xcode_dir.clone();
+            ctx.deferred_ios_builds.borrow_mut().push(plan);
+            let total_size = compute_path_size(&xcode_dir);
             Ok(NativeBuildPlayerResponse {
                 succeeded: true,
                 cancelled: false,
-                output_path: out_path.to_string_lossy().into_owned(),
+                output_path: xcode_dir.to_string_lossy().into_owned(),
                 total_size,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 total_errors: 0,
@@ -916,8 +919,9 @@ pub fn run_execute_method(args: &ExecuteMethodArgs) -> Result<ExecuteMethodRepor
         project_root: project.root.clone(),
         runtime,
         overrides: args.overrides.clone(),
+        deferred_ios_builds: std::cell::RefCell::new(Vec::new()),
     };
-    let _cb_guard = NativeBuildCallbackGuard::register(runtime, &mut cb_ctx)?;
+    let cb_guard = NativeBuildCallbackGuard::register(runtime, &mut cb_ctx)?;
 
     println!("Executing C# method `{}`...", args.method);
     let exec_resp: BuildPipelineExecutionResponse = runtime.call(
@@ -927,6 +931,7 @@ pub fn run_execute_method(args: &ExecuteMethodArgs) -> Result<ExecuteMethodRepor
             "workingDirectory": view_dir,
         }),
     )?;
+    drop(cb_guard);
 
     if exec_resp.quit_requested && exec_resp.exit_code != 0 {
         let extra = exec_resp
@@ -941,6 +946,10 @@ pub fn run_execute_method(args: &ExecuteMethodArgs) -> Result<ExecuteMethodRepor
             exec_resp.exit_code,
             extra
         );
+    }
+
+    for plan in cb_ctx.deferred_ios_builds.into_inner() {
+        finalize_ios_xcode_project(&plan)?;
     }
 
     Ok(ExecuteMethodReport {
@@ -1010,8 +1019,9 @@ pub(crate) fn try_run_build_player_handler(
         project_root: project.root.clone(),
         runtime,
         overrides,
+        deferred_ios_builds: std::cell::RefCell::new(Vec::new()),
     };
-    let _cb_guard = NativeBuildCallbackGuard::register(runtime, &mut cb_ctx)?;
+    let cb_guard = NativeBuildCallbackGuard::register(runtime, &mut cb_ctx)?;
 
     let options_bits = if development {
         BUILD_OPTION_DEVELOPMENT
@@ -1032,6 +1042,7 @@ pub(crate) fn try_run_build_player_handler(
             "workingDirectory": view_dir,
         }),
     )?;
+    drop(cb_guard);
 
     if !resp.handled {
         return Ok(BuildHandlerCheck::DomainPreparedWithoutHandler {
@@ -1061,6 +1072,10 @@ pub(crate) fn try_run_build_player_handler(
             "BuildPlayerWindow handler completed without invoking BuildPipeline.BuildPlayer and produced no output at {}",
             out_path.display()
         );
+    }
+
+    for plan in cb_ctx.deferred_ios_builds.into_inner() {
+        finalize_ios_xcode_project(&plan)?;
     }
 
     Ok(BuildHandlerCheck::Handled(BuildHandlerOutcome {

@@ -321,6 +321,7 @@ enum {
 __attribute__((used))
 static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&UnitySendMessage,
+    (const void*)&UnitySetAbsoluteURL,
     (const void*)&UnityRegisterRenderingPlugin,
     (const void*)&UnityRegisterRenderingPluginV5,
     (const void*)&unbound_ios_unity_send_message,
@@ -430,6 +431,10 @@ extern "C" id<MTLDevice> UnityGetMetalDevice(void) {
 
 extern "C" int UnityIsPaused(void) {
     return s_unityPaused;
+}
+
+extern "C" void UnitySetAbsoluteURL(const char* url) {
+    unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_OPEN_URL, url != NULL ? url : "");
 }
 
 extern "C" void UnityPause(int pause) {
@@ -939,6 +944,20 @@ typedef struct {
                       object:self
                     userInfo:info];
     return YES;
+}
+
+- (BOOL)application:(UIApplication*)app
+            openURL:(NSURL*)url
+  sourceApplication:(NSString*)sourceApplication
+         annotation:(id)annotation {
+    NSMutableDictionary<UIApplicationOpenURLOptionsKey, id>* options = [NSMutableDictionary dictionary];
+    if (sourceApplication != nil) {
+        options[UIApplicationOpenURLOptionsSourceApplicationKey] = sourceApplication;
+    }
+    if (annotation != nil) {
+        options[UIApplicationOpenURLOptionsAnnotationKey] = annotation;
+    }
+    return [self application:app openURL:url options:options];
 }
 
 - (BOOL)application:(UIApplication*)application

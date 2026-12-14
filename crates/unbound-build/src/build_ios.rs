@@ -1379,16 +1379,24 @@ fn scan_ios_plugins_with_skipped(
                 };
                 rel.to_string_lossy().replace('\\', "/")
             };
-            // Skip Editor and Tests folders.
+            // Always skip Tests folders. For Editor folders, only include native plugins that have
+            // an explicit PluginImporter `.meta` enabling iOS (some packages ship iOS `.framework`s
+            // under an `Editor/` subfolder with `iPhone: enabled: 1` in `.meta`).
             if asset_path
                 .split('/')
-                .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
+                .any(|seg| seg.eq_ignore_ascii_case("Tests"))
             {
                 continue;
             }
+            let in_editor_dir = asset_path
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case("Editor"));
 
             let plugin_meta: Option<Plugin> =
                 unbound_project::plugins::native_plugin(path, &asset_path).or_else(|| {
+                    if in_editor_dir {
+                        return None;
+                    }
                     // Files placed under `Plugins/iOS/` without a `.meta` still apply Unity's
                     // folder defaults so synthetic/clean projects work seamlessly.
                     let in_ios_folder = asset_path
@@ -1422,9 +1430,9 @@ fn scan_ios_plugins_with_skipped(
                 }
             }
 
-            // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives often
-            // ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) without an `arm64` Simulator
-            // slice. Skip device-only binaries cleanly so Simulator builds can link.
+            // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives and
+            // frameworks often ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) without an
+            // `arm64` Simulator slice. Skip device-only binaries cleanly so Simulator builds can link.
             if prune_sim_binaries
                 && sdk == IosSdk::Simulator
                 && matches!(
@@ -1440,9 +1448,7 @@ fn scan_ios_plugins_with_skipped(
                     "Skipping iOS binary plugin '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
                     asset_path
                 );
-                if kind == IosPluginKind::StaticLib {
-                    skipped_sim_archives.push(path.to_path_buf());
-                }
+                push_skipped_sim_binary_paths(path, kind, &mut skipped_sim_archives);
                 continue;
             }
 
@@ -1486,6 +1492,511 @@ fn scan_ios_plugins_with_skipped(
 
 const SIM_SKIPPED_STUBS_REL_PATH: &str = "Libraries/Plugins/UnboundSimSkippedStubs.c";
 const SIM_SKIPPED_EXPORTS_REL_PATH: &str = "UnboundManaged/sim-skipped-exports.txt";
+
+const SIM_POSTPROCESS_STUBS_REL_PATH: &str = "Libraries/Plugins/UnboundSimPostprocessStubs.mm";
+
+fn push_skipped_sim_binary_paths(path: &Path, kind: IosPluginKind, out: &mut Vec<PathBuf>) {
+    match kind {
+        IosPluginKind::StaticLib | IosPluginKind::DynamicLib => {
+            if path.is_file() {
+                out.push(path.to_path_buf());
+            }
+        }
+        IosPluginKind::Framework => {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let inner = path.join(stem);
+                if inner.is_file() {
+                    out.push(inner);
+                }
+            }
+        }
+        IosPluginKind::XcFramework => {
+            for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if entry.file_type().is_dir()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("framework"))
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                {
+                    let inner = p.join(stem);
+                    if inner.is_file() {
+                        out.push(inner);
+                    }
+                } else if entry.file_type().is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("a"))
+                {
+                    out.push(p.to_path_buf());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimExportKind {
+    CFunc,
+    CData,
+    ObjcClass,
+}
+
+fn is_valid_c_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn write_sim_postprocess_stubs_mm(
+    xcode_dir: &Path,
+    syms: &BTreeMap<String, SimExportKind>,
+) -> Result<StagedPlugin> {
+    let plugins_dir = xcode_dir.join("Libraries/Plugins");
+    fs::create_dir_all(&plugins_dir)?;
+    let stub_path = xcode_dir.join(SIM_POSTPROCESS_STUBS_REL_PATH);
+    let mut src = String::from(
+        "// Auto-generated weak Simulator stubs for postprocessor-added device-only binaries.\n\
+         #import <Foundation/Foundation.h>\n\
+         #include <stdint.h>\n\
+         #include <string.h>\n\n",
+    );
+    let mut objc_classes: Vec<&str> = Vec::new();
+    let mut c_funcs: Vec<&str> = Vec::new();
+    let mut c_data: Vec<&str> = Vec::new();
+    for (raw_sym, kind) in syms {
+        match kind {
+            SimExportKind::ObjcClass => {
+                if let Some(cls) = raw_sym.strip_prefix("_OBJC_CLASS_$_")
+                    && is_valid_c_ident(cls)
+                {
+                    objc_classes.push(cls);
+                }
+            }
+            SimExportKind::CFunc => {
+                if let Some(c_name) = raw_sym.strip_prefix('_')
+                    && is_valid_c_ident(c_name)
+                {
+                    c_funcs.push(c_name);
+                }
+            }
+            SimExportKind::CData => {
+                if let Some(c_name) = raw_sym.strip_prefix('_')
+                    && is_valid_c_ident(c_name)
+                {
+                    c_data.push(c_name);
+                }
+            }
+        }
+    }
+
+    if objc_classes.is_empty() && c_funcs.is_empty() && c_data.is_empty() {
+        src.push_str("extern \"C\" int unbound_sim_postprocess_stubs_anchor(void) { return 0; }\n");
+    } else {
+        if !objc_classes.is_empty() {
+            src.push_str(
+                "static NSMethodSignature* unbound_sim_stub_signature(SEL sel) {\n\
+                 \x20   const char* name = sel_getName(sel);\n\
+                 \x20   size_t colons = 0;\n\
+                 \x20   if (name != NULL) {\n\
+                 \x20       for (const char* p = name; *p != '\\0'; ++p) {\n\
+                 \x20           if (*p == ':') ++colons;\n\
+                 \x20       }\n\
+                 \x20   }\n\
+                 \x20   if (colons > 16) colons = 16;\n\
+                 \x20   char sig[32];\n\
+                 \x20   sig[0] = '@'; sig[1] = '@'; sig[2] = ':';\n\
+                 \x20   for (size_t i = 0; i < colons; ++i) sig[3 + i] = '@';\n\
+                 \x20   sig[3 + colons] = '\\0';\n\
+                 \x20   return [NSMethodSignature signatureWithObjCTypes:sig];\n\
+                 }\n\
+                 @interface UnboundSimStubObject : NSObject\n\
+                 @end\n\
+                 @implementation UnboundSimStubObject\n\
+                 + (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {\n\
+                 \x20   return [super methodSignatureForSelector:sel] ?: unbound_sim_stub_signature(sel);\n\
+                 }\n\
+                 + (void)forwardInvocation:(NSInvocation *)inv {\n\
+                 \x20   unsigned char zero[64] = {0};\n\
+                 \x20   NSUInteger len = inv.methodSignature.methodReturnLength;\n\
+                 \x20   if (len > 0 && len <= sizeof(zero)) [inv setReturnValue:zero];\n\
+                 }\n\
+                 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {\n\
+                 \x20   return [super methodSignatureForSelector:sel] ?: unbound_sim_stub_signature(sel);\n\
+                 }\n\
+                 - (void)forwardInvocation:(NSInvocation *)inv {\n\
+                 \x20   unsigned char zero[64] = {0};\n\
+                 \x20   NSUInteger len = inv.methodSignature.methodReturnLength;\n\
+                 \x20   if (len > 0 && len <= sizeof(zero)) [inv setReturnValue:zero];\n\
+                 }\n\
+                 @end\n\n",
+            );
+            for cls in &objc_classes {
+                src.push_str(&format!(
+                    "@interface {cls} : UnboundSimStubObject\n@end\n@implementation {cls}\n@end\n"
+                ));
+            }
+            src.push('\n');
+        }
+        if !c_data.is_empty() {
+            src.push_str("extern \"C\" {\n");
+            for sym in &c_data {
+                src.push_str(&format!("__attribute__((weak)) void* {sym} = NULL;\n"));
+            }
+            src.push_str("}\n\n");
+        }
+        if !c_funcs.is_empty() {
+            src.push_str("extern \"C\" {\n");
+            for sym in &c_funcs {
+                src.push_str(&format!(
+                    "__attribute__((weak)) intptr_t {sym}(void) {{ return 0; }}\n"
+                ));
+            }
+            src.push_str("}\n");
+        }
+    }
+
+    fs::write(&stub_path, src)?;
+    Ok(StagedPlugin {
+        xcode_rel_path: SIM_POSTPROCESS_STUBS_REL_PATH.to_string(),
+        name: "UnboundSimPostprocessStubs.mm".to_string(),
+        kind: IosPluginKind::ObjCppSource,
+        embed: false,
+        compile_flags: None,
+        framework_dependencies: Vec::new(),
+    })
+}
+
+/// Parses unresolved Mach-O linker identifiers from Apple `ld` diagnostics.
+fn parse_ld_undefined_symbols(output: &str) -> BTreeSet<String> {
+    let mut undefs = BTreeSet::new();
+    let mut in_section = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Undefined ") && trimmed.contains(" for architecture ") {
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if trimmed.starts_with("ld: ") && trimmed.contains(" not found") {
+            in_section = false;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('"')
+            && let Some((sym, after)) = rest.split_once("\", referenced from:")
+            && after.is_empty()
+            && !sym.is_empty()
+        {
+            undefs.insert(sym.to_string());
+        }
+    }
+    undefs
+}
+
+fn unquote_pbx_token(raw: &str) -> &str {
+    let s = raw
+        .trim()
+        .trim_end_matches(',')
+        .trim_end_matches(';')
+        .trim();
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s)
+}
+
+fn extract_pbx_prop<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key} = ");
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        Some(&after_quote[..end])
+    } else {
+        let end = rest.find(';').unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+}
+
+fn expand_xcode_path(xcode_dir: &Path, raw: &str) -> PathBuf {
+    let dir_str = xcode_dir.to_string_lossy();
+    let expanded = raw
+        .replace("$(PROJECT_DIR)", &dir_str)
+        .replace("${PROJECT_DIR}", &dir_str)
+        .replace("$(SRCROOT)", &dir_str)
+        .replace("${SRCROOT}", &dir_str);
+    let p = PathBuf::from(&expanded);
+    if p.is_absolute() {
+        p
+    } else {
+        xcode_dir.join(p)
+    }
+}
+
+fn plugin_kind_for_binary_path(path: &Path) -> Option<IosPluginKind> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "a" => Some(IosPluginKind::StaticLib),
+        "dylib" => Some(IosPluginKind::DynamicLib),
+        "framework" => Some(IosPluginKind::Framework),
+        "xcframework" => Some(IosPluginKind::XcFramework),
+        _ => None,
+    }
+}
+
+fn should_prune_force_load_path(xcode_dir: &Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Never prune Unbound's own managed bootstrap or core static libraries.
+    if trimmed.contains("libunbound_") {
+        return false;
+    }
+    let resolved = expand_xcode_path(xcode_dir, trimmed);
+    if !resolved.exists() {
+        return true;
+    }
+    if let Some(kind) = plugin_kind_for_binary_path(&resolved) {
+        return !binary_supports_ios_simulator_arm64(&resolved, kind);
+    }
+    false
+}
+
+/// Iterates top-level `<GUID> [/* comment */] = { ... };` object blocks in a `project.pbxproj`,
+/// yielding `(guid, full_block_text)` regardless of whether the object is formatted on one line
+/// (Xcode / CocoaPods) or across multiple lines (`PBXProject.WriteToFile`).
+fn for_each_pbx_object(raw: &str, mut f: impl FnMut(&str, &str)) {
+    let mut current_guid: Option<String> = None;
+    let mut current_block = String::new();
+    let mut depth: i32 = 0;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if current_guid.is_none() {
+            if let Some(eq_pos) = trimmed.find(" = {") {
+                let lhs = trimmed[..eq_pos].trim();
+                let guid = lhs.split_whitespace().next().unwrap_or("");
+                if guid.len() == 24 && guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let rest = &trimmed[eq_pos + 3..];
+                    if rest.ends_with("};") {
+                        f(guid, rest);
+                        continue;
+                    }
+                    current_guid = Some(guid.to_string());
+                    current_block.clear();
+                    current_block.push_str(rest);
+                    current_block.push('\n');
+                    depth = 1;
+                }
+            }
+            continue;
+        }
+
+        current_block.push_str(trimmed);
+        current_block.push('\n');
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0
+            && let Some(guid) = current_guid.take()
+        {
+            f(&guid, &current_block);
+            current_block.clear();
+            depth = 0;
+        }
+    }
+}
+
+/// Sanitizes a postprocessed `Unity-iPhone.xcodeproj/project.pbxproj` for Apple Silicon iOS
+/// Simulator (`iphonesimulator`, `arm64`) builds:
+/// 1. Removes stale or device-only `-force_load <path>` entries in `OTHER_LDFLAGS`.
+/// 2. Unlinks postprocessor-added device-only `.framework`/`.a`/`.dylib`/`.xcframework` entries
+///    from `PBXFrameworksBuildPhase` and `PBXCopyFilesBuildPhase` while preserving
+///    `PBXFileReference` and `FRAMEWORK_SEARCH_PATHS` so plugin `.m`/`.mm` headers still compile.
+///
+/// Returns the resolved binary file paths of all unlinked device-only postprocess items so weak
+/// Simulator stubs can be generated for their exported entries if referenced.
+fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> {
+    let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+    let Ok(raw) = fs::read_to_string(&pbxproj_path) else {
+        return Ok(Vec::new());
+    };
+
+    // 1. Identify PBXFileReference GUIDs pointing to local device-only binaries inside xcode_dir.
+    let mut device_only_file_refs: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_binaries: Vec<PathBuf> = Vec::new();
+    for_each_pbx_object(&raw, |guid, block| {
+        if !block.contains("isa = PBXFileReference;") {
+            return;
+        }
+        let Some(rel_path) = extract_pbx_prop(block, "path") else {
+            return;
+        };
+        let source_tree = extract_pbx_prop(block, "sourceTree").unwrap_or("<group>");
+        if matches!(
+            source_tree,
+            "SDKROOT" | "BUILT_PRODUCTS_DIR" | "DEVELOPER_DIR"
+        ) {
+            return;
+        }
+        if rel_path.starts_with("Pods/")
+            || rel_path.starts_with("System/")
+            || rel_path.starts_with("usr/")
+            || rel_path.contains("libunbound_")
+        {
+            return;
+        }
+        let full_path = expand_xcode_path(xcode_dir, rel_path);
+        let Some(kind) = plugin_kind_for_binary_path(&full_path) else {
+            return;
+        };
+        if !full_path.exists() {
+            return;
+        }
+        if !binary_supports_ios_simulator_arm64(&full_path, kind) {
+            println!(
+                "Skipping postprocess device-only iOS binary '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
+                rel_path
+            );
+            device_only_file_refs.insert(guid.to_string());
+            push_skipped_sim_binary_paths(&full_path, kind, &mut skipped_binaries);
+        }
+    });
+
+    // 2. Map those PBXFileReference GUIDs to PBXBuildFile GUIDs.
+    let mut device_only_build_files: BTreeSet<String> = BTreeSet::new();
+    if !device_only_file_refs.is_empty() {
+        for_each_pbx_object(&raw, |bf_guid, block| {
+            if !block.contains("isa = PBXBuildFile;") {
+                return;
+            }
+            if let Some(fref_raw) = extract_pbx_prop(block, "fileRef") {
+                let fref_guid = fref_raw.split_whitespace().next().unwrap_or(fref_raw);
+                if device_only_file_refs.contains(fref_guid) {
+                    device_only_build_files.insert(bf_guid.to_string());
+                }
+            }
+        });
+    }
+
+    // 3. Rewrite project.pbxproj: prune device-only PBXBuildFile entries from Frameworks and
+    //    CopyFiles phases, and prune missing/device-only `-force_load` flags from OTHER_LDFLAGS.
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+    let mut in_other_ldflags = false;
+    let mut in_prunable_phase = false;
+    let mut in_phase_files = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.contains("isa = PBXFrameworksBuildPhase;")
+            || trimmed.contains("isa = PBXCopyFilesBuildPhase;")
+        {
+            in_prunable_phase = true;
+            in_phase_files = false;
+        } else if in_prunable_phase {
+            if trimmed == "files = (" {
+                in_phase_files = true;
+            } else if in_phase_files && trimmed == ");" {
+                in_phase_files = false;
+            } else if trimmed == "};" {
+                in_prunable_phase = false;
+                in_phase_files = false;
+            } else if in_phase_files && !device_only_build_files.is_empty() {
+                if let Some(entry_tok) = trimmed.split_whitespace().next() {
+                    let entry_guid = entry_tok.trim_end_matches(',');
+                    if device_only_build_files.contains(entry_guid) {
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if trimmed == "OTHER_LDFLAGS = (" {
+            in_other_ldflags = true;
+            out_lines.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_other_ldflags {
+            if trimmed == ");" {
+                in_other_ldflags = false;
+                out_lines.push(line.to_string());
+                i += 1;
+                continue;
+            }
+            let tok = unquote_pbx_token(trimmed);
+            if let Some(rest) = tok.strip_prefix("-force_load ")
+                && should_prune_force_load_path(xcode_dir, rest)
+            {
+                println!(
+                    "Removed missing/device-only Simulator linker flag: -force_load {}",
+                    rest.trim()
+                );
+                changed = true;
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = tok.strip_prefix("-Wl,-force_load,")
+                && should_prune_force_load_path(xcode_dir, rest)
+            {
+                println!(
+                    "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
+                    rest.trim()
+                );
+                changed = true;
+                i += 1;
+                continue;
+            }
+            if tok == "-force_load" && i + 1 < lines.len() {
+                let next_trimmed = lines[i + 1].trim();
+                if next_trimmed != ");" {
+                    let next_tok = unquote_pbx_token(next_trimmed);
+                    if should_prune_force_load_path(xcode_dir, next_tok) {
+                        println!(
+                            "Removed missing/device-only Simulator linker flag: -force_load {}",
+                            next_tok.trim()
+                        );
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+        i += 1;
+    }
+
+    if changed {
+        let mut updated = out_lines.join("\n");
+        if raw.ends_with('\n') {
+            updated.push('\n');
+        }
+        fs::write(&pbxproj_path, updated)?;
+    }
+
+    Ok(skipped_binaries)
+}
 
 fn filter_stubbable_c_export(raw_name: &str) -> Option<&str> {
     let c_name = raw_name.trim().strip_prefix('_')?;
@@ -1793,7 +2304,9 @@ const MACHO_MH_CIGAM_64: u32 = 0xcffa_edfe;
 const MACHO_FAT_MAGIC: u32 = 0xcafe_babe;
 const MACHO_FAT_MAGIC_64: u32 = 0xcafe_babf;
 const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const MACHO_LC_SEGMENT: u32 = 0x0000_0001;
 const MACHO_LC_SYMTAB: u32 = 0x0000_0002;
+const MACHO_LC_SEGMENT_64: u32 = 0x0000_0019;
 const MACHO_LC_VERSION_MIN_IPHONEOS: u32 = 0x0000_0025;
 const MACHO_LC_BUILD_VERSION: u32 = 0x0000_0032;
 const MACHO_PLATFORM_IOS: u32 = 2;
@@ -2078,6 +2591,179 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
             has_sim,
             has_device,
         } => has_sim || !has_device,
+    }
+}
+
+fn extract_defined_sim_exports_from_macho(
+    file: &mut fs::File,
+    offset: u64,
+    size: u64,
+    out: &mut BTreeMap<String, SimExportKind>,
+) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if size < 28 || file.seek(SeekFrom::Start(offset)).is_err() {
+        return;
+    }
+    let mut hdr = [0u8; 32];
+    let to_read = (size as usize).min(32);
+    if file.read_exact(&mut hdr[..to_read]).is_err() {
+        return;
+    }
+    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let (little_endian, is_64, hdr_len) = match magic_be {
+        MACHO_MH_MAGIC => (false, false, 28usize),
+        MACHO_MH_CIGAM => (true, false, 28usize),
+        MACHO_MH_MAGIC_64 if to_read >= 32 => (false, true, 32usize),
+        MACHO_MH_CIGAM_64 if to_read >= 32 => (true, true, 32usize),
+        _ => return,
+    };
+    let ncmds = read_u32_endian(&hdr[16..20], little_endian);
+    let sizeofcmds = read_u32_endian(&hdr[20..24], little_endian) as usize;
+    let avail = usize::try_from(size.saturating_sub(hdr_len as u64)).unwrap_or(usize::MAX);
+    let cmd_bytes_len = sizeofcmds.min(avail).min(16 * 1024 * 1024);
+    if file.seek(SeekFrom::Start(offset + hdr_len as u64)).is_err() {
+        return;
+    }
+    let mut cmds = vec![0u8; cmd_bytes_len];
+    if file.read_exact(&mut cmds).is_err() {
+        return;
+    }
+
+    let mut symtab_info: Option<(u64, u32, u64, usize)> = None;
+    let mut section_is_text: Vec<bool> = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..ncmds {
+        if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
+            break;
+        }
+        let cmd = read_u32_endian(&cmds[pos..pos + 4], little_endian);
+        let cmdsize = read_u32_endian(&cmds[pos + 4..pos + 8], little_endian) as usize;
+        let Some(next_pos) = pos.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || next_pos > cmds.len() {
+            break;
+        }
+        if cmd == MACHO_LC_SEGMENT && cmdsize >= 56 {
+            let nsects = read_u32_endian(&cmds[pos + 48..pos + 52], little_endian) as usize;
+            let mut s_pos = pos + 56;
+            for _ in 0..nsects {
+                if s_pos + 68 > next_pos {
+                    break;
+                }
+                let seg = &cmds[s_pos + 16..s_pos + 32];
+                section_is_text.push(seg.starts_with(b"__TEXT\0"));
+                s_pos += 68;
+            }
+        } else if cmd == MACHO_LC_SEGMENT_64 && cmdsize >= 72 {
+            let nsects = read_u32_endian(&cmds[pos + 64..pos + 68], little_endian) as usize;
+            let mut s_pos = pos + 72;
+            for _ in 0..nsects {
+                if s_pos + 80 > next_pos {
+                    break;
+                }
+                let seg = &cmds[s_pos + 16..s_pos + 32];
+                section_is_text.push(seg.starts_with(b"__TEXT\0"));
+                s_pos += 80;
+            }
+        } else if cmd == MACHO_LC_SYMTAB && cmdsize >= 24 {
+            let symoff = read_u32_endian(&cmds[pos + 8..pos + 12], little_endian) as u64;
+            let nsyms = read_u32_endian(&cmds[pos + 12..pos + 16], little_endian);
+            let stroff = read_u32_endian(&cmds[pos + 16..pos + 20], little_endian) as u64;
+            let strsize = read_u32_endian(&cmds[pos + 20..pos + 24], little_endian) as usize;
+            symtab_info = Some((symoff, nsyms, stroff, strsize));
+        }
+        pos = next_pos;
+    }
+    let Some((symoff, nsyms, stroff, strsize)) = symtab_info else {
+        return;
+    };
+    let entry_size = if is_64 { 16usize } else { 12usize };
+    let Some(syms_bytes_len) = (nsyms as usize).checked_mul(entry_size) else {
+        return;
+    };
+    if symoff.saturating_add(syms_bytes_len as u64) > size
+        || stroff.saturating_add(strsize as u64) > size
+        || syms_bytes_len > 64 * 1024 * 1024
+        || strsize > 64 * 1024 * 1024
+    {
+        return;
+    }
+    let mut sym_buf = vec![0u8; syms_bytes_len];
+    let mut str_buf = vec![0u8; strsize];
+    if file.seek(SeekFrom::Start(offset + symoff)).is_err()
+        || file.read_exact(&mut sym_buf).is_err()
+        || file.seek(SeekFrom::Start(offset + stroff)).is_err()
+        || file.read_exact(&mut str_buf).is_err()
+    {
+        return;
+    }
+
+    for chunk in sym_buf.chunks_exact(entry_size) {
+        let n_type = chunk[4];
+        if (n_type & MACHO_N_STAB) != 0
+            || (n_type & MACHO_N_EXT) == 0
+            || (n_type & MACHO_N_TYPE) == MACHO_N_UNDF
+        {
+            continue;
+        }
+        let n_sect = chunk[5] as usize;
+        let n_strx = read_u32_endian(&chunk[0..4], little_endian) as usize;
+        if n_strx >= str_buf.len() {
+            continue;
+        }
+        let tail = &str_buf[n_strx..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        let Ok(sym_str) = std::str::from_utf8(&tail[..end]) else {
+            continue;
+        };
+        if let Some(cls) = sym_str.strip_prefix("_OBJC_CLASS_$_")
+            && is_valid_c_ident(cls)
+        {
+            out.entry(sym_str.to_string())
+                .or_insert(SimExportKind::ObjcClass);
+        } else if filter_stubbable_c_export(sym_str).is_some() {
+            let kind =
+                if n_sect > 0 && n_sect <= section_is_text.len() && !section_is_text[n_sect - 1] {
+                    SimExportKind::CData
+                } else {
+                    SimExportKind::CFunc
+                };
+            out.entry(sym_str.to_string()).or_insert(kind);
+        }
+    }
+}
+
+fn extract_defined_sim_exports_from_binary(path: &Path, out: &mut BTreeMap<String, SimExportKind>) {
+    let Ok(mut file) = fs::File::open(path) else {
+        return;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let (slice_off, slice_size) = if let Some(slices) = read_fat_slices(&mut file, file_len) {
+        if let Some((_, off, sz)) = slices
+            .iter()
+            .copied()
+            .find(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+        {
+            (off, sz)
+        } else if let Some((_, off, sz)) = slices.first().copied() {
+            (off, sz)
+        } else {
+            return;
+        }
+    } else {
+        (0, file_len)
+    };
+
+    let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
+        extract_defined_sim_exports_from_macho(f, m_off, m_size, out);
+        true
+    });
+    if !is_ar {
+        extract_defined_sim_exports_from_macho(&mut file, slice_off, slice_size, out);
     }
 }
 
@@ -2629,11 +3315,45 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     )
 }
 
+/// Deferred CocoaPods + `xcodebuild` + `.app`/`.ipa` finalization state returned by
+/// [`generate_ios_xcode_project`] so `BuildPipeline.BuildPlayer(BuildTarget.iOS)` callers can
+/// complete custom post-build Xcode/Info.plist/Podfile mutations before `pod install` and
+/// `xcodebuild` compile the `.app`.
+pub(crate) struct IosXcodeFinalizePlan {
+    pub(crate) xcode_dir: PathBuf,
+    pub(crate) out_dir: PathBuf,
+    pub(crate) ipa_out_path: Option<PathBuf>,
+    pub(crate) sdk: IosSdk,
+    pub(crate) mode: IosBuildMode,
+    pub(crate) config_name: &'static str,
+    pub(crate) product_name: String,
+    pub(crate) deployment_target: String,
+    pub(crate) team_id: Option<String>,
+    pub(crate) staged_local_pods: Option<BTreeMap<String, String>>,
+    pub(crate) wants_pod_install: bool,
+    pub(crate) pod_install_explicit: bool,
+    pub(crate) no_pod_install: bool,
+    pub(crate) no_xcodebuild: bool,
+    pub(crate) pod_bin: Option<PathBuf>,
+    pub(crate) start: Instant,
+}
+
 pub(crate) fn build_ios_with_runtime(
+    args: &IosBuildArgs,
+    managed_runtime: crate::execute_method::RuntimeHandle<'_>,
+    from_build_pipeline: bool,
+) -> Result<()> {
+    if let Some(plan) = generate_ios_xcode_project(args, managed_runtime, from_build_pipeline)? {
+        finalize_ios_xcode_project(&plan)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn generate_ios_xcode_project(
     args: &IosBuildArgs,
     mut managed_runtime: crate::execute_method::RuntimeHandle<'_>,
     from_build_pipeline: bool,
-) -> Result<()> {
+) -> Result<Option<IosXcodeFinalizePlan>> {
     let start = Instant::now();
     let host_os = crate::targets::current_host_os();
     let mode = validate_ios_build_host(host_os, args)?;
@@ -2684,7 +3404,7 @@ pub(crate) fn build_ios_with_runtime(
             overrides,
             owned_slot,
         )? {
-            crate::execute_method::BuildHandlerCheck::Handled(_) => return Ok(()),
+            crate::execute_method::BuildHandlerCheck::Handled(_) => return Ok(None),
             crate::execute_method::BuildHandlerCheck::DomainPreparedWithoutHandler {
                 preprocess_count,
                 postprocess_count,
@@ -3166,6 +3886,12 @@ pub(crate) fn build_ios_with_runtime(
             staged_plugins.push(sim_stub);
         }
     }
+    if sdk == IosSdk::Simulator && mode == IosBuildMode::FullMacOsBuild {
+        staged_plugins.push(write_sim_postprocess_stubs_mm(
+            &xcode_dir,
+            &BTreeMap::new(),
+        )?);
+    }
     write_unity_ios_runtime_sources(&xcode_dir)?;
     generate_xcode_project(
         &xcode_dir,
@@ -3223,6 +3949,36 @@ pub(crate) fn build_ios_with_runtime(
         )?;
         println!("Ran {} iOS postprocess callback(s)", invoked.len());
     }
+    Ok(Some(IosXcodeFinalizePlan {
+        xcode_dir,
+        out_dir,
+        ipa_out_path,
+        sdk,
+        mode,
+        config_name,
+        product_name,
+        deployment_target,
+        team_id,
+        staged_local_pods,
+        wants_pod_install,
+        pod_install_explicit: args.pod_install,
+        no_pod_install: args.no_pod_install,
+        no_xcodebuild: args.no_xcodebuild,
+        pod_bin,
+        start,
+    }))
+}
+
+pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<()> {
+    let xcode_dir = &plan.xcode_dir;
+    let out_dir = &plan.out_dir;
+    let sdk = plan.sdk;
+    let mode = plan.mode;
+    let config_name = plan.config_name;
+    let product_name = &plan.product_name;
+    let deployment_target = &plan.deployment_target;
+    let podfile_path = xcode_dir.join("Podfile");
+
     if podfile_path.is_file() {
         let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
         let pbxproj = fs::read_to_string(&pbxproj_path).unwrap_or_default();
@@ -3230,8 +3986,8 @@ pub(crate) fn build_ios_with_runtime(
         if let Some(reconciled) = reconcile_postprocess_podfile(
             &podfile_raw,
             &pbxproj,
-            &deployment_target,
-            staged_local_pods.as_ref(),
+            deployment_target,
+            plan.staged_local_pods.as_ref(),
         ) {
             let merged_target = !pbxproj_has_native_target(&pbxproj, "UnityFramework")
                 && podfile_raw.contains("UnityFramework")
@@ -3247,11 +4003,41 @@ pub(crate) fn build_ios_with_runtime(
         }
     }
 
+    let mut postprocess_exports: BTreeMap<String, SimExportKind> = BTreeMap::new();
+    let mut postprocess_stubbed: BTreeMap<String, SimExportKind> = BTreeMap::new();
+    let mut skipped_postprocess_count = 0usize;
+    if sdk == IosSdk::Simulator && mode == IosBuildMode::FullMacOsBuild {
+        let skipped_postprocess = sanitize_pbxproj_for_ios_simulator(xcode_dir)?;
+        skipped_postprocess_count = skipped_postprocess.len();
+        if !skipped_postprocess.is_empty() {
+            for bin in &skipped_postprocess {
+                extract_defined_sim_exports_from_binary(bin, &mut postprocess_exports);
+            }
+            let managed_lib = xcode_dir.join("Libraries/libunbound_managed.a");
+            if let Ok(needed) = undefined_c_exports_in_managed_lib(&managed_lib) {
+                for c_name in needed {
+                    let raw = format!("_{c_name}");
+                    if let Some(&kind) = postprocess_exports.get(&raw) {
+                        postprocess_stubbed.insert(raw, kind);
+                    }
+                }
+            }
+            if !postprocess_stubbed.is_empty() {
+                let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
+                println!(
+                    "Pre-generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies)",
+                    postprocess_stubbed.len(),
+                    skipped_postprocess_count
+                );
+            }
+        }
+    }
+
     // 7. CocoaPods install (`--pod-install`, or auto-detected on macOS when `Podfile` + `pod` CLI exist).
-    let should_run_pods = podfile_path.is_file() && wants_pod_install;
+    let should_run_pods = podfile_path.is_file() && plan.wants_pod_install;
     let mut use_workspace = false;
     if should_run_pods {
-        if let Some(pod_bin) = &pod_bin {
+        if let Some(pod_bin) = &plan.pod_bin {
             println!(
                 "Running `pod install` ({}) in {}...",
                 pod_bin.display(),
@@ -3262,7 +4048,7 @@ pub(crate) fn build_ios_with_runtime(
                 let mut pod_cmd = Command::new(pod_bin);
                 pod_cmd
                     .arg("install")
-                    .current_dir(&xcode_dir)
+                    .current_dir(xcode_dir)
                     .env("LANG", "en_US.UTF-8")
                     .env("LC_ALL", "en_US.UTF-8");
                 if let Some(pod_dir) = pod_bin.parent() {
@@ -3310,10 +4096,10 @@ pub(crate) fn build_ios_with_runtime(
                 use_workspace = true;
                 println!("Generated Unity-iPhone.xcworkspace via CocoaPods");
             }
-        } else if args.pod_install {
+        } else if plan.pod_install_explicit {
             bail!("--pod-install requested, but `pod` (CocoaPods) was not found");
         }
-    } else if xcode_dir.join("Unity-iPhone.xcworkspace").is_dir() && !args.no_pod_install {
+    } else if xcode_dir.join("Unity-iPhone.xcworkspace").is_dir() && !plan.no_pod_install {
         use_workspace = true;
     }
 
@@ -3321,7 +4107,7 @@ pub(crate) fn build_ios_with_runtime(
         println!(
             "Exported portable iOS Xcode project at {} in {:.1}s",
             xcode_dir.display(),
-            start.elapsed().as_secs_f64()
+            plan.start.elapsed().as_secs_f64()
         );
         if podfile_path.is_file() && !use_workspace {
             println!(
@@ -3337,7 +4123,7 @@ pub(crate) fn build_ios_with_runtime(
         return Ok(());
     }
 
-    if args.no_xcodebuild {
+    if plan.no_xcodebuild {
         println!(
             "Generated iOS Xcode project at {} (skipped xcodebuild)",
             xcode_dir.display()
@@ -3348,112 +4134,164 @@ pub(crate) fn build_ios_with_runtime(
     // 8. Compile & link the iOS `.app` bundle via `xcodebuild`.
     let build_products_root = out_dir.join("BuildProducts");
     let obj_root = out_dir.join("BuildIntermediates");
-    let mut products_dir = build_products_root.join(sdk.build_products_subdir(config_name));
 
-    let run_target_build = |proj_rel: &str, target_name: &str| -> Result<()> {
-        let mut cmd = Command::new("xcodebuild");
-        cmd.args([
-            "-project",
-            proj_rel,
-            "-target",
-            target_name,
-            "-sdk",
-            sdk.xcode_sdk_name(),
-            "-configuration",
-            config_name,
-        ])
-        .arg(format!("SYMROOT={}", build_products_root.display()))
-        .arg(format!("OBJROOT={}", obj_root.display()))
-        .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-        if sdk == IosSdk::Simulator || args.team_id.is_none() {
+    let run_target_build =
+        |proj_rel: &str, target_name: &str| -> std::result::Result<(), (anyhow::Error, String)> {
+            let mut cmd = Command::new("xcodebuild");
             cmd.args([
-                "CODE_SIGNING_ALLOWED=NO",
-                "CODE_SIGNING_REQUIRED=NO",
-                "CODE_SIGN_IDENTITY=",
-            ]);
-        }
-        cmd.arg("build").current_dir(&xcode_dir);
-        let output = cmd.output().context("running xcodebuild")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            bail!(
-                "xcodebuild ({proj_rel} / {target_name}) failed ({}):\n{}\n{}",
-                output.status,
-                tail_lines(&stdout, 60),
-                tail_lines(&stderr, 60)
-            );
-        }
-        Ok(())
-    };
-
-    if use_workspace {
-        let destination = match sdk {
-            IosSdk::Simulator => "generic/platform=iOS Simulator",
-            IosSdk::Device => "generic/platform=iOS",
-        };
-        let mut cmd = Command::new("xcodebuild");
-        cmd.args([
-            "-workspace",
-            "Unity-iPhone.xcworkspace",
-            "-scheme",
-            "Unity-iPhone",
-            "-destination",
-            destination,
-            "-sdk",
-            sdk.xcode_sdk_name(),
-            "-configuration",
-            config_name,
-            "-derivedDataPath",
-        ])
-        .arg(out_dir.join("DerivedData"))
-        .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-        if sdk == IosSdk::Simulator || args.team_id.is_none() {
-            cmd.args([
-                "CODE_SIGNING_ALLOWED=NO",
-                "CODE_SIGNING_REQUIRED=NO",
-                "CODE_SIGN_IDENTITY=",
-            ]);
-        }
-        cmd.arg("build").current_dir(&xcode_dir);
-
-        println!(
-            "Invoking xcodebuild -workspace Unity-iPhone.xcworkspace ({}, {config_name})...",
-            sdk.xcode_sdk_name()
-        );
-        let output = cmd.output().context("running xcodebuild -workspace")?;
-        if output.status.success() {
-            products_dir = out_dir
-                .join("DerivedData/Build/Products")
-                .join(sdk.build_products_subdir(config_name));
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let missing_dest = output.status.code() == Some(70)
-                && (stderr.contains("Unable to find a destination")
-                    || stderr.contains("Found no destinations"));
-            if missing_dest && xcode_dir.join("Pods/Pods.xcodeproj").is_dir() {
-                println!(
-                    "Xcode scheme destination unavailable for this SDK runtime; building Pods-Unity-iPhone + Unity-iPhone targets directly..."
-                );
-                run_target_build("Pods/Pods.xcodeproj", "Pods-Unity-iPhone")?;
-                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
-            } else {
-                bail!(
-                    "xcodebuild failed ({}):\n{}\n{}",
+                "-project",
+                proj_rel,
+                "-target",
+                target_name,
+                "-sdk",
+                sdk.xcode_sdk_name(),
+                "-configuration",
+                config_name,
+            ])
+            .arg(format!("SYMROOT={}", build_products_root.display()))
+            .arg(format!("OBJROOT={}", obj_root.display()))
+            .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
+            if sdk == IosSdk::Simulator || plan.team_id.is_none() {
+                cmd.args([
+                    "CODE_SIGNING_ALLOWED=NO",
+                    "CODE_SIGNING_REQUIRED=NO",
+                    "CODE_SIGN_IDENTITY=",
+                ]);
+            }
+            cmd.arg("build").current_dir(xcode_dir);
+            let output = cmd
+                .output()
+                .context("running xcodebuild")
+                .map_err(|e| (e, String::new()))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let full_log = format!("{stdout}\n{stderr}");
+                let err = anyhow::anyhow!(
+                    "xcodebuild ({proj_rel} / {target_name}) failed ({}):\n{}\n{}",
                     output.status,
                     tail_lines(&stdout, 60),
                     tail_lines(&stderr, 60)
                 );
+                return Err((err, full_log));
+            }
+            Ok(())
+        };
+
+    let run_unity_app_build =
+        |build_pods_first: bool| -> std::result::Result<PathBuf, (anyhow::Error, String)> {
+            let mut resolved_products =
+                build_products_root.join(sdk.build_products_subdir(config_name));
+            if use_workspace {
+                let destination = match sdk {
+                    IosSdk::Simulator => "generic/platform=iOS Simulator",
+                    IosSdk::Device => "generic/platform=iOS",
+                };
+                let mut cmd = Command::new("xcodebuild");
+                cmd.args([
+                    "-workspace",
+                    "Unity-iPhone.xcworkspace",
+                    "-scheme",
+                    "Unity-iPhone",
+                    "-destination",
+                    destination,
+                    "-sdk",
+                    sdk.xcode_sdk_name(),
+                    "-configuration",
+                    config_name,
+                    "-derivedDataPath",
+                ])
+                .arg(out_dir.join("DerivedData"))
+                .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
+                if sdk == IosSdk::Simulator || plan.team_id.is_none() {
+                    cmd.args([
+                        "CODE_SIGNING_ALLOWED=NO",
+                        "CODE_SIGNING_REQUIRED=NO",
+                        "CODE_SIGN_IDENTITY=",
+                    ]);
+                }
+                cmd.arg("build").current_dir(xcode_dir);
+
+                println!(
+                    "Invoking xcodebuild -workspace Unity-iPhone.xcworkspace ({}, {config_name})...",
+                    sdk.xcode_sdk_name()
+                );
+                let output = cmd
+                    .output()
+                    .context("running xcodebuild -workspace")
+                    .map_err(|e| (e, String::new()))?;
+                if output.status.success() {
+                    resolved_products = out_dir
+                        .join("DerivedData/Build/Products")
+                        .join(sdk.build_products_subdir(config_name));
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let missing_dest = output.status.code() == Some(70)
+                        && (stderr.contains("Unable to find a destination")
+                            || stderr.contains("Found no destinations"));
+                    if missing_dest && xcode_dir.join("Pods/Pods.xcodeproj").is_dir() {
+                        if build_pods_first {
+                            println!(
+                                "Xcode scheme destination unavailable for this SDK runtime; building Pods-Unity-iPhone + Unity-iPhone targets directly..."
+                            );
+                            run_target_build("Pods/Pods.xcodeproj", "Pods-Unity-iPhone")?;
+                        }
+                        run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+                    } else {
+                        let full_log = format!("{stdout}\n{stderr}");
+                        let err = anyhow::anyhow!(
+                            "xcodebuild failed ({}):\n{}\n{}",
+                            output.status,
+                            tail_lines(&stdout, 60),
+                            tail_lines(&stderr, 60)
+                        );
+                        return Err((err, full_log));
+                    }
+                }
+            } else {
+                println!(
+                    "Invoking xcodebuild ({}, {config_name})...",
+                    sdk.xcode_sdk_name()
+                );
+                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+            }
+            Ok(resolved_products)
+        };
+
+    let products_dir = match run_unity_app_build(true) {
+        Ok(dir) => dir,
+        Err((err, full_log)) => {
+            let undefs = if sdk == IosSdk::Simulator && !postprocess_exports.is_empty() {
+                parse_ld_undefined_symbols(&full_log)
+            } else {
+                BTreeSet::new()
+            };
+            if !undefs.is_empty() && undefs.iter().all(|s| postprocess_exports.contains_key(s)) {
+                let mut newly_added = 0usize;
+                for sym in &undefs {
+                    if let Some(&kind) = postprocess_exports.get(sym)
+                        && postprocess_stubbed.insert(sym.clone(), kind).is_none()
+                    {
+                        newly_added += 1;
+                    }
+                }
+                if newly_added > 0 {
+                    let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
+                    println!(
+                        "Generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies); relinking...",
+                        postprocess_stubbed.len(),
+                        skipped_postprocess_count
+                    );
+                    run_unity_app_build(false).map_err(|(retry_err, _)| retry_err)?
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
             }
         }
-    } else {
-        println!(
-            "Invoking xcodebuild ({}, {config_name})...",
-            sdk.xcode_sdk_name()
-        );
-        run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
-    }
+    };
     let built_app = products_dir.join(format!("{product_name}.app"));
     let built_app = if built_app.is_dir() {
         built_app
@@ -3483,13 +4321,13 @@ pub(crate) fn build_ios_with_runtime(
         "Built iOS app bundle: {} ({:.2} MiB) in {:.1}s",
         final_app.display(),
         app_size as f64 / (1024.0 * 1024.0),
-        start.elapsed().as_secs_f64()
+        plan.start.elapsed().as_secs_f64()
     );
 
     // 9. Optional `.ipa` archive (`Payload/<App>.app`).
-    if let Some(ipa_path) = ipa_out_path {
-        package_ipa(&final_app, &ipa_path)?;
-        let ipa_size = fs::metadata(&ipa_path)?.len();
+    if let Some(ipa_path) = &plan.ipa_out_path {
+        package_ipa(&final_app, ipa_path)?;
+        let ipa_size = fs::metadata(ipa_path)?.len();
         println!(
             "Packaged iOS .ipa: {} ({:.2} MiB)",
             ipa_path.display(),
@@ -4930,6 +5768,13 @@ fn publish_unbound_ios_host_from_props(
             managed_lib.display()
         );
     }
+    let deduped = deduplicate_archive_members(&managed_lib)?;
+    if deduped > 0 {
+        println!(
+            "Deduplicated {deduped} overlapping object member(s) in {}",
+            managed_lib.display()
+        );
+    }
 
     Ok(IosManagedAotArtifacts {
         managed_lib_bytes: fs::metadata(&managed_lib)?.len(),
@@ -5297,6 +6142,130 @@ fn reanchor_nativeaot_archive_relocs(archive_path: &Path) -> Result<usize> {
         let _ = fs::remove_dir_all(&work_dir);
         res
     }
+}
+
+/// Removes duplicate object members inside a merged static archive (`libunbound_managed.a`) when
+/// two members share the same basename and define overlapping external Mach-O exports (e.g.
+/// duplicate minipal objects shipped by multiple .NET NativeAOT runtime static libs). This keeps
+/// the merged archive safe when an Xcode postprocessor adds `-all_load` to `OTHER_LDFLAGS`.
+fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
+    const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+    let raw = fs::read(archive_path)
+        .with_context(|| format!("reading static archive {}", archive_path.display()))?;
+    if raw.len() < AR_MAGIC.len() || &raw[..8] != AR_MAGIC {
+        return Ok(0);
+    }
+
+    let mut seen_member_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut kept_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut dropped = 0usize;
+
+    let mut pos = 8usize;
+    let mut file_for_macho = fs::File::open(archive_path)?;
+    while pos + 60 <= raw.len() {
+        let hdr = &raw[pos..pos + 60];
+        if hdr[58] != b'`' || hdr[59] != b'\n' {
+            return Ok(0);
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let Ok(member_size) = size_str.parse::<usize>() else {
+            return Ok(0);
+        };
+        let payload_start = pos + 60;
+        let Some(payload_end) = payload_start.checked_add(member_size) else {
+            return Ok(0);
+        };
+        if payload_end > raw.len() {
+            return Ok(0);
+        }
+        let next_pos = payload_end + (payload_end & 1);
+        let raw_name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim();
+        let (member_name, obj_offset, obj_size) = if let Some(ext_len_str) =
+            raw_name.strip_prefix("#1/")
+            && let Ok(ext_len) = ext_len_str.parse::<usize>()
+            && ext_len <= member_size
+        {
+            let name_bytes = &raw[payload_start..payload_start + ext_len];
+            let trimmed_len = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let name = std::str::from_utf8(&name_bytes[..trimmed_len])
+                .unwrap_or("")
+                .to_string();
+            (name, payload_start + ext_len, member_size - ext_len)
+        } else {
+            (
+                raw_name.trim_end_matches('/').to_string(),
+                payload_start,
+                member_size,
+            )
+        };
+
+        let is_symdef = member_name == "__.SYMDEF"
+            || member_name == "__.SYMDEF SORTED"
+            || member_name == "/"
+            || member_name == "//";
+
+        let mut drop_this = false;
+        if !is_symdef && !member_name.is_empty() && obj_size >= 28 {
+            let mut exports = BTreeMap::new();
+            extract_defined_sim_exports_from_macho(
+                &mut file_for_macho,
+                obj_offset as u64,
+                obj_size as u64,
+                &mut exports,
+            );
+            if !exports.is_empty() {
+                let entry = seen_member_symbols.entry(member_name.clone()).or_default();
+                if exports.keys().any(|sym| entry.contains(sym)) {
+                    drop_this = true;
+                } else {
+                    entry.extend(exports.into_keys());
+                }
+            }
+        }
+
+        if drop_this {
+            dropped += 1;
+        } else if !is_symdef {
+            kept_ranges.push((pos, payload_end));
+        }
+        pos = next_pos;
+    }
+
+    if dropped == 0 {
+        return Ok(0);
+    }
+
+    let tmp_path = archive_path.with_extension(format!("dedup.{}.tmp", std::process::id()));
+    let mut out = Vec::with_capacity(raw.len());
+    out.extend_from_slice(AR_MAGIC);
+    for (start, end) in kept_ranges {
+        out.extend_from_slice(&raw[start..end]);
+        if (end - start) & 1 == 1 {
+            out.push(b'\n');
+        }
+    }
+    fs::write(&tmp_path, &out)?;
+    fs::rename(&tmp_path, archive_path)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let ranlib = Command::new("/usr/bin/ranlib")
+            .arg(archive_path)
+            .output()
+            .context("running ranlib after archive member deduplication")?;
+        if !ranlib.status.success() {
+            bail!(
+                "ranlib failed on {}: {}",
+                archive_path.display(),
+                String::from_utf8_lossy(&ranlib.stderr).trim()
+            );
+        }
+    }
+
+    Ok(dropped)
 }
 
 fn pack_ios_scenes(
@@ -5992,9 +6961,12 @@ fn compile_ios_scripts(
     }
 
     // Scan precompiled managed plugin DLLs for concrete MonoBehaviour / ScriptableObject /
-    // Component subclasses so runtime `AddComponent<T>()` / `CreateInstance<T>()` work under
-    // NativeAOT without trimming their constructors or lifecycle callbacks.
-    if !plugin_dll_paths.is_empty()
+    // Component subclasses and scan all staged player DLLs for Unity linker preservation
+    // attributes (`[Preserve]`, `[RuntimeInitializeOnLoadMethod]`, `[assembly: AlwaysLinkAssembly]`,
+    // `[assembly: Preserve]`) so NativeAOT preserves them for runtime reflection & initialization.
+    let mut plugin_root_assemblies: BTreeSet<String> = BTreeSet::new();
+    let mut plugin_initializer_assemblies: BTreeSet<String> = BTreeSet::new();
+    if (!plugin_dll_paths.is_empty() || !result.dll_paths.is_empty())
         && let Ok(runtime) = runtime_slot.get_or_init()
     {
         #[derive(serde::Deserialize)]
@@ -6008,9 +6980,14 @@ fn compile_ios_scripts(
         struct ScanPluginTypesResponse {
             #[serde(default)]
             types: Vec<ScannedPluginType>,
+            #[serde(default)]
+            root_assemblies: Vec<String>,
+            #[serde(default)]
+            initializer_assemblies: Vec<String>,
         }
         let req = json!({
             "dllPaths": plugin_dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+            "preserveScanDllPaths": result.dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
         });
         if let Ok(resp) = runtime.call::<_, ScanPluginTypesResponse>("scan-plugin-types", &req) {
             for ty in resp.types {
@@ -6020,6 +6997,16 @@ fn compile_ios_scripts(
                         .entry(ty.assembly)
                         .or_default()
                         .insert(ty.full_name);
+                }
+            }
+            for asm in resp.root_assemblies {
+                if !asm.is_empty() {
+                    plugin_root_assemblies.insert(asm);
+                }
+            }
+            for asm in resp.initializer_assemblies {
+                if !asm.is_empty() {
+                    plugin_initializer_assemblies.insert(asm);
                 }
             }
         }
@@ -6087,6 +7074,18 @@ fn compile_ios_scripts(
         for ui_asm in ["UnityEngine.UI", "Unity.TextMeshPro"] {
             if compiled_set.contains(ui_asm) {
                 init_asms.insert(ui_asm.to_string());
+            }
+        }
+        // Root Unity.Addressables and Unity.ResourceManager when compiled: ResourceManager
+        // instantiates internal AsyncOperationBase and ResourceProviderBase types (e.g.
+        // GroupOperation) dynamically via Activator.CreateInstance without [Preserve] on each type.
+        for dynamic_runtime_asm in ["Unity.Addressables", "Unity.ResourceManager"] {
+            if compiled_set.contains(dynamic_runtime_asm) {
+                let asm = dynamic_runtime_asm.to_string();
+                if !result.root_assembly_names.contains(&asm) {
+                    result.root_assembly_names.push(asm.clone());
+                }
+                init_asms.insert(asm);
             }
         }
         for (asm_name, types) in initializer_types {
@@ -6171,6 +7170,16 @@ fn compile_ios_scripts(
             result.initializer_assemblies = compiled_assemblies;
         } else {
             result.initializer_assemblies = init_asms.into_iter().collect();
+        }
+    }
+    for asm in plugin_root_assemblies {
+        if !result.root_assembly_names.contains(&asm) {
+            result.root_assembly_names.push(asm);
+        }
+    }
+    for asm in plugin_initializer_assemblies {
+        if !result.initializer_assemblies.contains(&asm) {
+            result.initializer_assemblies.push(asm);
         }
     }
     Ok(result)
@@ -10222,5 +11231,321 @@ end
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_pbxproj_prunes_device_only_and_missing_force_load_for_simulator() {
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-sim-sanitize-pbxproj-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let xcode_dir = dir.join("XcodeProject");
+        fs::create_dir_all(xcode_dir.join("Unity-iPhone.xcodeproj")).unwrap();
+        fs::create_dir_all(xcode_dir.join("Vendor/DeviceOnly.framework")).unwrap();
+        fs::create_dir_all(xcode_dir.join("Vendor/SimReady.framework")).unwrap();
+
+        let dev_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOS),
+            false,
+            &[("_dev_api_call", N_SECT_EXT)],
+        );
+        let sim_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("_sim_api_call", N_SECT_EXT)],
+        );
+        fs::write(
+            xcode_dir.join("Vendor/DeviceOnly.framework/DeviceOnly"),
+            &dev_obj,
+        )
+        .unwrap();
+        fs::write(
+            xcode_dir.join("Vendor/SimReady.framework/SimReady"),
+            &sim_obj,
+        )
+        .unwrap();
+
+        // Mix multi-line PBXProject.WriteToFile entries and single-line Xcode entries.
+        let pbxproj = r#"// !$*UTF8*$!
+{
+	objects = {
+/* Begin PBXBuildFile section */
+		AAAA1111AAAA1111AAAA1111 /* DeviceOnly.framework in Frameworks */ = {
+			isa = PBXBuildFile;
+			fileRef = BBBB1111BBBB1111BBBB1111;
+		};
+		AAAA2222AAAA2222AAAA2222 /* SimReady.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BBBB2222BBBB2222BBBB2222; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		BBBB1111BBBB1111BBBB1111 /* DeviceOnly.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = DeviceOnly.framework;
+			path = Vendor/DeviceOnly.framework;
+			sourceTree = SOURCE_ROOT;
+		};
+		BBBB2222BBBB2222BBBB2222 /* SimReady.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SimReady.framework; path = Vendor/SimReady.framework; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		CCCC1111CCCC1111CCCC1111 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+				AAAA1111AAAA1111AAAA1111 /* DeviceOnly.framework in Frameworks */,
+				AAAA2222AAAA2222AAAA2222 /* SimReady.framework in Frameworks */,
+			);
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		DDDD1111DDDD1111DDDD1111 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-ObjC",
+					"-force_load",
+					"$(PROJECT_DIR)/Libraries/MissingPlugin/libMissing.a",
+				);
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+	};
+}
+"#;
+        let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+        fs::write(&pbxproj_path, pbxproj).unwrap();
+
+        let skipped = sanitize_pbxproj_for_ios_simulator(&xcode_dir).unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].ends_with("Vendor/DeviceOnly.framework/DeviceOnly"));
+
+        let updated = fs::read_to_string(&pbxproj_path).unwrap();
+        // Device-only framework unlinked from Frameworks build phase, but PBXFileReference stays for headers.
+        let frameworks_phase = updated
+            .split("/* Begin PBXFrameworksBuildPhase section */")
+            .nth(1)
+            .and_then(|s| s.split("/* End PBXFrameworksBuildPhase section */").next())
+            .expect("PBXFrameworksBuildPhase section present");
+        assert!(!frameworks_phase.contains("AAAA1111AAAA1111AAAA1111"));
+        assert!(updated.contains("BBBB1111BBBB1111BBBB1111"));
+        // Control: simulator-compatible framework remains linked.
+        assert!(frameworks_phase.contains("AAAA2222AAAA2222AAAA2222"));
+        // Missing -force_load pair pruned while -ObjC remains.
+        assert!(!updated.contains("-force_load"));
+        assert!(!updated.contains("libMissing.a"));
+        assert!(updated.contains("\"-ObjC\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ld_undefined_and_write_sim_postprocess_stubs() {
+        let ld_stderr = "\
+Undefined entries for architecture arm64:
+  \"_sample_c_init\", referenced from:
+      _bridge_start in Bridge.o
+  \"_kSampleDataKey\", referenced from:
+      _bridge_start in Bridge.o
+  \"_OBJC_CLASS_$_SampleVendorSdk\", referenced from:
+      __OBJC_CLASSLIST_REFERENCES_$_ in Bridge.o
+ld: unresolved entries not found for architecture arm64
+";
+        let undefs = parse_ld_undefined_symbols(ld_stderr);
+        assert!(undefs.contains("_sample_c_init"));
+        assert!(undefs.contains("_kSampleDataKey"));
+        assert!(undefs.contains("_OBJC_CLASS_$_SampleVendorSdk"));
+        assert_eq!(undefs.len(), 3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-sim-postprocess-stubs-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let xcode_dir = dir.join("XcodeProject");
+        let mut syms = BTreeMap::new();
+        syms.insert("_sample_c_init".to_string(), SimExportKind::CFunc);
+        syms.insert("_kSampleDataKey".to_string(), SimExportKind::CData);
+        syms.insert(
+            "_OBJC_CLASS_$_SampleVendorSdk".to_string(),
+            SimExportKind::ObjcClass,
+        );
+
+        let staged = write_sim_postprocess_stubs_mm(&xcode_dir, &syms).unwrap();
+        assert_eq!(staged.xcode_rel_path, SIM_POSTPROCESS_STUBS_REL_PATH);
+        let mm = fs::read_to_string(xcode_dir.join(SIM_POSTPROCESS_STUBS_REL_PATH)).unwrap();
+        assert!(mm.contains("__attribute__((weak)) intptr_t sample_c_init(void)"));
+        assert!(mm.contains("__attribute__((weak)) void* kSampleDataKey = NULL;"));
+        assert!(mm.contains("@interface SampleVendorSdk : UnboundSimStubObject\n@end"));
+        assert!(mm.contains("@implementation SampleVendorSdk\n@end"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_ranlib_valid_macho64_object(entries: &[&str]) -> Vec<u8> {
+        const LC_SEGMENT_64: u32 = 0x19;
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
+
+        let mut symtab_bytes = Vec::new();
+        let mut strtab_bytes = vec![0u8];
+        for &name in entries {
+            let strx = strtab_bytes.len() as u32;
+            strtab_bytes.extend_from_slice(name.as_bytes());
+            strtab_bytes.push(0);
+            symtab_bytes.extend_from_slice(&strx.to_le_bytes());
+            symtab_bytes.push(N_SECT_EXT);
+            symtab_bytes.push(1); // section 1 (__TEXT,__text)
+            symtab_bytes.extend_from_slice(&0u16.to_le_bytes());
+            symtab_bytes.extend_from_slice(&0u64.to_le_bytes());
+        }
+        while !strtab_bytes.len().is_multiple_of(8) {
+            strtab_bytes.push(0);
+        }
+
+        let seg_cmd_size = 72u32 + 80u32;
+        let symtab_cmd_size = 24u32;
+        let sizeofcmds = seg_cmd_size + symtab_cmd_size;
+        let text_off = 32u32 + sizeofcmds;
+        let text_bytes: [u8; 8] = [0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6];
+        let symoff = text_off + text_bytes.len() as u32;
+        let stroff = symoff + symtab_bytes.len() as u32;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&MACHO_MH_MAGIC_64.to_le_bytes());
+        out.extend_from_slice(&MACHO_CPU_TYPE_ARM64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+        out.extend_from_slice(&2u32.to_le_bytes()); // LC_SEGMENT_64 + LC_SYMTAB
+        out.extend_from_slice(&sizeofcmds.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        out.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        out.extend_from_slice(&seg_cmd_size.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(text_off as u64).to_le_bytes());
+        out.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut sectname = [0u8; 16];
+        sectname[..6].copy_from_slice(b"__text");
+        let mut segname = [0u8; 16];
+        segname[..6].copy_from_slice(b"__TEXT");
+        out.extend_from_slice(&sectname);
+        out.extend_from_slice(&segname);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&text_off.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x8000_0400u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        out.extend_from_slice(&MACHO_LC_SYMTAB.to_le_bytes());
+        out.extend_from_slice(&symtab_cmd_size.to_le_bytes());
+        out.extend_from_slice(&symoff.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&stroff.to_le_bytes());
+        out.extend_from_slice(&(strtab_bytes.len() as u32).to_le_bytes());
+
+        out.extend_from_slice(&text_bytes);
+        out.extend_from_slice(&symtab_bytes);
+        out.extend_from_slice(&strtab_bytes);
+        out
+    }
+
+    #[test]
+    fn deduplicate_archive_members_drops_overlapping_duplicate_objects() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-dedup-archive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dup_a = make_ranlib_valid_macho64_object(&["_rng_next", "_rng_init"]);
+        let dup_b = make_ranlib_valid_macho64_object(&["_rng_next", "_rng_init"]);
+        let unique = make_ranlib_valid_macho64_object(&["_unique_helper"]);
+        let archive_bytes = make_synthetic_ar_archive(&[
+            ("rng.c.o", &dup_a),
+            ("unique.c.o", &unique),
+            ("rng.c.o", &dup_b),
+        ]);
+        let archive_path = dir.join("libMerged.a");
+        fs::write(&archive_path, &archive_bytes).unwrap();
+
+        let removed = deduplicate_archive_members(&archive_path).unwrap();
+        assert_eq!(removed, 1);
+        // Running a second time is a no-op (control).
+        assert_eq!(deduplicate_archive_members(&archive_path).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_ios_plugins_honors_explicit_ios_meta_under_editor_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-editor-meta-plugin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let editor_plugin_dir = dir.join("Assets/Tools/Editor/Native");
+        fs::create_dir_all(&editor_plugin_dir).unwrap();
+
+        let included = editor_plugin_dir.join("IncludedBridge.mm");
+        let excluded = editor_plugin_dir.join("EditorOnlyHelper.mm");
+        fs::write(&included, "void included_bridge(void) {}\n").unwrap();
+        fs::write(&excluded, "void editor_only(void) {}\n").unwrap();
+
+        // Explicit .meta enabling iOS platform overrides Editor/ directory exclusion.
+        fs::write(
+            editor_plugin_dir.join("IncludedBridge.mm.meta"),
+            "fileFormatVersion: 2\nPluginImporter:\n  platformData:\n  - first:\n      iPhone: iOS\n    second:\n      enabled: 1\n",
+        )
+        .unwrap();
+        // Control: Editor/ file with no iOS-enabled .meta remains excluded.
+        fs::write(
+            editor_plugin_dir.join("EditorOnlyHelper.mm.meta"),
+            "fileFormatVersion: 2\nPluginImporter:\n  platformData:\n  - first:\n      Editor: Editor\n    second:\n      enabled: 1\n",
+        )
+        .unwrap();
+
+        let (kept, _) = scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true).unwrap();
+        assert!(
+            kept.iter()
+                .any(|p| p.rel_path.ends_with("IncludedBridge.mm"))
+        );
+        assert!(
+            !kept
+                .iter()
+                .any(|p| p.rel_path.ends_with("EditorOnlyHelper.mm"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_templates_expose_unity_abi_url_and_pause_hooks() {
+        let app_controller_h = include_str!("../templates/ios/UnityAppController.h");
+        let app_controller_mm = include_str!("../templates/ios/UnityAppController.mm");
+        let prefix_pch = include_str!("../templates/ios/Prefix.pch");
+
+        assert!(app_controller_h.contains("void UnitySetAbsoluteURL(const char* url);"));
+        assert!(prefix_pch.contains("int UnityIsPaused(void);"));
+        assert!(prefix_pch.contains("void UnityPause(int pause);"));
+        assert!(prefix_pch.contains("void UnitySetAbsoluteURL(const char* url);"));
+        assert!(app_controller_mm.contains("void UnitySetAbsoluteURL(const char* url)"));
+        assert!(app_controller_mm.contains("sourceApplication:(NSString*)sourceApplication"));
+        assert!(app_controller_mm.contains("annotation:(id)annotation"));
     }
 }

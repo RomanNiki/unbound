@@ -22,6 +22,9 @@ UIViewController* UnityGetGLViewController(void);
 UIView* UnityGetGLView(void);
 UIWindow* UnityGetMainWindow(void);
 void UnitySendMessage(const char* obj, const char* method, const char* msg);
+void UnitySetAbsoluteURL(const char* url);
+int UnityIsPaused(void);
+void UnityPause(int pause);
 #ifdef __cplusplus
 }
 #endif
