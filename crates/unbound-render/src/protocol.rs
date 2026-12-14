@@ -807,14 +807,10 @@ pub mod owned {
                 Vec::with_capacity(target_cap)
             })
         };
-        if buf.capacity() < total {
-            buf.reserve(total - buf.len());
-        }
-        // SAFETY: `u8` has no drop glue or validity invariants, and `pack_particle_mesh_soa`
-        // initializes every byte in `[0..total]` across all four sections and alignment padding
-        // before returning or reading `vertex_bytes`.
-        unsafe {
-            buf.set_len(total);
+        if buf.len() < total {
+            buf.resize(total, 0);
+        } else {
+            buf.truncate(total);
         }
         buf
     }

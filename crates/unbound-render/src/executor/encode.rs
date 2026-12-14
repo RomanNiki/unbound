@@ -209,6 +209,7 @@ impl UnityRenderer {
             for dc in self.batch.pre_stage_direct_chunks.drain(..) {
                 self.batch.staging_ring.return_mapped_unused(dc.chunk);
             }
+            self.batch.pre_stage_direct_targets.clear();
             self.batch.pre_stage_direct_bytes = 0;
             let mut upload = self.shaders.compiled.take_mapped_upload();
             for (buf, sz, frame) in upload.unused_mapped.drain(..) {

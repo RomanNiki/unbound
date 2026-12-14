@@ -526,29 +526,11 @@ namespace UnityEngine
                 int spriteCount = 0;
                 if (sheet.enabled && sheet.mode == ParticleSystemAnimationMode.Sprites)
                 {
-                    var sprites = sheet.sprites;
-                    spriteCount = sprites.Count;
+                    spriteCount = sheet.sprites.Count;
                     if (spriteCount > 0)
                     {
                         CameraBatchScratch.Ensure(ref scratch.SpriteRects, spriteOffset + spriteCount);
-                        for (int i = 0; i < spriteCount; i++)
-                        {
-                            var sprite = sprites[i];
-                            var tex = sprite != null ? sprite.texture : null;
-                            if (tex == null || tex.width == 0 || tex.height == 0)
-                            {
-                                scratch.SpriteRects[spriteOffset + i] = new Vector4(0f, 0f, 1f, 1f);
-                                continue;
-                            }
-                            if (!s_WarnedFlippedSheetSprite && sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
-                            {
-                                s_WarnedFlippedSheetSprite = true;
-                                Debug.LogWarning($"Unbound: Texture Sheet Animation sprite {sprite.name} is flipped in its sprite atlas; particles draw it unflipped (unmeasured)");
-                            }
-                            var tr = sprite.textureRect;
-                            var space = sprite.RectSpace;
-                            scratch.SpriteRects[spriteOffset + i] = new Vector4(tr.x / space.x, tr.y / space.y, tr.width / space.x, tr.height / space.y);
-                        }
+                        PackSheetSpriteRects(sheet, scratch.SpriteRects, spriteOffset);
                         scratch.SpriteRectCount += spriteCount;
                     }
                 }
@@ -556,117 +538,17 @@ namespace UnityEngine
                 // Append curves & gradients
                 int curveOffset = scratch.CurveCount;
                 CameraBatchScratch.Ensure(ref scratch.Curves, curveOffset + ParticleMeshNative.MeshCurveSlots);
-                var curves = scratch.Curves;
                 scratch.CurveCount += ParticleMeshNative.MeshCurveSlots;
 
                 int gradOffset = scratch.GradientCount;
                 CameraBatchScratch.Ensure(ref scratch.Gradients, gradOffset + ParticleMeshNative.MeshGradientSlots);
-                var gradients = scratch.Gradients;
                 scratch.GradientCount += ParticleMeshNative.MeshGradientSlots;
 
-                uint flags = 0;
-                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.BuildFlagMeasured;
-                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.BuildFlagLinear;
-                bool hierarchyLocal = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
-                    && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local;
-                if (hierarchyLocal) flags |= ParticleMeshNative.BuildFlagHierarchyLocal;
-                if (r.m_FreeformStretching) flags |= ParticleMeshNative.BuildFlagFreeformStretch;
-                if (r.m_RotateWithStretchDirection) flags |= ParticleMeshNative.BuildFlagRotateWithStretch;
-                if (ps.m_Storage3DSize) flags |= ParticleMeshNative.BuildFlagStorage3DSize | ParticleMeshNative.BuildFlagHasNonUniformSizes;
-                if (ps.m_Storage3DRotation) flags |= ParticleMeshNative.BuildFlagHas3DRotations;
-                if (m_StreamNormals) flags |= ParticleMeshNative.BuildFlagStreamNormals;
-                if (m_StreamTangents) flags |= ParticleMeshNative.BuildFlagStreamTangents;
-                if (m_StreamColors) flags |= ParticleMeshNative.BuildFlagStreamColors;
-                if (fastDefaultUv) flags |= ParticleMeshNative.BuildFlagFastDefaultUv;
-                if (needNextUv) flags |= ParticleMeshNative.BuildFlagNeedNextUv;
-                if (needCustom1) flags |= ParticleMeshNative.BuildFlagNeedCustom1;
-                if (needCustom2) flags |= ParticleMeshNative.BuildFlagNeedCustom2;
-                if (m_MeshUv1) flags |= ParticleMeshNative.BuildFlagMeshUv1;
-                if (ps.m_CustomStartRun) flags |= ParticleMeshNative.BuildFlagCustomStartRun;
-
-                if (ps.m_Size.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagSizeEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_Size.x, ps.m_Size.x.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeX], ref keys, ref keyCount);
-                    if (ps.m_Size.separateAxes)
-                    {
-                        flags |= ParticleMeshNative.BuildFlagSizeSeparateAxes;
-                        ParticleNative.PackModuleCurve(in ps.m_Size.y, ps.m_Size.y.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeY], ref keys, ref keyCount);
-                        ParticleNative.PackModuleCurve(in ps.m_Size.z, ps.m_Size.z.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeZ], ref keys, ref keyCount);
-                    }
-                }
-                if (ps.m_SizeBySpeed.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagSizeBySpeedEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.x, ps.m_SizeBySpeed.x.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedX], ref keys, ref keyCount);
-                    if (ps.m_SizeBySpeed.separateAxes)
-                    {
-                        flags |= ParticleMeshNative.BuildFlagSizeBySpeedSeparateAxes;
-                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.y, ps.m_SizeBySpeed.y.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedY], ref keys, ref keyCount);
-                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.z, ps.m_SizeBySpeed.z.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
-                    }
-                }
-                if (ps.m_Noise.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagNoiseEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_Noise.sizeAmount, ps.m_Noise.sizeAmount.mode, ref curves[curveOffset + ParticleMeshNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
-                }
-                if (ps.m_Color.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagColorEnabled;
-                    ParticleMeshNative.PackMinMaxGradient(in ps.m_Color.color, ref gradients[gradOffset + ParticleMeshNative.GradColorOverLifetime],
-                        ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
-                }
-                if (ps.m_ColorBySpeed.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagColorBySpeedEnabled;
-                    ParticleMeshNative.PackMinMaxGradient(in ps.m_ColorBySpeed.color, ref gradients[gradOffset + ParticleMeshNative.GradColorBySpeed],
-                        ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
-                }
-                if (sheet.enabled)
-                {
-                    flags |= ParticleMeshNative.BuildFlagSheetEnabled;
-                    ParticleNative.PackModuleCurve(in sheet.frameOverTime, sheet.frameOverTime.mode, ref curves[curveOffset + ParticleMeshNative.CurveSheetFrame], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in sheet.startFrame, sheet.startFrame.mode, ref curves[curveOffset + ParticleMeshNative.CurveSheetStartFrame], ref keys, ref keyCount);
-                }
-
-                byte custom1Mode = 0, custom2Mode = 0, custom1Comp = 0, custom2Comp = 0;
-                if (needCustom1)
-                {
-                    var m1 = ps.CustomModeOf(0);
-                    custom1Mode = (byte)m1;
-                    if (m1 == ParticleSystemCustomDataMode.Color)
-                    {
-                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[0], ref gradients[gradOffset + ParticleMeshNative.GradCustom1Color],
-                            ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
-                    }
-                    else if (m1 == ParticleSystemCustomDataMode.Vector)
-                    {
-                        int cnt = Mathf.Clamp(ps.m_CustomData.componentCounts[0], 0, 4);
-                        custom1Comp = (byte)cnt;
-                        for (int k = 0; k < cnt; k++)
-                            ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[0, k], ps.m_CustomData.vectors[0, k].mode,
-                                ref curves[curveOffset + ParticleMeshNative.CurveCustom1Base + k], ref keys, ref keyCount);
-                    }
-                }
-                if (needCustom2)
-                {
-                    var m2 = ps.CustomModeOf(1);
-                    custom2Mode = (byte)m2;
-                    if (m2 == ParticleSystemCustomDataMode.Color)
-                    {
-                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[1], ref gradients[gradOffset + ParticleMeshNative.GradCustom2Color],
-                            ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
-                    }
-                    else if (m2 == ParticleSystemCustomDataMode.Vector)
-                    {
-                        int cnt = Mathf.Clamp(ps.m_CustomData.componentCounts[1], 0, 4);
-                        custom2Comp = (byte)cnt;
-                        for (int k = 0; k < cnt; k++)
-                            ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[1, k], ps.m_CustomData.vectors[1, k].mode,
-                                ref curves[curveOffset + ParticleMeshNative.CurveCustom2Base + k], ref keys, ref keyCount);
-                    }
-                }
+                var cfg = PackParticleBuildConfig(
+                    r, ps, in view, in toWorld, in emitterScale, baking: false,
+                    streamCount, fastDefaultUv, needNextUv, needCustom1, needCustom2,
+                    scratch.Curves, curveOffset, ref keys, ref keyCount,
+                    scratch.Gradients, gradOffset, ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
 
                 // Pack source meshes into batch arrays for Mesh mode
                 int smOffset = scratch.SourceMeshCount;
@@ -729,56 +611,9 @@ namespace UnityEngine
                     scratch.SourceMeshCount += smCount;
                 }
 
-                var systemRotation = ps.transform.rotation;
-                var localFrame = hierarchyLocal
-                    ? LinearPart(toWorld) : Matrix4x4.TRS(Vector3.zero, systemRotation, emitterScale);
-                var outputRotation = r.m_RenderMode == ParticleSystemRenderMode.Stretch ? toWorld.rotation : Quaternion.identity;
-                int uvChannels = (m_StreamFloats + 3) / 4;
-                if (m_MeshUv1) uvChannels = Math.Max(uvChannels, 2);
-
                 int cfgIdx = scratch.QuadCfgCount++;
                 CameraBatchScratch.Ensure(ref scratch.QuadCfgs, scratch.QuadCfgCount);
-                scratch.QuadCfgs[cfgIdx] = new NativeParticleBuildConfig
-                {
-                    Flags = flags,
-                    RenderMode = (byte)r.m_RenderMode,
-                    SortMode = (byte)r.m_SortMode,
-                    Alignment = (byte)r.m_RenderAlignment,
-                    SheetMode = (byte)sheet.mode,
-                    SheetAnimType = (byte)sheet.animation,
-                    SheetTimeMode = (byte)sheet.timeMode,
-                    SheetRowMode = (byte)sheet.rowMode,
-                    Custom1Mode = custom1Mode,
-                    Custom2Mode = custom2Mode,
-                    Custom1CompCount = custom1Comp,
-                    Custom2CompCount = custom2Comp,
-                    StreamCount = (byte)streamCount,
-                    UvChannelCount = (byte)uvChannels,
-                    ToWorld = toWorld,
-                    LocalFrame = localFrame,
-                    EmitterScale = emitterScale,
-                    MinParticleSize = r.m_MinParticleSize,
-                    SystemRotation = systemRotation,
-                    OutputRotation = outputRotation,
-                    Pivot = r.m_Pivot,
-                    MaxParticleSize = r.m_MaxParticleSize,
-                    Flip = r.m_Flip,
-                    LengthScale = r.m_LengthScale,
-                    VelocityScale = r.m_VelocityScale,
-                    CameraVelocityScale = r.m_CameraVelocityScale,
-                    NormalDirection = r.m_NormalDirection,
-                    RendererMeshCount = ps.RendererMeshCount,
-                    SizeBySpeedRange = ps.m_SizeBySpeed.range,
-                    ColorBySpeedRange = ps.m_ColorBySpeed.range,
-                    SheetSpeedRange = sheet.speedRange,
-                    SheetTilesX = sheet.numTilesX,
-                    SheetTilesY = sheet.numTilesY,
-                    SheetCycleCount = sheet.cycleCount,
-                    SheetRowIndex = sheet.rowIndex,
-                    SheetFps = sheet.fps,
-                    CustomRun = ps.m_CustomRun,
-                    View = ParticleMeshNative.PackView(in view),
-                };
+                scratch.QuadCfgs[cfgIdx] = cfg;
 
                 var c1 = ps.m_Custom[0];
                 var c2 = ps.m_Custom[1];
@@ -937,50 +772,11 @@ namespace UnityEngine
                 scratch.TrailPointCount = ptOff;
                 scratch.RibbonElemCount = ribOff;
 
-                var T = ps.m_Trails;
-                float uniformScale = Mathf.Pow(Mathf.Abs(emitterScale.x * emitterScale.y * emitterScale.z), 1f / 3f);
-                bool meshMode = r.m_RenderMode == ParticleSystemRenderMode.Mesh;
-                float maximumSize = ps.m_Main.startSizeX.MaxValue;
-                if (ps.m_Main.startSize3D)
-                    maximumSize = meshMode
-                        ? Mathf.Pow(maximumSize * ps.m_Main.startSizeY.MaxValue * ps.m_Main.startSizeZ.MaxValue, 1f / 3f)
-                        : Mathf.Sqrt(maximumSize * ps.m_Main.startSizeY.MaxValue);
-
-                NativeParticleCurve widthCurve = default;
-                ParticleNative.PackModuleCurve(in T.widthOverTrail, T.widthOverTrail.mode, ref widthCurve, ref keys, ref keyCount);
-                NativeParticleGradient colorGrad = default;
-                ParticleMeshNative.PackMinMaxGradient(in T.colorOverTrail, ref colorGrad,
-                    ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
-
-                uint flags = 0;
-                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.TrailFlagMeasured;
-                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
-                if (T.worldSpace) flags |= ParticleMeshNative.TrailFlagWorldSpace;
-                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World) flags |= ParticleMeshNative.TrailFlagSimWorld;
-                if (T.sizeAffectsWidth) flags |= ParticleMeshNative.TrailFlagSizeAffectsWidth;
-                if (m_StreamNormals) flags |= ParticleMeshNative.TrailFlagStreamNormals;
-                if (m_StreamTangents) flags |= ParticleMeshNative.TrailFlagStreamTangents;
-                if (m_StreamColors) flags |= ParticleMeshNative.TrailFlagStreamColors;
-                if (fastDefaultUv) flags |= ParticleMeshNative.TrailFlagFastDefaultUv;
-
-                int uvChannels = (m_StreamFloats + 3) / 4;
                 int cfgIdx = scratch.TrailCfgCount++;
                 CameraBatchScratch.Ensure(ref scratch.TrailCfgs, scratch.TrailCfgCount);
-                scratch.TrailCfgs[cfgIdx] = new NativeTrailBuildConfig
-                {
-                    Flags = flags,
-                    TextureMode = (byte)T.textureMode,
-                    StreamCount = (byte)streamCount,
-                    UvChannelCount = (byte)uvChannels,
-                    ToWorld = toWorld,
-                    TrailTime = ps.m_TrailTime,
-                    UniformScale = uniformScale,
-                    MaximumSize = maximumSize,
-                    TextureScaleX = T.textureScale.x,
-                    View = ParticleMeshNative.PackView(in view),
-                    WidthOverTrail = widthCurve,
-                    ColorOverTrail = colorGrad,
-                };
+                scratch.TrailCfgs[cfgIdx] = PackTrailBuildConfig(
+                    r, ps, in view, in toWorld, in emitterScale, streamCount, fastDefaultUv,
+                    ref keys, ref keyCount, ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
 
                 int jobIdx = scratch.JobCount++;
                 CameraBatchScratch.Ensure(ref scratch.Jobs, scratch.JobCount);

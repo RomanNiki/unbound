@@ -155,28 +155,10 @@ namespace UnityEngine
                 var sheet = ps.m_TextureSheet;
                 if (sheet.enabled && sheet.mode == ParticleSystemAnimationMode.Sprites)
                 {
-                    var sprites = sheet.sprites;
-                    int sc = sprites.Count;
+                    int sc = sheet.sprites.Count;
                     spriteRects = ParticleMeshNative.EnsureSpriteRects(sc);
                     spriteRectCount = sc;
-                    for (int i = 0; i < sc; i++)
-                    {
-                        var sprite = sprites[i];
-                        var tex = sprite != null ? sprite.texture : null;
-                        if (tex == null || tex.width == 0 || tex.height == 0)
-                        {
-                            spriteRects[i] = new Vector4(0f, 0f, 1f, 1f);
-                            continue;
-                        }
-                        if (!s_WarnedFlippedSheetSprite && sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
-                        {
-                            s_WarnedFlippedSheetSprite = true;
-                            Debug.LogWarning($"Unbound: Texture Sheet Animation sprite {sprite.name} is flipped in its sprite atlas; particles draw it unflipped (unmeasured)");
-                        }
-                        var tr = sprite.textureRect;
-                        var space = sprite.RectSpace;
-                        spriteRects[i] = new Vector4(tr.x / space.x, tr.y / space.y, tr.width / space.x, tr.height / space.y);
-                    }
+                    PackSheetSpriteRects(sheet, spriteRects, 0);
                 }
 
                 curves = ParticleNative.EnsureCurves(ParticleMeshNative.MeshCurveSlots);
@@ -188,10 +170,67 @@ namespace UnityEngine
                 alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
                 alphaKeyCount = 0;
 
+                var scale = ps.EmitterScale();
+                cfg = PackParticleBuildConfig(
+                    r, ps, in view, in toWorld, in scale, Baking,
+                    streamCount, fastDefaultUv, needNextUv, needCustom1, needCustom2,
+                    curves, 0, ref keys, ref keyCount,
+                    gradients, 0, ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+                return true;
+            }
+
+            internal static void PackSheetSpriteRects(ParticleSystem.TextureSheetData sheet, Vector4[] dst, int offset)
+            {
+                var sprites = sheet.sprites;
+                int sc = sprites.Count;
+                for (int i = 0; i < sc; i++)
+                {
+                    var sprite = sprites[i];
+                    var tex = sprite != null ? sprite.texture : null;
+                    if (tex == null || tex.width == 0 || tex.height == 0)
+                    {
+                        dst[offset + i] = new Vector4(0f, 0f, 1f, 1f);
+                        continue;
+                    }
+                    if (!s_WarnedFlippedSheetSprite && sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
+                    {
+                        s_WarnedFlippedSheetSprite = true;
+                        Debug.LogWarning($"Unbound: Texture Sheet Animation sprite {sprite.name} is flipped in its sprite atlas; particles draw it unflipped (unmeasured)");
+                    }
+                    var tr = sprite.textureRect;
+                    var space = sprite.RectSpace;
+                    dst[offset + i] = new Vector4(tr.x / space.x, tr.y / space.y, tr.width / space.x, tr.height / space.y);
+                }
+            }
+
+            internal NativeParticleBuildConfig PackParticleBuildConfig(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                in Matrix4x4 toWorld,
+                in Vector3 scale,
+                bool baking,
+                int streamCount,
+                bool fastDefaultUv,
+                bool needNextUv,
+                bool needCustom1,
+                bool needCustom2,
+                NativeParticleCurve[] curves,
+                int curveOffset,
+                ref NativeParticleKeyframe[] keys,
+                ref int keyCount,
+                NativeParticleGradient[] gradients,
+                int gradOffset,
+                ref GradientColorKey[] colorKeys,
+                ref int colorKeyCount,
+                ref GradientAlphaKey[] alphaKeys,
+                ref int alphaKeyCount)
+            {
+                var sheet = ps.m_TextureSheet;
                 uint flags = 0;
                 if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.BuildFlagMeasured;
                 if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.BuildFlagLinear;
-                if (Baking) flags |= ParticleMeshNative.BuildFlagBaking | ParticleMeshNative.BuildFlagWriteBakeMeta;
+                if (baking) flags |= ParticleMeshNative.BuildFlagBaking | ParticleMeshNative.BuildFlagWriteBakeMeta;
                 bool hierarchyLocal = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
                     && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local;
                 if (hierarchyLocal) flags |= ParticleMeshNative.BuildFlagHierarchyLocal;
@@ -212,47 +251,47 @@ namespace UnityEngine
                 if (ps.m_Size.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagSizeEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_Size.x, ps.m_Size.x.mode, ref curves[ParticleMeshNative.CurveSizeX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in ps.m_Size.x, ps.m_Size.x.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeX], ref keys, ref keyCount);
                     if (ps.m_Size.separateAxes)
                     {
                         flags |= ParticleMeshNative.BuildFlagSizeSeparateAxes;
-                        ParticleNative.PackModuleCurve(in ps.m_Size.y, ps.m_Size.y.mode, ref curves[ParticleMeshNative.CurveSizeY], ref keys, ref keyCount);
-                        ParticleNative.PackModuleCurve(in ps.m_Size.z, ps.m_Size.z.mode, ref curves[ParticleMeshNative.CurveSizeZ], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_Size.y, ps.m_Size.y.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_Size.z, ps.m_Size.z.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeZ], ref keys, ref keyCount);
                     }
                 }
                 if (ps.m_SizeBySpeed.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagSizeBySpeedEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.x, ps.m_SizeBySpeed.x.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.x, ps.m_SizeBySpeed.x.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedX], ref keys, ref keyCount);
                     if (ps.m_SizeBySpeed.separateAxes)
                     {
                         flags |= ParticleMeshNative.BuildFlagSizeBySpeedSeparateAxes;
-                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.y, ps.m_SizeBySpeed.y.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedY], ref keys, ref keyCount);
-                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.z, ps.m_SizeBySpeed.z.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.y, ps.m_SizeBySpeed.y.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.z, ps.m_SizeBySpeed.z.mode, ref curves[curveOffset + ParticleMeshNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
                     }
                 }
                 if (ps.m_Noise.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagNoiseEnabled;
-                    ParticleNative.PackModuleCurve(in ps.m_Noise.sizeAmount, ps.m_Noise.sizeAmount.mode, ref curves[ParticleMeshNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in ps.m_Noise.sizeAmount, ps.m_Noise.sizeAmount.mode, ref curves[curveOffset + ParticleMeshNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
                 }
                 if (ps.m_Color.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagColorEnabled;
-                    ParticleMeshNative.PackMinMaxGradient(in ps.m_Color.color, ref gradients[ParticleMeshNative.GradColorOverLifetime],
+                    ParticleMeshNative.PackMinMaxGradient(in ps.m_Color.color, ref gradients[gradOffset + ParticleMeshNative.GradColorOverLifetime],
                         ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
                 }
                 if (ps.m_ColorBySpeed.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagColorBySpeedEnabled;
-                    ParticleMeshNative.PackMinMaxGradient(in ps.m_ColorBySpeed.color, ref gradients[ParticleMeshNative.GradColorBySpeed],
+                    ParticleMeshNative.PackMinMaxGradient(in ps.m_ColorBySpeed.color, ref gradients[gradOffset + ParticleMeshNative.GradColorBySpeed],
                         ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
                 }
                 if (sheet.enabled)
                 {
                     flags |= ParticleMeshNative.BuildFlagSheetEnabled;
-                    ParticleNative.PackModuleCurve(in sheet.frameOverTime, sheet.frameOverTime.mode, ref curves[ParticleMeshNative.CurveSheetFrame], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in sheet.startFrame, sheet.startFrame.mode, ref curves[ParticleMeshNative.CurveSheetStartFrame], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in sheet.frameOverTime, sheet.frameOverTime.mode, ref curves[curveOffset + ParticleMeshNative.CurveSheetFrame], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in sheet.startFrame, sheet.startFrame.mode, ref curves[curveOffset + ParticleMeshNative.CurveSheetStartFrame], ref keys, ref keyCount);
                 }
 
                 byte custom1Mode = 0, custom2Mode = 0, custom1Comp = 0, custom2Comp = 0;
@@ -262,7 +301,7 @@ namespace UnityEngine
                     custom1Mode = (byte)m1;
                     if (m1 == ParticleSystemCustomDataMode.Color)
                     {
-                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[0], ref gradients[ParticleMeshNative.GradCustom1Color],
+                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[0], ref gradients[gradOffset + ParticleMeshNative.GradCustom1Color],
                             ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
                     }
                     else if (m1 == ParticleSystemCustomDataMode.Vector)
@@ -271,7 +310,7 @@ namespace UnityEngine
                         custom1Comp = (byte)cnt;
                         for (int k = 0; k < cnt; k++)
                             ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[0, k], ps.m_CustomData.vectors[0, k].mode,
-                                ref curves[ParticleMeshNative.CurveCustom1Base + k], ref keys, ref keyCount);
+                                ref curves[curveOffset + ParticleMeshNative.CurveCustom1Base + k], ref keys, ref keyCount);
                     }
                 }
                 if (needCustom2)
@@ -280,7 +319,7 @@ namespace UnityEngine
                     custom2Mode = (byte)m2;
                     if (m2 == ParticleSystemCustomDataMode.Color)
                     {
-                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[1], ref gradients[ParticleMeshNative.GradCustom2Color],
+                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[1], ref gradients[gradOffset + ParticleMeshNative.GradCustom2Color],
                             ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
                     }
                     else if (m2 == ParticleSystemCustomDataMode.Vector)
@@ -289,11 +328,10 @@ namespace UnityEngine
                         custom2Comp = (byte)cnt;
                         for (int k = 0; k < cnt; k++)
                             ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[1, k], ps.m_CustomData.vectors[1, k].mode,
-                                ref curves[ParticleMeshNative.CurveCustom2Base + k], ref keys, ref keyCount);
+                                ref curves[curveOffset + ParticleMeshNative.CurveCustom2Base + k], ref keys, ref keyCount);
                     }
                 }
 
-                var scale = ps.EmitterScale();
                 var systemRotation = ps.transform.rotation;
                 var localFrame = hierarchyLocal
                     ? LinearPart(toWorld) : Matrix4x4.TRS(Vector3.zero, systemRotation, scale);
@@ -302,7 +340,7 @@ namespace UnityEngine
                 int uvChannels = (m_StreamFloats + 3) / 4;
                 if (m_MeshUv1) uvChannels = Math.Max(uvChannels, 2);
 
-                cfg = new NativeParticleBuildConfig
+                return new NativeParticleBuildConfig
                 {
                     Flags = flags,
                     RenderMode = (byte)r.m_RenderMode,
@@ -343,7 +381,66 @@ namespace UnityEngine
                     CustomRun = ps.m_CustomRun,
                     View = ParticleMeshNative.PackView(in view),
                 };
-                return true;
+            }
+
+            internal NativeTrailBuildConfig PackTrailBuildConfig(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                in Matrix4x4 toWorld,
+                in Vector3 scale,
+                int streamCount,
+                bool fastDefaultUv,
+                ref NativeParticleKeyframe[] keys,
+                ref int keyCount,
+                ref GradientColorKey[] colorKeys,
+                ref int colorKeyCount,
+                ref GradientAlphaKey[] alphaKeys,
+                ref int alphaKeyCount)
+            {
+                var T = ps.m_Trails;
+                float uniformScale = Mathf.Pow(Mathf.Abs(scale.x * scale.y * scale.z), 1f / 3f);
+                bool meshMode = r != null && r.m_RenderMode == ParticleSystemRenderMode.Mesh;
+                float maximumSize = ps.m_Main.startSizeX.MaxValue;
+                if (ps.m_Main.startSize3D)
+                    maximumSize = meshMode
+                        ? Mathf.Pow(maximumSize * ps.m_Main.startSizeY.MaxValue * ps.m_Main.startSizeZ.MaxValue, 1f / 3f)
+                        : Mathf.Sqrt(maximumSize * ps.m_Main.startSizeY.MaxValue);
+
+                NativeParticleCurve widthCurve = default;
+                ParticleNative.PackModuleCurve(in T.widthOverTrail, T.widthOverTrail.mode, ref widthCurve, ref keys, ref keyCount);
+
+                NativeParticleGradient colorGrad = default;
+                ParticleMeshNative.PackMinMaxGradient(in T.colorOverTrail, ref colorGrad,
+                    ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+
+                uint flags = 0;
+                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.TrailFlagMeasured;
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
+                if (T.worldSpace) flags |= ParticleMeshNative.TrailFlagWorldSpace;
+                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World) flags |= ParticleMeshNative.TrailFlagSimWorld;
+                if (T.sizeAffectsWidth) flags |= ParticleMeshNative.TrailFlagSizeAffectsWidth;
+                if (m_StreamNormals) flags |= ParticleMeshNative.TrailFlagStreamNormals;
+                if (m_StreamTangents) flags |= ParticleMeshNative.TrailFlagStreamTangents;
+                if (m_StreamColors) flags |= ParticleMeshNative.TrailFlagStreamColors;
+                if (fastDefaultUv) flags |= ParticleMeshNative.TrailFlagFastDefaultUv;
+
+                int uvChannels = (m_StreamFloats + 3) / 4;
+                return new NativeTrailBuildConfig
+                {
+                    Flags = flags,
+                    TextureMode = (byte)T.textureMode,
+                    StreamCount = (byte)streamCount,
+                    UvChannelCount = (byte)uvChannels,
+                    ToWorld = toWorld,
+                    TrailTime = ps.m_TrailTime,
+                    UniformScale = uniformScale,
+                    MaximumSize = maximumSize,
+                    TextureScaleX = T.textureScale.x,
+                    View = ParticleMeshNative.PackView(in view),
+                    WidthOverTrail = widthCurve,
+                    ColorOverTrail = colorGrad,
+                };
             }
 
             byte ComputeUvChannelMask()
@@ -960,56 +1057,17 @@ namespace UnityEngine
                 int maxVerts = (int)maxVertsLong;
                 int maxIndices = (int)maxIndicesLong;
 
-                var T = ps.m_Trails;
-                var toWorld = simulationPose ?? (T.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld());
+                var toWorld = simulationPose ?? (ps.m_Trails.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld());
                 var scale = ps.EmitterScale();
-                float uniformScale = Mathf.Pow(Mathf.Abs(scale.x * scale.y * scale.z), 1f / 3f);
-                bool meshMode = r != null && r.m_RenderMode == ParticleSystemRenderMode.Mesh;
-                float maximumSize = ps.m_Main.startSizeX.MaxValue;
-                if (ps.m_Main.startSize3D)
-                    maximumSize = meshMode
-                        ? Mathf.Pow(maximumSize * ps.m_Main.startSizeY.MaxValue * ps.m_Main.startSizeZ.MaxValue, 1f / 3f)
-                        : Mathf.Sqrt(maximumSize * ps.m_Main.startSizeY.MaxValue);
-
                 var keys = ParticleNative.EnsureKeys(0);
                 int keyCount = 0;
-                NativeParticleCurve widthCurve = default;
-                ParticleNative.PackModuleCurve(in T.widthOverTrail, T.widthOverTrail.mode, ref widthCurve, ref keys, ref keyCount);
-
                 var colorKeys = ParticleMeshNative.EnsureColorKeys(0);
                 int ckCount = 0;
                 var alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
                 int akCount = 0;
-                NativeParticleGradient colorGrad = default;
-                ParticleMeshNative.PackMinMaxGradient(in T.colorOverTrail, ref colorGrad, ref colorKeys, ref ckCount, ref alphaKeys, ref akCount);
-
-                uint flags = 0;
-                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.TrailFlagMeasured;
-                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
-                if (T.worldSpace) flags |= ParticleMeshNative.TrailFlagWorldSpace;
-                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World) flags |= ParticleMeshNative.TrailFlagSimWorld;
-                if (T.sizeAffectsWidth) flags |= ParticleMeshNative.TrailFlagSizeAffectsWidth;
-                if (m_StreamNormals) flags |= ParticleMeshNative.TrailFlagStreamNormals;
-                if (m_StreamTangents) flags |= ParticleMeshNative.TrailFlagStreamTangents;
-                if (m_StreamColors) flags |= ParticleMeshNative.TrailFlagStreamColors;
-                if (fastDefaultUv) flags |= ParticleMeshNative.TrailFlagFastDefaultUv;
-
-                int uvChannels = (m_StreamFloats + 3) / 4;
-                var cfg = new NativeTrailBuildConfig
-                {
-                    Flags = flags,
-                    TextureMode = (byte)T.textureMode,
-                    StreamCount = (byte)streamCount,
-                    UvChannelCount = (byte)uvChannels,
-                    ToWorld = toWorld,
-                    TrailTime = ps.m_TrailTime,
-                    UniformScale = uniformScale,
-                    MaximumSize = maximumSize,
-                    TextureScaleX = T.textureScale.x,
-                    View = ParticleMeshNative.PackView(in view),
-                    WidthOverTrail = widthCurve,
-                    ColorOverTrail = colorGrad,
-                };
+                var cfg = PackTrailBuildConfig(
+                    r, ps, in view, in toWorld, in scale, streamCount, fastDefaultUv,
+                    ref keys, ref keyCount, ref colorKeys, ref ckCount, ref alphaKeys, ref akCount);
 
                 if (nativeBufferId != 0)
                 {
@@ -1056,6 +1114,7 @@ namespace UnityEngine
                 }
                 else
                 {
+                    int uvChannels = cfg.UvChannelCount;
                     Reserve(maxVerts, maxIndices);
                     PrepareGeometryUvBuffers(uvChannels, meshUv1: false);
                     outPos = Positions;

@@ -1145,10 +1145,24 @@ impl UnityRenderer {
         // Steady-state fast path for dynamic particle/trail meshes whose existing GPU buffers
         // already cover the new upload: stage directly in place without removing/reinserting the
         // `GpuMesh`, allocating a fresh `Vec<SubMesh>`, or churning `wgpu::Buffer` handles.
-        let v_size = (mesh.vertex_bytes.len() as u64).max(16).next_multiple_of(4);
+        let v_len = mesh.vertex_bytes.len();
+        let v_aligned = v_len.next_multiple_of(4);
+        let v_size = (v_aligned as u64).max(16);
         let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
-        let i_size = (idx_bytes.len() as u64).max(16).next_multiple_of(4);
-        if mesh.extra_vertices.is_none()
+        let i_len = idx_bytes.len();
+        let i_aligned = i_len.next_multiple_of(4);
+        let i_size = (i_aligned as u64).max(16);
+        let staged_bytes = self.batch.pre_stage_uploads.len()
+            + self.batch.pre_stage_direct_bytes
+            + self.batch.staging_uploads.len();
+        let both_fit_staging = v_aligned <= MAX_COALESCED_UPLOAD_BYTES
+            && i_aligned <= MAX_COALESCED_UPLOAD_BYTES
+            && staged_bytes
+                .saturating_add(v_aligned)
+                .saturating_add(i_aligned)
+                <= MAX_STAGING_BATCH_BYTES;
+        if both_fit_staging
+            && mesh.extra_vertices.is_none()
             && !self.mesh_has_gpu_indices(handle)
             && let Some((vertex_buf, index_buf)) =
                 self.resources.meshes.get(&handle).and_then(|m| {
@@ -1159,34 +1173,50 @@ impl UnityRenderer {
                     }
                 })
         {
-            let v_ok = mesh.vertex_bytes.is_empty()
-                || self.stage_direct_write(&vertex_buf, 0, &mesh.vertex_bytes);
+            let v_ok = v_len == 0 || self.stage_direct_write(&vertex_buf, 0, &mesh.vertex_bytes);
             if v_ok {
-                let i_ok =
-                    idx_bytes.is_empty() || self.stage_direct_write(&index_buf, 0, idx_bytes);
-                if i_ok {
-                    self.invalidate_mesh_buffers(handle, false);
-                    if let Some(existing) = self.resources.meshes.get_mut(&handle) {
-                        existing.sections = mesh.sections;
-                        existing.all_positions_zero = mesh.all_positions_zero;
-                        let sub = resources::SubMesh {
-                            start: 0,
-                            count: mesh.index_count,
-                            quad_start: 0,
-                            quad_count: 0,
-                            base_vertex: 0,
-                            topology: resources::Topology::Triangles,
-                        };
-                        if existing.submeshes.len() == 1 {
-                            existing.submeshes[0] = sub;
-                        } else {
-                            existing.submeshes.clear();
-                            existing.submeshes.push(sub);
-                        }
+                let i_ok = i_len == 0 || self.stage_direct_write(&index_buf, 0, idx_bytes);
+                if !i_ok {
+                    // Vertex upload already succeeded in place; fall back only for the index
+                    // buffer without duplicating the staged vertex copy.
+                    self.batch
+                        .pre_stage_copies
+                        .retain(|c| c.destination != index_buf);
+                    if self.batch.pre_stage_direct_targets.remove(&index_buf) {
+                        self.batch
+                            .pre_stage_direct_copies
+                            .retain(|c| c.destination != index_buf);
                     }
-                    crate::protocol::owned::recycle_prepacked_mesh(mesh);
-                    return;
+                    let _ = resources::write_buffer(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        Some(index_buf),
+                        idx_bytes,
+                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                        "unbound indices",
+                    );
                 }
+                self.invalidate_mesh_buffers(handle, false);
+                if let Some(existing) = self.resources.meshes.get_mut(&handle) {
+                    existing.sections = mesh.sections;
+                    existing.all_positions_zero = mesh.all_positions_zero;
+                    let sub = resources::SubMesh {
+                        start: 0,
+                        count: mesh.index_count,
+                        quad_start: 0,
+                        quad_count: 0,
+                        base_vertex: 0,
+                        topology: resources::Topology::Triangles,
+                    };
+                    if existing.submeshes.len() == 1 {
+                        existing.submeshes[0] = sub;
+                    } else {
+                        existing.submeshes.clear();
+                        existing.submeshes.push(sub);
+                    }
+                }
+                crate::protocol::owned::recycle_prepacked_mesh(mesh);
+                return;
             }
         }
 

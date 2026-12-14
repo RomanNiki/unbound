@@ -2153,49 +2153,57 @@ namespace Unbound.Runtime
             {
                 var ps = snapshot[i];
                 if (ps == null || !ps.m_Registered || s_BatchSubTargets.Contains(ps)) continue;
-                if (!ps.TryPrepareBatchStep(out float usedDt, out bool deathSubs, out bool savePreStep, out var marks))
-                    continue;
-
-                if (s_BatchSystems.Length <= jobCount)
+                try
                 {
-                    int next = Math.Max(jobCount + 1, s_BatchSystems.Length * 2);
-                    Array.Resize(ref s_BatchSystems, next);
-                    Array.Resize(ref s_BatchJobs, next);
-                    Array.Resize(ref s_BatchCfgs, next);
-                    Array.Resize(ref s_BatchResults, next);
-                    Array.Resize(ref s_BatchCurves, next * ParticleNative.CurveSlotsPerSystem);
+                    if (!ps.TryPrepareBatchStep(out float usedDt, out bool deathSubs, out bool savePreStep, out var marks))
+                        continue;
+
+                    if (s_BatchSystems.Length <= jobCount)
+                    {
+                        int next = Math.Max(jobCount + 1, s_BatchSystems.Length * 2);
+                        Array.Resize(ref s_BatchSystems, next);
+                        Array.Resize(ref s_BatchJobs, next);
+                        Array.Resize(ref s_BatchCfgs, next);
+                        Array.Resize(ref s_BatchResults, next);
+                        Array.Resize(ref s_BatchCurves, next * ParticleNative.CurveSlotsPerSystem);
+                    }
+
+                    int curveBase = jobCount * ParticleNative.CurveSlotsPerSystem;
+                    ps.PackNativeStepConfig(usedDt, deathSubs, savePreStep, s_BatchCurves, curveBase,
+                        ref keys, ref keyCount, out s_BatchCfgs[jobCount], out bool passForceRandom);
+
+                    s_BatchSystems[jobCount] = ps;
+                    s_BatchJobs[jobCount] = new NativeParticleStepBatchJob
+                    {
+                        Particles = (ParticleSystem.Particle*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_Particles)),
+                        Marks = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(marks)),
+                        SlotPoints = (deathSubs || savePreStep) && ps.m_SlotPoints.Length >= ps.m_Count
+                            ? (Vector3*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                                ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_SlotPoints))
+                            : null,
+                        ForceRandom = passForceRandom
+                            ? (Random.State*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                                ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_ForceRandom))
+                            : null,
+                        PreStepAges = savePreStep && ps.m_PreStepAges.Length >= ps.m_Count
+                            ? (float*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                                ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_PreStepAges))
+                            : null,
+                        Count = (uint)ps.m_Count,
+                        CfgIndex = (uint)jobCount,
+                    };
+                    jobCount++;
+                    s_BatchCount = jobCount;
                 }
-
-                int curveBase = jobCount * ParticleNative.CurveSlotsPerSystem;
-                ps.PackNativeStepConfig(usedDt, deathSubs, savePreStep, s_BatchCurves, curveBase,
-                    ref keys, ref keyCount, out s_BatchCfgs[jobCount], out bool passForceRandom);
-
-                s_BatchSystems[jobCount] = ps;
-                s_BatchJobs[jobCount] = new NativeParticleStepBatchJob
+                catch (Exception e)
                 {
-                    Particles = (ParticleSystem.Particle*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                        ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_Particles)),
-                    Marks = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                        ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(marks)),
-                    SlotPoints = (deathSubs || savePreStep) && ps.m_SlotPoints.Length >= ps.m_Count
-                        ? (Vector3*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_SlotPoints))
-                        : null,
-                    ForceRandom = passForceRandom
-                        ? (Random.State*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_ForceRandom))
-                        : null,
-                    PreStepAges = savePreStep && ps.m_PreStepAges.Length >= ps.m_Count
-                        ? (float*)System.Runtime.CompilerServices.Unsafe.AsPointer(
-                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_PreStepAges))
-                        : null,
-                    Count = (uint)ps.m_Count,
-                    CfgIndex = (uint)jobCount,
-                };
-                jobCount++;
+                    ps.ClearBatchStepState();
+                    Debug.LogException(e, ps);
+                }
             }
 
-            s_BatchCount = jobCount;
             if (jobCount == 0) return;
 
             fixed (NativeParticleStepBatchJob* jobsPtr = s_BatchJobs)
