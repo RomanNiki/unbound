@@ -921,6 +921,14 @@ namespace Unbound.Runtime
                 using (Enter(s_Locals[i])) SyncCurrent();
         }
 
+        static bool HasAttachedCollider(Rigidbody2D rb, Body body)
+        {
+            if (body.Fixtures.Count > 0) return true;
+            for (int j = 0; j < s_Colliders.Count; j++)
+                if (ReferenceEquals(s_Colliders[j].m_AttachedBody, rb)) return true;
+            return false;
+        }
+
         static void SyncCurrent()
         {
             if (s_World == null) return;
@@ -936,7 +944,11 @@ namespace Unbound.Runtime
                 PoseOf(t, out var position, out var angle);
                 if (position.Equals(rb.m_SyncPosition) && angle == rb.m_SyncAngle) continue;
                 body.SetTransform(ToB2(position), angle);
-                if (body.BodyType != BodyType.StaticBody) body.IsAwake = true;
+                // Syncing a transform wakes a non-static body only when it has an attached collider
+                // (matches the Unity 6000.0.71f1 Editor: a sleeping collider-less body moved via
+                // Transform stays asleep).
+                if (body.BodyType != BodyType.StaticBody && !body.IsAwake && HasAttachedCollider(rb, body))
+                    body.IsAwake = true;
                 rb.m_SyncPosition = position;
                 rb.m_SyncAngle = angle;
                 rb.m_PreviousPosition = rb.m_CurrentPosition = position;

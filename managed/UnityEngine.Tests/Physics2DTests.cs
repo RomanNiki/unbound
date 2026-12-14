@@ -907,5 +907,52 @@ Physics2DSettings:
             Assert.False(rb.IsSleeping());
         }
 
+        [Fact]
+        public void SyncTransformsKeepsSleepingColliderlessBodyAsleepAndWakesBodyWithCollider()
+        {
+            Physics2D.gravity = new Vector2(0f, -17f);
+            Physics2D.autoSyncTransforms = false;
+
+            // Collider-less StartAsleep body (prefab-like: configured before activation):
+            // moving Transform + SyncTransforms updates pose without waking.
+            var bare = new GameObject("bare");
+            bare.SetActive(false);
+            var bareRb = bare.AddComponent<Rigidbody2D>();
+            bareRb.sleepMode = RigidbodySleepMode2D.StartAsleep;
+            bareRb.gravityScale = 10f;
+            bare.SetActive(true);
+            Physics2D.SyncTransforms();
+            Assert.True(bareRb.IsSleeping());
+
+            bare.transform.position = new Vector3(-28f, -54f, 0f);
+            Physics2D.SyncTransforms();
+            Assert.True(bareRb.IsSleeping());
+            Assert.Equal(new Vector2(-28f, -54f), bareRb.position);
+
+            for (int i = 0; i < 10; i++) Physics2D.Simulate(Dt);
+            Assert.True(bareRb.IsSleeping());
+            Assert.Equal(-54f, bare.transform.position.y, 4);
+
+            // Direct Rigidbody2D.position setter still wakes a collider-less sleeping body.
+            bareRb.position = new Vector2(-20f, -50f);
+            Assert.False(bareRb.IsSleeping());
+
+            // Control: a StartAsleep body with an attached Collider2D DOES wake on Transform move + SyncTransforms.
+            var solid = new GameObject("solid");
+            solid.SetActive(false);
+            var solidRb = solid.AddComponent<Rigidbody2D>();
+            solidRb.sleepMode = RigidbodySleepMode2D.StartAsleep;
+            solid.AddComponent<BoxCollider2D>();
+            solid.SetActive(true);
+            Physics2D.SyncTransforms();
+            Assert.True(solidRb.IsSleeping());
+
+            solid.transform.position = new Vector3(10f, 20f, 0f);
+            Physics2D.SyncTransforms();
+            Assert.False(solidRb.IsSleeping());
+            for (int i = 0; i < 5; i++) Physics2D.Simulate(Dt);
+            Assert.True(solid.transform.position.y < 20f);
+        }
+
     }
 }
