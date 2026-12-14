@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 7;
+const PRECOMPILE_CACHE_VERSION: u32 = 8;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -219,15 +219,26 @@ pub fn precompile_project_shaders(
             }
         }
     }
-    // Include every `.shader` authored under Assets/, generated from ShaderGraph, or explicitly discovered.
+    // Include every `.shader` authored under Assets/, under any resolved package's `Resources/`
+    // directory (excluding Editor/Tests/hidden `~` folders), generated from ShaderGraph, or
+    // explicitly discovered.
+    let package_roots: Vec<PathBuf> = project.packages.iter().map(|p| p.root.clone()).collect();
     for path in
         collect_asset_shader_files(&project.assets, &generated_dirs, &target.extra_shader_files)
+            .into_iter()
+            .chain(collect_package_resources_shader_files(&package_roots))
     {
         if let Ok(bytes) = fs::read(&path) {
             let text = String::from_utf8_lossy(&bytes);
             if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
                 wanted.insert(name.to_string());
             }
+        }
+    }
+    // Include every shader listed in ProjectSettings/GraphicsSettings.asset `m_AlwaysIncludedShaders`.
+    for name in collect_always_included_shaders(&project.root, &guid_to_shader_name) {
+        if index.path_of(&name).is_some() {
+            wanted.insert(name);
         }
     }
     // Include every shader referenced by a project material.
@@ -1042,6 +1053,114 @@ fn collect_asset_shader_files(
     out.into_iter().collect()
 }
 
+/// Collects `.shader` files inside any runtime `Resources/` directory of resolved UPM packages,
+/// skipping Unity hidden (`~` / `.`) directories as well as `Editor/` and `Tests/` folders.
+fn collect_package_resources_shader_files(package_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for pkg_root in package_roots {
+        if !pkg_root.is_dir() {
+            continue;
+        }
+        let walker = WalkDir::new(pkg_root).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if !entry.file_type().is_dir() {
+                return true;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            !name.starts_with('.')
+                && !name.ends_with('~')
+                && !name.eq_ignore_ascii_case("Editor")
+                && !name.eq_ignore_ascii_case("Tests")
+        });
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
+            {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(pkg_root) else {
+                continue;
+            };
+            let in_resources = rel.parent().is_some_and(|parent| {
+                parent.components().any(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("Resources"))
+                })
+            });
+            if in_resources {
+                out.insert(path.to_path_buf());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Extracts shader names listed in `ProjectSettings/GraphicsSettings.asset` under
+/// `m_AlwaysIncludedShaders:` by mapping their GUIDs through `guid_to_shader_name`.
+fn collect_always_included_shaders(
+    project_root: &Path,
+    guid_to_shader_name: &HashMap<String, String>,
+) -> Vec<String> {
+    let gs = project_root
+        .join("ProjectSettings")
+        .join("GraphicsSettings.asset");
+    let Ok(text) = fs::read_to_string(gs) else {
+        return Vec::new();
+    };
+    let mut out = BTreeSet::new();
+    let mut in_section = false;
+    let mut section_indent = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(rest) = trimmed.strip_prefix("m_AlwaysIncludedShaders:") {
+            in_section = rest.trim() != "[]";
+            section_indent = indent;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if indent <= section_indent && !trimmed.starts_with('-') {
+            in_section = false;
+            continue;
+        }
+        if let Some(guid) = extract_inline_guid(trimmed) {
+            if let Some(name) = guid_to_shader_name.get(&guid) {
+                out.insert(name.clone());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn extract_inline_guid(line: &str) -> Option<String> {
+    let idx = line.find("guid:")?;
+    let rest = line[idx + 5..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(rest.len());
+    if end == 32 {
+        Some(rest[..end].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn harvest_material_keywords(
     project: &Project,
     guid_to_shader_name: &HashMap<String, String>,
@@ -1462,5 +1581,69 @@ SubShader {
         let generated = unbound_shaders::fixed::generate(&parsed.passes[0].states.fixed_function())
             .expect("fixed-function codegen should succeed");
         assert_eq!(program_key(true, &generated), job.program_key);
+    }
+
+    #[test]
+    fn collects_package_resources_and_always_included_shaders() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbound-pkg-res-shaders-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pkg = tmp.join("Packages").join("com.example.effects");
+        let ps = tmp.join("ProjectSettings");
+        fs::create_dir_all(pkg.join("Resources/Sub")).unwrap();
+        fs::create_dir_all(pkg.join("Shaders")).unwrap();
+        fs::create_dir_all(pkg.join("Editor/Resources")).unwrap();
+        fs::create_dir_all(pkg.join("Tests/Resources")).unwrap();
+        fs::create_dir_all(pkg.join("Samples~/Demo/Resources")).unwrap();
+        fs::create_dir_all(&ps).unwrap();
+
+        let runtime_res = pkg.join("Resources/Sub/Effect.shader");
+        fs::write(&runtime_res, "Shader \"Hidden/Example/Effect\" {}").unwrap();
+        fs::write(
+            pkg.join("Shaders/Unused.shader"),
+            "Shader \"Example/Unused\" {}",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("Editor/Resources/Ed.shader"),
+            "Shader \"Example/Ed\" {}",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("Tests/Resources/Test.shader"),
+            "Shader \"Example/Test\" {}",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("Samples~/Demo/Resources/Sample.shader"),
+            "Shader \"Example/Sample\" {}",
+        )
+        .unwrap();
+
+        let found = collect_package_resources_shader_files(&[pkg.clone()]);
+        assert_eq!(found, vec![runtime_res]);
+
+        // Also test GraphicsSettings.asset `m_AlwaysIncludedShaders`.
+        fs::write(
+            ps.join("GraphicsSettings.asset"),
+            r#"%YAML 1.1
+--- !u!30 &1
+GraphicsSettings:
+  m_AlwaysIncludedShaders:
+  - {fileID: 4800000, guid: aabbccdd11223344556677889900aabb, type: 3}
+  - {fileID: 4800000, guid: 0000000000000000f000000000000000, type: 0}
+  m_PreloadedShaders: []
+"#,
+        )
+        .unwrap();
+        let mut guids = HashMap::new();
+        guids.insert(
+            "aabbccdd11223344556677889900aabb".to_string(),
+            "Custom/AlwaysIncluded".to_string(),
+        );
+        let always = collect_always_included_shaders(&tmp, &guids);
+        assert_eq!(always, vec!["Custom/AlwaysIncluded".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
