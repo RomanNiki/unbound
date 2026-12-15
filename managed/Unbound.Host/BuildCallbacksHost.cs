@@ -183,6 +183,7 @@ public static class BuildCallbacksHost
 
     internal static BuildCallbacksPrepareResponse Prepare(BuildCallbacksSetup setup)
     {
+        UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
         Application.s_BatchMode = true;
         var compiled = setup.Compilation.Assemblies.Count > 0
             ? Entry.Compiler.Compile(setup.Compilation)
@@ -430,6 +431,7 @@ public static class BuildCallbacksHost
 
     internal static RunBuildCallbacksResponse Run(RunBuildCallbacksRequest request)
     {
+        UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
         var options = request.Release ? BuildOptions.None : BuildOptions.Development;
         var result = request.Phase == "postprocess"
             ? (request.Succeeded ? BuildResult.Succeeded : BuildResult.Failed)

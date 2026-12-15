@@ -6,7 +6,7 @@
 //! calculation entirely in Rust (`unbound-bundle`), while managed `UnityEditor` provides the thin
 //! Unity C# API surface.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,8 @@ struct InspectedObject {
     is_representation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     script_guid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    script_local_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -195,16 +197,24 @@ fn extract_pptr_refs(
     }
 }
 
-fn doc_script_guid(doc: &Document) -> Option<String> {
+fn doc_script_ref(doc: &Document) -> (Option<String>, Option<i64>) {
     if doc.class_id != 114 {
-        return None;
+        return (None, None);
     }
-    doc.body
-        .get("m_Script")
-        .and_then(|v| v.get("guid"))
+    let Some(script) = doc.body.get("m_Script") else {
+        return (None, None);
+    };
+    let guid = script
+        .get("guid")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_ascii_lowercase());
+    let local_id = script
+        .get("fileID")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&id| id != 0);
+    (guid, local_id)
 }
 
 fn load_yaml_or_binary_docs(s: &RuntimeState, file: &Path) -> Result<Vec<Document>> {
@@ -306,12 +316,15 @@ fn resolve_asset_file(
             return Some((asset.guid.to_string(), asset.file.clone()));
         }
         let candidate = PathBuf::from(&norm);
-        if candidate.is_file() {
-            return Some((guid_str.to_ascii_lowercase(), candidate));
-        }
-        let in_root = s.project_root.join(&norm);
-        if in_root.is_file() {
-            return Some((guid_str.to_ascii_lowercase(), in_root));
+        if candidate.is_absolute() {
+            if candidate.is_file() {
+                return Some((guid_str.to_ascii_lowercase(), candidate));
+            }
+        } else {
+            let in_root = s.project_root.join(&norm);
+            if in_root.is_file() {
+                return Some((guid_str.to_ascii_lowercase(), in_root));
+            }
         }
     }
     None
@@ -379,7 +392,10 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     continue;
                 }
                 let is_main = if is_prefab {
-                    root_go_id == Some(doc.file_id) || (!has_main && doc.class_id == 1)
+                    match root_go_id {
+                        Some(id) => doc.file_id == id,
+                        None => !has_main && doc.class_id == 1,
+                    }
                 } else {
                     !has_main
                 };
@@ -391,37 +407,52 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                 } else {
                     !matches!(doc.class_id, 1 | 4 | 224) || is_main
                 };
+                let (script_guid, script_local_id) = doc_script_ref(doc);
                 objects.push(InspectedObject {
                     local_id: doc.file_id,
                     class_id: doc.class_id,
                     is_main,
                     is_representation,
-                    script_guid: doc_script_guid(doc),
+                    script_guid,
+                    script_local_id,
                 });
             }
         }
     } else if is_texture_ext(&ext) {
+        let meta_path = PathBuf::from(format!("{}.meta", file.display()));
+        let shape = unbound_assets::meta::peek_texture_meta_shape(&meta_path)
+            .unwrap_or(unbound_assets::texture::TextureShape::Texture2D);
+        let (tex_local_id, tex_class_id) = match shape {
+            unbound_assets::texture::TextureShape::Cube => (8900000, 89),
+            unbound_assets::texture::TextureShape::Texture2DArray => (18700000, 187),
+            unbound_assets::texture::TextureShape::Texture3D => (11700000, 117),
+            unbound_assets::texture::TextureShape::Texture2D => (2800000, 28),
+        };
         objects.push(InspectedObject {
-            local_id: 2800000,
-            class_id: 28,
+            local_id: tex_local_id,
+            class_id: tex_class_id,
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
-        for sprite_id in parse_texture_meta_sprites(&file) {
-            objects.push(InspectedObject {
-                local_id: sprite_id,
-                class_id: 213,
-                is_main: false,
-                is_representation: true,
-                script_guid: None,
-            });
-            references.push(InspectedRef {
-                source_local_id: sprite_id,
-                target_guid: guid.clone(),
-                target_local_id: 2800000,
-                ref_type: 0,
-            });
+        if shape == unbound_assets::texture::TextureShape::Texture2D {
+            for sprite_id in parse_texture_meta_sprites(&file) {
+                objects.push(InspectedObject {
+                    local_id: sprite_id,
+                    class_id: 213,
+                    is_main: false,
+                    is_representation: true,
+                    script_guid: None,
+                    script_local_id: None,
+                });
+                references.push(InspectedRef {
+                    source_local_id: sprite_id,
+                    target_guid: guid.clone(),
+                    target_local_id: 2800000,
+                    ref_type: 0,
+                });
+            }
         }
     } else if is_audio_ext(&ext) {
         objects.push(InspectedObject {
@@ -430,6 +461,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if ext == "shader" {
         objects.push(InspectedObject {
@@ -438,6 +470,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if ext == "compute" {
         objects.push(InspectedObject {
@@ -446,6 +479,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if ext == "cs" {
         objects.push(InspectedObject {
@@ -454,6 +488,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if ext == "ttf" || ext == "otf" {
         objects.push(InspectedObject {
@@ -462,6 +497,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if is_text_ext(&ext) {
         objects.push(InspectedObject {
@@ -470,6 +506,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     } else if is_model_ext(&ext) {
         if let Some(parsed_guid) = Guid::parse(&guid)
@@ -489,6 +526,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     is_main,
                     is_representation: is_rep,
                     script_guid: None,
+                    script_local_id: None,
                 });
             }
         }
@@ -499,6 +537,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                 is_main: true,
                 is_representation: true,
                 script_guid: None,
+                script_local_id: None,
             });
         }
     } else if file.is_file() {
@@ -508,6 +547,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             is_main: true,
             is_representation: true,
             script_guid: None,
+            script_local_id: None,
         });
     }
 
@@ -698,17 +738,46 @@ fn synthesize_texture_and_sprites(
     let meta = PathBuf::from(format!("{}.meta", file.display()));
     let importer = s.current_texture_importer();
     let imported = s.imports.get_or_import(&importer, file, &meta)?;
+    let mut imported =
+        std::sync::Arc::try_unwrap(imported).unwrap_or_else(|shared| (*shared).clone());
+    imported.ensure_mips(&s.imports)?;
     let mut docs = Vec::new();
 
-    // Concatenate mip RGBA32 data into the bundle's `.resS` stream.
+    let (class_id, type_name, file_id, tex_dim) = match imported.settings.shape {
+        unbound_assets::texture::TextureShape::Texture2D => (28, "Texture2D", 2800000, 2),
+        unbound_assets::texture::TextureShape::Cube => (89, "Cubemap", 8900000, 4),
+        unbound_assets::texture::TextureShape::Texture2DArray => {
+            bail!(
+                "Texture2DArray '{}' is not supported in ContentBuildInterface bundle serialization",
+                file.display()
+            );
+        }
+        unbound_assets::texture::TextureShape::Texture3D => {
+            bail!(
+                "Texture3D '{}' is not supported in ContentBuildInterface bundle serialization",
+                file.display()
+            );
+        }
+    };
+    let texture_format = match imported.format {
+        unbound_assets::texture::TextureFormat::Rgba8 => 4, // RGBA32
+        unbound_assets::texture::TextureFormat::Rgba32F => 20, // RGBAFloat
+    };
+    let image_count = imported.layers.max(1);
+    if imported.mips.is_empty() && imported.width > 0 && imported.height > 0 {
+        bail!(
+            "imported texture '{}' produced no CPU mip data after ensure_mips",
+            file.display()
+        );
+    }
+
+    // Concatenate mip pixel data into the bundle's `.resS` stream.
     let offset = res_s_buf.len();
-    let mut mip_count = 0usize;
     for mip in &imported.mips {
         res_s_buf.extend_from_slice(&mip.data);
-        mip_count += 1;
     }
     let size = res_s_buf.len() - offset;
-    let mip_count = mip_count.max(1);
+    let mip_count = (imported.mips.len() / image_count as usize).max(1);
 
     let wrap_mode = |m: unbound_assets::texture::WrapMode| -> i32 {
         match m {
@@ -729,14 +798,14 @@ fn synthesize_texture_and_sprites(
         ("m_Width".to_string(), scalar(imported.width)),
         ("m_Height".to_string(), scalar(imported.height)),
         ("m_CompleteImageSize".to_string(), scalar(size)),
-        ("m_TextureFormat".to_string(), scalar(4)), // RGBA32
+        ("m_TextureFormat".to_string(), scalar(texture_format)),
         ("m_MipCount".to_string(), scalar(mip_count)),
         (
             "m_IsReadable".to_string(),
             scalar(u8::from(imported.is_readable)),
         ),
-        ("m_ImageCount".to_string(), scalar(1)),
-        ("m_TextureDimension".to_string(), scalar(2)),
+        ("m_ImageCount".to_string(), scalar(image_count)),
+        ("m_TextureDimension".to_string(), scalar(tex_dim)),
         (
             "m_TextureSettings".to_string(),
             Value::Map(Map::from(vec![
@@ -760,10 +829,10 @@ fn synthesize_texture_and_sprites(
         ),
     ]));
     docs.push(Document {
-        class_id: 28,
-        file_id: 2800000,
+        class_id,
+        file_id,
         stripped: false,
-        type_name: "Texture2D".to_string(),
+        type_name: type_name.to_string(),
         body: tex_body,
     });
 
@@ -1069,6 +1138,32 @@ fn synthesize_text_doc(file: &Path, class_id: i32, type_name: &str) -> Result<Do
     })
 }
 
+fn synthesize_font_doc(file: &Path) -> Result<Document> {
+    let bytes = fs::read(file).with_context(|| format!("reading font {}", file.display()))?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Font");
+    Ok(Document {
+        class_id: 128,
+        file_id: 12800000,
+        stripped: false,
+        type_name: "Font".to_string(),
+        body: Value::Map(Map::from(vec![
+            ("m_Name".to_string(), scalar(stem)),
+            ("m_FontData".to_string(), scalar(hex_lower(&bytes))),
+        ])),
+    })
+}
+
+fn validate_single_file_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        bail!("invalid serialized output fileName '{name}'");
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => bail!("invalid serialized output fileName '{name}'"),
+    }
+}
+
 struct RemapContext<'a> {
     owner_guid: String,
     local_internal_name: &'a str,
@@ -1294,6 +1389,7 @@ fn build_asset_bundle_doc(info: &BundleInfoInput) -> Document {
 
 pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     let req: WriteSerializedRequest = serde_json::from_str(request)?;
+    validate_single_file_name(&req.file_name)?;
     let out_dir = PathBuf::from(&req.output_folder);
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("creating serialized output folder {}", out_dir.display()))?;
@@ -1324,9 +1420,10 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     let mut res_s_buf: Vec<u8> = Vec::new();
     let mut resource_buf: Vec<u8> = Vec::new();
 
-    // Load documents per unique asset GUID once.
+    // Load documents per unique asset GUID once in deterministic order so `.resS`/`.resource`
+    // stream offsets and resulting bundle CRCs are reproducible across runs.
     let mut loaded_assets: HashMap<String, HashMap<i64, Document>> = HashMap::new();
-    let unique_guids: HashSet<String> = req
+    let unique_guids: BTreeSet<String> = req
         .serialize_objects
         .iter()
         .map(|o| o.guid.to_ascii_lowercase())
@@ -1348,26 +1445,38 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
         let docs: Vec<Document> = if is_serialized_asset_ext(&ext) {
-            load_yaml_or_binary_docs(s, &file).unwrap_or_default()
+            load_yaml_or_binary_docs(s, &file)
+                .with_context(|| format!("loading serialized asset {}", file.display()))?
         } else if is_texture_ext(&ext) {
             synthesize_texture_and_sprites(s, &file, &res_s_internal, &mut res_s_buf)
-                .unwrap_or_default()
+                .with_context(|| format!("synthesizing texture {}", file.display()))?
         } else if is_audio_ext(&ext) {
-            synthesize_audio_doc(s, &file, &resource_internal, &mut resource_buf)
-                .map(|d| vec![d])
-                .unwrap_or_default()
+            vec![
+                synthesize_audio_doc(s, &file, &resource_internal, &mut resource_buf)
+                    .with_context(|| format!("synthesizing audio {}", file.display()))?,
+            ]
         } else if ext == "shader" {
-            synthesize_text_doc(&file, 48, "Shader")
-                .map(|d| vec![d])
-                .unwrap_or_default()
+            vec![
+                synthesize_text_doc(&file, 48, "Shader")
+                    .with_context(|| format!("synthesizing shader {}", file.display()))?,
+            ]
+        } else if ext == "compute" {
+            vec![
+                synthesize_text_doc(&file, 72, "ComputeShader")
+                    .with_context(|| format!("synthesizing compute shader {}", file.display()))?,
+            ]
+        } else if ext == "ttf" || ext == "otf" {
+            vec![synthesize_font_doc(&file)?]
         } else if is_text_ext(&ext) {
-            synthesize_text_doc(&file, 49, "TextAsset")
-                .map(|d| vec![d])
-                .unwrap_or_default()
+            vec![
+                synthesize_text_doc(&file, 49, "TextAsset")
+                    .with_context(|| format!("synthesizing text asset {}", file.display()))?,
+            ]
         } else if is_model_ext(&ext) {
-            Guid::parse(&guid)
-                .and_then(|g| crate::state::model_documents_for_guid(g).ok())
-                .unwrap_or_default()
+            let parsed_guid =
+                Guid::parse(&guid).with_context(|| format!("invalid model asset GUID '{guid}'"))?;
+            crate::state::model_documents_for_guid(parsed_guid)
+                .with_context(|| format!("loading model documents for {}", file.display()))?
         } else {
             Vec::new()
         };
@@ -1399,9 +1508,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     // Optional scene documents (WriteSceneSerializedFile).
     if let Some(ref scene_path) = req.scene_path
         && !scene_path.is_empty()
-        && let Some((scene_guid, scene_file)) = resolve_asset_file(s, "", scene_path, "")
-        && let Ok(scene_docs) = load_yaml_or_binary_docs(s, &scene_file)
     {
+        let (scene_guid, scene_file) = resolve_asset_file(s, "", scene_path, "")
+            .with_context(|| format!("resolving scene '{scene_path}'"))?;
+        let scene_docs = load_yaml_or_binary_docs(s, &scene_file)
+            .with_context(|| format!("loading scene {}", scene_file.display()))?;
         remap.owner_guid = scene_guid;
         for mut doc in scene_docs {
             if doc.class_id == 1001 || doc.class_id == 1660057539 {
@@ -1410,6 +1521,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             if doc.file_id == 1 && req.bundle_info.is_some() {
                 continue;
             }
+            remap.used_path_ids.insert(doc.file_id);
             remap.remap_value(&mut doc.body);
             out_docs.push(doc);
         }
@@ -1485,7 +1597,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     }
 
     let mut serialized_objects = Vec::with_capacity(written.objects.len());
+    let mut first_written: Option<(i64, u64, u64)> = None;
     for (path_id, offset, size) in written.objects {
+        if first_written.is_none() {
+            first_written = Some((path_id, offset, size));
+        }
         if let Some(src) = obj_meta_by_path_id.get(&path_id) {
             serialized_objects.push(SerializedObjectOutput {
                 guid: src.guid.clone(),
@@ -1496,19 +1612,22 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                 offset,
                 size,
             });
-        } else if serialized_objects.is_empty() && path_id == 1 {
-            // Ensure at least one SerializedLocation exists for empty/header-only files (SBP
-            // WriteSerializedFiles.CalculateFileMetadata inspects serializedObjects.First).
-            serialized_objects.push(SerializedObjectOutput {
-                guid: "00000000000000000000000000000000".to_string(),
-                local_id: 1,
-                file_type: 0,
-                file_path: String::new(),
-                file_name: req.file_name.clone(),
-                offset,
-                size,
-            });
         }
+    }
+    if serialized_objects.is_empty()
+        && let Some((path_id, offset, size)) = first_written
+    {
+        // Ensure at least one SerializedLocation exists for header-only or scene CAB files
+        // (SBP WriteSerializedFiles.CalculateFileMetadata inspects serializedObjects.First).
+        serialized_objects.push(SerializedObjectOutput {
+            guid: "00000000000000000000000000000000".to_string(),
+            local_id: path_id,
+            file_type: 0,
+            file_path: String::new(),
+            file_name: req.file_name.clone(),
+            offset,
+            size,
+        });
     }
 
     let external_file_references = remap

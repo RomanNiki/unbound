@@ -152,10 +152,19 @@ namespace UnityEditor.Build.Player
                     string dst = Path.Combine(outputFolder, fileName);
                     try
                     {
-                        if (!File.Exists(dst) || new FileInfo(dst).Length != new FileInfo(desc.Dll).Length)
+                        var srcInfo = new FileInfo(desc.Dll);
+                        var dstInfo = new FileInfo(dst);
+                        if (!dstInfo.Exists
+                            || dstInfo.Length != srcInfo.Length
+                            || dstInfo.LastWriteTimeUtc != srcInfo.LastWriteTimeUtc)
+                        {
                             File.Copy(desc.Dll, dst, overwrite: true);
+                        }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"Unbound: PlayerBuildInterface failed to copy '{desc.Dll}' to '{dst}': {ex.Message}");
+                    }
                 }
                 assemblyNames.Add(fileName);
                 sig.Append('|').Append(desc.Name);

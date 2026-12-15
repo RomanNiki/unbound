@@ -444,6 +444,7 @@ namespace UnityEditor
             AssetDatabaseRuntime.ClearInfoCache();
             AssetDatabaseRuntime.BumpPrefabAssetRevision();
             TextureImporter.InvalidateSourceCache(null);
+            UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
             ClearMainTypeAndScriptCaches();
             ApplyRefresh(Native.Call("asset-refresh", "{}"));
             ReimportChanged(ProjectImports.ChangedSinceSeen());
