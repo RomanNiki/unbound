@@ -391,7 +391,7 @@ namespace UnityEditor
         RenderTexture m_RenderTexture;
         Rect m_TargetRect;
         RenderTexture m_SavedActive;
-        Color m_AmbientColor = new Color(0.2f, 0.2f, 0.2f, 1f);
+        Color m_AmbientColor;
         Light[] m_Lights;
         bool m_CleanedUp;
 
@@ -1026,8 +1026,12 @@ namespace UnityEditor.Overlays
     {
         public OverlayToolbar()
         {
-            style.flexDirection = FlexDirection.Row;
             AddToClassList("unity-overlay-toolbar");
+            if (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Overlays/OverlayCommon.uss") is StyleSheet common)
+                styleSheets.Add(common);
+            var themePath = "StyleSheets/Overlays/Overlay" + (EditorGUIUtility.isProSkin ? "Dark" : "Light") + ".uss";
+            if (Unbound.UIElements.UiResources.EditorLoad(themePath) is StyleSheet theme)
+                styleSheets.Add(theme);
         }
 
         public void SetupChildrenAsButtonStrip()
@@ -1183,7 +1187,7 @@ namespace UnityEditor.Toolbars
     {
         public new const string ussClassName = "unity-editor-toolbar-toggle";
         string m_Text = "";
-        string m_TextIcon = "";
+        string m_TextIcon;
         Texture2D m_OnIcon;
         Texture2D m_OffIcon;
 
@@ -1191,11 +1195,11 @@ namespace UnityEditor.Toolbars
         public EditorToolbarToggle(string text) : this() { this.text = text; }
         public EditorToolbarToggle(Texture2D icon) : this() { this.icon = icon; }
         public EditorToolbarToggle(Texture2D onIcon, Texture2D offIcon) : this() { this.onIcon = onIcon; this.offIcon = offIcon; }
-        public EditorToolbarToggle(string textIcon, string label) : this() { m_TextIcon = textIcon ?? ""; text = label; }
+        public EditorToolbarToggle(string textIcon, string label) : this() { m_TextIcon = textIcon; text = label; }
         public EditorToolbarToggle(string text, Texture2D onIcon, Texture2D offIcon) : this() { this.text = text; this.onIcon = onIcon; this.offIcon = offIcon; }
 
         public new string text { get => m_Text; set { m_Text = value ?? ""; base.text = m_Text; } }
-        public string textIcon { get => m_TextIcon; set => m_TextIcon = value ?? ""; }
+        public string textIcon { get => m_TextIcon; set => m_TextIcon = value; }
         public Texture2D icon { get => m_OnIcon; set { m_OnIcon = value; m_OffIcon = value; } }
         public Texture2D onIcon { get => m_OnIcon; set => m_OnIcon = value; }
         public Texture2D offIcon { get => m_OffIcon; set => m_OffIcon = value; }
@@ -1205,19 +1209,63 @@ namespace UnityEditor.Toolbars
 
     public partial class EditorToolbarButton : UnityEditor.UIElements.ToolbarButton
     {
+        readonly Image m_IconElement;
+        readonly TextElement m_TextIconElement;
+        readonly TextElement m_TextElement;
         string m_Text = "";
         string m_TextIcon = "";
         Texture2D m_Icon;
 
-        public EditorToolbarButton() { }
-        public EditorToolbarButton(Action clickEvent) : base(clickEvent) { }
-        public EditorToolbarButton(string text, Action clickEvent) : base(clickEvent) { this.text = text; }
-        public EditorToolbarButton(Texture2D icon, Action clickEvent) : base(clickEvent) { this.icon = icon; }
-        public EditorToolbarButton(string text, Texture2D icon, Action clickEvent) : base(clickEvent) { this.text = text; this.icon = icon; }
+        public EditorToolbarButton() : this((Action)null) { }
 
-        public new string text { get => m_Text; set { m_Text = value ?? ""; base.text = m_Text; } }
-        internal string textIcon { get => m_TextIcon; set => m_TextIcon = value ?? ""; }
-        public Texture2D icon { get => m_Icon; set => m_Icon = value; }
+        public EditorToolbarButton(Action clickEvent) : base(clickEvent)
+        {
+            AddToClassList(EditorToolbar.elementClassName);
+
+            m_IconElement = new Image { scaleMode = ScaleMode.ScaleToFit };
+            m_IconElement.AddToClassList(EditorToolbar.elementIconClassName);
+            Add(m_IconElement);
+
+            m_TextIconElement = new TextElement { name = "EditorToolbarButtonTextIcon" };
+            m_TextIconElement.AddToClassList(EditorToolbar.elementTextIconClassName);
+            Add(m_TextIconElement);
+
+            m_TextElement = new TextElement { name = "EditorToolbarButtonText" };
+            m_TextElement.AddToClassList(EditorToolbar.elementLabelClassName);
+            Add(m_TextElement);
+        }
+
+        public EditorToolbarButton(string text, Action clickEvent) : this(clickEvent) { this.text = text; }
+        public EditorToolbarButton(Texture2D icon, Action clickEvent) : this(clickEvent) { this.icon = icon; }
+        public EditorToolbarButton(string text, Texture2D icon, Action clickEvent) : this(clickEvent) { this.text = text; this.icon = icon; }
+
+        public new string text
+        {
+            get => m_Text;
+            set
+            {
+                m_Text = value ?? "";
+                m_TextElement.text = m_Text;
+            }
+        }
+        internal string textIcon
+        {
+            get => m_TextIcon;
+            set
+            {
+                m_TextIcon = value ?? "";
+                m_TextIconElement.text = m_TextIcon;
+            }
+        }
+        public Texture2D icon
+        {
+            get => m_Icon;
+            set
+            {
+                m_Icon = value;
+                m_IconElement.image = value;
+            }
+        }
     }
 }
 

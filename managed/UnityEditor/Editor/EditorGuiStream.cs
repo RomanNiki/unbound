@@ -2106,8 +2106,9 @@ namespace Unbound.Editor
                     }
                     default:
                     {
-                        bool isRow = el.style.flexDirection.keyword == StyleKeyword.Undefined
-                            && el.style.flexDirection.value == FlexDirection.Row;
+                        bool isRow = el is UnityEditor.Overlays.OverlayToolbar
+                            || (el.style.flexDirection.keyword == StyleKeyword.Undefined
+                                && el.style.flexDirection.value == FlexDirection.Row);
                         if (isRow) RecordBeginHorizontal();
                         for (int i = 0; i < el.childCount; i++)
                             WalkVisualElement(el[i], serializedObject);

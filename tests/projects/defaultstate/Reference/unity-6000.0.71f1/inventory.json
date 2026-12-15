@@ -2553,6 +2553,12 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Overlays.OverlayToolbar"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "static",
       "type": "UnityEditor.PackageManager.Client"
     },
@@ -2771,6 +2777,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.Presets.PresetType"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.PreviewRenderUtility"
     },
     {
       "category": "scriptable",
@@ -3662,9 +3674,33 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.EditorToolbarModule",
+      "status": "candidate",
+      "type": "UnityEditor.Toolbars.EditorToolbarButton"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditor.Toolbars.EditorToolbarElementAttribute"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.Toolbars.EditorToolbarManager"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.EditorToolbarModule",
+      "status": "candidate",
+      "type": "UnityEditor.Toolbars.EditorToolbarToggle"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.Toolbars.EditorToolbarUtility"
     },
     {
       "category": "scriptable",

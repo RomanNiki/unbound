@@ -1,5 +1,16 @@
 # Default state of implemented API types
 
+The UPM package `EditorWindow` host slice adds 163 rows and 6 inventory entries for newly
+hand-written `UnityEditor.Overlays.OverlayToolbar` (`class`, 42 rows),
+`UnityEditor.PreviewRenderUtility` (`class`, 8 rows), `UnityEditor.Toolbars.EditorToolbarButton`
+(`class`, 55 rows), `UnityEditor.Toolbars.EditorToolbarManager` (`scriptable`, 3 rows),
+`UnityEditor.Toolbars.EditorToolbarToggle` (`class`, 54 rows), and
+`UnityEditor.Toolbars.EditorToolbarUtility` (`static`, 1 row), appended before the completion row
+from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every
+earlier row and inventory entry is unchanged, all 163 new rows match Unbound directly, the two
+text-asset identity rows record their shifted implementation values (`-25332` and `-25358`), and
+the eight UIElements `eventTypeId` rows record their shifted registration order.
+
 The Scriptable Build Pipeline and `BuildPlayerProcessor` slice adds 110 rows and 30 inventory entries
 for newly hand-written `UnityEditor.AssetBundleBuild`, `UnityEditor.Build.BuildPlayerContext`
 (`no-public-parameterless-constructor`), `UnityEditor.Build.BuildPlayerProcessor` (`abstract`),
