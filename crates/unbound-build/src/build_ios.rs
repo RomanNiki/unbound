@@ -1269,6 +1269,10 @@ pub struct IosPluginEntry {
     pub embed: bool,
     pub compile_flags: Option<String>,
     pub framework_dependencies: Vec<String>,
+    /// When `true` (Apple Silicon Simulator fallback to a sibling `iphoneos` `arm64` static
+    /// archive), `stage_ios_plugins` copies the `arm64` slice and retags its `LC_BUILD_VERSION`
+    /// platform from `PLATFORM_IOS` (2) to `PLATFORM_IOSSIMULATOR` (7) in the staged copy.
+    pub retag_arm64_for_sim: bool,
 }
 
 /// Scans `Assets/` and `Packages/` for iOS native plugins respecting `.meta` `PluginImporter`
@@ -1431,8 +1435,13 @@ fn scan_ios_plugins_with_skipped(
             }
 
             // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives and
-            // frameworks often ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) without an
-            // `arm64` Simulator slice. Skip device-only binaries cleanly so Simulator builds can link.
+            // frameworks often ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) or an
+            // incomplete `arm64` Simulator slice. When an `iphonesimulator` static archive lacks a
+            // complete `arm64` Simulator slice but a sibling `iphoneos` `arm64` archive with
+            // `LC_BUILD_VERSION` exists, stage a Simulator-retagged `arm64` copy so the plugin
+            // links and runs natively on Apple Silicon Simulator. Otherwise skip cleanly.
+            let mut staged_source_path = path.to_path_buf();
+            let mut retag_arm64_for_sim = false;
             if prune_sim_binaries
                 && sdk == IosSdk::Simulator
                 && matches!(
@@ -1444,12 +1453,23 @@ fn scan_ios_plugins_with_skipped(
                 )
                 && !binary_supports_ios_simulator_arm64(path, kind)
             {
-                println!(
-                    "Skipping iOS binary plugin '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
-                    asset_path
-                );
-                push_skipped_sim_binary_paths(path, kind, &mut skipped_sim_archives);
-                continue;
+                if kind == IosPluginKind::StaticLib
+                    && let Some(sibling_dev) = find_sibling_iphoneos_arm64_archive(path)
+                {
+                    println!(
+                        "Retagging sibling iphoneos arm64 archive for iOS plugin '{}' on iphonesimulator (arm64)",
+                        asset_path
+                    );
+                    staged_source_path = sibling_dev;
+                    retag_arm64_for_sim = true;
+                } else {
+                    println!(
+                        "Skipping iOS binary plugin '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
+                        asset_path
+                    );
+                    push_skipped_sim_binary_paths(path, kind, &mut skipped_sim_archives);
+                    continue;
+                }
             }
 
             let embed = plugin
@@ -1477,12 +1497,13 @@ fn scan_ios_plugins_with_skipped(
                 .unwrap_or_default();
 
             entries.push(IosPluginEntry {
-                source_path: path.to_path_buf(),
+                source_path: staged_source_path,
                 rel_path: asset_path,
                 kind,
                 embed,
                 compile_flags,
                 framework_dependencies,
+                retag_arm64_for_sim,
             });
         }
     }
@@ -3270,6 +3291,284 @@ fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool
         });
     }
     slice_supports_ios_simulator_arm64(&mut file, 0, file_len)
+}
+
+/// Checks whether a Mach-O member slice in a static archive is a 64-bit `arm64` object whose
+/// platform tag can be safely retagged in-place to `PLATFORM_IOSSIMULATOR` (`LC_BUILD_VERSION`
+/// present, without a legacy `LC_VERSION_MIN_IPHONEOS`-only command).
+fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if size < 32 || file.seek(SeekFrom::Start(offset)).is_err() {
+        return None;
+    }
+    let mut hdr = [0u8; 32];
+    if file.read_exact(&mut hdr).is_err() {
+        return None;
+    }
+    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let little_endian = match magic_be {
+        MACHO_MH_MAGIC_64 => false,
+        MACHO_MH_CIGAM_64 => true,
+        MACHO_MH_MAGIC | MACHO_MH_CIGAM => return Some(false),
+        _ => return None,
+    };
+    let cputype = read_u32_endian(&hdr[4..8], little_endian);
+    if cputype != MACHO_CPU_TYPE_ARM64 {
+        return Some(false);
+    }
+    let ncmds = read_u32_endian(&hdr[16..20], little_endian);
+    let sizeofcmds = read_u32_endian(&hdr[20..24], little_endian) as usize;
+    let avail = usize::try_from(size.saturating_sub(32)).unwrap_or(usize::MAX);
+    let cmd_bytes_len = sizeofcmds.min(avail).min(16 * 1024 * 1024);
+    let mut cmds = vec![0u8; cmd_bytes_len];
+    if file.read_exact(&mut cmds).is_err() {
+        return Some(false);
+    }
+    let mut has_build_version = false;
+    let mut has_legacy_min = false;
+    let mut pos = 0usize;
+    for _ in 0..ncmds {
+        if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
+            break;
+        }
+        let cmd = read_u32_endian(&cmds[pos..pos + 4], little_endian);
+        let cmdsize = read_u32_endian(&cmds[pos + 4..pos + 8], little_endian) as usize;
+        let Some(next_pos) = pos.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || next_pos > cmds.len() {
+            break;
+        }
+        if cmd == MACHO_LC_BUILD_VERSION && cmdsize >= 12 {
+            let platform = read_u32_endian(&cmds[pos + 8..pos + 12], little_endian);
+            if platform == MACHO_PLATFORM_IOS || platform == MACHO_PLATFORM_IOSSIMULATOR {
+                has_build_version = true;
+            }
+        } else if cmd == MACHO_LC_VERSION_MIN_IPHONEOS {
+            has_legacy_min = true;
+        }
+        pos = next_pos;
+    }
+    Some(has_build_version && !has_legacy_min)
+}
+
+fn ar_slice_is_retaggable_arm64(file: &mut fs::File, offset: u64, size: u64) -> bool {
+    let mut found_member = false;
+    let mut all_retaggable = true;
+    let is_ar = for_each_ar_member(file, offset, size, |f, m_off, m_size| {
+        if let Some(ok) = inspect_macho_arm64_retaggable(f, m_off, m_size) {
+            found_member = true;
+            if !ok {
+                all_retaggable = false;
+                return false;
+            }
+        }
+        true
+    });
+    is_ar && found_member && all_retaggable
+}
+
+/// Checks whether a static archive (`.a`, thin or universal) contains a complete `arm64` archive
+/// slice whose Mach-O members use `LC_BUILD_VERSION` and can be safely retagged for Apple Silicon
+/// iOS Simulator (`PLATFORM_IOSSIMULATOR`).
+fn archive_has_retaggable_iphoneos_arm64(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if let Some(slices) = read_fat_slices(&mut file, file_len) {
+        let arm64_slices: Vec<(u64, u64)> = slices
+            .iter()
+            .copied()
+            .filter(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        if arm64_slices.is_empty() {
+            return false;
+        }
+        let peer_slices: Vec<(u64, u64)> = slices
+            .into_iter()
+            .filter(|(cpu, _, _)| *cpu != MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        return arm64_slices.into_iter().any(|(off, sz)| {
+            ar_slice_is_retaggable_arm64(&mut file, off, sz)
+                && arm64_ar_slice_is_complete_against_peers(&mut file, off, sz, &peer_slices)
+        });
+    }
+    ar_slice_is_retaggable_arm64(&mut file, 0, file_len)
+}
+
+/// When an `iphonesimulator` static archive lacks a complete `arm64` Simulator slice, looks for a
+/// sibling `iphoneos` static archive at the matching relative subpath (e.g.
+/// `.../iphonesimulator/Profile/libFoo.a` -> `.../iphoneos/Profile/libFoo.a`) with a complete,
+/// retaggable `arm64` slice.
+fn find_sibling_iphoneos_arm64_archive(path: &Path) -> Option<PathBuf> {
+    let components: Vec<std::ffi::OsString> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let sim_idx = components.iter().rposition(|c| {
+        c.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("iphonesimulator"))
+    })?;
+    for replacement in ["iphoneos", "iPhoneOS"] {
+        let mut candidate = PathBuf::new();
+        for (i, comp) in components.iter().enumerate() {
+            if i == sim_idx {
+                candidate.push(replacement);
+            } else {
+                candidate.push(comp);
+            }
+        }
+        if candidate.is_file() && archive_has_retaggable_iphoneos_arm64(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn write_u32_endian(bytes: &mut [u8], value: u32, little_endian: bool) {
+    let encoded = if little_endian {
+        value.to_le_bytes()
+    } else {
+        value.to_be_bytes()
+    };
+    bytes[0..4].copy_from_slice(&encoded);
+}
+
+fn retag_macho64_arm64_member_in_place(buf: &mut [u8]) -> usize {
+    if buf.len() < 32 {
+        return 0;
+    }
+    let magic_be = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let little_endian = match magic_be {
+        MACHO_MH_MAGIC_64 => false,
+        MACHO_MH_CIGAM_64 => true,
+        _ => return 0,
+    };
+    if read_u32_endian(&buf[4..8], little_endian) != MACHO_CPU_TYPE_ARM64 {
+        return 0;
+    }
+    let ncmds = read_u32_endian(&buf[16..20], little_endian);
+    let sizeofcmds = read_u32_endian(&buf[20..24], little_endian) as usize;
+    let cmd_end = 32usize.saturating_add(sizeofcmds).min(buf.len());
+    let mut pos = 32usize;
+    let mut changed = 0usize;
+    for _ in 0..ncmds {
+        if pos.checked_add(8).is_none_or(|end| end > cmd_end) {
+            break;
+        }
+        let cmd = read_u32_endian(&buf[pos..pos + 4], little_endian);
+        let cmdsize = read_u32_endian(&buf[pos + 4..pos + 8], little_endian) as usize;
+        let Some(next_pos) = pos.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || next_pos > cmd_end {
+            break;
+        }
+        if cmd == MACHO_LC_BUILD_VERSION && cmdsize >= 12 {
+            let platform = read_u32_endian(&buf[pos + 8..pos + 12], little_endian);
+            if platform == MACHO_PLATFORM_IOS {
+                write_u32_endian(
+                    &mut buf[pos + 8..pos + 12],
+                    MACHO_PLATFORM_IOSSIMULATOR,
+                    little_endian,
+                );
+                changed += 1;
+            }
+        }
+        pos = next_pos;
+    }
+    changed
+}
+
+/// Copies a static archive (`.a`, thinning to `arm64` if universal) to `dest` and retags every
+/// `arm64` Mach-O member's `LC_BUILD_VERSION` platform from `PLATFORM_IOS` (2) to
+/// `PLATFORM_IOSSIMULATOR` (7) in place without modifying the source archive.
+fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<usize> {
+    let mut file =
+        fs::File::open(src).with_context(|| format!("opening archive {}", src.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("stat archive {}", src.display()))?
+        .len();
+    let slice_range = if let Some(slices) = read_fat_slices(&mut file, file_len) {
+        let (_, off, sz) = slices
+            .into_iter()
+            .find(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+            .with_context(|| format!("no arm64 slice in universal archive {}", src.display()))?;
+        (off, sz)
+    } else {
+        (0, file_len)
+    };
+
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(slice_range.0))?;
+    let slice_len = usize::try_from(slice_range.1).context("archive slice size overflow")?;
+    let mut data = vec![0u8; slice_len];
+    file.read_exact(&mut data)
+        .with_context(|| format!("reading arm64 slice of {}", src.display()))?;
+
+    if !data.starts_with(b"!<arch>\n") {
+        bail!("expected ar archive header in {}", src.display());
+    }
+
+    let mut pos = 8usize;
+    let mut retagged_members = 0usize;
+    while pos.checked_add(60).is_some_and(|end| end <= data.len()) {
+        let hdr = &data[pos..pos + 60];
+        if hdr[58] != b'`' || hdr[59] != b'\n' {
+            break;
+        }
+        let raw_name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim();
+        let member_size: usize = std::str::from_utf8(&hdr[48..58])
+            .unwrap_or("")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let payload_start = pos + 60;
+        let Some(payload_end) = payload_start.checked_add(member_size) else {
+            break;
+        };
+        if payload_end > data.len() {
+            break;
+        }
+        let (data_start, is_symtab) = if let Some(ext) = raw_name.strip_prefix("#1/") {
+            let ext_len = ext.trim().parse::<usize>().unwrap_or(0).min(member_size);
+            let name_bytes = &data[payload_start..payload_start + ext_len];
+            let nul = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let name = std::str::from_utf8(&name_bytes[..nul]).unwrap_or("");
+            (
+                payload_start + ext_len,
+                name.starts_with("__.SYMDEF") || name == "/" || name == "//",
+            )
+        } else {
+            (
+                payload_start,
+                raw_name.starts_with("__.SYMDEF") || raw_name == "/" || raw_name == "//",
+            )
+        };
+        if !is_symtab && data_start < payload_end {
+            retagged_members +=
+                retag_macho64_arm64_member_in_place(&mut data[data_start..payload_end]);
+        }
+        let aligned = member_size.saturating_add(member_size & 1);
+        let Some(next_pos) = payload_start.checked_add(aligned) else {
+            break;
+        };
+        pos = next_pos;
+    }
+
+    fs::write(dest, &data)
+        .with_context(|| format!("writing retagged simulator archive {}", dest.display()))?;
+    Ok(retagged_members)
 }
 
 // =============================================================================
@@ -7719,6 +8018,8 @@ fn stage_ios_plugins(xcode_dir: &Path, plugins: &[IosPluginEntry]) -> Result<Vec
         }
         if entry.source_path.is_dir() {
             copy_dir_recursive(&entry.source_path, &dest)?;
+        } else if entry.retag_arm64_for_sim {
+            copy_and_retag_archive_for_ios_simulator(&entry.source_path, &dest)?;
         } else {
             fs::copy(&entry.source_path, &dest)?;
         }
@@ -11877,6 +12178,123 @@ end
         fs::write(&weak_peer_path, &weak_peer_fat).unwrap();
         assert!(binary_supports_ios_simulator_arm64(
             &weak_peer_path,
+            IosPluginKind::StaticLib
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_iphoneos_arm64_archive_is_retagged_for_ios_simulator() {
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-sim-retag-sibling-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let sim_dir = dir.join("Assets/Plugins/iOS/iphonesimulator/Profile");
+        let dev_dir = dir.join("Assets/Plugins/iOS/iphoneos/Profile");
+        fs::create_dir_all(&sim_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // Simulator plugin ships x86_64-only archive; sibling iphoneos archive ships arm64 LC_BUILD_VERSION.
+        let x64_obj = make_synthetic_macho64_object(
+            CPU_TYPE_X86_64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("_audio_init", N_SECT_EXT)],
+        );
+        let dev_arm64_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOS),
+            false,
+            &[("_audio_init", N_SECT_EXT)],
+        );
+        let sim_archive = sim_dir.join("libAudioEngine.a");
+        let dev_archive = dev_dir.join("libAudioEngine.a");
+        fs::write(
+            &sim_archive,
+            make_synthetic_ar_archive(&[("x64.o", &x64_obj)]),
+        )
+        .unwrap();
+        let dev_bytes = make_synthetic_ar_archive(&[("arm64.o", &dev_arm64_obj)]);
+        fs::write(&dev_archive, &dev_bytes).unwrap();
+        // Enable only the iphonesimulator archive for SimulatorSDK via PluginImporter .meta.
+        fs::write(
+            sim_dir.join("libAudioEngine.a.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: SimulatorSDK\n",
+        )
+        .unwrap();
+        fs::write(
+            dev_dir.join("libAudioEngine.a.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: DeviceSDK\n",
+        )
+        .unwrap();
+
+        // Control: legacy LC_VERSION_MIN_IPHONEOS-only sibling cannot be retagged in place.
+        let legacy_arm64_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            None,
+            true,
+            &[("_legacy_init", N_SECT_EXT)],
+        );
+        let legacy_sim_archive = sim_dir.join("libLegacyOnly.a");
+        let legacy_dev_archive = dev_dir.join("libLegacyOnly.a");
+        fs::write(
+            &legacy_sim_archive,
+            make_synthetic_ar_archive(&[("x64.o", &x64_obj)]),
+        )
+        .unwrap();
+        fs::write(
+            &legacy_dev_archive,
+            make_synthetic_ar_archive(&[("legacy.o", &legacy_arm64_obj)]),
+        )
+        .unwrap();
+        fs::write(
+            sim_dir.join("libLegacyOnly.a.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: SimulatorSDK\n",
+        )
+        .unwrap();
+        fs::write(
+            dev_dir.join("libLegacyOnly.a.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: DeviceSDK\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_sibling_iphoneos_arm64_archive(&sim_archive).as_deref(),
+            Some(dev_archive.as_path())
+        );
+        assert!(find_sibling_iphoneos_arm64_archive(&legacy_sim_archive).is_none());
+
+        let (kept, skipped) =
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(
+            kept[0]
+                .rel_path
+                .ends_with("iphonesimulator/Profile/libAudioEngine.a")
+        );
+        assert_eq!(kept[0].source_path, dev_archive);
+        assert!(kept[0].retag_arm64_for_sim);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0], legacy_sim_archive);
+
+        let xcode_dir = dir.join("XcodeOut");
+        let staged = stage_ios_plugins(&xcode_dir, &kept).unwrap();
+        assert_eq!(staged.len(), 1);
+        let staged_path = xcode_dir.join(&staged[0].xcode_rel_path);
+        assert!(binary_supports_ios_simulator_arm64(
+            &staged_path,
+            IosPluginKind::StaticLib
+        ));
+        // Source iphoneos archive remains completely untouched.
+        assert_eq!(fs::read(&dev_archive).unwrap(), dev_bytes);
+        assert!(!binary_supports_ios_simulator_arm64(
+            &dev_archive,
             IosPluginKind::StaticLib
         ));
 
