@@ -1012,10 +1012,7 @@ namespace UnityEditor
             if (assetObject is AssetImporter importer)
             {
                 if (!string.IsNullOrEmpty(importer.m_Guid))
-                {
-                    var byGuid = GUIDToAssetPath(importer.m_Guid);
-                    if (!string.IsNullOrEmpty(byGuid)) return byGuid;
-                }
+                    return GUIDToAssetPath(importer.m_Guid);
                 return importer.m_AssetPath ?? "";
             }
             if (SettingsAssets.Of(assetObject) is SettingsFile settings) return settings.AssetPath;

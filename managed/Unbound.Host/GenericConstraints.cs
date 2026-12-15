@@ -52,9 +52,17 @@ static class GenericConstraints
             TypeReference? typeType = null;
             TypeReference? typeArrayType = null;
 
+            // Track relaxed (type, gpPos, otherPos) so nested types inheriting an unrelaxed
+            // enclosing generic parameter do not relax it independently.
+            var relaxedOnType = new Dictionary<TypeDefinition, HashSet<(int, int)>>();
+
             foreach (var type in module.GetTypes())
             {
                 if (!type.HasGenericParameters || type.GenericParameters.Count < 2) continue;
+
+                int inheritedCount = type.IsNested && type.DeclaringType != null
+                    ? type.DeclaringType.GenericParameters.Count
+                    : 0;
 
                 for (int gpIdx = 0; gpIdx < type.GenericParameters.Count; gpIdx++)
                 {
@@ -67,10 +75,20 @@ static class GenericConstraints
                         var constraint = gp.Constraints[cIdx];
                         if (constraint.ConstraintType is GenericParameter other
                             && ReferenceEquals(other.Owner, type)
-                            && other.Position != gp.Position
-                            && CanSafelyRelax(type, other))
+                            && other.Position != gp.Position)
                         {
-                            (toRelax ??= new List<(GenericParameterConstraint, GenericParameter)>()).Add((constraint, other));
+                            // For a generic parameter inherited from an enclosing type, relax only if
+                            // the enclosing type itself relaxed the exact same constraint pair.
+                            if (gp.Position < inheritedCount || other.Position < inheritedCount)
+                            {
+                                var parent = type.DeclaringType;
+                                if (parent == null
+                                    || !relaxedOnType.TryGetValue(parent, out var parentRelaxed)
+                                    || !parentRelaxed.Contains((gp.Position, other.Position)))
+                                    continue;
+                            }
+                            if (CanSafelyRelax(type, other))
+                                (toRelax ??= new List<(GenericParameterConstraint, GenericParameter)>()).Add((constraint, other));
                         }
                     }
 
@@ -94,11 +112,23 @@ static class GenericConstraints
                             }
                         }
 
+                        // Note: `where U : new() where T : U` does NOT require `T : new()` in C#/ECMA-335
+                        // unless `U : struct` (non-nullable value types implicitly have a default ctor).
                         if (other.HasReferenceTypeConstraint) gp.HasReferenceTypeConstraint = true;
-                        if (other.HasNotNullableValueTypeConstraint) gp.HasNotNullableValueTypeConstraint = true;
-                        if (other.HasDefaultConstructorConstraint) gp.HasDefaultConstructorConstraint = true;
+                        if (other.HasNotNullableValueTypeConstraint)
+                        {
+                            gp.HasNotNullableValueTypeConstraint = true;
+                            gp.HasDefaultConstructorConstraint = true;
+                        }
 
                         gp.Constraints.Remove(constraint);
+
+                        if (!relaxedOnType.TryGetValue(type, out var set))
+                        {
+                            set = new HashSet<(int, int)>();
+                            relaxedOnType[type] = set;
+                        }
+                        set.Add((gp.Position, other.Position));
 
                         attrCtor ??= module.ImportReference(s_AttrCtor);
                         intType ??= module.TypeSystem.Int32;
@@ -179,6 +209,8 @@ static class GenericConstraints
         {
             foreach (var oc in other.Constraints)
             {
+                if (oc.ConstraintType is IModifierType)
+                    return false;
                 if (ReferencesGenericParam(oc.ConstraintType, other.Owner))
                     return false;
             }
@@ -199,6 +231,15 @@ static class GenericConstraints
         {
             foreach (var method in type.Methods)
             {
+                if (method.HasGenericParameters)
+                {
+                    foreach (var mgp in method.GenericParameters)
+                    {
+                        if (!mgp.HasConstraints) continue;
+                        foreach (var mc in mgp.Constraints)
+                            if (ReferencesTargetParam(mc.ConstraintType, other)) return false;
+                    }
+                }
                 if (ReferencesTargetParam(method.ReturnType, other)) return false;
                 if (method.HasParameters)
                 {
@@ -212,6 +253,12 @@ static class GenericConstraints
                         foreach (var v in method.Body.Variables)
                             if (ReferencesTargetParam(v.VariableType, other)) return false;
                     }
+                    if (method.Body.HasExceptionHandlers)
+                    {
+                        foreach (var eh in method.Body.ExceptionHandlers)
+                            if (eh.CatchType != null && ReferencesTargetParam(eh.CatchType, other))
+                                return false;
+                    }
                     foreach (var ins in method.Body.Instructions)
                     {
                         if (ins.OpCode == OpCodes.Ldtoken) continue;
@@ -219,18 +266,19 @@ static class GenericConstraints
                             return false;
                         if (ins.Operand is MethodReference mr)
                         {
-                            // Ignore member accesses on the declaring type itself (`Foo<A,U,T>::...`).
-                            if (IsSelfDeclaring(mr.DeclaringType, type)) continue;
-                            if (ReferencesTargetParam(mr.DeclaringType, other)) return false;
                             if (mr is GenericInstanceMethod gim)
                             {
                                 foreach (var ga in gim.GenericArguments)
                                     if (ReferencesTargetParam(ga, other)) return false;
                             }
+                            // Ignore member accesses on the identity open generic instantiation of
+                            // the declaring type (`Foo<A,U,T>::...`), but check non-identity ones (`Foo<A,U,U>::...`).
+                            if (IsIdentitySelfDeclaring(mr.DeclaringType, type)) continue;
+                            if (ReferencesTargetParam(mr.DeclaringType, other)) return false;
                         }
                         if (ins.Operand is FieldReference fr)
                         {
-                            if (IsSelfDeclaring(fr.DeclaringType, type)) continue;
+                            if (IsIdentitySelfDeclaring(fr.DeclaringType, type)) continue;
                             if (ReferencesTargetParam(fr.DeclaringType, other)) return false;
                         }
                     }
@@ -240,10 +288,22 @@ static class GenericConstraints
         return true;
     }
 
-    static bool IsSelfDeclaring(TypeReference tr, TypeDefinition self)
+    static bool IsIdentitySelfDeclaring(TypeReference tr, TypeDefinition self)
     {
-        if (tr is GenericInstanceType git) tr = git.ElementType;
-        return tr.FullName == self.FullName;
+        if (tr is GenericInstanceType git)
+        {
+            if (git.ElementType.FullName != self.FullName) return false;
+            if (git.GenericArguments.Count != self.GenericParameters.Count) return false;
+            for (int i = 0; i < git.GenericArguments.Count; i++)
+            {
+                if (git.GenericArguments[i] is not GenericParameter gp
+                    || !ReferenceEquals(gp.Owner, self)
+                    || gp.Position != i)
+                    return false;
+            }
+            return true;
+        }
+        return !self.HasGenericParameters && tr.FullName == self.FullName;
     }
 
     static bool ReferencesTargetParam(TypeReference? tr, GenericParameter target)

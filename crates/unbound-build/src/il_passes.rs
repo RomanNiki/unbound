@@ -1,9 +1,10 @@
 //! Shared mobile Cecil IL compatibility pass driver (`Unbound.Host` `rewrite-mobile-assemblies`).
 //!
-//! Runs all 8 desktop Cecil IL passes (`ModuleNestedTypes`, `AccessChecks`, `NativeCallbacks`,
-//! `FrameworkShims`, `NumberFormatShims`, `WideFloats`, `LifetimeChecks`, `MissingImplementations`)
-//! over staged Android and iOS game & precompiled plugin assemblies at build time, emitting
-//! `Unbound.EngineMath.dll` whenever `WideFloats` widens math calls for the project's Unity family.
+//! Runs all 9 desktop Cecil IL passes (`ModuleNestedTypes`, `GenericConstraints`, `AccessChecks`,
+//! `NativeCallbacks`, `FrameworkShims`, `NumberFormatShims`, `WideFloats`, `LifetimeChecks`,
+//! `MissingImplementations`) over staged Android and iOS game & precompiled plugin assemblies at
+//! build time, emitting `Unbound.EngineMath.dll` whenever `WideFloats` widens math calls for the
+//! project's Unity family.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -21,9 +22,10 @@ pub struct MobileIlRewriteReport {
     pub engine_math_dll: Option<String>,
 }
 
-/// Expected ordered list of all 8 Cecil IL passes executed on mobile assemblies.
-pub const ALL_MOBILE_IL_PASSES: [&str; 8] = [
+/// Expected ordered list of all 9 Cecil IL passes executed on mobile assemblies.
+pub const ALL_MOBILE_IL_PASSES: [&str; 9] = [
     "ModuleNestedTypes",
+    "GenericConstraints",
     "AccessChecks",
     "NativeCallbacks",
     "FrameworkShims",
@@ -33,7 +35,7 @@ pub const ALL_MOBILE_IL_PASSES: [&str; 8] = [
     "MissingImplementations",
 ];
 
-/// Runs all 8 Cecil IL passes from `Unbound.Host` on staged game and plugin DLLs under
+/// Runs all 9 Cecil IL passes from `Unbound.Host` on staged game and plugin DLLs under
 /// `managed_dir`.
 pub fn rewrite_mobile_assemblies(
     runtime: &unbound_host::ManagedRuntime,
@@ -90,12 +92,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mobile_il_pass_list_matches_all_eight_desktop_passes() {
-        assert_eq!(ALL_MOBILE_IL_PASSES.len(), 8);
+    fn mobile_il_pass_list_matches_all_nine_desktop_passes() {
+        assert_eq!(ALL_MOBILE_IL_PASSES.len(), 9);
         assert_eq!(
             ALL_MOBILE_IL_PASSES,
             [
                 "ModuleNestedTypes",
+                "GenericConstraints",
                 "AccessChecks",
                 "NativeCallbacks",
                 "FrameworkShims",

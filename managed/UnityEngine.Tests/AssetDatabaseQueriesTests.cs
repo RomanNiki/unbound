@@ -312,6 +312,19 @@ namespace UnityEngine.Tests
                 Assert.Equal("", AssetDatabase.GetAssetPath(importer));
                 Assert.Empty(AssetDatabase.GetLabels(importer));
 
+                // Control: live importer with a GUID that is no longer in the database (deleted asset) returns empty path.
+                var deletedImporter = AssetImporter.FromMeta("Assets/Data/Other/A.txt", "deadbeefdeadbeefdeadbeefdeadbeef", "TextScriptImporter",
+                    new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() }, cloneSettings: false);
+                try
+                {
+                    Assert.Equal("", AssetDatabase.GetAssetPath(deletedImporter));
+                    Assert.Empty(AssetDatabase.GetLabels(deletedImporter));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(deletedImporter, true);
+                }
+
                 // GUIDToAssetPath_Internal matches GUIDToAssetPath.
                 Assert.Equal("Assets/Data/Other/A.txt", AssetDatabase.GUIDToAssetPath_Internal(gA));
                 Assert.Equal("", AssetDatabase.GUIDToAssetPath_Internal(default));

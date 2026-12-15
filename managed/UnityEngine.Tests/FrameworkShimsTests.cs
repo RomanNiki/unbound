@@ -2160,9 +2160,25 @@ public sealed class PhantomAttrWrapper<TDrawer, TAttr, TAttrConstraint> : BaseAt
     public TAttr Attr;
 }
 
+public class BaseWithCtor { public BaseWithCtor() { } }
+public sealed class DerivedNoDefaultCtor : BaseWithCtor { public DerivedNoDefaultCtor(int x) { } }
+
+public sealed class PhantomNewConstraintWrapper<U, T>
+    where U : new()
+    where T : U
+{
+    public T Value;
+}
+
 public sealed class NonPhantomPair<TBase, TDerived> where TDerived : TBase
 {
     public TBase Upcast(TDerived value) => value;
+    public sealed class Inner { }
+}
+
+public sealed class GenericMethodConstraintOwner<U, T> where T : U
+{
+    public void Helper<TM>() where TM : U { }
 }
 
 public static class Probe
@@ -2202,12 +2218,25 @@ public static class Probe
         var v = new PhantomValueWrapper<object, BaseItem, DerivedItem> { Value = new DerivedItem() };
         var a = new PhantomAttrWrapper<object, CustomAttr, Attribute> { Attr = new CustomAttr() };
         var p = new NonPhantomPair<BaseItem, DerivedItem>();
-        return v.Value != null && a.Attr != null && p.Upcast(v.Value) == v.Value;
+        var n = new PhantomNewConstraintWrapper<BaseWithCtor, DerivedNoDefaultCtor> { Value = new DerivedNoDefaultCtor(7) };
+        return v.Value != null && a.Attr != null && p.Upcast(v.Value) == v.Value && n.Value != null;
     }
 
     public static Type MakePartiallyOpenNonPhantom()
     {
         var def = typeof(NonPhantomPair<,>);
+        return def.MakeGenericType(typeof(BaseItem), def.GetGenericArguments()[1]);
+    }
+
+    public static Type MakePartiallyOpenNonPhantomNested()
+    {
+        var def = typeof(NonPhantomPair<,>.Inner);
+        return def.MakeGenericType(typeof(BaseItem), def.GetGenericArguments()[1]);
+    }
+
+    public static Type MakePartiallyOpenGenericMethodConstraint()
+    {
+        var def = typeof(GenericMethodConstraintOwner<,>);
         return def.MakeGenericType(typeof(BaseItem), def.GetGenericArguments()[1]);
     }
 }
@@ -2249,9 +2278,13 @@ public static class Probe
                 // Closed instantiations and non-phantom upcast methods still verify and run cleanly.
                 Assert.True((bool)probe.GetMethod("CanInstantiateClosed").Invoke(null, null));
 
-                // Control: NonPhantomPair uses TBase in a method signature/body so its constraint is NOT relaxed.
+                // Control: NonPhantomPair (and its nested type) and GenericMethodConstraintOwner are NOT relaxed.
                 var nonPhantomTie = Assert.Throws<TargetInvocationException>(() => probe.GetMethod("MakePartiallyOpenNonPhantom").Invoke(null, null));
                 Assert.IsType<TypeLoadException>(nonPhantomTie.InnerException);
+                var nestedTie = Assert.Throws<TargetInvocationException>(() => probe.GetMethod("MakePartiallyOpenNonPhantomNested").Invoke(null, null));
+                Assert.IsType<TypeLoadException>(nestedTie.InnerException);
+                var methodConstraintTie = Assert.Throws<TargetInvocationException>(() => probe.GetMethod("MakePartiallyOpenGenericMethodConstraint").Invoke(null, null));
+                Assert.IsType<TypeLoadException>(methodConstraintTie.InnerException);
             }
             finally { fixedAlc.Unload(); }
         }
