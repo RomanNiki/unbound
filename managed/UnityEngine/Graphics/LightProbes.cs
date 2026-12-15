@@ -609,8 +609,124 @@ namespace UnityEngine
     /// Editor: a load or unload raises needsRetetrahedralization and the interpolation keeps the
     /// previous set until then (measured: tests/projects/lightprobes).
     /// </summary>
+    [ClassId(258)]
     public sealed partial class LightProbes : Object
     {
+        internal void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            var set = new ProbeSet();
+            var data = body.Get("m_Data");
+            var posList = new List<Vector3>();
+            if (data?.Get("m_Positions") is { } posNode)
+                foreach (var p in posNode.Seq())
+                    posList.Add(new Vector3(p.Float("x"), p.Float("y"), p.Float("z")));
+            int count = posList.Count;
+            set.Positions = count > 0 ? posList.ToArray() : Array.Empty<Vector3>();
+            set.Probes = count > 0 ? new SphericalHarmonicsL2[count] : Array.Empty<SphericalHarmonicsL2>();
+            set.Occlusion = count > 0 ? new Vector4[count] : Array.Empty<Vector4>();
+            set.OcclusionChannels = count > 0 ? new byte[count] : Array.Empty<byte>();
+            for (int i = 0; i < count; i++) set.Occlusion[i] = Vector4.one;
+
+            if (body.Get("m_BakedCoefficients") is { } coeffNode)
+            {
+                int i = 0;
+                foreach (var shNode in coeffNode.Seq())
+                {
+                    set.Baked = true;
+                    if (i >= count) break;
+                    var sh = new SphericalHarmonicsL2();
+                    for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++)
+                        sh.SetCoefficient(k, shNode.Float($"sh[{k,2}]"));
+                    set.Probes[i++] = sh;
+                }
+            }
+            if (body.Get("m_BakedLightOcclusion") is { } occNode)
+            {
+                int i = 0;
+                int[] lights = new int[4];
+                float[] values = new float[4];
+                int[] channels = new int[4];
+                foreach (var o in occNode.Seq())
+                {
+                    if (i >= count) break;
+                    ReadFourInts(o.Get("m_ProbeOcclusionLightIndex"), lights);
+                    ReadFourFloats(o.Get("m_Occlusion"), values);
+                    ReadFourInts(o.Get("m_OcclusionMaskChannel"), channels);
+                    set.Occlusion[i] = ProbeSet.ProbeOcclusion(lights, values, channels);
+                    byte mask = 0;
+                    for (int k = 0; k < 4; k++)
+                        if (channels[k] >= 0 && channels[k] < 4) mask |= (byte)(1 << channels[k]);
+                    set.OcclusionChannels[i] = mask;
+                    i++;
+                }
+            }
+            var tetRoot = data?.Get("m_Tetrahedralization");
+            var rayList = new List<Vector3>();
+            if (tetRoot?.Get("m_HullRays") is { } rayNode)
+                foreach (var r in rayNode.Seq())
+                    rayList.Add(new Vector3(r.Float("x"), r.Float("y"), r.Float("z")));
+            set.HullRays = rayList.Count > 0 ? rayList.ToArray() : Array.Empty<Vector3>();
+            if (tetRoot?.Get("m_Tetrahedra") is { } tetNode)
+            {
+                var cells = new List<ProbeSet.Cell>();
+                foreach (var t in tetNode.Seq())
+                {
+                    var m = t.Get("matrix");
+                    cells.Add(new ProbeSet.Cell
+                    {
+                        I0 = t.Int("indices[0]"), I1 = t.Int("indices[1]"),
+                        I2 = t.Int("indices[2]"), I3 = t.Int("indices[3]"),
+                        N0 = t.Int("neighbors[0]"), N1 = t.Int("neighbors[1]"),
+                        N2 = t.Int("neighbors[2]"), N3 = t.Int("neighbors[3]"),
+                        R0 = m != null ? new Vector3(m.Float("e00"), m.Float("e01"), m.Float("e02")) : Vector3.zero,
+                        R1 = m != null ? new Vector3(m.Float("e10"), m.Float("e11"), m.Float("e12")) : Vector3.zero,
+                        R2 = m != null ? new Vector3(m.Float("e20"), m.Float("e21"), m.Float("e22")) : Vector3.zero,
+                        T = m != null ? new Vector3(m.Float("e03"), m.Float("e13"), m.Float("e23")) : Vector3.zero,
+                    });
+                }
+                set.Cells = cells.Count > 0 ? cells.ToArray() : Array.Empty<ProbeSet.Cell>();
+            }
+            set.UpdateBounds();
+            m_Self = set;
+            m_Set = set;
+        }
+
+        static void ReadFourInts(YNode node, int[] dst)
+        {
+            dst[0] = dst[1] = dst[2] = dst[3] = -1;
+            if (node == null) return;
+            if (node.Kind == YKind.Seq)
+            {
+                int k = 0;
+                foreach (var item in node.Seq())
+                {
+                    if (k >= 4) break;
+                    dst[k++] = item.AsInt(-1);
+                }
+                return;
+            }
+            if (node.Kind == YKind.Scalar && node.Scalar is { Length: 8 } hex)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    if (byte.TryParse(hex.AsSpan(2 * k, 2), System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out byte b))
+                        dst[k] = (sbyte)b;
+                }
+            }
+        }
+
+        static void ReadFourFloats(YNode node, float[] dst)
+        {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0f;
+            if (node == null || node.Kind != YKind.Seq) return;
+            int k = 0;
+            foreach (var item in node.Seq())
+            {
+                if (k >= 4) break;
+                dst[k++] = item.AsFloat();
+            }
+        }
         /// <summary>The scene's own probes and cells.</summary>
         internal ProbeSet m_Self = ProbeSet.Empty;
         /// <summary>The non-active or legacy set for this object (starts as <see cref="m_Self"/>;

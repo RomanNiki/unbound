@@ -396,6 +396,18 @@ namespace UnityEngine
             m_AllowAutoConnect = body.Bool("m_AllowAutoConnect", true);
             m_EnableHeightmapRayTracing = body.Bool("m_EnableHeightmapRayTracing", true);
             m_TreeMotionVectorModeOverride = (TreeMotionVectorModeOverride)body.Int("m_TreeMotionVectorModeOverride", 3);
+            if (body.Get("m_LightmapIndex") != null)
+                m_LightmapIndex = NormalizeLightmapIndex(body.Int("m_LightmapIndex", 0xFFFF));
+            if (body.Get("m_LightmapScaleOffset") != null)
+                m_LightmapScaleOffset = body.Vector4("m_LightmapScaleOffset");
+            if (body.Get("m_LightmapIndexDynamic") != null)
+            {
+                int dyn = body.Int("m_LightmapIndexDynamic", 0xFFFF);
+                m_RealtimeLightmapIndex = dyn >= 0xFFFE ? -1 : dyn;
+                m_RealtimeLightmapFromData = BakedLighting.IsLightmapIndex(m_RealtimeLightmapIndex);
+            }
+            if (body.Get("m_LightmapScaleOffsetDynamic") != null)
+                m_RealtimeLightmapScaleOffset = body.Vector4("m_LightmapScaleOffsetDynamic");
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)

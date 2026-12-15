@@ -89,7 +89,10 @@ namespace Unbound.Runtime
                     yield return (typeof(ObjectGraphBuilder), nameof(ObjectGraphBuilder.ComponentReferences), 1, 0);
                     yield break;
                 case 104: yield return (typeof(RenderSettings), nameof(RenderSettings.SceneLoaded), 3, 1); yield break;
-                case 157: yield return (typeof(SceneSettings), nameof(SceneSettings.LightingReferences), 1, 0); yield break;
+                case 157:
+                    yield return (typeof(SceneSettings), nameof(SceneSettings.LightingReferences), 1, 0);
+                    yield return (typeof(BakedLighting), nameof(BakedLighting.ReadBuiltScene), 4, 0);
+                    yield break;
                 case 196: yield return (typeof(SceneNavMesh), nameof(SceneNavMesh.SceneLoaded), 3, 1); yield break;
                 case 124:
                     yield return (typeof(ObjectGraphBuilder), nameof(ObjectGraphBuilder.ReadComponentHeader), 2, 0);

@@ -18,6 +18,11 @@ namespace Unbound.Runtime
         internal string Path;
         internal string Guid;
         internal readonly Dictionary<long, Object> Objects = new Dictionary<long, Object>();
+        /// <summary>Fallback lookup `(prefabInstanceFileId, sourceObjectFileId) -> Object` for
+        /// flattened prefab objects whose assigned `doc.FileId` differs from
+        /// `(source ^ prefab) &amp; long.MaxValue` (stripped scene documents or collision-remapped IDs),
+        /// so `LightingDataAsset` bindings still resolve them.</summary>
+        internal Dictionary<(long Prefab, long Source), Object> PrefabSourceObjects;
         /// <summary>File IDs and runtime types of individual ScriptableObjects unloaded from this
         /// shared file via Resources.UnloadAsset, reloaded on demand without disturbing live siblings.</summary>
         internal Dictionary<long, Type> UnloadedObjects;
@@ -282,6 +287,16 @@ namespace Unbound.Runtime
                         if (header.Link != null) PrefabLinks.Set(c, header.Link);
                         if (c is Transform t) entry.Go.m_Transform = t;
                         file.Objects[doc.FileId] = c;
+                        if (kind == Kind.Scene)
+                        {
+                            long prefabId = body.Ref("m_PrefabInstance").FileId;
+                            if (prefabId != 0)
+                            {
+                                long sourceId = body.Ref("m_CorrespondingSourceObject").FileId;
+                                if (sourceId != 0 && doc.FileId != ((sourceId ^ prefabId) & long.MaxValue))
+                                    (file.PrefabSourceObjects ??= new Dictionary<(long, long), Object>())[(prefabId, sourceId)] = c;
+                            }
+                        }
                         components.Add((c, doc));
                         continue;
                     }
@@ -1393,6 +1408,8 @@ namespace Unbound.Runtime
                 // Unresolved m_LightingDataAsset references (missing GUID or stale sub-asset fileID)
                 // behave as null lighting data in Unity 6000.0.71f1.
                 if (!scriptBaked || writtenBake.HasValue) references.Data = resolvedData;
+                if (references.Data.IsNull)
+                    BakedLighting.ReadBuiltScene(doc.Body, resolver as LoadedFile, scene?.Handle.Value ?? 0, setMode: first);
                 bool loadedWritten = writtenBake.HasValue && !references.Data.IsNull;
                 bool bake = scene != null && ((scriptBaked && !loadedWritten) || (AsksForBake(doc.Body, references.Data)
                     && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
