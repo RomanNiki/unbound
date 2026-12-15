@@ -284,6 +284,29 @@ namespace UnityEditor
 
 namespace UnityEditor.Modules
 {
+    internal partial interface IBuildWindowExtension
+    {
+        void ShowPlatformBuildOptions();
+        void ShowPlatformBuildWarnings();
+        void ShowInternalPlatformBuildOptions();
+        bool EnabledBuildButton();
+        bool EnabledBuildAndRunButton();
+        void GetBuildButtonTitles(out GUIContent buildButtonTitle, out GUIContent buildAndRunButtonTitle);
+        bool AskForBuildLocation();
+        bool ShouldDrawRunLastBuildButton();
+        void DoRunLastBuildButtonGui();
+        bool ShouldDrawScriptDebuggingCheckbox();
+        bool ShouldDrawProfilerCheckbox();
+        bool ShouldDrawDevelopmentPlayerCheckbox();
+        bool ShouldDrawExplicitNullCheckbox();
+        bool ShouldDrawExplicitDivideByZeroCheckbox();
+        bool ShouldDrawExplicitArrayBoundsCheckbox();
+        bool ShouldDrawForceOptimizeScriptsCheckbox();
+        bool ShouldDrawWaitForManagedDebugger();
+        bool ShouldDrawManagedDebuggerFixedPort();
+        bool ShouldDisableManagedDebuggerCheckboxes();
+    }
+
     internal static partial class ModuleManager
     {
         internal static string GetTargetStringFromBuildTarget(BuildTarget target)
@@ -305,6 +328,45 @@ namespace UnityEditor.Modules
             }
             return BuildTargetDiscovery.GetModuleNameForBuildTargetGroup(target);
         }
+
+        internal static string GetTargetStringFrom(BuildTarget target) =>
+            BuildTargetDiscovery.GetModuleNameForBuildTarget(target);
+
+        [Obsolete("ModuleManager.GetTargetStringFrom(BuildTargetGroup targetGroup, BuildTarget target) is deprecated, please use ModuleManager.GetTargetStringFrom(BuildTarget target)")]
+        internal static string GetTargetStringFrom(BuildTargetGroup targetGroup, BuildTarget target) =>
+            GetTargetStringFrom(target);
+
+        sealed class DefaultBuildWindowExtension : IBuildWindowExtension
+        {
+            public void ShowPlatformBuildOptions() { }
+            public void ShowPlatformBuildWarnings() { }
+            public void ShowInternalPlatformBuildOptions() { }
+            public bool EnabledBuildButton() => true;
+            public bool EnabledBuildAndRunButton() => true;
+            public void GetBuildButtonTitles(out GUIContent buildButtonTitle, out GUIContent buildAndRunButtonTitle)
+            {
+                buildButtonTitle = new GUIContent("Build");
+                buildAndRunButtonTitle = new GUIContent("Build And Run");
+            }
+            public bool AskForBuildLocation() => true;
+            public bool ShouldDrawRunLastBuildButton() => false;
+            public void DoRunLastBuildButtonGui() { }
+            public bool ShouldDrawScriptDebuggingCheckbox() => true;
+            public bool ShouldDrawProfilerCheckbox() => true;
+            public bool ShouldDrawDevelopmentPlayerCheckbox() => true;
+            public bool ShouldDrawExplicitNullCheckbox() => false;
+            public bool ShouldDrawExplicitDivideByZeroCheckbox() => false;
+            public bool ShouldDrawExplicitArrayBoundsCheckbox() => false;
+            public bool ShouldDrawForceOptimizeScriptsCheckbox() => false;
+            public bool ShouldDrawWaitForManagedDebugger() => false;
+            public bool ShouldDrawManagedDebuggerFixedPort() => false;
+            public bool ShouldDisableManagedDebuggerCheckboxes() => false;
+        }
+
+        static readonly IBuildWindowExtension s_DefaultBuildWindowExtension = new DefaultBuildWindowExtension();
+
+        internal static IBuildWindowExtension GetBuildWindowExtension(string target) =>
+            string.IsNullOrEmpty(target) ? null : s_DefaultBuildWindowExtension;
     }
 }
 

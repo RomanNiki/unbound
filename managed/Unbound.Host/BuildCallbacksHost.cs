@@ -47,6 +47,7 @@ internal sealed class BuildCallbacksSetup
     public string? IosSdk { get; set; }
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
+    public List<string> ExtraPlugins { get; set; } = new();
     public string FrameworkDir { get; set; } = "";
     public bool DeferInitializeOnLoad { get; set; }
     public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
@@ -78,9 +79,16 @@ internal sealed class RunBuildCallbacksRequest
     public bool Succeeded { get; set; } = true;
 }
 
+internal sealed class AdditionalStreamingAssetEntry
+{
+    public string SourcePath { get; set; } = "";
+    public string TargetRelativePath { get; set; } = "";
+}
+
 internal sealed class RunBuildCallbacksResponse
 {
     public List<string> Invoked { get; set; } = new();
+    public List<AdditionalStreamingAssetEntry> AdditionalStreamingAssets { get; set; } = new();
 }
 
 internal sealed class ImportScriptedAssetItem
@@ -175,7 +183,10 @@ public static class BuildCallbacksHost
 
     internal static BuildCallbacksPrepareResponse Prepare(BuildCallbacksSetup setup)
     {
-        var compiled = Entry.Compiler.Compile(setup.Compilation);
+        Application.s_BatchMode = true;
+        var compiled = setup.Compilation.Assemblies.Count > 0
+            ? Entry.Compiler.Compile(setup.Compilation)
+            : new CompileResponse();
         if (compiled.Failed > 0)
         {
             var errors = new List<string>();
@@ -229,7 +240,13 @@ public static class BuildCallbacksHost
         {
             if (result.Dll == null) continue;
             var spec = setup.Compilation.Assemblies.First(a => a.Name == result.Name);
-            var assembly = new GameAssembly { Name = result.Name, Dll = result.Dll, Pdb = result.Pdb };
+            var assembly = new GameAssembly
+            {
+                Name = result.Name,
+                Dll = result.Dll,
+                Pdb = result.Pdb,
+                SourcePath = spec.Sources.FirstOrDefault(),
+            };
             if (setup.AssemblyMeta != null && setup.AssemblyMeta.TryGetValue(result.Name, out var meta))
             {
                 assembly.Asmdef = meta.Asmdef ?? "";
@@ -266,7 +283,17 @@ public static class BuildCallbacksHost
             {
                 string name = Path.GetFileNameWithoutExtension(plugin);
                 if (added.Add(name))
-                    assemblies.Add(new GameAssembly { Name = name, Dll = plugin, PluginGuid = GuidOf(plugin + ".meta") });
+                    assemblies.Add(new GameAssembly { Name = name, Dll = plugin, SourcePath = plugin, PluginGuid = GuidOf(plugin + ".meta") });
+            }
+        }
+        if (setup.ExtraPlugins != null)
+        {
+            foreach (var plugin in setup.ExtraPlugins)
+            {
+                if (string.IsNullOrEmpty(plugin) || !File.Exists(plugin)) continue;
+                string name = Path.GetFileNameWithoutExtension(plugin);
+                if (added.Add(name))
+                    assemblies.Add(new GameAssembly { Name = name, Dll = plugin, SourcePath = plugin, PluginGuid = GuidOf(plugin + ".meta") });
             }
         }
         if (GameDomain.ImageFilter != null)
@@ -349,6 +376,32 @@ public static class BuildCallbacksHost
                     EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.WebGL;
                     EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.WebGL;
                     break;
+                case "macos":
+                case "osx":
+                case "standaloneosx":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneOSX;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Standalone;
+                    break;
+                case "linux":
+                case "linux64":
+                case "standalonelinux64":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneLinux64;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Standalone;
+                    break;
+                case "windows":
+                case "win64":
+                case "standalonewindows64":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneWindows64;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Standalone;
+                    break;
+                case "standalone":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = OperatingSystem.IsMacOS()
+                        ? BuildTarget.StandaloneOSX
+                        : OperatingSystem.IsWindows()
+                            ? BuildTarget.StandaloneWindows64
+                            : BuildTarget.StandaloneLinux64;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Standalone;
+                    break;
             }
         }
 
@@ -387,6 +440,19 @@ public static class BuildCallbacksHost
         var (platform, platformGroup, fileRole) = request.Platform.ToLowerInvariant() switch
         {
             "ios" or "iphone" or "ios-sim" or "iossim" => (BuildTarget.iOS, BuildTargetGroup.iOS, "XcodeProject"),
+            "macos" or "osx" or "standaloneosx" => (BuildTarget.StandaloneOSX, BuildTargetGroup.Standalone, "StandalonePlayer"),
+            "linux" or "linux64" or "standalonelinux64" => (BuildTarget.StandaloneLinux64, BuildTargetGroup.Standalone, "StandalonePlayer"),
+            "windows" or "win64" or "standalonewindows64" => (BuildTarget.StandaloneWindows64, BuildTargetGroup.Standalone, "StandalonePlayer"),
+            "standalone" => (
+                OperatingSystem.IsMacOS()
+                    ? BuildTarget.StandaloneOSX
+                    : OperatingSystem.IsWindows()
+                        ? BuildTarget.StandaloneWindows64
+                        : BuildTarget.StandaloneLinux64,
+                BuildTargetGroup.Standalone,
+                "StandalonePlayer"
+            ),
+            "webgl" => (BuildTarget.WebGL, BuildTargetGroup.WebGL, "WebGLPlayer"),
             _ => (
                 BuildTarget.Android,
                 BuildTargetGroup.Android,
@@ -422,15 +488,53 @@ public static class BuildCallbacksHost
         if (changedCwd) Directory.SetCurrentDirectory(workDir);
         try
         {
-            List<string> invoked = request.Phase switch
+            var additionalStreamingAssets = new List<AdditionalStreamingAssetEntry>();
+            List<string> invoked;
+            if (request.Phase == "preprocess")
             {
-                "preprocess" => BuildCallbackPipeline.RunPreprocessBuild(loaded, report),
-                "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
-                "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
-                _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
-            };
+                var buildOpts = new BuildPlayerOptions
+                {
+                    target = platform,
+                    targetGroup = platformGroup,
+                    locationPathName = request.OutputPath ?? string.Empty,
+                    options = options,
+                    scenes = EditorBuildSettings.scenes
+                        .Where(s => s != null && s.enabled && !string.IsNullOrEmpty(s.path))
+                        .Select(s => s.path)
+                        .ToArray(),
+                };
+                var procInvoked = BuildCallbackPipeline.RunBuildPlayerProcessors(
+                    loaded,
+                    buildOpts,
+                    out var streamingPairs);
+                foreach (var (src, rel) in streamingPairs)
+                {
+                    additionalStreamingAssets.Add(new AdditionalStreamingAssetEntry
+                    {
+                        SourcePath = src,
+                        TargetRelativePath = rel,
+                    });
+                }
+                var preInvoked = BuildCallbackPipeline.RunPreprocessBuild(loaded, report);
+                invoked = new List<string>(procInvoked.Count + preInvoked.Count);
+                invoked.AddRange(procInvoked);
+                invoked.AddRange(preInvoked);
+            }
+            else
+            {
+                invoked = request.Phase switch
+                {
+                    "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
+                    "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
+                    _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
+                };
+            }
 
-            return new RunBuildCallbacksResponse { Invoked = invoked };
+            return new RunBuildCallbacksResponse
+            {
+                Invoked = invoked,
+                AdditionalStreamingAssets = additionalStreamingAssets,
+            };
         }
         finally
         {

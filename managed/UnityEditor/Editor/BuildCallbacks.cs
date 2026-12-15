@@ -222,9 +222,57 @@ namespace UnityEditor.Build.Reporting
 
 namespace UnityEditor.Build
 {
+    /// <summary>Context passed to <see cref="BuildPlayerProcessor.PrepareForBuild"/> during player builds.</summary>
+    public sealed partial class BuildPlayerContext
+    {
+        static BuildPlayerContext s_ActiveInstance;
+        readonly BuildPlayerOptions m_BuildPlayerOptions;
+        readonly List<(string SourcePath, string TargetRelativePath)> m_AdditionalStreamingAssets = new List<(string, string)>();
+
+        internal BuildPlayerContext(BuildPlayerOptions buildPlayerOptions)
+        {
+            m_BuildPlayerOptions = buildPlayerOptions;
+        }
+
+        internal static BuildPlayerContext ActiveInstance { get => s_ActiveInstance; private set => s_ActiveInstance = value; }
+        internal static void SetActiveInstance(BuildPlayerContext context) => ActiveInstance = context;
+
+        public BuildPlayerOptions BuildPlayerOptions => m_BuildPlayerOptions;
+
+        internal IReadOnlyList<(string SourcePath, string TargetRelativePath)> AdditionalStreamingAssetPaths => m_AdditionalStreamingAssets;
+
+        public void AddAdditionalPathToStreamingAssets(string directoryOrFile, string pathInStreamingAssets = null)
+        {
+            if (string.IsNullOrEmpty(directoryOrFile))
+                throw new ArgumentException("directoryOrFile cannot be null or empty.", nameof(directoryOrFile));
+
+            string resolved = System.IO.Path.IsPathRooted(directoryOrFile)
+                ? directoryOrFile
+                : System.IO.Path.GetFullPath(directoryOrFile);
+
+            string rel = string.IsNullOrEmpty(pathInStreamingAssets)
+                ? string.Empty
+                : pathInStreamingAssets.Replace('\\', '/').Trim('/');
+
+            m_AdditionalStreamingAssets.Add((resolved, rel));
+        }
+    }
+
+    /// <summary>Base class for player build processors that prepare content (such as Addressables)
+    /// and register additional StreamingAssets directories before a player build.</summary>
+    public abstract partial class BuildPlayerProcessor : IOrderedCallback
+    {
+        protected BuildPlayerProcessor() { }
+
+        [Unbound.EditorFaithful("Unity's base BuildPlayerProcessor.callbackOrder returns 0")]
+        public virtual int callbackOrder => 0;
+
+        public abstract void PrepareForBuild(BuildPlayerContext buildPlayerContext);
+    }
+
     /// <summary>Discovers and executes Unity build pipeline callbacks
-    /// (<see cref="IPreprocessBuildWithReport"/>, <see cref="IPreprocessBuild"/>,
-    /// <see cref="UnityEditor.Android.IPostGenerateGradleAndroidProject"/>,
+    /// (<see cref="BuildPlayerProcessor"/>, <see cref="IPreprocessBuildWithReport"/>,
+    /// <see cref="IPreprocessBuild"/>, <see cref="UnityEditor.Android.IPostGenerateGradleAndroidProject"/>,
     /// <see cref="IPostprocessBuildWithReport"/>, <see cref="IPostprocessBuild"/>, and
     /// <see cref="PostProcessBuildAttribute"/>) sorted by ascending <c>callbackOrder</c>.</summary>
     internal static class BuildCallbackPipeline
@@ -442,6 +490,9 @@ namespace UnityEditor.Build
                     }
                     if (IsConcreteClass(type))
                     {
+                        if (SafeIsAssignableFrom(typeof(BuildPlayerProcessor), type))
+                            summary.PreprocessCount++;
+
                         if (SafeIsAssignableFrom(typeof(IPreprocessBuildWithReport), type))
                             summary.PreprocessCount++;
 #pragma warning disable CS0618
@@ -467,6 +518,42 @@ namespace UnityEditor.Build
                 }
             }
             return summary;
+        }
+
+        internal static List<string> RunBuildPlayerProcessors(
+            IEnumerable<Assembly> assemblies,
+            BuildPlayerOptions buildOptions,
+            out List<(string SourcePath, string TargetRelativePath)> additionalStreamingAssets)
+        {
+            var context = new BuildPlayerContext(buildOptions);
+            var entries = new List<OrderedEntry>();
+            if (assemblies != null)
+            {
+                foreach (var asm in assemblies)
+                {
+                    foreach (var type in SafeTypes(asm))
+                    {
+                        if (!IsConcreteClass(type)) continue;
+                        if (SafeIsAssignableFrom(typeof(BuildPlayerProcessor), type))
+                        {
+                            if (TryCreateCallback<BuildPlayerProcessor>(type, out var inst, out int order))
+                                entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.PrepareForBuild(context)));
+                        }
+                    }
+                }
+            }
+            var prev = BuildPlayerContext.ActiveInstance;
+            BuildPlayerContext.SetActiveInstance(context);
+            try
+            {
+                var invoked = ExecuteOrdered(entries);
+                additionalStreamingAssets = new List<(string, string)>(context.AdditionalStreamingAssetPaths);
+                return invoked;
+            }
+            finally
+            {
+                BuildPlayerContext.SetActiveInstance(prev);
+            }
         }
 
         internal static List<string> RunPreprocessBuild(IEnumerable<Assembly> assemblies, BuildReport report)
