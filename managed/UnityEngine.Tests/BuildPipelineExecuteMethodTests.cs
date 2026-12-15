@@ -714,6 +714,80 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypesPreservesInteropGuidTypesSiblingRegistrarsAndAssemblyReferences()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"unbound_scan_guid_refs_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string coreDll = Path.Combine(tempDir, "SampleSerializerCore.dll");
+                string dataDll = Path.Combine(tempDir, "SampleDataPkg.dll");
+
+                EmitAssemblyWithUnityRef(coreDll, "SampleSerializerCore", """
+                    using System.Runtime.InteropServices;
+                    using UnityEngine.Scripting;
+                    namespace SampleSer
+                    {
+                        public abstract class BaseRegistrar { public abstract void Register(); }
+
+                        [Preserve]
+                        public sealed class DefaultRegistrar : BaseRegistrar
+                        {
+                            public override void Register() { }
+                        }
+
+                        [Guid("11111111-2222-3333-4444-555555555555")]
+                        public abstract class AbstractGuidBase { }
+                    }
+                    """);
+
+                EmitAssemblyWithUnityRef(dataDll, "SampleDataPkg", """
+                    using System.Runtime.InteropServices;
+                    using SampleSer;
+                    namespace SampleData
+                    {
+                        [Guid("EFCD0F49-38B7-4A7F-9AD5-AE39F9DB557F")]
+                        public sealed class BoardPayload { }
+
+                        public sealed class UnmarkedSiblingRegistrar : BaseRegistrar
+                        {
+                            public override void Register() { }
+                        }
+
+                        public sealed class PlainUnrelatedType { }
+                    }
+                    """, extraRefs: new[] { coreDll });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { coreDll, dataDll },
+                });
+
+                var dataTypes = resp.Types
+                    .Where(t => t.Assembly == "SampleDataPkg")
+                    .Select(t => t.FullName)
+                    .ToList();
+                var coreTypes = resp.Types
+                    .Where(t => t.Assembly == "SampleSerializerCore")
+                    .Select(t => t.FullName)
+                    .ToList();
+
+                Assert.Contains("SampleData.BoardPayload", dataTypes);
+                Assert.Contains("SampleData.UnmarkedSiblingRegistrar", dataTypes);
+                Assert.DoesNotContain("SampleData.PlainUnrelatedType", dataTypes);
+                Assert.DoesNotContain("SampleSer.AbstractGuidBase", coreTypes);
+
+                Assert.True(resp.AssemblyReferences.TryGetValue("SampleDataPkg", out var refs));
+                Assert.Contains(refs, r => r.StartsWith("SampleSerializerCore,", StringComparison.Ordinal));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);

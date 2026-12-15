@@ -3595,6 +3595,8 @@ struct IosRuntimeManifest {
     root_assemblies: Vec<String>,
     script_map: BTreeMap<String, IosScriptEntry>,
     plugin_dll_guids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assembly_references: BTreeMap<String, Vec<String>>,
     native_plugins: Vec<String>,
     asset_index: String,
     resources_index: String,
@@ -4006,6 +4008,7 @@ pub(crate) fn generate_ios_xcode_project(
         },
         script_map: compiled_managed.script_map.clone(),
         plugin_dll_guids: compiled_managed.plugin_dll_guids.clone(),
+        assembly_references: compiled_managed.assembly_references.clone(),
         native_plugins: ios_plugins.iter().map(|p| p.rel_path.clone()).collect(),
         asset_index: "assets/index.json".to_string(),
         resources_index: "resources.json".to_string(),
@@ -5684,6 +5687,8 @@ struct IosCompiledManaged {
     script_map: BTreeMap<String, IosScriptEntry>,
     /// Precompiled plugin DLL `.meta` GUID -> simple assembly name (for `{fileID: hash, guid}` scripts).
     plugin_dll_guids: BTreeMap<String, String>,
+    /// Static ECMA-335 assembly references per simple assembly name (for `Assembly.GetReferencedAssemblies` on NativeAOT).
+    assembly_references: BTreeMap<String, Vec<String>>,
 }
 
 struct IosManagedAotArtifacts {
@@ -7469,6 +7474,8 @@ fn compile_ios_scripts(
             root_assemblies: Vec<String>,
             #[serde(default)]
             initializer_assemblies: Vec<String>,
+            #[serde(default)]
+            assembly_references: BTreeMap<String, Vec<String>>,
         }
         let req = json!({
             "dllPaths": plugin_dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
@@ -7492,6 +7499,11 @@ fn compile_ios_scripts(
             for asm in resp.initializer_assemblies {
                 if !asm.is_empty() {
                     plugin_initializer_assemblies.insert(asm);
+                }
+            }
+            for (asm, refs) in resp.assembly_references {
+                if !asm.is_empty() {
+                    result.assembly_references.insert(asm, refs);
                 }
             }
         }

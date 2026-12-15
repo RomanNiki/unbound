@@ -33,6 +33,9 @@ namespace Unbound
         static volatile bool s_HasFacades;
         /// <summary>The Mono class library's assemblies by full name, as their metadata names them.</summary>
         static readonly Dictionary<string, AssemblyName> s_MonoAssemblies = new Dictionary<string, AssemblyName>(StringComparer.Ordinal);
+        /// <summary>Build-time assembly references by simple assembly name, used on NativeAOT where
+        /// <see cref="Assembly.GetReferencedAssemblies"/> throws <see cref="PlatformNotSupportedException"/>.</summary>
+        static readonly Dictionary<string, string[]> s_ReferencedAssemblies = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
         static readonly object s_Lock = new object();
         static readonly ConditionalWeakTable<Assembly, object> s_ClassLibraryAssemblies = new ConditionalWeakTable<Assembly, object>();
         static readonly object s_Yes = new object(), s_No = new object();
@@ -45,7 +48,26 @@ namespace Unbound
         /// <summary>Forgets the maps (tests that point the directories elsewhere).</summary>
         internal static void Reset()
         {
-            lock (s_Lock) { s_ClassLibrary = null; s_Modules = null; s_HasFacades = false; s_MonoAssemblies.Clear(); }
+            lock (s_Lock) { s_ClassLibrary = null; s_Modules = null; s_HasFacades = false; s_MonoAssemblies.Clear(); s_ReferencedAssemblies.Clear(); }
+        }
+
+        /// <summary>Registers an assembly's static ECMA-335 references for standalone NativeAOT
+        /// runtimes where <see cref="Assembly.GetReferencedAssemblies"/> is unsupported.</summary>
+        public static void RegisterReferencedAssemblies(string assemblyName, string[] referencedFullNames)
+        {
+            if (string.IsNullOrEmpty(assemblyName)) return;
+            var copy = referencedFullNames == null || referencedFullNames.Length == 0
+                ? Array.Empty<string>()
+                : (string[])referencedFullNames.Clone();
+            lock (s_Lock)
+                s_ReferencedAssemblies[assemblyName] = copy;
+        }
+
+        /// <summary>Clears any registered NativeAOT assembly reference tables (tests).</summary>
+        internal static void ClearReferencedAssemblies()
+        {
+            lock (s_Lock)
+                s_ReferencedAssemblies.Clear();
         }
 
         public static string get_AssemblyQualifiedName(Type type)
@@ -87,6 +109,37 @@ namespace Unbound
             // Mono's assembly as its metadata names it (version, public key, flags).
             lock (s_Lock)
                 return s_MonoAssemblies.TryGetValue(mapped, out var mono) ? (AssemblyName)mono.Clone() : new AssemblyName(mapped);
+        }
+
+        /// <summary>Returns the assemblies referenced by <paramref name="assembly"/>, serving the
+        /// build-time reference table on NativeAOT where the runtime throws
+        /// <see cref="PlatformNotSupportedException"/>, and delegating directly on CoreCLR.</summary>
+        public static AssemblyName[] GetReferencedAssemblies(Assembly assembly)
+        {
+            if (assembly == null) throw new NullReferenceException();
+            string simpleName = assembly.GetName().Name;
+            string[] registered = null;
+            if (!string.IsNullOrEmpty(simpleName))
+            {
+                lock (s_Lock)
+                    s_ReferencedAssemblies.TryGetValue(simpleName, out registered);
+            }
+            if (registered != null)
+            {
+                if (registered.Length == 0) return Array.Empty<AssemblyName>();
+                var names = new AssemblyName[registered.Length];
+                for (int i = 0; i < registered.Length; i++)
+                    names[i] = new AssemblyName(registered[i]);
+                return names;
+            }
+            try
+            {
+                return assembly.GetReferencedAssemblies();
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return Array.Empty<AssemblyName>();
+            }
         }
 
         /// <summary>A type's full name with its generic arguments' assembly-qualified names Mono's way.</summary>

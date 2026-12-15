@@ -134,6 +134,7 @@ internal sealed class ScanPluginTypesResponse
     public List<ScannedPluginType> Types { get; set; } = new();
     public List<string> RootAssemblies { get; set; } = new();
     public List<string> InitializerAssemblies { get; set; } = new();
+    public Dictionary<string, List<string>> AssemblyReferences { get; set; } = new(StringComparer.Ordinal);
 }
 
 internal sealed class BakeScriptedAssetItem
@@ -667,14 +668,17 @@ public static class BuildCallbacksHost
             var dirs = new List<string> { request.Directory };
             if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
                 dirs.Add(facadeDir);
+            // Resolve Unbound's own UnityEngine.CoreModule before Unity's reference Managed/Engine
+            // directory so module facade type forwarders (e.g. UnityEngine.TextAnchor) resolve to
+            // Unbound's definitions rather than Unity's split reference CoreModule.
+            string? engineDir = Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location);
+            if (!string.IsNullOrEmpty(engineDir) && Directory.Exists(engineDir))
+                dirs.Add(engineDir);
             if (request.SearchDirectories != null)
             {
                 foreach (var d in request.SearchDirectories)
                     if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
             }
-            string? engineDir = Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location);
-            if (!string.IsNullOrEmpty(engineDir) && Directory.Exists(engineDir))
-                dirs.Add(engineDir);
             string runtimeDir = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
             if (!string.IsNullOrEmpty(runtimeDir) && Directory.Exists(runtimeDir))
                 dirs.Add(runtimeDir);
@@ -982,13 +986,33 @@ public static class BuildCallbacksHost
 
         // Also scan player/plugin assemblies for Unity linker preservation attributes
         // (`[Preserve]`, `[RuntimeInitializeOnLoadMethod]`, `[assembly: AlwaysLinkAssembly]`,
-        // `[assembly: Preserve]`) so NativeAOT (`TrimMode=full`) honors UnityLinker contracts on
-        // precompiled plugins and static/nested types loaded by reflection.
+        // `[assembly: Preserve]`), `[System.Runtime.InteropServices.Guid]`-indexed reflection types,
+        // and static ECMA-335 assembly references (for `Assembly.GetReferencedAssemblies()` on
+        // NativeAOT).
         var preservePaths = request.PreserveScanDllPaths.Count > 0
             ? request.PreserveScanDllPaths
             : request.DllPaths;
         var rootAsmSet = new HashSet<string>(StringComparer.Ordinal);
         var initAsmSet = new HashSet<string>(StringComparer.Ordinal);
+        var preservedAbstractBases = new HashSet<string>(StringComparer.Ordinal);
+        var abstractBaseNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in entries)
+        {
+            if (!e.Concrete && !string.IsNullOrEmpty(e.FullName)
+                && !e.FullName.Contains('`')
+                && !e.FullName.StartsWith("System.", StringComparison.Ordinal)
+                && !e.FullName.StartsWith("UnityEngine.", StringComparison.Ordinal)
+                && !e.FullName.StartsWith("UnityEditor.", StringComparison.Ordinal))
+            {
+                abstractBaseNames.Add(e.FullName);
+            }
+        }
+        var typeBaseByKey = new Dictionary<(string Assembly, string FullName), string>(entries.Count);
+        foreach (var e in entries)
+        {
+            if (e.Concrete && !string.IsNullOrEmpty(e.BaseFull))
+                typeBaseByKey[(e.Assembly, e.FullName)] = e.BaseFull;
+        }
         foreach (string dllPath in preservePaths)
         {
             if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
@@ -1002,6 +1026,19 @@ public static class BuildCallbacksHost
                 string asmName = reader.IsAssembly
                     ? reader.GetString(reader.GetAssemblyDefinition().Name)
                     : Path.GetFileNameWithoutExtension(dllPath);
+
+                if (reader.IsAssembly && !response.AssemblyReferences.ContainsKey(asmName))
+                {
+                    var refs = new List<string>();
+                    var seenRefs = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var refHandle in reader.AssemblyReferences)
+                    {
+                        string refFull = reader.GetAssemblyReference(refHandle).GetAssemblyName().FullName;
+                        if (!string.IsNullOrEmpty(refFull) && seenRefs.Add(refFull))
+                            refs.Add(refFull);
+                    }
+                    response.AssemblyReferences[asmName] = refs;
+                }
 
                 bool asmAlwaysLink = false;
                 bool asmPreserve = false;
@@ -1028,7 +1065,11 @@ public static class BuildCallbacksHost
                     if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                         continue;
 
+                    bool isConcreteType = (td.Attributes & (TypeAttributes.Abstract | TypeAttributes.Interface)) == 0;
                     bool preserveType = HasUnityPreserveAttribute(reader, td.GetCustomAttributes(), out bool hasInit);
+                    bool hasExplicitPreserve = preserveType;
+                    if (!preserveType && isConcreteType && HasInteropGuidAttribute(reader, td.GetCustomAttributes()))
+                        preserveType = true;
                     if (!preserveType || !hasInit)
                     {
                         foreach (var m in td.GetMethods())
@@ -1076,6 +1117,13 @@ public static class BuildCallbacksHost
                     if (hasInit && initAsmSet.Add(asmName))
                         response.InitializerAssemblies.Add(asmName);
 
+                    if (hasExplicitPreserve && isConcreteType
+                        && typeBaseByKey.TryGetValue((asmName, fullName), out string? directBase)
+                        && abstractBaseNames.Contains(directBase))
+                    {
+                        preservedAbstractBases.Add(directBase);
+                    }
+
                     if (preserveType)
                     {
                         preservedInAsm++;
@@ -1099,7 +1147,66 @@ public static class BuildCallbacksHost
             }
         }
 
+        // Preserve sibling concrete subclasses of non-system, non-Unity, non-generic abstract base
+        // classes where at least one concrete subclass is explicitly marked `[Preserve]` (e.g.
+        // reflection-discovered AOT registration or serializer converter hierarchies).
+        if (preservedAbstractBases.Count > 0)
+        {
+            foreach (var e in entries)
+            {
+                if (e.Concrete && !string.IsNullOrEmpty(e.BaseFull)
+                    && preservedAbstractBases.Contains(e.BaseFull)
+                    && matched.Add((e.Assembly, e.FullName)))
+                {
+                    response.Types.Add(new ScannedPluginType
+                    {
+                        Assembly = e.Assembly,
+                        FullName = e.FullName,
+                    });
+                }
+            }
+        }
+
         return response;
+    }
+
+    static bool HasInteropGuidAttribute(MetadataReader reader, CustomAttributeHandleCollection attrs)
+    {
+        foreach (var h in attrs)
+        {
+            var ctor = reader.GetCustomAttribute(h).Constructor;
+            string? ns = null;
+            string? name = null;
+            if (ctor.Kind == HandleKind.MemberReference)
+            {
+                var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
+                if (parent.Kind == HandleKind.TypeReference)
+                {
+                    var tr = reader.GetTypeReference((TypeReferenceHandle)parent);
+                    ns = reader.GetString(tr.Namespace);
+                    name = reader.GetString(tr.Name);
+                }
+                else if (parent.Kind == HandleKind.TypeDefinition)
+                {
+                    var td = reader.GetTypeDefinition((TypeDefinitionHandle)parent);
+                    ns = reader.GetString(td.Namespace);
+                    name = reader.GetString(td.Name);
+                }
+            }
+            else if (ctor.Kind == HandleKind.MethodDefinition)
+            {
+                var decl = reader.GetMethodDefinition((MethodDefinitionHandle)ctor).GetDeclaringType();
+                if (!decl.IsNil)
+                {
+                    var td = reader.GetTypeDefinition(decl);
+                    ns = reader.GetString(td.Namespace);
+                    name = reader.GetString(td.Name);
+                }
+            }
+            if (name == "GuidAttribute" && ns == "System.Runtime.InteropServices")
+                return true;
+        }
+        return false;
     }
 
     static bool HasUnityPreserveAttribute(MetadataReader reader, CustomAttributeHandleCollection attrs, out bool hasRuntimeInit)

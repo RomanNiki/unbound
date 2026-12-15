@@ -865,6 +865,44 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void AssemblyGetReferencedAssembliesRedirectsToMonoTypeNames()
+        {
+            const string source = """
+                using System.Linq;
+                using System.Reflection;
+
+                public static class RefProbe
+                {
+                    public static string[] ReadRefs(Assembly asm) =>
+                        asm.GetReferencedAssemblies().Select(r => r.FullName).ToArray();
+                }
+                """;
+
+            var raw = Compile(source);
+            var redirected = FrameworkShims.RedirectForPlayer(raw);
+            Assert.NotSame(raw, redirected);
+
+            const string expectedRef = "SampleRegisteredDep, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
+            try
+            {
+                CollectibleContexts.Use(nameof(AssemblyGetReferencedAssembliesRedirectsToMonoTypeNames), context =>
+                {
+                    var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                    string pluginName = plugin.GetName().Name!;
+                    Unbound.MonoTypeNames.RegisterReferencedAssemblies(pluginName, new[] { expectedRef });
+                    var refs = (string[])plugin.GetType("RefProbe")!
+                        .GetMethod("ReadRefs")!
+                        .Invoke(null, new object[] { plugin })!;
+                    Assert.Equal(new[] { expectedRef }, refs);
+                });
+            }
+            finally
+            {
+                Unbound.MonoTypeNames.ClearReferencedAssemblies();
+            }
+        }
+
+        [Fact]
         public void DefineDynamicAssemblyPromotesToCollectibleInCollectibleContextAndReferencesGameTypes()
         {
             const string source = """

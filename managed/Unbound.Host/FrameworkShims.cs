@@ -48,6 +48,8 @@ static class FrameworkShims
         [("System.Type", "get_FullName")] = typeof(Unbound.MonoTypeNames).GetMethod(nameof(Unbound.MonoTypeNames.get_FullName), new[] { typeof(Type) })!,
         [("System.Reflection.Assembly", "get_FullName")] = typeof(Unbound.MonoTypeNames).GetMethod(nameof(Unbound.MonoTypeNames.get_FullName), new[] { typeof(System.Reflection.Assembly) })!,
         [("System.Reflection.Assembly", "GetName")] = typeof(Unbound.MonoTypeNames).GetMethod(nameof(Unbound.MonoTypeNames.GetName))!,
+        // NativeAOT throws PlatformNotSupportedException from Assembly.GetReferencedAssemblies().
+        [("System.Reflection.Assembly", "GetReferencedAssemblies")] = typeof(Unbound.MonoTypeNames).GetMethod(nameof(Unbound.MonoTypeNames.GetReferencedAssemblies))!,
         // The file a game assembly names as its own (tests/projects/compilesetup location.*).
         [("System.Reflection.Assembly", "get_Location")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_Location))!,
         [("System.Reflection.Assembly", "get_CodeBase")] = typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.get_CodeBase))!,
@@ -76,6 +78,7 @@ static class FrameworkShims
     {
         ("System.Type", "get_AssemblyQualifiedName"), ("System.Type", "get_FullName"),
         ("System.Reflection.Assembly", "get_FullName"), ("System.Reflection.Assembly", "GetName"),
+        ("System.Reflection.Assembly", "GetReferencedAssemblies"),
         ("System.Reflection.Assembly", "get_Location"), ("System.Reflection.Assembly", "get_CodeBase"),
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),

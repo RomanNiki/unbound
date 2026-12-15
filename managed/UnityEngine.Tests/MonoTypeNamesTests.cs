@@ -84,6 +84,46 @@ namespace UnityEngine.Tests
             Assert.Throws<NullReferenceException>(() => MonoTypeNames.get_FullName((Type)null));
             Assert.Throws<NullReferenceException>(() => MonoTypeNames.get_FullName((Assembly)null));
             Assert.Throws<NullReferenceException>(() => MonoTypeNames.GetName(null));
+            Assert.Throws<NullReferenceException>(() => MonoTypeNames.GetReferencedAssemblies(null));
+        }
+
+        sealed class ThrowingRefsAssembly : Assembly
+        {
+            readonly AssemblyName m_Name;
+            public ThrowingRefsAssembly(string name) => m_Name = new AssemblyName(name);
+            public override AssemblyName GetName() => (AssemblyName)m_Name.Clone();
+            public override AssemblyName[] GetReferencedAssemblies() => throw new PlatformNotSupportedException();
+        }
+
+        [Fact]
+        public void GetReferencedAssembliesUsesRegisteredTableAndHandlesNativeAotFallback()
+        {
+            var fakeAot = new ThrowingRefsAssembly("SampleRegisteredAsm");
+            var fakeUnregistered = new ThrowingRefsAssembly("SampleUnregisteredAsm");
+            try
+            {
+                // Unregistered assembly whose runtime throws PlatformNotSupportedException returns empty instead of throwing.
+                Assert.Empty(MonoTypeNames.GetReferencedAssemblies(fakeUnregistered));
+
+                // Registered assembly serves build-time AssemblyName[] entries with matching FullName.
+                const string depFull = "SampleSerializer, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
+                MonoTypeNames.RegisterReferencedAssemblies("SampleRegisteredAsm", new[] { depFull });
+                var refs = MonoTypeNames.GetReferencedAssemblies(fakeAot);
+                Assert.Single(refs);
+                Assert.Equal(depFull, refs[0].FullName);
+
+                // Returned array entries are fresh instances (mutating caller's copy does not affect subsequent calls).
+                refs[0].Name = "Mutated";
+                Assert.Equal(depFull, MonoTypeNames.GetReferencedAssemblies(fakeAot)[0].FullName);
+
+                // CoreCLR assembly without registered override delegates directly to Assembly.GetReferencedAssemblies().
+                var realRefs = MonoTypeNames.GetReferencedAssemblies(typeof(MonoTypeNamesTests).Assembly);
+                Assert.NotEmpty(realRefs);
+            }
+            finally
+            {
+                MonoTypeNames.ClearReferencedAssemblies();
+            }
         }
     }
 }

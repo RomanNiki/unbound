@@ -729,6 +729,24 @@ namespace Unbound.IosHost
                 }
             }
 
+            if (root.TryGetProperty("assembly_references", out var asmRefs) && asmRefs.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in asmRefs.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Array) continue;
+                    var list = new List<string>();
+                    foreach (var item in prop.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string rf = item.GetString();
+                            if (!string.IsNullOrEmpty(rf)) list.Add(rf);
+                        }
+                    }
+                    Unbound.MonoTypeNames.RegisterReferencedAssemblies(prop.Name, list.ToArray());
+                }
+            }
+
             ProjectInfo.BuildScenes.Clear();
             if (root.TryGetProperty("root_assemblies", out var rootAsms) && rootAsms.ValueKind == JsonValueKind.Array)
             {
