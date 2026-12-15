@@ -182,5 +182,83 @@ namespace Unbound.Tests
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
             }
         }
+
+        [Fact]
+        public void ContentBuildInterface_MissingReferencesModeAndCacheRecovery_Work()
+        {
+            const string rootGuid = "11111111111111111111111111111111";
+            const string validGuid = "22222222222222222222222222222222";
+            const string missingGuid = "33333333333333333333333333333333";
+            const string flakyGuid = "44444444444444444444444444444444";
+
+            int flakyCalls = 0;
+            var prevOverride = Unbound.Runtime.Native.CallOverride;
+            ContentBuildInterface.ClearInspectCache();
+            try
+            {
+                Unbound.Runtime.Native.CallOverride = (method, payload) =>
+                {
+                    if (method != "content-build-inspect-asset") return "{}";
+                    if (payload.Contains(rootGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"{{\"guid\":\"{rootGuid}\",\"fileType\":2," +
+                               "\"objects\":[{\"localId\":11400000,\"classId\":114,\"isMain\":true,\"isRepresentation\":true}]," +
+                               $"\"references\":[{{\"sourceLocalId\":11400000,\"targetGuid\":\"{validGuid}\",\"targetLocalId\":2800000,\"refType\":3}}," +
+                               $"{{\"sourceLocalId\":11400000,\"targetGuid\":\"{missingGuid}\",\"targetLocalId\":2800000,\"refType\":3}}]}}";
+                    }
+                    if (payload.Contains(validGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"{{\"guid\":\"{validGuid}\",\"fileType\":3," +
+                               "\"objects\":[{\"localId\":2800000,\"classId\":28,\"isMain\":true,\"isRepresentation\":true}],\"references\":[]}";
+                    }
+                    if (payload.Contains(missingGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"{{\"guid\":\"{missingGuid}\",\"fileType\":0,\"objects\":[],\"references\":[]}}";
+                    }
+                    if (payload.Contains(flakyGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        flakyCalls++;
+                        if (flakyCalls == 1) throw new InvalidOperationException("transient inspect failure");
+                        return $"{{\"guid\":\"{flakyGuid}\",\"fileType\":3," +
+                               "\"objects\":[{\"localId\":2800000,\"classId\":28,\"isMain\":true,\"isRepresentation\":true}],\"references\":[]}";
+                    }
+                    return "{}";
+                };
+
+                var rootId = ObjectIdentifier.Of(rootGuid, 11400000, FileType.SerializedAssetType);
+                var missingDeps = ContentBuildInterface.GetPlayerDependenciesForObjects(
+                    new[] { rootId },
+                    BuildTarget.Android,
+                    null,
+                    DependencyType.MissingReferences);
+                Assert.Single(missingDeps);
+                Assert.Equal(missingGuid, missingDeps[0].guid.ToString());
+
+                var validDeps = ContentBuildInterface.GetPlayerDependenciesForObjects(
+                    new[] { rootId },
+                    BuildTarget.Android,
+                    null,
+                    DependencyType.ValidReferences);
+                Assert.Single(validDeps);
+                Assert.Equal(validGuid, validDeps[0].guid.ToString());
+
+                // Failed inspect must not be cached permanently: second call recovers.
+                var flakyId = ObjectIdentifier.Of(flakyGuid, 2800000, FileType.MetaAssetType);
+                _ = ContentBuildInterface.GetTypeForObject(flakyId);
+                var recovered = ContentBuildInterface.GetTypeForObject(flakyId);
+                Assert.Equal(typeof(Texture2D), recovered);
+                Assert.Equal(2, flakyCalls);
+
+                // .brush and .preset must classify as SerializedAssetType matching Rust inspect_asset.
+                Assert.True(ObjectIdentifier.IsSerializedFile("Assets/My.brush"));
+                Assert.True(ObjectIdentifier.IsSerializedFile("Assets/My.preset"));
+                Assert.False(ObjectIdentifier.IsSerializedFile("Assets/My.png"));
+            }
+            finally
+            {
+                Unbound.Runtime.Native.CallOverride = prevOverride;
+                ContentBuildInterface.ClearInspectCache();
+            }
+        }
     }
 }

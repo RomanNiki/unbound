@@ -189,7 +189,7 @@ namespace UnityEditor.Build.Content
             };
         }
 
-        static bool IsSerializedFile(string path)
+        internal static bool IsSerializedFile(string path)
         {
             var extension = Path.GetExtension(path ?? "").ToLowerInvariant();
             switch (extension)
@@ -217,6 +217,8 @@ namespace UnityEditor.Build.Content
                 case ".cubemap":
                 case ".fontsettings":
                 case ".terrainlayer":
+                case ".brush":
+                case ".preset":
                 case ".shadervariants":
                     return true;
                 default:
@@ -798,7 +800,7 @@ namespace UnityEditor.Build.Content
         {
             public string Guid = "";
             public FileType FileType;
-            public List<(long LocalId, int ClassId, bool IsMain, bool IsRepresentation, string ScriptGuid)> Objects = new();
+            public List<(long LocalId, int ClassId, bool IsMain, bool IsRepresentation, string ScriptGuid, long ScriptLocalId)> Objects = new();
             public Dictionary<long, List<(string TargetGuid, long TargetLocalId)>> RefsBySource = new();
             public List<(string TargetGuid, long TargetLocalId)> AllRefs = new();
         }
@@ -825,6 +827,7 @@ namespace UnityEditor.Build.Content
             }
             if (!Native.IsReady && Native.CallOverride == null) return null;
             var entry = CallInspectNative($"{{\"guid\":\"{JsonEncodedText.Encode(key)}\"}}");
+            if (entry == null) return null;
             lock (s_CacheLock)
             {
                 s_InspectCache[key] = entry;
@@ -899,7 +902,10 @@ namespace UnityEditor.Build.Content
                         string sg = o.TryGetProperty("scriptGuid", out var sgEl) && sgEl.ValueKind == JsonValueKind.String
                             ? sgEl.GetString()
                             : null;
-                        entry.Objects.Add((lid, cid, isMain, isRep, sg));
+                        long slid = o.TryGetProperty("scriptLocalId", out var slEl) && slEl.ValueKind == JsonValueKind.Number
+                            ? slEl.GetInt64()
+                            : 11500000L;
+                        entry.Objects.Add((lid, cid, isMain, isRep, sg, slid));
                     }
                 }
                 if (root.TryGetProperty("references", out var refsEl))
@@ -918,12 +924,13 @@ namespace UnityEditor.Build.Content
                         entry.AllRefs.Add((tGuid, tId));
                     }
                 }
+                return entry;
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound: ContentBuildInterface inspect failed: {e.Message}");
+                return null;
             }
-            return entry;
         }
 
         public static AssetBundleBuild[] GenerateAssetBundleBuilds()
@@ -1047,7 +1054,10 @@ namespace UnityEditor.Build.Content
         {
             if (objectIDs == null || objectIDs.Length == 0) return Array.Empty<ObjectIdentifier>();
             bool recursive = (mode & DependencyType.RecursiveOperation) != 0;
-            bool validOnly = (mode & DependencyType.ValidReferences) != 0 && (mode & DependencyType.MissingReferences) == 0;
+            bool wantValid = (mode & DependencyType.ValidReferences) != 0;
+            bool wantMissing = (mode & DependencyType.MissingReferences) != 0;
+            bool validOnly = wantValid && !wantMissing;
+            bool missingOnly = wantMissing && !wantValid;
             var roots = new HashSet<ObjectIdentifier>(objectIDs);
             var visited = new HashSet<ObjectIdentifier>(objectIDs);
             var queue = new Queue<ObjectIdentifier>(objectIDs);
@@ -1068,11 +1078,29 @@ namespace UnityEditor.Build.Content
                     if (string.IsNullOrEmpty(tGuid) || tId == 0) continue;
                     bool isBuiltin = string.Equals(tGuid, BuiltinExtraGuid, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(tGuid, BuiltinDefaultGuid, StringComparison.OrdinalIgnoreCase);
-                    if (validOnly && !isBuiltin)
+                    if (validOnly || missingOnly)
                     {
-                        var targetInspected = InspectAssetByGuid(tGuid);
-                        if (targetInspected == null || targetInspected.Objects.Count == 0)
+                        bool exists = isBuiltin;
+                        if (!exists)
+                        {
+                            var targetInspected = InspectAssetByGuid(tGuid);
+                            exists = targetInspected != null && targetInspected.Objects.Count > 0;
+                        }
+                        if (validOnly && !exists) continue;
+                        if (missingOnly)
+                        {
+                            var candidateId = MakeObjectIdentifier(tGuid, tId);
+                            if (!exists)
+                            {
+                                if (!roots.Contains(candidateId))
+                                    deps.Add(candidateId);
+                            }
+                            else if (recursive && visited.Add(candidateId))
+                            {
+                                queue.Enqueue(candidateId);
+                            }
                             continue;
+                        }
                     }
                     var depId = MakeObjectIdentifier(tGuid, tId);
                     if (roots.Contains(depId)) continue;
@@ -1222,7 +1250,8 @@ namespace UnityEditor.Build.Content
                     {
                         if (!string.IsNullOrEmpty(obj.ScriptGuid))
                         {
-                            var st = GameDomain.ResolveScript(obj.ScriptGuid, 11500000);
+                            long scriptFileId = obj.ScriptLocalId != 0 ? obj.ScriptLocalId : 11500000L;
+                            var st = GameDomain.ResolveScript(obj.ScriptGuid, scriptFileId);
                             if (st != null) return st;
                         }
                         return typeof(MonoBehaviour);
@@ -1233,6 +1262,8 @@ namespace UnityEditor.Build.Content
                     if (et != null) return et;
                     return typeof(Object);
                 }
+                if (GameDomain.ResolveScript(guid, objectID.m_LocalIdentifierInFile) != null)
+                    return typeof(MonoScript);
                 // Known asset (or missing GUID) inspected in Rust: avoid eagerly instantiating full
                 // prefabs during SBP dependency calculation; fall back to typeof(Object).
                 return typeof(Object);

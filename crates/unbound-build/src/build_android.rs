@@ -935,8 +935,11 @@ pub(crate) fn build_android_with_runtime(
         &unbound_assets,
         &mut packed_assets,
     )?;
-    if addressables_count == 0 {
-        addressables_count = stage_addressables(
+    if !unbound_assets
+        .join("assets/Assets/StreamingAssets/aa/settings.json")
+        .is_file()
+    {
+        addressables_count += stage_addressables(
             &project.root,
             &project.unbound_dir(),
             &assets_stage,

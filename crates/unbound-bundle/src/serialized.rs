@@ -809,7 +809,7 @@ fn ref_entry_type_key(map: &Map) -> Option<RefTypeKey> {
             .unwrap_or_default()
             .to_string()
     };
-    if ty.get("class").is_some() && map.get("data").is_some() {
+    if ty.get("class").is_some() && (map.get("rid").is_some() || map.get("data").is_some()) {
         Some((get_str("class"), get_str("ns"), get_str("asm")))
     } else {
         None
@@ -855,7 +855,7 @@ fn infer_schema(
     match value {
         Value::Null => FieldSchema::Null,
         Value::Scalar(_) => match field_name {
-            "image data" => FieldSchema::TypelessData,
+            "image data" | "m_FontData" => FieldSchema::TypelessData,
             "m_IsStreamedSceneAssetBundle" => FieldSchema::Bool,
             "m_PathFlags" | "preloadIndex" | "preloadSize" | "m_FileID" => FieldSchema::SInt32,
             "m_PathID" => FieldSchema::SInt64,
@@ -877,9 +877,11 @@ fn infer_schema(
                 return FieldSchema::PPtr;
             }
             let ref_key = ref_entry_type_key(map);
+            let mut saw_ref_data = false;
             let mut fields: Vec<(String, FieldSchema)> = Vec::with_capacity(map.0.len());
             for (k, v) in &map.0 {
                 let child = if k == "data" && ref_key.is_some() {
+                    saw_ref_data = true;
                     if let Some(ref key) = ref_key
                         && !key.0.is_empty()
                     {
@@ -903,6 +905,13 @@ fn infer_schema(
                 } else {
                     fields.push((k.clone(), child));
                 }
+            }
+            if !saw_ref_data
+                && let Some(ref key) = ref_key
+                && !key.0.is_empty()
+                && !ref_schemas.iter().any(|(rk, _)| rk == key)
+            {
+                ref_schemas.push((key.clone(), FieldSchema::Map(Vec::new())));
             }
             FieldSchema::Map(fields)
         }
@@ -1223,19 +1232,16 @@ fn write_value_by_schema(
                 if matches!(child_schema, FieldSchema::RefData) {
                     if let Some(ref key) = ref_key
                         && !key.0.is_empty()
-                        && let Some((_, ref_schema)) = ref_schemas.iter().find(|(rk, _)| rk == key)
+                        && let Some((_, FieldSchema::Map(ref_fields))) =
+                            ref_schemas.iter().find(|(rk, _)| rk == key)
                     {
-                        if let FieldSchema::Map(ref_fields) = ref_schema {
-                            let ref_map = match child_val {
-                                Value::Map(m) => m,
-                                _ => &empty_map,
-                            };
-                            for (rk, rf_schema) in ref_fields {
-                                let rv = ref_map.get(rk).unwrap_or(&Value::Null);
-                                write_value_by_schema(rf_schema, rv, ref_schemas, false, out);
-                            }
-                        } else {
-                            write_value_by_schema(ref_schema, child_val, ref_schemas, true, out);
+                        let ref_map = match child_val {
+                            Value::Map(m) => m,
+                            _ => &empty_map,
+                        };
+                        for (rk, rf_schema) in ref_fields {
+                            let rv = ref_map.get(rk).unwrap_or(&Value::Null);
+                            write_value_by_schema(rf_schema, rv, ref_schemas, false, out);
                         }
                     }
                 } else {
@@ -1698,6 +1704,131 @@ mod tests {
                 .unwrap()
                 .as_str(),
             Some("ff0080ff")
+        );
+    }
+
+    #[test]
+    fn write_serialized_file_handles_empty_and_missing_serialize_reference_data() {
+        let doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 42,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), Value::Scalar("RefEdgeCases".into())),
+                (
+                    "references".to_string(),
+                    Value::Map(Map::from(vec![(
+                        "RefIds".to_string(),
+                        Value::Seq(vec![
+                            // Entry with Null data (empty YAML `data:`).
+                            Value::Map(Map::from(vec![
+                                ("rid".to_string(), Value::Scalar("1".into())),
+                                (
+                                    "type".to_string(),
+                                    Value::Map(Map::from(vec![
+                                        ("class".to_string(), Value::Scalar("EmptyPayload".into())),
+                                        ("ns".to_string(), Value::Scalar("Game".into())),
+                                        (
+                                            "asm".to_string(),
+                                            Value::Scalar("Assembly-CSharp".into()),
+                                        ),
+                                    ])),
+                                ),
+                                ("data".to_string(), Value::Null),
+                            ])),
+                            // Entry with omitted `data` key sharing a type that has fields.
+                            Value::Map(Map::from(vec![
+                                ("rid".to_string(), Value::Scalar("2".into())),
+                                (
+                                    "type".to_string(),
+                                    Value::Map(Map::from(vec![
+                                        (
+                                            "class".to_string(),
+                                            Value::Scalar("SharedPayload".into()),
+                                        ),
+                                        ("ns".to_string(), Value::Scalar("Game".into())),
+                                        (
+                                            "asm".to_string(),
+                                            Value::Scalar("Assembly-CSharp".into()),
+                                        ),
+                                    ])),
+                                ),
+                            ])),
+                            // Second entry of SharedPayload with populated `data`.
+                            Value::Map(Map::from(vec![
+                                ("rid".to_string(), Value::Scalar("3".into())),
+                                (
+                                    "type".to_string(),
+                                    Value::Map(Map::from(vec![
+                                        (
+                                            "class".to_string(),
+                                            Value::Scalar("SharedPayload".into()),
+                                        ),
+                                        ("ns".to_string(), Value::Scalar("Game".into())),
+                                        (
+                                            "asm".to_string(),
+                                            Value::Scalar("Assembly-CSharp".into()),
+                                        ),
+                                    ])),
+                                ),
+                                (
+                                    "data".to_string(),
+                                    Value::Map(Map::from(vec![(
+                                        "tag".to_string(),
+                                        Value::Scalar("ok".into()),
+                                    )])),
+                                ),
+                            ])),
+                        ]),
+                    )])),
+                ),
+                // Trailing field to confirm stream alignment is preserved.
+                ("m_Trailing".to_string(), Value::Scalar("after-refs".into())),
+            ])),
+        };
+
+        let written =
+            write_serialized_file("6000.0.71f1", 19, &[doc], &[]).expect("write_serialized_file");
+        let decoded =
+            documents_with(&written.bytes, |ext| ext.path.clone()).expect("documents_with");
+        assert_eq!(decoded.len(), 1);
+        let body = decoded[0].body.as_map().unwrap();
+        assert_eq!(body.get("m_Trailing").unwrap().as_str(), Some("after-refs"));
+        let ref_ids = body
+            .get("references")
+            .unwrap()
+            .as_map()
+            .unwrap()
+            .get("RefIds")
+            .unwrap()
+            .as_seq()
+            .unwrap();
+        assert_eq!(ref_ids.len(), 3);
+        assert_eq!(
+            ref_ids[0].as_map().unwrap().get("rid").unwrap().as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            ref_ids[1].as_map().unwrap().get("rid").unwrap().as_i64(),
+            Some(2)
+        );
+        assert_eq!(
+            ref_ids[2].as_map().unwrap().get("rid").unwrap().as_i64(),
+            Some(3)
+        );
+        assert_eq!(
+            ref_ids[2]
+                .as_map()
+                .unwrap()
+                .get("data")
+                .unwrap()
+                .as_map()
+                .unwrap()
+                .get("tag")
+                .unwrap()
+                .as_str(),
+            Some("ok")
         );
     }
 }

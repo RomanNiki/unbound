@@ -192,7 +192,7 @@ pub fn decode(bytes: &[u8], index: usize) -> Result<Decoded> {
 /// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 PCM16 bank,
 /// readable by [`parse`] and [`decode`] (and Unity's `AudioClip` bundle `.resource` loader).
 pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
-    let channels = channels.max(1);
+    let channels = channels.clamp(1, 255);
     let frames = samples.len() / channels;
     let rate_idx = RATES.iter().position(|&r| r == rate);
     let ch_idx = match channels {
@@ -206,7 +206,7 @@ pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
     let mut chunks = Vec::new();
     let mut chunk_list: Vec<(u32, Vec<u8>)> = Vec::new();
     if ch_idx.is_none() {
-        chunk_list.push((1, vec![channels.min(255) as u8]));
+        chunk_list.push((1, vec![channels as u8]));
     }
     if rate_idx.is_none() {
         chunk_list.push((2, rate.to_le_bytes().to_vec()));
@@ -582,15 +582,23 @@ mod tests {
             );
         }
 
-        // Custom frequency (non-standard rate triggers frequency chunk) + out-of-range clamping.
+        // Custom frequency (36_000 is not in RATES -> triggers frequency chunk tag 2) + clamping.
         let mono_in = vec![-2.0, -1.0, 0.0, 0.5, 1.0, 2.0];
-        let encoded_mono = encode_pcm16(1, 24_000, &mono_in);
+        let encoded_mono = encode_pcm16(1, 36_000, &mono_in);
         let decoded_mono = decode(&encoded_mono, 0).expect("decode mono custom rate");
         assert_eq!(decoded_mono.channels, 1);
-        assert_eq!(decoded_mono.rate, 24_000);
+        assert_eq!(decoded_mono.rate, 36_000);
         assert_eq!(decoded_mono.samples.len(), mono_in.len());
         assert!((decoded_mono.samples[0] - (-1.0)).abs() <= 1e-4);
         assert!((decoded_mono.samples[2] - 0.0).abs() <= 1e-4);
         assert!((decoded_mono.samples[5] - (32767.0 / 32768.0)).abs() <= 1e-4);
+
+        // Non-standard channel count (4ch -> triggers channel chunk tag 1) + custom rate.
+        let quad_in = vec![0.25, -0.25, 0.5, -0.5, 0.0, 0.75, -0.75, 1.0];
+        let encoded_quad = encode_pcm16(4, 36_000, &quad_in);
+        let decoded_quad = decode(&encoded_quad, 0).expect("decode quad custom rate");
+        assert_eq!(decoded_quad.channels, 4);
+        assert_eq!(decoded_quad.rate, 36_000);
+        assert_eq!(decoded_quad.samples.len(), quad_in.len());
     }
 }

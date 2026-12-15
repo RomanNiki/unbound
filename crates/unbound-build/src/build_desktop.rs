@@ -690,7 +690,7 @@ pub(crate) fn build_desktop_with_runtime(
             crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
                 crate::build_callbacks::prepare_editor_build_callbacks(
                     &project,
-                    "Standalone",
+                    callback_platform,
                     None,
                     &[],
                     args.run_build_callbacks,
@@ -820,7 +820,8 @@ pub(crate) fn build_desktop_with_runtime(
     if extra_staged > 0 {
         packed_assets += extra_staged;
         println!("Staged {extra_staged} additional StreamingAssets file(s) from build processors");
-    } else {
+    }
+    if !streaming_dst.join("aa/settings.json").is_file() {
         let aa_sub = match args.target {
             DesktopTarget::Macos => "OSX",
             DesktopTarget::Linux => "Linux",

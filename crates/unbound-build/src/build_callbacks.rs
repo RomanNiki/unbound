@@ -424,8 +424,14 @@ pub fn prepare_editor_build_callbacks(
     }
 
     let plugins = unbound_runtime::prepare_plugins(project);
+    let graph_platform = match platform {
+        "StandaloneOSX" | "StandaloneLinux64" | "StandaloneWindows64" | "StandaloneWindows" => {
+            "Standalone"
+        }
+        other => other,
+    };
     let graph =
-        project.script_graph_with_plugins(CompileMode::EditorPlayMode, platform, &plugins)?;
+        project.script_graph_with_plugins(CompileMode::EditorPlayMode, graph_platform, &plugins)?;
     let editor_plugin_dlls: Vec<PathBuf> = plugins
         .iter()
         .filter(|p| !p.analyzer && p.compatible_with("Editor"))
@@ -651,7 +657,8 @@ pub fn stage_additional_streaming_assets(
         let target_base = if entry.target_relative_path.is_empty() {
             streaming_assets_root.to_path_buf()
         } else {
-            let rel = Path::new(&entry.target_relative_path);
+            let normalized = entry.target_relative_path.replace('\\', "/");
+            let rel = Path::new(&normalized);
             let mut safe = true;
             for comp in rel.components() {
                 if !matches!(
@@ -1002,17 +1009,28 @@ mod tests {
                     target_relative_path: "aa".to_string(),
                 },
                 AdditionalStreamingAsset {
+                    source_path: src_aa.join("settings.json"),
+                    target_relative_path: r"win\sub\settings.json".to_string(),
+                },
+                AdditionalStreamingAsset {
                     source_path: src_aa.clone(),
                     target_relative_path: "../escape".to_string(),
+                },
+                AdditionalStreamingAsset {
+                    source_path: src_aa.clone(),
+                    target_relative_path: r"..\escape_win".to_string(),
                 },
             ],
             &dst_sa,
         )
         .unwrap();
-        assert_eq!(copied, 2);
+        assert_eq!(copied, 3);
         assert!(dst_sa.join("aa/settings.json").is_file());
         assert!(dst_sa.join("aa/Android/test.bundle").is_file());
+        assert!(dst_sa.join("win/sub/settings.json").is_file());
         assert!(!dir.join("escape").exists());
+        assert!(!dir.join("escape_win").exists());
+        assert!(!dst_sa.join(r"..\escape_win").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
