@@ -881,11 +881,22 @@ namespace Unbound.Runtime
                     var fieldType = member.Field.FieldType;
                     var reference = node.AsRef();
                     Object resolved;
-                    if (reference.IsNull) resolved = Unassigned(fieldType);
+                    if (reference.IsNull)
+                    {
+                        resolved = Unassigned(fieldType);
+                        if (target is Object ownerObj) MissingReferences.Clear(ownerObj, member.Name);
+                    }
                     else
                     {
                         var obj = m_Resolver.Resolve(reference, fieldType);
                         resolved = (object)obj != null && fieldType.IsInstanceOfType(obj) ? obj : null;
+                        if (target is Object ownerObj)
+                        {
+                            if ((object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
+                                MissingReferences.Record(ownerObj, member.Name, reference);
+                            else
+                                MissingReferences.Clear(ownerObj, member.Name);
+                        }
                     }
                     ((Action<object, object>)del)(target, resolved);
                     return true;
@@ -951,6 +962,14 @@ namespace Unbound.Runtime
                         : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
                             ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
                             : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
+                    if (member.Shape == Shape.UnityObject && target is Object ownerObj)
+                    {
+                        var reference = node.AsRef();
+                        if (!reference.IsNull && (object)value == null && !string.IsNullOrEmpty(reference.Guid))
+                            MissingReferences.Record(ownerObj, member.Name, reference);
+                        else
+                            MissingReferences.Clear(ownerObj, member.Name);
+                    }
                     if (GetFastSetter(member) is Action<object, object> objSetter)
                         objSetter(target, value);
                     else
@@ -2394,6 +2413,50 @@ namespace Unbound.Runtime
                 if (found != null) return found;
             }
             return null;
+        }
+    }
+
+    /// <summary>Remembers unresolved external asset <see cref="ObjectRef"/>s read onto
+    /// <see cref="UnityEngine.Object"/> fields so saving an unmodified scene or asset preserves
+    /// the original missing-asset GUID/fileID reference (matching Unity) instead of overwriting
+    /// it with <c>{fileID: 0}</c>. Uses <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/>
+    /// so entries never retain domain objects or collectible load contexts.</summary>
+    internal static class MissingReferences
+    {
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>> s_Unresolved =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>>();
+
+        internal static void Record(Object owner, string fieldName, ObjectRef reference)
+        {
+            if (owner == null || string.IsNullOrEmpty(fieldName) || reference.IsNull || string.IsNullOrEmpty(reference.Guid))
+                return;
+            var map = s_Unresolved.GetOrCreateValue(owner);
+            lock (map) map[fieldName] = reference;
+        }
+
+        internal static bool TryGet(Object owner, string fieldName, out ObjectRef reference)
+        {
+            if (owner != null && !string.IsNullOrEmpty(fieldName) && s_Unresolved.TryGetValue(owner, out var map))
+            {
+                lock (map) return map.TryGetValue(fieldName, out reference);
+            }
+            reference = default;
+            return false;
+        }
+
+        internal static bool HasAny(Object owner)
+        {
+            if (owner == null || !s_Unresolved.TryGetValue(owner, out var map)) return false;
+            lock (map) return map.Count > 0;
+        }
+
+        internal static bool Has(Object owner, string fieldName) => TryGet(owner, fieldName, out _);
+
+        internal static void Clear(Object owner, string fieldName)
+        {
+            if (owner == null || string.IsNullOrEmpty(fieldName) || !s_Unresolved.TryGetValue(owner, out var map))
+                return;
+            lock (map) map.Remove(fieldName);
         }
     }
 }

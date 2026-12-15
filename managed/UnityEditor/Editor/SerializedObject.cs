@@ -159,6 +159,15 @@ namespace UnityEditor
             return Apply(recordUndo: false, dirty: false);
         }
 
+        internal bool HasMissingReference(string path)
+        {
+            if (string.IsNullOrEmpty(path) || m_Targets == null) return false;
+            for (int i = 0; i < m_Targets.Length; i++)
+                if (m_Targets[i] != null && Unbound.Runtime.MissingReferences.Has(m_Targets[i], path))
+                    return true;
+            return false;
+        }
+
         bool Apply(bool recordUndo = false, bool dirty = true)
         {
             if (!m_Modified) return false;
@@ -184,6 +193,11 @@ namespace UnityEditor
                 {
                     var target = m_Targets[i];
                     if (target == null) continue;
+                    if (Unbound.Runtime.MissingReferences.HasAny(target))
+                    {
+                        foreach (var path in ChangedPaths())
+                            Unbound.Runtime.MissingReferences.Clear(target, path);
+                    }
                     var tree = TypeTreeTargets.Of(target);
                     if (tree == null) SerializedTree.Apply(m_UnboundRoot, target, primary: i == 0);
                     else if (i == 0) TypeTreeSerialized.Apply(m_UnboundRoot, tree);
@@ -1449,6 +1463,12 @@ namespace UnityEditor
                 {
                     if (!unsafeMode) return;
                     value = null;
+                }
+                if (value is null && m_SerializedObject.HasMissingReference(n.Path))
+                {
+                    SerializedTree.SetValue(n, null, force: true);
+                    Changed(structural: false);
+                    return;
                 }
                 Write(n, value);
             }

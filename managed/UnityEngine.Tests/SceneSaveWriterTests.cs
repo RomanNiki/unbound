@@ -657,5 +657,64 @@ namespace UnityEngine.Tests
             Assert.Equal(0, unlocated);
             Assert.Equal(original, UnityYamlText.Write(monoDocs));
         }
+
+        sealed class MissingRefProbeBehaviour : MonoBehaviour
+        {
+            public Texture2D m_sharedTexture;
+            public int count;
+        }
+
+        sealed class NullRefResolver : Unbound.Runtime.IReferenceResolver
+        {
+            public Object Resolve(Unbound.Runtime.ObjectRef reference, Type expected) => null;
+        }
+
+        [Fact]
+        public void MissingExternalAssetReference_PreservedOnSave_AndClearedWhenExplicitlyReset()
+        {
+            var go = new GameObject("MissingRefProbe");
+            try
+            {
+                var mb = go.AddComponent<MissingRefProbeBehaviour>();
+                var doc = UnityYamlText.Parse(
+                    "--- !u!114 &1\nMonoBehaviour:\n"
+                    + "  m_sharedTexture: {fileID: 3224846986475014535, guid: 621cc909c27ff454b808dd5e48b74663, type: 2}\n"
+                    + "  count: 5\n")[0];
+                var reader = new Unbound.Runtime.YamlReader(new NullRefResolver());
+                reader.ReadScriptObject(mb, doc.Body.ToNode());
+                Assert.True(mb.m_sharedTexture == null);
+                Assert.Equal(5, mb.count);
+
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [go] = 1, [mb] = 2 };
+
+                // 1) Unmodified field preserves its missing external GUID/fileID reference on write.
+                var preserved = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                Assert.Equal(
+                    "{fileID: 3224846986475014535, guid: 621cc909c27ff454b808dd5e48b74663, type: 2}",
+                    UnityYamlText.FlowText(preserved.Get("m_sharedTexture")));
+
+                // 2) Control: explicitly clearing via SerializedProperty + ApplyModifiedProperties writes {fileID: 0}.
+                var so = new UnityEditor.SerializedObject(mb);
+                var prop = so.FindProperty("m_sharedTexture");
+                Assert.NotNull(prop);
+                prop.objectReferenceValue = null;
+                Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                var cleared = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(cleared.Get("m_sharedTexture")));
+
+                // 3) Control: assigning a live object replaces a recorded missing reference.
+                reader.ReadScriptObject(mb, doc.Body.ToNode());
+                var liveTex = new Texture2D(1, 1);
+                try
+                {
+                    ids[liveTex] = 99;
+                    mb.m_sharedTexture = liveTex;
+                    var assigned = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                    Assert.Equal("{fileID: 99}", UnityYamlText.FlowText(assigned.Get("m_sharedTexture")));
+                }
+                finally { Object.DestroyImmediate(liveTex); }
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
     }
 }

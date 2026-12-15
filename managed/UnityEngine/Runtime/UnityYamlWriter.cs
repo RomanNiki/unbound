@@ -407,6 +407,7 @@ namespace Unbound.Runtime
 
             internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
             {
+                var ownerObj = obj as Object;
                 foreach (var member in SerializationRules.Members(type, guiStatePayload))
                 {
                     var value = member.Field.GetValue(obj);
@@ -415,6 +416,16 @@ namespace Unbound.Runtime
                         Key(member.Name, level);
                         Line(level + 1, "rid", Rid(value));
                         continue;
+                    }
+                    if (member.Shape == Shape.UnityObject && ownerObj != null)
+                    {
+                        if (value is Object liveObj && liveObj != null)
+                            MissingReferences.Clear(ownerObj, member.Name);
+                        else if (MissingReferences.TryGet(ownerObj, member.Name, out var unresolved))
+                        {
+                            Line(level, member.Name, ReferenceText(unresolved));
+                            continue;
+                        }
                     }
                     Member(member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
                 }
