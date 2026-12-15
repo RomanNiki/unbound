@@ -147,14 +147,31 @@ namespace Unbound
 
         sealed class NrbfReader
         {
+            const int MaxDepth = 256;
+
             readonly BinaryReader _br;
             readonly SerializationBinder _binder;
             readonly Dictionary<int, string> _libraries = new Dictionary<int, string>();
             readonly Dictionary<int, ClassSchema> _schemas = new Dictionary<int, ClassSchema>();
             readonly Dictionary<int, ParsedRecord> _records = new Dictionary<int, ParsedRecord>();
             readonly Dictionary<int, object> _resolved = new Dictionary<int, object>();
+            readonly HashSet<int> _resolving = new HashSet<int>();
             readonly Dictionary<string, Type> _typeCache = new Dictionary<string, Type>(StringComparer.Ordinal);
             int _rootId;
+            int _readDepth;
+            int _resolveDepth;
+
+            byte[] ReadExactBytes(int count)
+            {
+                if (count < 0)
+                    throw new SerializationException($"Invalid negative NRBF length: {count}");
+                if (count == 0)
+                    return Array.Empty<byte>();
+                byte[] bytes = _br.ReadBytes(count);
+                if (bytes.Length != count)
+                    throw new EndOfStreamException($"Unexpected end of NRBF stream: expected {count} bytes, got {bytes.Length}");
+                return bytes;
+            }
 
             public NrbfReader(Stream stream, SerializationBinder binder)
             {
@@ -289,6 +306,8 @@ namespace Unbound
                 int objId = _br.ReadInt32();
                 string name = _br.ReadString();
                 int memberCount = _br.ReadInt32();
+                if (memberCount < 0)
+                    throw new SerializationException($"Invalid negative NRBF member count: {memberCount}");
                 var memberNames = new string[memberCount];
                 for (int i = 0; i < memberCount; i++)
                     memberNames[i] = _br.ReadString();
@@ -297,7 +316,7 @@ namespace Unbound
                 object[] additionalInfo = null;
                 if (hasTypes)
                 {
-                    binaryTypes = _br.ReadBytes(memberCount);
+                    binaryTypes = ReadExactBytes(memberCount);
                     additionalInfo = new object[memberCount];
                     for (int i = 0; i < memberCount; i++)
                         additionalInfo[i] = ReadAdditionalTypeInfo(binaryTypes[i]);
@@ -358,83 +377,92 @@ namespace Unbound
 
             object ReadMemberRecord()
             {
-                while (true)
+                if (++_readDepth > MaxDepth)
+                    throw new SerializationException($"NRBF record nesting exceeded maximum depth ({MaxDepth})");
+                try
                 {
-                    byte recType = _br.ReadByte();
-                    switch (recType)
+                    while (true)
                     {
-                        case RecBinaryLibrary:
-                            ReadBinaryLibrary();
-                            continue;
-                        case RecObjectNull:
-                            return null;
-                        case RecMemberReference:
-                            return new MemberRef(_br.ReadInt32());
-                        case RecBinaryObjectString:
+                        byte recType = _br.ReadByte();
+                        switch (recType)
                         {
-                            var strRec = ReadBinaryObjectString();
-                            RegisterRecord(strRec);
-                            return strRec.Value;
+                            case RecBinaryLibrary:
+                                ReadBinaryLibrary();
+                                continue;
+                            case RecObjectNull:
+                                return null;
+                            case RecMemberReference:
+                                return new MemberRef(_br.ReadInt32());
+                            case RecBinaryObjectString:
+                            {
+                                var strRec = ReadBinaryObjectString();
+                                RegisterRecord(strRec);
+                                return strRec.Value;
+                            }
+                            case RecMemberPrimitiveTyped:
+                                return ReadMemberPrimitiveTyped();
+                            case RecClassWithId:
+                            {
+                                var rec = ReadClassWithId();
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecSystemClassWithMembers:
+                            {
+                                var rec = ReadClassWithMembers(isSystem: true, hasTypes: false);
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecClassWithMembers:
+                            {
+                                var rec = ReadClassWithMembers(isSystem: false, hasTypes: false);
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecSystemClassWithMembersAndTypes:
+                            {
+                                var rec = ReadClassWithMembers(isSystem: true, hasTypes: true);
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecClassWithMembersAndTypes:
+                            {
+                                var rec = ReadClassWithMembers(isSystem: false, hasTypes: true);
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecBinaryArray:
+                            {
+                                var rec = ReadBinaryArray();
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecArraySinglePrimitive:
+                            {
+                                var rec = ReadArraySinglePrimitive();
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecArraySingleObject:
+                            {
+                                var rec = ReadArraySingleObject();
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            case RecArraySingleString:
+                            {
+                                var rec = ReadArraySingleString();
+                                RegisterRecord(rec);
+                                return rec;
+                            }
+                            default:
+                                throw new SerializationException($"Unexpected NRBF member record type: {recType}");
                         }
-                        case RecMemberPrimitiveTyped:
-                            return ReadMemberPrimitiveTyped();
-                        case RecClassWithId:
-                        {
-                            var rec = ReadClassWithId();
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecSystemClassWithMembers:
-                        {
-                            var rec = ReadClassWithMembers(isSystem: true, hasTypes: false);
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecClassWithMembers:
-                        {
-                            var rec = ReadClassWithMembers(isSystem: false, hasTypes: false);
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecSystemClassWithMembersAndTypes:
-                        {
-                            var rec = ReadClassWithMembers(isSystem: true, hasTypes: true);
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecClassWithMembersAndTypes:
-                        {
-                            var rec = ReadClassWithMembers(isSystem: false, hasTypes: true);
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecBinaryArray:
-                        {
-                            var rec = ReadBinaryArray();
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecArraySinglePrimitive:
-                        {
-                            var rec = ReadArraySinglePrimitive();
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecArraySingleObject:
-                        {
-                            var rec = ReadArraySingleObject();
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        case RecArraySingleString:
-                        {
-                            var rec = ReadArraySingleString();
-                            RegisterRecord(rec);
-                            return rec;
-                        }
-                        default:
-                            throw new SerializationException($"Unexpected NRBF member record type: {recType}");
                     }
+                }
+                finally
+                {
+                    _readDepth--;
                 }
             }
 
@@ -442,6 +470,8 @@ namespace Unbound
             {
                 int objId = _br.ReadInt32();
                 int len = _br.ReadInt32();
+                if (len < 0)
+                    throw new SerializationException($"Invalid negative NRBF array length: {len}");
                 byte primType = _br.ReadByte();
                 Array arr = ReadPrimitiveArrayData(primType, len);
                 return new ParsedArrayRecord
@@ -460,6 +490,8 @@ namespace Unbound
             {
                 int objId = _br.ReadInt32();
                 int len = _br.ReadInt32();
+                if (len < 0)
+                    throw new SerializationException($"Invalid negative NRBF array length: {len}");
                 return new ParsedArrayRecord
                 {
                     ObjectId = objId,
@@ -475,6 +507,8 @@ namespace Unbound
             {
                 int objId = _br.ReadInt32();
                 int len = _br.ReadInt32();
+                if (len < 0)
+                    throw new SerializationException($"Invalid negative NRBF array length: {len}");
                 return new ParsedArrayRecord
                 {
                     ObjectId = objId,
@@ -491,13 +525,28 @@ namespace Unbound
                 int objId = _br.ReadInt32();
                 byte arrType = _br.ReadByte();
                 int rank = _br.ReadInt32();
+                if (rank <= 0 || rank > 32)
+                    throw new SerializationException($"Invalid NRBF array rank: {rank}");
                 var lengths = new int[rank];
                 long totalLen = 1;
                 for (int i = 0; i < rank; i++)
                 {
-                    lengths[i] = _br.ReadInt32();
-                    totalLen *= lengths[i];
+                    int dimLen = _br.ReadInt32();
+                    if (dimLen < 0)
+                        throw new SerializationException($"Invalid negative NRBF array dimension length: {dimLen}");
+                    lengths[i] = dimLen;
+                    try
+                    {
+                        totalLen = checked(totalLen * dimLen);
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new SerializationException("NRBF array total length overflow", ex);
+                    }
+                    if (totalLen > int.MaxValue)
+                        throw new SerializationException($"NRBF array total length exceeds maximum: {totalLen}");
                 }
+                int totalCount = (int)totalLen;
                 int[] lowerBounds = null;
                 if (arrType == ArrSingleOffset || arrType == ArrJaggedOffset || arrType == ArrRectangularOffset)
                 {
@@ -525,19 +574,19 @@ namespace Unbound
                     byte prim = (byte)elemAddInfo;
                     if (rank == 1 && lowerBounds == null)
                     {
-                        rec.PrimitiveArray = ReadPrimitiveArrayData(prim, (int)totalLen);
+                        rec.PrimitiveArray = ReadPrimitiveArrayData(prim, totalCount);
                     }
                     else
                     {
-                        var elems = new object[totalLen];
-                        for (int i = 0; i < totalLen; i++)
+                        var elems = new object[totalCount];
+                        for (int i = 0; i < totalCount; i++)
                             elems[i] = ReadPrimitive(prim);
                         rec.Elements = elems;
                     }
                 }
                 else
                 {
-                    rec.Elements = ReadObjectArrayElements((int)totalLen);
+                    rec.Elements = ReadObjectArrayElements(totalCount);
                 }
 
                 return rec;
@@ -545,6 +594,8 @@ namespace Unbound
 
             object[] ReadObjectArrayElements(int count)
             {
+                if (count < 0)
+                    throw new SerializationException($"Invalid negative NRBF object array length: {count}");
                 var elems = new object[count];
                 int i = 0;
                 while (i < count)
@@ -563,12 +614,16 @@ namespace Unbound
                     if (recType == RecObjectNullMultiple256)
                     {
                         int n = _br.ReadByte();
+                        if (n <= 0 || n > count - i)
+                            throw new SerializationException($"Invalid NRBF ObjectNullMultiple256 count {n} for remaining {count - i} elements");
                         i += n;
                         continue;
                     }
                     if (recType == RecObjectNullMultiple)
                     {
                         int n = _br.ReadInt32();
+                        if (n <= 0 || n > count - i)
+                            throw new SerializationException($"Invalid NRBF ObjectNullMultiple count {n} for remaining {count - i} elements");
                         i += n;
                         continue;
                     }
@@ -688,7 +743,7 @@ namespace Unbound
                         return a;
                     }
                     case PrimByte:
-                        return _br.ReadBytes(len);
+                        return ReadExactBytes(len);
                     case PrimChar:
                     {
                         var a = new char[len];
@@ -816,21 +871,38 @@ namespace Unbound
             {
                 if (rec.ObjectId != 0 && _resolved.TryGetValue(rec.ObjectId, out var existing))
                     return existing;
-
-                switch (rec)
+                if (++_resolveDepth > MaxDepth)
+                    throw new SerializationException($"NRBF materialization exceeded maximum depth ({MaxDepth})");
+                bool trackCycle = rec.ObjectId != 0;
+                if (trackCycle && !_resolving.Add(rec.ObjectId))
                 {
-                    case ParsedStringRecord str:
-                        if (rec.ObjectId != 0) _resolved[rec.ObjectId] = str.Value;
-                        return str.Value;
-                    case ParsedPrimitiveRecord prim:
-                        if (rec.ObjectId != 0) _resolved[rec.ObjectId] = prim.Value;
-                        return prim.Value;
-                    case ParsedArrayRecord arr:
-                        return MaterializeArray(arr);
-                    case ParsedClassRecord cls:
-                        return MaterializeClass(cls);
-                    default:
-                        throw new SerializationException($"Unknown parsed NRBF record type: {rec.GetType()}");
+                    _resolveDepth--;
+                    throw new SerializationException($"Cyclic NRBF reference detected for object id {rec.ObjectId}");
+                }
+
+                try
+                {
+                    switch (rec)
+                    {
+                        case ParsedStringRecord str:
+                            if (rec.ObjectId != 0) _resolved[rec.ObjectId] = str.Value;
+                            return str.Value;
+                        case ParsedPrimitiveRecord prim:
+                            if (rec.ObjectId != 0) _resolved[rec.ObjectId] = prim.Value;
+                            return prim.Value;
+                        case ParsedArrayRecord arr:
+                            return MaterializeArray(arr);
+                        case ParsedClassRecord cls:
+                            return MaterializeClass(cls);
+                        default:
+                            throw new SerializationException($"Unknown parsed NRBF record type: {rec.GetType()}");
+                    }
+                }
+                finally
+                {
+                    if (trackCycle)
+                        _resolving.Remove(rec.ObjectId);
+                    _resolveDepth--;
                 }
             }
 
@@ -1549,9 +1621,13 @@ namespace Unbound
                 }
             }
 
-            int EnsureLibrary(Assembly asm)
+            const string SystemCoreAssemblyName =
+                "System.Core, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089";
+
+            int EnsureLibrary(Assembly asm) => EnsureLibraryByName(asm.GetName().FullName);
+
+            int EnsureLibraryByName(string fullName)
             {
-                string fullName = asm.GetName().FullName;
                 if (_libraryIds.TryGetValue(fullName, out int id))
                     return id;
                 id = _nextId++;
@@ -1612,13 +1688,43 @@ namespace Unbound
                     return;
                 }
 
+                if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(HashSet<>))
+                {
+                    WriteHashSetRecord(id, type, (IEnumerable)obj);
+                    return;
+                }
+
                 if (type == typeof(Guid))
                 {
                     WriteGuidRecord(id, (Guid)obj);
                     return;
                 }
 
+                if (type == typeof(Version))
+                {
+                    WriteVersionRecord(id, (Version)obj);
+                    return;
+                }
+
                 WriteClassRecord(id, type, obj);
+            }
+
+            void WriteVersionRecord(int id, Version version)
+            {
+                _bw.Write(RecSystemClassWithMembersAndTypes);
+                _bw.Write(id);
+                _bw.Write("System.Version");
+                _bw.Write(4);
+                _bw.Write("_Major");
+                _bw.Write("_Minor");
+                _bw.Write("_Build");
+                _bw.Write("_Revision");
+                for (int i = 0; i < 4; i++) _bw.Write(BinTypePrimitive);
+                for (int i = 0; i < 4; i++) _bw.Write(PrimInt32);
+                _bw.Write(version.Major);
+                _bw.Write(version.Minor);
+                _bw.Write(version.Build);
+                _bw.Write(version.Revision);
             }
 
             void WriteGuidRecord(int id, Guid guid)
@@ -1660,13 +1766,8 @@ namespace Unbound
                 WritePrimitive(primCode, Convert.ChangeType(val, underlying, CultureInfo.InvariantCulture));
             }
 
-            void WriteListRecord(int id, Type listType, IList list)
+            void ComputeArrayMemberTypeSpec(Type elemType, out byte itemsBinType, out object itemsAddInfo)
             {
-                Type elemType = listType.GetGenericArguments()[0];
-                int count = list.Count;
-
-                byte itemsBinType;
-                object itemsAddInfo;
                 if (TryGetPrimitiveCode(elemType, out byte elemPrim))
                 {
                     itemsBinType = BinTypePrimitiveArray;
@@ -1696,6 +1797,14 @@ namespace Unbound
                         LibraryId = EnsureLibrary(elemType.Assembly),
                     };
                 }
+            }
+
+            void WriteListRecord(int id, Type listType, IList list)
+            {
+                Type elemType = listType.GetGenericArguments()[0];
+                int count = list.Count;
+
+                ComputeArrayMemberTypeSpec(elemType, out byte itemsBinType, out object itemsAddInfo);
 
                 int itemsId = _nextId++;
                 _queue.Enqueue((itemsId, new ListItemsArrayPayload(elemType, list)));
@@ -1719,6 +1828,66 @@ namespace Unbound
                 _bw.Write(itemsId);
                 _bw.Write(count);
                 _bw.Write(0);
+            }
+
+            void WriteHashSetRecord(int id, Type setType, IEnumerable set)
+            {
+                Type elemType = setType.GetGenericArguments()[0];
+                var items = new List<object>();
+                foreach (object elem in set)
+                    items.Add(elem);
+                int count = items.Count;
+
+                // HashSet<T> carries [TypeForwardedFrom("System.Core, ...")] so CoreCLR's
+                // BinaryFormatter expects a ClassWithMembersAndTypes record in System.Core
+                // rather than a SystemClass (mscorlib) record.
+                int libId = EnsureLibraryByName(SystemCoreAssemblyName);
+                ComputeArrayMemberTypeSpec(elemType, out byte elemsBinType, out object elemsAddInfo);
+
+                bool isEquatable = ImplementsIEquatable(elemType);
+                string comparerTypeName = (isEquatable
+                    ? "System.Collections.Generic.GenericEqualityComparer`1[["
+                    : "System.Collections.Generic.ObjectEqualityComparer`1[[")
+                    + FormatAssemblyQualifiedArg(elemType) + "]]";
+                int comparerId = _nextId++;
+                int elemsArrId = count > 0 ? _nextId++ : 0;
+
+                _bw.Write(RecClassWithMembersAndTypes);
+                _bw.Write(id);
+                _bw.Write(FormatTypeName(setType));
+                _bw.Write(4);
+                _bw.Write("Version");
+                _bw.Write("Comparer");
+                _bw.Write("Capacity");
+                _bw.Write("Elements");
+
+                _bw.Write(BinTypePrimitive);
+                _bw.Write(BinTypeSystemClass);
+                _bw.Write(BinTypePrimitive);
+                _bw.Write(elemsBinType);
+
+                _bw.Write(PrimInt32);
+                _bw.Write($"System.Collections.Generic.IEqualityComparer`1[[{FormatAssemblyQualifiedArg(elemType)}]]");
+                _bw.Write(PrimInt32);
+                WriteAdditionalTypeInfo(elemsBinType, elemsAddInfo);
+                _bw.Write(libId);
+
+                _bw.Write(0); // Version
+                _bw.Write(RecSystemClassWithMembersAndTypes);
+                _bw.Write(comparerId);
+                _bw.Write(comparerTypeName);
+                _bw.Write(0); // 0 members
+                _bw.Write(count); // Capacity
+                if (count == 0)
+                {
+                    _bw.Write(RecObjectNull);
+                }
+                else
+                {
+                    _bw.Write(RecMemberReference);
+                    _bw.Write(elemsArrId);
+                    _queue.Enqueue((elemsArrId, new ListItemsArrayPayload(elemType, items)));
+                }
             }
 
             sealed class ListItemsArrayPayload
@@ -1977,7 +2146,9 @@ namespace Unbound
                     if (arr.GetLowerBound(d) != 0) hasLowerBounds = true;
 
                 byte arrType = rank == 1
-                    ? (hasLowerBounds ? ArrSingleOffset : ArrSingle)
+                    ? (elemType.IsArray
+                        ? (hasLowerBounds ? ArrJaggedOffset : ArrJagged)
+                        : (hasLowerBounds ? ArrSingleOffset : ArrSingle))
                     : (hasLowerBounds ? ArrRectangularOffset : ArrRectangular);
 
                 _bw.Write(RecBinaryArray);
@@ -2060,7 +2231,16 @@ namespace Unbound
                     }
                 }
 
-                if (IsCoreLib(t.Assembly))
+                if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(HashSet<>))
+                {
+                    binType = BinTypeClass;
+                    addInfo = new ClassTypeInfo
+                    {
+                        TypeName = FormatTypeName(t),
+                        LibraryId = EnsureLibraryByName(SystemCoreAssemblyName),
+                    };
+                }
+                else if (IsCoreLib(t.Assembly))
                 {
                     binType = BinTypeSystemClass;
                     addInfo = FormatTypeName(t);

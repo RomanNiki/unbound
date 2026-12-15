@@ -1905,6 +1905,9 @@ namespace UnityEngine.Tests
             public List<NrbfNestedChild> Children;
             public Dictionary<string, Dictionary<string, string>> LocMap;
             public Guid Token;
+            public Version AppVersion;
+            public HashSet<string> Tags;
+            public HashSet<int> EmptyNumbers;
             public DateTime Timestamp;
             public TimeSpan Duration;
             public decimal Price;
@@ -1940,6 +1943,9 @@ namespace UnityEngine.Tests
                         ["ru"] = new Dictionary<string, string> { ["ok"] = "Хорошо" },
                     },
                     Token = new Guid("12345678-1234-5678-9abc-def012345678"),
+                    AppVersion = new Version(3, 18, 0, 7),
+                    Tags = new HashSet<string> { "alpha", "beta" },
+                    EmptyNumbers = new HashSet<int>(),
                     Timestamp = new DateTime(2026, 6, 15, 12, 30, 0, DateTimeKind.Utc),
                     Duration = TimeSpan.FromSeconds(95),
                     Price = 19.99m,
@@ -1970,6 +1976,10 @@ namespace UnityEngine.Tests
             Assert.Equal("Cancel", d1.LocMap["en"]["cancel"]);
             Assert.Equal("Хорошо", d1.LocMap["ru"]["ok"]);
             Assert.Equal(new Guid("12345678-1234-5678-9abc-def012345678"), d1.Token);
+            Assert.Equal(new Version(3, 18, 0, 7), d1.AppVersion);
+            Assert.Equal(new HashSet<string> { "alpha", "beta" }, d1.Tags);
+            Assert.NotNull(d1.EmptyNumbers);
+            Assert.Empty(d1.EmptyNumbers);
             Assert.Equal(new DateTime(2026, 6, 15, 12, 30, 0, DateTimeKind.Utc), d1.Timestamp);
             Assert.Equal(TimeSpan.FromSeconds(95), d1.Duration);
             Assert.Equal(19.99m, d1.Price);
@@ -1990,6 +2000,10 @@ namespace UnityEngine.Tests
             Assert.Equal("row-1", d2.Id);
             Assert.Equal(42, d2.Secret);
             Assert.Equal("OK", d2.LocMap["en"]["ok"]);
+            Assert.Equal(new Version(3, 18, 0, 7), d2.AppVersion);
+            Assert.Equal(new HashSet<string> { "alpha", "beta" }, d2.Tags);
+            Assert.NotNull(d2.EmptyNumbers);
+            Assert.Empty(d2.EmptyNumbers);
             Assert.Same(d2, d2.SelfRef);
 
             var backInBcl = Assert.IsType<List<NrbfBaseEntity>>(
@@ -2001,8 +2015,122 @@ namespace UnityEngine.Tests
             Assert.Equal("c2", d3.Children[1].Label);
             Assert.Equal("Хорошо", d3.LocMap["ru"]["ok"]);
             Assert.Equal(new Guid("12345678-1234-5678-9abc-def012345678"), d3.Token);
+            Assert.Equal(new Version(3, 18, 0, 7), d3.AppVersion);
+            Assert.Equal(new HashSet<string> { "alpha", "beta" }, d3.Tags);
+            Assert.NotNull(d3.EmptyNumbers);
+            Assert.Empty(d3.EmptyNumbers);
             Assert.Same(d3, d3.SelfRef);
 #pragma warning restore SYSLIB0011
+        }
+
+        [Fact]
+        public void NrbfBinaryFormatterRejectsMalformedTruncatedAndCyclicStreams()
+        {
+            static MemoryStream BuildStream(Action<BinaryWriter> writeBody)
+            {
+                var ms = new MemoryStream();
+                using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write((byte)0); // SerializedStreamHeader
+                    bw.Write(1);       // rootId
+                    bw.Write(-1);      // headerId
+                    bw.Write(1);       // major
+                    bw.Write(0);       // minor
+                    writeBody(bw);
+                    bw.Write((byte)11); // MessageEnd
+                }
+                ms.Position = 0;
+                return ms;
+            }
+
+            // 1) Truncated byte array (declares 10 bytes, only 2 present) -> EndOfStreamException
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)15); // ArraySinglePrimitive
+                bw.Write(1);        // objectId
+                bw.Write(10);       // length
+                bw.Write((byte)2);  // PrimByte
+                bw.Write((byte)0xAA);
+                bw.Write((byte)0xBB);
+            }))
+            {
+                Assert.Throws<EndOfStreamException>(() => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
+
+            // 2) Negative array length -> SerializationException (not OverflowException)
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)15); // ArraySinglePrimitive
+                bw.Write(1);
+                bw.Write(-5);
+                bw.Write((byte)8);  // PrimInt32
+            }))
+            {
+                Assert.Throws<System.Runtime.Serialization.SerializationException>(
+                    () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
+
+            // 3) ObjectNullMultiple with count == 0 (would infinite-loop without guard) -> SerializationException
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)16); // ArraySingleObject
+                bw.Write(1);
+                bw.Write(2);        // 2 elements
+                bw.Write((byte)14); // ObjectNullMultiple
+                bw.Write(0);        // invalid count
+            }))
+            {
+                Assert.Throws<System.Runtime.Serialization.SerializationException>(
+                    () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
+
+            // 4) ObjectNullMultiple256 overflowing remaining array slots -> SerializationException
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)16); // ArraySingleObject
+                bw.Write(1);
+                bw.Write(2);        // 2 elements
+                bw.Write((byte)13); // ObjectNullMultiple256
+                bw.Write((byte)5);  // exceeds remaining 2
+            }))
+            {
+                Assert.Throws<System.Runtime.Serialization.SerializationException>(
+                    () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
+
+            // 5) BinaryArray with rank 0 -> SerializationException
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)7); // BinaryArray
+                bw.Write(1);
+                bw.Write((byte)0); // Single
+                bw.Write(0);       // invalid rank 0
+            }))
+            {
+                Assert.Throws<System.Runtime.Serialization.SerializationException>(
+                    () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
+
+            // 6) Cyclic non-pre-cached Nullable<int> self-reference -> SerializationException (not StackOverflow)
+            using (var ms = BuildStream(bw =>
+            {
+                bw.Write((byte)4); // SystemClassWithMembersAndTypes
+                bw.Write(1);
+                bw.Write("System.Nullable`1[[System.Int32, mscorlib]]");
+                bw.Write(2);
+                bw.Write("hasValue");
+                bw.Write("value");
+                bw.Write((byte)0); // Primitive
+                bw.Write((byte)2); // Object
+                bw.Write((byte)1); // Boolean
+                bw.Write(true);
+                bw.Write((byte)9); // MemberReference -> self (id 1)
+                bw.Write(1);
+            }))
+            {
+                Assert.Throws<System.Runtime.Serialization.SerializationException>(
+                    () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
+            }
         }
     }
 }
