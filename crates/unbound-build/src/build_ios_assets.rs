@@ -298,6 +298,10 @@ fn is_audio_asset_ext(ext: &str) -> bool {
     matches!(ext, "wav" | "mp3" | "ogg" | "aif" | "aiff")
 }
 
+fn is_shader_asset_ext(ext: &str) -> bool {
+    matches!(ext, "shader" | "shadergraph")
+}
+
 /// Packs audio bytes for any asset in a reachability-pruned build or under `Resources/`, and
 /// caps unpruned fallback scans at 512 KiB so stray unused audio files do not bloat bundles.
 fn should_pack_audio_bytes(has_reachability: bool, is_resource: bool, byte_len: u64) -> bool {
@@ -576,6 +580,7 @@ pub fn pack_ios_assets_with_scenes(
             && !is_yaml_doc_asset_ext(&ext)
             && !is_font_asset_ext(&ext)
             && !is_audio_asset_ext(&ext)
+            && !is_shader_asset_ext(&ext)
             && let Some(si) = meta_val.get("ScriptedImporter")
             && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
             && !script_ref.guid.is_zero()
@@ -722,6 +727,9 @@ pub fn pack_ios_assets_with_scenes(
                 }
                 packed_kind = Some("audio");
             }
+        } else if is_shader_asset_ext(&ext) {
+            main_file_id = 4_800_000;
+            packed_kind = Some("shader");
         }
 
         if let Some(kind) = packed_kind {
@@ -2360,5 +2368,16 @@ Material:
         assert!(should_pack_audio_bytes(false, true, large_wav));
         assert!(should_pack_audio_bytes(false, false, 512 * 1024));
         assert!(!should_pack_audio_bytes(false, false, large_wav));
+    }
+
+    #[test]
+    fn shader_assets_in_resources_are_recognized() {
+        assert!(is_shader_asset_ext("shader"));
+        assert!(is_shader_asset_ext("shadergraph"));
+        assert!(!is_shader_asset_ext("cginc"));
+        assert_eq!(
+            extract_resources_subpath("Assets/Utils/SoftMask/Shaders/Resources/SoftMask.shader"),
+            Some("SoftMask".to_string())
+        );
     }
 }
