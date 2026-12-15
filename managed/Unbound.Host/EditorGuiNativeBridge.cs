@@ -1512,7 +1512,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    // ── 5. Custom Editor / PropertyDrawer Inspector Stream (binary "UBG1", zero JSON) ──────────
+    // ── 5. Custom Editor / PropertyDrawer Inspector Stream (binary "UBG2", zero JSON) ──────────
 
     static void ClearCustomEditorCache()
     {
@@ -1836,7 +1836,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    // ── 6. Custom EditorWindows list & render stream (binary "UBW1" / "UBG1", zero JSON) ────────
+    // ── 6. Custom EditorWindows list & render stream (binary "UBW1" / "UBG2", zero JSON) ────────
 
     static string WindowTitle(EditorWindow window)
     {

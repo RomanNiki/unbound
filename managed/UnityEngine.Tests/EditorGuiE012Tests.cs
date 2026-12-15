@@ -32,7 +32,7 @@ namespace UnityEngine.Tests
         const uint MagicOpReq = 0x31514255;     // "UBQ1"
         const uint MagicOpResp = 0x31524255;    // "UBR1"
         const uint MagicImporter = 0x31494255;  // "UBI1"
-        const uint MagicGuiStream = 0x31474255; // "UBG1"
+        const uint MagicGuiStream = 0x32474255; // "UBG2"
 
         const int OpImporterGet = 91;
         const int OpImporterApply = 92;
@@ -538,9 +538,9 @@ namespace UnityEngine.Tests
             AssetDatabase.SaveAssets();
             m_CreatedObjects.Add(mat);
 
-            // 1. Verify MaterialEditor / custom ShaderGUI emits non-empty UBG1 stream with zero errors
+            // 1. Verify MaterialEditor / custom ShaderGUI emits non-empty UBG2 stream with zero errors
             var guiBytes = EditorGuiNativeBridge.ReadInspectorCustomGuiBytesForTests(mat.GetInstanceID());
-            Assert.True(guiBytes.Length > 8, "MaterialEditor should emit a UBG1 stream");
+            Assert.True(guiBytes.Length > 8, "MaterialEditor should emit a UBG2 stream");
             using (var r = new BinaryReader(new MemoryStream(guiBytes), Encoding.UTF8))
             {
                 Assert.Equal(MagicGuiStream, r.ReadUInt32());
