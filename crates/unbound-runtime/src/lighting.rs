@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use unbound_assets::{
     AssetCache,
     lighting::{
-        BuiltinLightingImporter, json_floats, lighting_data_to_json, try_read_light_probes_bytes,
+        BuiltinLightingImporter, json_floats, lighting_data_to_json, resolve_external_probes,
     },
     serialized_mesh::SerializedMeshImporter,
     serialized_texture::SerializedTextureImporter,
@@ -120,30 +120,14 @@ fn read_lighting_data(
     let Some(data) = data.as_ref() else {
         return Ok(Json::Null);
     };
-    let external_probes = if data.probes.is_none()
-        && let Some(ext) = &data.external_probes
-        && let Some(ext_guid) = &ext.guid
-        && let Some(ext_file) = try_serialized_file(db, unity_data, ext_guid)?
-    {
-        let bytes = std::fs::read(&ext_file).with_context(|| {
-            format!(
-                "reading external LightProbes {} of {}",
-                ext.path_id,
-                ext_file.display()
-            )
-        })?;
-        try_read_light_probes_bytes(&bytes, ext.path_id, data.has_realtime_gi).with_context(
-            || {
-                format!(
-                    "decoding external LightProbes {} of {}",
-                    ext.path_id,
-                    ext_file.display()
-                )
-            },
-        )?
-    } else {
-        None
-    };
+    let external_probes = resolve_external_probes(data, |ext_guid| {
+        let Some(ext_file) = try_serialized_file(db, unity_data, ext_guid)? else {
+            return Ok(None);
+        };
+        std::fs::read(&ext_file)
+            .map(Some)
+            .with_context(|| format!("reading external LightProbes of {}", ext_file.display()))
+    })?;
     Ok(lighting_data_to_json(data, guid, external_probes.as_ref()))
 }
 

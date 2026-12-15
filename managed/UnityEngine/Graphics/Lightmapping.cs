@@ -527,10 +527,10 @@ namespace UnityEngine
             long prefab = entry.GetProperty("prefab").GetInt64();
             if (prefab != 0)
             {
-                long xorId = (id ^ prefab) & long.MaxValue;
-                if (file.Objects.TryGetValue(xorId, out var found)) return found;
-                if (file.PrefabSourceObjects != null && file.PrefabSourceObjects.TryGetValue((prefab, id), out found))
+                if (file.PrefabSourceObjects != null && file.PrefabSourceObjects.TryGetValue((prefab, id), out var found))
                     return found;
+                long xorId = (id ^ prefab) & long.MaxValue;
+                if (file.Objects.TryGetValue(xorId, out found)) return found;
                 return null;
             }
             return file.Objects.TryGetValue(id, out var obj) ? obj : null;

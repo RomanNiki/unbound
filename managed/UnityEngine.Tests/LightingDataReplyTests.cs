@@ -90,12 +90,17 @@ namespace Unbound.Tests
 
                 var plainGo = new GameObject("PlainPrefab");
                 var strippedGo = new GameObject("StrippedPrefab");
+                var collidingGo = new GameObject("CollidingSceneObject");
                 owned.Add(plainGo);
                 owned.Add(strippedGo);
+                owned.Add(collidingGo);
                 var plainR = plainGo.AddComponent<MeshRenderer>();
                 var strippedR = strippedGo.AddComponent<MeshRenderer>();
+                var collidingR = collidingGo.AddComponent<MeshRenderer>();
 
                 file.Objects[(plainSource ^ prefabId) & long.MaxValue] = plainR;
+                // Simulate a collision at stripped's XOR ID: PrefabSourceObjects must win over Objects[xorId].
+                file.Objects[(strippedSource ^ prefabId) & long.MaxValue] = collidingR;
                 file.Objects[strippedSceneId] = strippedR;
                 file.PrefabSourceObjects = new Dictionary<(long, long), UnityEngine.Object>
                 {
@@ -114,6 +119,7 @@ namespace Unbound.Tests
                 Assert.Equal(new Vector4(0.5f, 0.5f, 0f, 0f), plainR.lightmapScaleOffset);
                 Assert.Equal(1, strippedR.lightmapIndex);
                 Assert.Equal(new Vector4(0.25f, 0.25f, 0.5f, 0.25f), strippedR.lightmapScaleOffset);
+                Assert.Equal(-1, collidingR.lightmapIndex);
             }
             finally
             {
@@ -208,6 +214,37 @@ LightmapSettings:
                 for (int i = owned.Count - 1; i >= 0; i--)
                     if (owned[i] != null) UnityEngine.Object.DestroyImmediate(owned[i]);
                 LightmapSettings.Reset();
+            }
+        }
+
+        [Fact]
+        public void LightProbesReadSerializedWithoutBakedCoefficientsKeepsBakedProbesEmpty()
+        {
+            string realtimeOnlyYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!258 &25800003
+LightProbes:
+  m_Name: RealtimeOnlyProbes
+  m_Data:
+    m_Positions:
+    - {x: 1, y: 2, z: 3}
+    m_Tetrahedralization:
+      m_Tetrahedra: []
+      m_HullRays: []
+  m_BakedCoefficients: []
+";
+            var docs = UnityYaml.Parse(realtimeOnlyYaml);
+            var probes = (LightProbes)Activator.CreateInstance(typeof(LightProbes), nonPublic: true);
+            try
+            {
+                probes.ReadSerialized(docs[0].Body, null);
+                Assert.Equal(1, probes.count);
+                Assert.Single(probes.positions);
+                Assert.Empty(probes.bakedProbes);
+            }
+            finally
+            {
+                if (probes != null) UnityEngine.Object.DestroyImmediate(probes);
             }
         }
 

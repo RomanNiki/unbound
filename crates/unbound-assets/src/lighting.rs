@@ -9,7 +9,8 @@ pub use unbound_bundle::lighting::{
     LIGHT_PROBES_CLASS_ID, LIGHTING_DATA_ASSET_CLASS_ID, LightOutput, LightProbeData, LightingData,
     ObjectPtr, ProbeOcclusion, RendererLighting, SceneObjectId, Tetrahedron, json_float,
     json_floats, lighting_data_to_json, read_light_probes, read_lighting_data,
-    try_read_light_probes_bytes, try_read_lighting_data, try_read_lighting_data_bytes,
+    resolve_external_probes, try_read_light_probes_bytes, try_read_lighting_data,
+    try_read_lighting_data_bytes,
 };
 use unbound_yaml::Value;
 

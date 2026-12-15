@@ -614,7 +614,7 @@ namespace UnityEngine
     {
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
-            var set = new ProbeSet();
+            var set = new ProbeSet { Baked = false };
             var data = body.Get("m_Data");
             var posList = new List<Vector3>();
             if (data?.Get("m_Positions") is { } posNode)

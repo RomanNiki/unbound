@@ -370,7 +370,10 @@ fn four<T: std::str::FromStr + Default + Copy + From<i8>>(v: &Value, key: &str) 
         let hex = field
             .as_str()
             .with_context(|| format!("a malformed {key}"))?;
-        anyhow::ensure!(hex.len() == 8, "{key} has {} bytes, not 4", hex.len() / 2);
+        anyhow::ensure!(
+            hex.is_ascii() && hex.len() == 8,
+            "{key} must be 8 ASCII hex digits"
+        );
         for (k, o) in out.iter_mut().enumerate() {
             let byte = u8::from_str_radix(&hex[2 * k..2 * k + 2], 16)
                 .with_context(|| format!("a malformed {key}"))?;
@@ -457,6 +460,28 @@ pub fn read_light_probes(object: &Value, realtime_gi: bool) -> Result<LightProbe
         hull_rays,
         occlusion,
     })
+}
+
+/// Resolves external `LightProbes` referenced by `data.external_probes` when no embedded probes
+/// were decoded from `LightingDataAsset`.
+pub fn resolve_external_probes(
+    data: &LightingData,
+    read_guid: impl FnOnce(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<LightProbeData>> {
+    if data.probes.is_some() {
+        return Ok(None);
+    }
+    let Some(ext) = &data.external_probes else {
+        return Ok(None);
+    };
+    let Some(ext_guid) = &ext.guid else {
+        return Ok(None);
+    };
+    let Some(bytes) = read_guid(ext_guid)? else {
+        return Ok(None);
+    };
+    try_read_light_probes_bytes(&bytes, ext.path_id, data.has_realtime_gi)
+        .with_context(|| format!("decoding external LightProbes {} ({ext_guid})", ext.path_id))
 }
 
 /// Encodes a single float for the `lighting-data` JSON reply: a number, or for a non-finite value
@@ -681,5 +706,30 @@ LightingDataAsset:\n\
             .unwrap_err()
             .to_string();
         assert!(err.contains("ambient probe"), "{err}");
+        // Non-ASCII 8-byte string in m_OcclusionMaskChannel must return Err without panicking.
+        let mut sh_lines = String::new();
+        for k in 0..27 {
+            let prefix = if k == 0 { "  - " } else { "    " };
+            sh_lines.push_str(&format!("{prefix}sh[{k:2}]: 0\n"));
+        }
+        let non_ascii_probes = format!(
+            "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!258 &25800002\n\
+LightProbes:\n\
+  m_Data:\n\
+    m_Positions:\n\
+    - {{x: 0, y: 0, z: 0}}\n\
+    m_Tetrahedralization:\n\
+      m_Tetrahedra: []\n\
+      m_HullRays: []\n\
+  m_BakedCoefficients:\n\
+{sh_lines}\
+  m_BakedLightOcclusion:\n\
+  - m_ProbeOcclusionLightIndex: [0, -1, -1, -1]\n\
+    m_Occlusion: [1, 0, 0, 0]\n\
+    m_OcclusionMaskChannel: \u{00E9}\u{00E9}\u{00E9}\u{00E9}\n"
+        );
+        assert!(try_read_light_probes_bytes(non_ascii_probes.as_bytes(), 25800002, false).is_err());
     }
 }
