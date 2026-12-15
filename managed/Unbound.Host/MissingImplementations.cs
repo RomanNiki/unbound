@@ -64,7 +64,7 @@ static class MissingImplementations
         {
             var definition = Resolve(reference);
             if (definition == null) return null;
-            var key = $"{definition.Module.Assembly.Name.Name}!{definition.FullName}";
+            var key = $"{definition.Module.Assembly?.Name.Name ?? definition.Module.Name}!{definition.FullName}";
             if (!visitedBases.Add(key)) return null;
             chain.Add((definition, reference));
             reference = definition.BaseType == null ? null : Substitute(definition.BaseType, reference);

@@ -645,11 +645,17 @@ namespace UnityEditor.Build
 
             foreach (var (source, destination) in context.m_FilesToCopy)
             {
-                if (!File.Exists(source)) continue;
+                string resolvedSource = source;
+                if (!File.Exists(resolvedSource) && !Path.IsPathRooted(resolvedSource) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                {
+                    string candidate = Path.Combine(ProjectInfo.ProjectPath, resolvedSource);
+                    if (File.Exists(candidate)) resolvedSource = candidate;
+                }
+                if (!File.Exists(resolvedSource)) continue;
                 string dst = ResolveAndroidGradleOutputPath(gradlePath, gradleRoot, destination);
                 string parent = Path.GetDirectoryName(dst);
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                File.Copy(source, dst, overwrite: true);
+                File.Copy(resolvedSource, dst, overwrite: true);
             }
 
             foreach (var kv in projectFiles.AdditionalFilesWithContentsDictionary)
@@ -669,9 +675,14 @@ namespace UnityEditor.Build
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                 string mainAppManifest = Path.GetFullPath(Path.Combine(gradlePath, "src", "main", "AndroidManifest.xml"));
                 if (File.Exists(dst) && string.Equals(Path.GetFullPath(dst), mainAppManifest, StringComparison.OrdinalIgnoreCase))
+                {
                     MergeAndroidManifestXml(dst, xml);
+                }
                 else
+                {
+                    xml = StripManifestPackageAttrForAgp8(xml);
                     File.WriteAllText(dst, xml, new UTF8Encoding(false));
+                }
             }
         }
 
@@ -703,6 +714,19 @@ namespace UnityEditor.Build
             return Path.Combine(gradlePath, rel.Replace('/', Path.DirectorySeparatorChar));
         }
 
+        static string SanitizeAndroidlibStem(string stem)
+        {
+            if (string.IsNullOrEmpty(stem)) return string.Empty;
+            var chars = new char[stem.Length];
+            for (int i = 0; i < stem.Length; i++)
+            {
+                char c = stem[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                chars[i] = ok ? c : '_';
+            }
+            return new string(chars);
+        }
+
         static string FindAndroidlibSubprojectDir(string gradleRoot, string androidlibName, string stem)
         {
             if (string.IsNullOrEmpty(gradleRoot) || !Directory.Exists(gradleRoot))
@@ -712,17 +736,54 @@ namespace UnityEditor.Build
             string byStem = Path.Combine(gradleRoot, stem);
             if (Directory.Exists(byStem)) return byStem;
 
-            string suffix = "_" + stem;
+            const string prefix = "androidlib_";
+            string sanitized = SanitizeAndroidlibStem(stem);
             foreach (string dir in Directory.GetDirectories(gradleRoot))
             {
                 string name = Path.GetFileName(dir);
-                if (name.StartsWith("androidlib_", StringComparison.OrdinalIgnoreCase) &&
-                    name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int sep = name.IndexOf('_', prefix.Length);
+                if (sep <= prefix.Length)
+                    continue;
+                bool allDigits = true;
+                for (int i = prefix.Length; i < sep; i++)
                 {
-                    return dir;
+                    char c = name[i];
+                    if (c < '0' || c > '9') { allDigits = false; break; }
                 }
+                if (!allDigits)
+                    continue;
+                string dirStem = name.Substring(sep + 1);
+                if (string.Equals(dirStem, sanitized, StringComparison.OrdinalIgnoreCase))
+                    return dir;
             }
             return null;
+        }
+
+        static string StripManifestPackageAttrForAgp8(string xml)
+        {
+            var doc = new XmlDocument();
+            doc.LoadXml(xml);
+            var manifest = doc.DocumentElement;
+            if (manifest != null && manifest.HasAttribute("package"))
+            {
+                manifest.RemoveAttribute("package");
+                var sb = new StringBuilder();
+                var settings = new XmlWriterSettings
+                {
+                    Indent = true,
+                    IndentChars = "  ",
+                    OmitXmlDeclaration = false,
+                    Encoding = new UTF8Encoding(false),
+                };
+                using (var writer = XmlWriter.Create(sb, settings))
+                {
+                    doc.Save(writer);
+                }
+                return sb.ToString().Replace("encoding=\"utf-16\"", "encoding=\"utf-8\"");
+            }
+            return xml;
         }
 
         static void MergeAndroidManifestXml(string existingPath, string fragmentXml)
@@ -736,14 +797,42 @@ namespace UnityEditor.Build
             var fragManifest = fragDoc.DocumentElement;
             if (existingManifest == null || fragManifest == null) return;
 
+            foreach (XmlAttribute attr in fragManifest.Attributes)
+            {
+                if (attr.Prefix == "xmlns" && !existingManifest.HasAttribute(attr.Name))
+                {
+                    var nsAttr = existingDoc.CreateAttribute("xmlns", attr.LocalName, "http://www.w3.org/2000/xmlns/");
+                    nsAttr.Value = attr.Value;
+                    existingManifest.Attributes.Append(nsAttr);
+                }
+            }
+
             var existingApp = existingManifest.SelectSingleNode("application") as XmlElement;
             var fragApp = fragManifest.SelectSingleNode("application") as XmlElement;
-            if (existingApp != null && fragApp != null)
+            if (fragApp != null)
             {
-                foreach (XmlNode child in fragApp.ChildNodes)
+                if (existingApp == null)
                 {
-                    if (child is XmlElement)
-                        existingApp.AppendChild(existingDoc.ImportNode(child, true));
+                    existingManifest.AppendChild(existingDoc.ImportNode(fragApp, true));
+                }
+                else
+                {
+                    foreach (XmlAttribute attr in fragApp.Attributes)
+                    {
+                        if (string.IsNullOrEmpty(attr.NamespaceURI))
+                            existingApp.SetAttribute(attr.LocalName, attr.Value);
+                        else
+                        {
+                            var imported = existingDoc.CreateAttribute(attr.Prefix, attr.LocalName, attr.NamespaceURI);
+                            imported.Value = attr.Value;
+                            existingApp.Attributes.Append(imported);
+                        }
+                    }
+                    foreach (XmlNode child in fragApp.ChildNodes)
+                    {
+                        if (child is XmlElement)
+                            existingApp.AppendChild(existingDoc.ImportNode(child, true));
+                    }
                 }
             }
             foreach (XmlNode child in fragManifest.ChildNodes)

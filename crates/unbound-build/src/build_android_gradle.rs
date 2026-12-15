@@ -2932,7 +2932,7 @@ fn extract_settings_template_extra_maven_blocks(content: &str) -> Vec<String> {
     let mut repos_depth: usize = 0;
     let mut in_maven = false;
     let mut maven_depth: usize = 0;
-    let mut current_maven: Vec<&str> = Vec::new();
+    let mut current_maven: Vec<String> = Vec::new();
 
     for raw_line in content.lines() {
         let trimmed_raw = raw_line.trim();
@@ -2985,11 +2985,11 @@ fn extract_settings_template_extra_maven_blocks(content: &str) -> Vec<String> {
         }
 
         if in_maven {
-            current_maven.push(raw_line);
+            current_maven.push(stripped.trim_end().to_string());
             maven_depth = maven_depth.saturating_add(opens).saturating_sub(closes);
             if maven_depth == 0 {
                 let block = dedent_block(&current_maven);
-                if !block.contains("unityProjectPath") && !block.contains("**") {
+                if !block.contains("unityProjectPath") && !contains_unity_template_macro(&block) {
                     out.push(block);
                 }
                 current_maven.clear();
@@ -3002,10 +3002,12 @@ fn extract_settings_template_extra_maven_blocks(content: &str) -> Vec<String> {
                         in_maven = true;
                         maven_depth = opens - closes;
                         current_maven.clear();
-                        current_maven.push(raw_line);
+                        current_maven.push(stripped.trim_end().to_string());
                     } else if opens == closes && opens > 0 {
-                        let block = trimmed_raw.to_string();
-                        if !block.contains("unityProjectPath") && !block.contains("**") {
+                        let block = code.to_string();
+                        if !block.contains("unityProjectPath")
+                            && !contains_unity_template_macro(&block)
+                        {
                             out.push(block);
                         }
                     }
@@ -3030,7 +3032,29 @@ fn extract_settings_template_extra_maven_blocks(content: &str) -> Vec<String> {
     out
 }
 
-fn dedent_block(lines: &[&str]) -> String {
+/// Matches unexpanded Unity Gradle template macros like `**DIR_UNITYPROJECT**`.
+fn contains_unity_template_macro(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            let start = i + 2;
+            let mut j = start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j > start && j + 1 < bytes.len() && bytes[j] == b'*' && bytes[j + 1] == b'*' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dedent_block(lines: &[String]) -> String {
     let min_indent = lines
         .iter()
         .filter(|l| !l.trim().is_empty())
@@ -3040,7 +3064,7 @@ fn dedent_block(lines: &[&str]) -> String {
     lines
         .iter()
         .map(|l| {
-            if l.len() >= min_indent {
+            if l.len() >= min_indent && l.is_char_boundary(min_indent) {
                 &l[min_indent..]
             } else {
                 l.trim_start()
@@ -4857,7 +4881,9 @@ dependencyResolutionManagement {
         google()
         mavenCentral()
         maven {
-            url 'https://private.example.com/security/maven'
+            /** doc comment with ** markers */
+            url 'https://private.example.com/security/maven' /* multi-line
+               comment closing on its own line */
             credentials(HttpHeaderCredentials) {
                 name = 'Authorization'
                 value = 'Bearer ' + 'test-token'
@@ -4869,6 +4895,9 @@ dependencyResolutionManagement {
                 includeGroup "com.example.security"
             }
         }
+        maven {
+            url '**CUSTOM_UNEXPANDED_REPO**'
+        }
 // Android Resolver Repos Start
         def unityProjectPath = $/file:///**DIR_UNITYPROJECT**/$.replace("\\", "/")
         maven {
@@ -4879,7 +4908,7 @@ dependencyResolutionManagement {
         }
         mavenLocal()
 // Android Resolver Repos End
-        maven { url "https://inline.example.com/repo" }
+        maven { url "https://inline.example.com/repo" } // trailing ** comment
         flatDir {
             dirs "${project(':unityLibrary').projectDir}/libs"
         }
@@ -4891,13 +4920,19 @@ dependencyResolutionManagement {
         assert!(blocks[0].contains("https://private.example.com/security/maven"));
         assert!(blocks[0].contains("credentials(HttpHeaderCredentials)"));
         assert!(blocks[0].contains("includeGroup \"com.example.security\""));
+        assert!(
+            !blocks[0].contains("/*"),
+            "comments must be stripped: {}",
+            blocks[0]
+        );
         assert_eq!(
             blocks[1],
             "maven { url \"https://inline.example.com/repo\" }"
         );
-        // Must not copy pluginManagement repos or Android Resolver repos.
+        // Must not copy pluginManagement repos, Android Resolver repos, or template macros.
         assert!(!blocks.iter().any(|b| b.contains("plugin-only.example.com")));
         assert!(!blocks.iter().any(|b| b.contains("resolver.example.com")));
         assert!(!blocks.iter().any(|b| b.contains("unityProjectPath")));
+        assert!(!blocks.iter().any(|b| b.contains("CUSTOM_UNEXPANDED_REPO")));
     }
 }

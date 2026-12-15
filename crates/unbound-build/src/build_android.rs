@@ -3181,7 +3181,35 @@ fn compress_android_textures(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 10;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 11;
+
+    fn linear_to_srgb_u8(v: f32) -> u8 {
+        if v.is_nan() {
+            return 0;
+        }
+        let c = v.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn linear_to_u8(v: f32) -> u8 {
+        if v.is_nan() {
+            return 0;
+        }
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn has_psd_magic(path: &Path) -> bool {
+        let Ok(mut f) = fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"8BPS"
+    }
 
     struct TexJob {
         index: usize,
@@ -3218,6 +3246,7 @@ fn compress_android_textures(
             continue;
         }
         let (uncompressed, dilate, max_size) = texture_meta_compression_flags(&source_path);
+        let requires_host_decode = requires_host_decode || has_psd_magic(&source_path);
         if !requires_host_decode && (mode == AndroidTextureCompression::None || uncompressed) {
             continue;
         }
@@ -3313,9 +3342,22 @@ fn compress_android_textures(
                         top.data.clone()
                     } else {
                         let mut out = Vec::with_capacity((tw as usize) * (th as usize) * 4);
-                        for chunk in top.data.chunks_exact(4) {
-                            let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            out.push((f.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        for px in top.data.chunks_exact(16) {
+                            let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                            let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+                            let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+                            let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
+                            if job.srgb {
+                                out.push(linear_to_srgb_u8(r));
+                                out.push(linear_to_srgb_u8(g));
+                                out.push(linear_to_srgb_u8(b));
+                                out.push(linear_to_u8(a));
+                            } else {
+                                out.push(linear_to_u8(r));
+                                out.push(linear_to_u8(g));
+                                out.push(linear_to_u8(b));
+                                out.push(linear_to_u8(a));
+                            }
                         }
                         out
                     };
@@ -4906,21 +4948,95 @@ mod tests {
         assert_eq!((e.width, e.height), (16, 16));
         assert_eq!(e.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
 
-        // Control: AndroidTextureCompression::None still host-decodes PSD to Rgba8 .utex.
+        // Control: AndroidTextureCompression::None still host-decodes PSD (including misnamed
+        // .png with 8BPS magic) and EXR (both sRGB-encoded RGB + linear alpha, and linear RGB).
+        let misnamed_psd = assets.join("Misnamed.png");
+        fs::write(&misnamed_psd, build_rgba_psd(16, 4, &ramp_pixels)).unwrap();
+        let exr_alpha_pixels: Vec<f32> = [0.5f32, 0.25, 0.75, 0.5].repeat(8 * 8);
+        let exr_alpha_bytes =
+            unbound_assets::image_io::encode_rgba_f32(8, 8, &exr_alpha_pixels, false).unwrap();
+        let exr_srgb = assets.join("ProbeSrgb.exr");
+        let exr_linear = assets.join("ProbeLinear.exr");
+        fs::write(&exr_srgb, &exr_alpha_bytes).unwrap();
+        fs::write(&exr_linear, &exr_alpha_bytes).unwrap();
+
         let stage_none = dir.join("stage-none/assets/unbound");
-        let dst_none = stage_none.join("assets/Assets/Gradient.psd");
-        fs::create_dir_all(dst_none.parent().unwrap()).unwrap();
-        fs::copy(&big_psd, &dst_none).unwrap();
-        let mut packed_none = vec!["assets/Assets/Gradient.psd".to_string()];
-        let mut index_none = vec![PackedAssetEntry {
-            guid: "00000000000000000000000000000011".to_string(),
-            unity_path: "Assets/Gradient.psd".to_string(),
-            pack_path: "assets/Assets/Gradient.psd".to_string(),
-            kind: "texture".to_string(),
-            main_file_id: 0,
-            shader_name: None,
-            texture: None,
-        }];
+        for (src, name) in [
+            (&big_psd, "Gradient.psd"),
+            (&misnamed_psd, "Misnamed.png"),
+            (&exr_srgb, "ProbeSrgb.exr"),
+            (&exr_linear, "ProbeLinear.exr"),
+        ] {
+            let dst = stage_none.join("assets/Assets").join(name);
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::copy(src, &dst).unwrap();
+        }
+        let mut packed_none = vec![
+            "assets/Assets/Gradient.psd".to_string(),
+            "assets/Assets/Misnamed.png".to_string(),
+            "assets/Assets/ProbeSrgb.exr".to_string(),
+            "assets/Assets/ProbeLinear.exr".to_string(),
+        ];
+        let mut index_none = vec![
+            PackedAssetEntry {
+                guid: "00000000000000000000000000000011".to_string(),
+                unity_path: "Assets/Gradient.psd".to_string(),
+                pack_path: "assets/Assets/Gradient.psd".to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 0,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "00000000000000000000000000000014".to_string(),
+                unity_path: "Assets/Misnamed.png".to_string(),
+                pack_path: "assets/Assets/Misnamed.png".to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 0,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "00000000000000000000000000000015".to_string(),
+                unity_path: "Assets/ProbeSrgb.exr".to_string(),
+                pack_path: "assets/Assets/ProbeSrgb.exr".to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 0,
+                shader_name: None,
+                texture: Some(PackedTextureMeta {
+                    srgb: true,
+                    filter_mode: 1,
+                    wrap_u: 0,
+                    wrap_v: 0,
+                    wrap_w: 0,
+                    aniso_level: 1,
+                    readable: false,
+                    alpha_is_transparency: false,
+                    is_cubemap: false,
+                    sprites: Vec::new(),
+                }),
+            },
+            PackedAssetEntry {
+                guid: "00000000000000000000000000000016".to_string(),
+                unity_path: "Assets/ProbeLinear.exr".to_string(),
+                pack_path: "assets/Assets/ProbeLinear.exr".to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 0,
+                shader_name: None,
+                texture: Some(PackedTextureMeta {
+                    srgb: false,
+                    filter_mode: 1,
+                    wrap_u: 0,
+                    wrap_v: 0,
+                    wrap_w: 0,
+                    aniso_level: 1,
+                    readable: false,
+                    alpha_is_transparency: false,
+                    is_cubemap: false,
+                    sprites: Vec::new(),
+                }),
+            },
+        ];
         compress_android_textures(
             &project,
             &stage_none,
@@ -4935,6 +5051,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
+
+        assert_eq!(index_none[1].pack_path, "assets/Assets/Misnamed.png.utex");
+        let m_none = unbound_bundle::utex::decode(
+            &fs::read(stage_none.join("assets/Assets/Misnamed.png.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert_eq!(&m_none.blocks()[0..4], &[200, 100, 50, 255]);
+
+        // sRGB EXR: RGB channels are linear->sRGB encoded (0.5->188, 0.25->137, 0.75->225), alpha stays linear (0.5->128).
+        assert_eq!(index_none[2].pack_path, "assets/Assets/ProbeSrgb.exr.utex");
+        let s_none = unbound_bundle::utex::decode(
+            &fs::read(stage_none.join("assets/Assets/ProbeSrgb.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert!(s_none.srgb);
+        assert_eq!(s_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert_eq!(&s_none.blocks()[0..4], &[188, 137, 225, 128]);
+
+        // Linear EXR: all channels stay linear (0.5->128, 0.25->64, 0.75->191, 0.5->128).
+        assert_eq!(
+            index_none[3].pack_path,
+            "assets/Assets/ProbeLinear.exr.utex"
+        );
+        let l_none = unbound_bundle::utex::decode(
+            &fs::read(stage_none.join("assets/Assets/ProbeLinear.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert!(!l_none.srgb);
+        assert_eq!(l_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert_eq!(&l_none.blocks()[0..4], &[128, 64, 191, 128]);
 
         let _ = fs::remove_dir_all(&dir);
     }

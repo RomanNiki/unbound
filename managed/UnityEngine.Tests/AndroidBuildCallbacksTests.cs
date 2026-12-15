@@ -581,5 +581,128 @@ namespace Unbound.Tests
                 if (Directory.Exists(gradleRoot)) Directory.Delete(gradleRoot, recursive: true);
             }
         }
+
+        [Fact]
+        public void AndroidManifestModel_PreservesToolsNamespaceAndDeepClonesWithoutMutation()
+        {
+            var original = new Unity.Android.Gradle.Manifest.AndroidManifestFile();
+            original.Manifest.SetCustomAttribute("xmlns:tools", "http://schemas.android.com/tools");
+            var perm = original.Manifest.AddUsesPermission("android.permission.AD_ID");
+            perm.SetCustomAttribute("tools:node", "remove");
+            var receiver = original.Manifest.Application.AddReceiver("com.example.MyReceiver");
+            receiver.Attributes.Exported.Set(false);
+            receiver.SetCustomAttribute("tools:replace", "android:exported");
+
+            // GetXmlString must preserve tools: prefixes and must not mutate Manifest custom attributes.
+            Assert.Null(original.Manifest.GetCustomAttribute("xmlns:android"));
+            string xml = Unity.Android.Gradle.Manifest.AndroidManifestUtils.GetXmlString(original);
+            Assert.Null(original.Manifest.GetCustomAttribute("xmlns:android"));
+            Assert.Contains("xmlns:android=\"http://schemas.android.com/apk/res/android\"", xml);
+            Assert.Contains("xmlns:tools=\"http://schemas.android.com/tools\"", xml);
+            Assert.Contains("tools:node=\"remove\"", xml);
+            Assert.Contains("tools:replace=\"android:exported\"", xml);
+
+            // Deep copy constructor preserves all data and isolates mutations from the original.
+            var clone = new Unity.Android.Gradle.Manifest.AndroidManifestFile(original);
+            Assert.Single(clone.Manifest.UsesPermissionList);
+            Assert.Equal("android.permission.AD_ID", clone.Manifest.UsesPermissionList[0].Attributes.Name.Get());
+            Assert.Equal("remove", clone.Manifest.UsesPermissionList[0].GetCustomAttribute("tools:node")?.Value);
+            Assert.Single(clone.Manifest.Application.ReceiverList);
+            Assert.Equal("com.example.MyReceiver", clone.Manifest.Application.ReceiverList[0].Attributes.Name.Get());
+            Assert.Equal(false, clone.Manifest.Application.ReceiverList[0].Attributes.Exported.Get());
+
+            clone.Manifest.Application.ReceiverList[0].Attributes.Name.Set("com.example.ClonedReceiver");
+            Assert.Equal("com.example.MyReceiver", original.Manifest.Application.ReceiverList[0].Attributes.Name.Get());
+        }
+
+        sealed class SanitizedLibAndCopyModifier : AndroidProjectFilesModifier
+        {
+            public override int callbackOrder => 8;
+
+            public override AndroidProjectFilesModifierContext Setup()
+            {
+                var ctx = new AndroidProjectFilesModifierContext();
+                ctx.AddFileToCopy("Assets/Extra/config.txt", "unityLibrary/src/main/assets/config.txt");
+                ctx.Outputs.AddManifestFile("unityLibrary/my-sdk.androidlib/src/main/AndroidManifest.xml");
+                ctx.Outputs.AddManifestFile("unityLibrary/src/main/AndroidManifest.xml");
+                return ctx;
+            }
+
+            public override void OnModifyAndroidProjectFiles(AndroidProjectFiles projectFiles)
+            {
+                var libManifest = new Unity.Android.Gradle.Manifest.AndroidManifestFile();
+#pragma warning disable CS0618
+                libManifest.Manifest.Attributes.Package.Set("com.example.legacy.lib");
+#pragma warning restore CS0618
+                libManifest.Manifest.Application.AddMetaDataValue("sdk.key", "sdk.val");
+                projectFiles.SetManifestFile("unityLibrary/my-sdk.androidlib/src/main/AndroidManifest.xml", libManifest);
+
+                var appFragment = new Unity.Android.Gradle.Manifest.AndroidManifestFile();
+                appFragment.Manifest.SetCustomAttribute("xmlns:tools", "http://schemas.android.com/tools");
+                appFragment.Manifest.Application.Attributes.Debuggable.Set(false);
+                appFragment.Manifest.Application.SetCustomAttribute("tools:replace", "android:debuggable");
+                projectFiles.SetManifestFile("unityLibrary/src/main/AndroidManifest.xml", appFragment);
+            }
+        }
+
+        [Fact]
+        public void AndroidProjectFilesModifier_RoutesSanitizedAndroidlibStripsPackageAndResolvesProjectRelativeCopy()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "unbound-gradle-sanitized-" + Guid.NewGuid().ToString("N"));
+            string projectDir = Path.Combine(root, "proj");
+            string gradleRoot = Path.Combine(root, "gradle");
+            string appDir = Path.Combine(gradleRoot, "app");
+            string sanitizedLibDir = Path.Combine(gradleRoot, "androidlib_0_my_sdk");
+            string decoyLibDir = Path.Combine(gradleRoot, "androidlib_1_foo_bar");
+            Directory.CreateDirectory(Path.Combine(projectDir, "Assets", "Extra"));
+            Directory.CreateDirectory(Path.Combine(appDir, "src", "main"));
+            Directory.CreateDirectory(Path.Combine(sanitizedLibDir, "src", "main"));
+            Directory.CreateDirectory(Path.Combine(decoyLibDir, "src", "main"));
+            File.WriteAllText(Path.Combine(projectDir, "Assets", "Extra", "config.txt"), "hello-copy");
+            File.WriteAllText(
+                Path.Combine(appDir, "src", "main", "AndroidManifest.xml"),
+                "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"><application /></manifest>");
+
+            string prevProjectPath = UnityEngine.ProjectInfo.ProjectPath;
+            try
+            {
+                UnityEngine.ProjectInfo.ProjectPath = projectDir;
+
+                // Ensure suffix false-match is prevented (`bar.androidlib` must NOT match `androidlib_1_foo_bar`).
+                string barOut = BuildCallbackPipeline.ResolveAndroidGradleOutputPath(
+                    appDir, gradleRoot, "unityLibrary/bar.androidlib/src/main/AndroidManifest.xml");
+                Assert.DoesNotContain("androidlib_1_foo_bar", barOut);
+
+                // Ensure sanitized match works (`my-sdk.androidlib` -> `androidlib_0_my_sdk`).
+                string sdkOut = BuildCallbackPipeline.ResolveAndroidGradleOutputPath(
+                    appDir, gradleRoot, "unityLibrary/my-sdk.androidlib/src/main/AndroidManifest.xml");
+                Assert.Equal(Path.Combine(sanitizedLibDir, "src", "main", "AndroidManifest.xml"), sdkOut);
+
+                var asm = new[] { typeof(AndroidBuildCallbacksTests).Assembly };
+                BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(asm, appDir);
+
+                // Library manifest must be written to sanitized dir with AGP 8 `package` stripped.
+                Assert.True(File.Exists(sdkOut));
+                string libXml = File.ReadAllText(sdkOut);
+                Assert.Contains("sdk.key", libXml);
+                Assert.DoesNotContain("package=", libXml);
+
+                // Project-relative AddFileToCopy source must resolve via ProjectInfo.ProjectPath.
+                string copied = Path.Combine(appDir, "src", "main", "assets", "config.txt");
+                Assert.True(File.Exists(copied));
+                Assert.Equal("hello-copy", File.ReadAllText(copied));
+
+                // Main app manifest merge must preserve xmlns:tools and application attributes.
+                string mergedAppXml = File.ReadAllText(Path.Combine(appDir, "src", "main", "AndroidManifest.xml"));
+                Assert.Contains("xmlns:tools=\"http://schemas.android.com/tools\"", mergedAppXml);
+                Assert.Contains("android:debuggable=\"false\"", mergedAppXml);
+                Assert.Contains("tools:replace=\"android:debuggable\"", mergedAppXml);
+            }
+            finally
+            {
+                UnityEngine.ProjectInfo.ProjectPath = prevProjectPath;
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
     }
 }

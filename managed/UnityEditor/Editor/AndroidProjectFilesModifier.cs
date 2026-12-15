@@ -261,7 +261,10 @@ namespace Unity.Android.Gradle.Manifest
             if (elementList != null)
             {
                 foreach (var item in elementList.m_Items)
-                    AddElement(item);
+                {
+                    if (item != null)
+                        AddElement(item.Clone() as T ?? item);
+                }
             }
         }
 
@@ -314,10 +317,25 @@ namespace Unity.Android.Gradle.Manifest
         {
             m_ElementName = element?.m_ElementName ?? string.Empty;
             m_CustomElements = new ElementsList<BaseElement>(this);
-            if (element != null)
+            CopyCustomStateFrom(element);
+        }
+
+        private protected void CopyCustomStateFrom(BaseElement element)
+        {
+            if (element == null) return;
+            foreach (var kv in element.m_CustomAttributes)
+                SetCustomAttribute(kv.Key, kv.Value.Value);
+            foreach (var child in element.m_CustomElements)
+                m_CustomElements.AddElement(child.Clone());
+        }
+
+        private protected void CopyDefaultAttributesFrom(BaseElement element)
+        {
+            if (element == null) return;
+            foreach (var kv in element.m_DefaultAttributes)
             {
-                foreach (var kv in element.m_CustomAttributes)
-                    SetCustomAttribute(kv.Key, kv.Value.Value);
+                if (kv.Value.Value != null && m_DefaultAttributes.TryGetValue(kv.Key, out var target))
+                    target.UpdateValue(kv.Value.Value);
             }
         }
 
@@ -385,58 +403,98 @@ namespace Unity.Android.Gradle.Manifest
             return result;
         }
 
-        internal virtual void WriteXml(XmlDocument doc, XmlElement parent, string androidNs)
+        internal virtual void WriteXml(XmlDocument doc, XmlElement parent, Dictionary<string, string> namespaces, bool ensureAndroidXmlns = false)
         {
             var el = doc.CreateElement(m_ElementName);
-            WriteAttributesTo(doc, el, androidNs);
-            WriteChildrenTo(doc, el, androidNs);
+            var activeNamespaces = CollectNamespaces(namespaces);
+            if (ensureAndroidXmlns && !HasCustomOrDefaultAttribute("xmlns:android"))
+                SetXmlAttr(doc, el, "xmlns:android", AndroidManifestUtils.AndroidNamespaceUri, activeNamespaces);
+            WriteAttributesTo(doc, el, activeNamespaces);
+            WriteChildrenTo(doc, el, activeNamespaces);
             if (parent == null) doc.AppendChild(el);
             else parent.AppendChild(el);
         }
 
-        internal void WriteAttributesTo(XmlDocument doc, XmlElement el, string androidNs)
+        bool HasCustomOrDefaultAttribute(string name)
+        {
+            return (m_CustomAttributes.TryGetValue(name, out var c) && c.Value != null)
+                || (m_DefaultAttributes.TryGetValue(name, out var d) && d.Value != null);
+        }
+
+        Dictionary<string, string> CollectNamespaces(Dictionary<string, string> inherited)
+        {
+            Dictionary<string, string> active = inherited;
+            foreach (var attr in m_CustomAttributes.Values)
+            {
+                if (attr.Value == null || !attr.Name.StartsWith("xmlns:", StringComparison.Ordinal)) continue;
+                var prefix = attr.Name.Substring("xmlns:".Length);
+                if (string.IsNullOrEmpty(prefix)) continue;
+                if (ReferenceEquals(active, inherited))
+                    active = new Dictionary<string, string>(inherited, StringComparer.Ordinal);
+                active[prefix] = attr.Value;
+            }
+            foreach (var attr in m_DefaultAttributes.Values)
+            {
+                if (attr.Value == null || !attr.Name.StartsWith("xmlns:", StringComparison.Ordinal)) continue;
+                var prefix = attr.Name.Substring("xmlns:".Length);
+                if (string.IsNullOrEmpty(prefix)) continue;
+                if (ReferenceEquals(active, inherited))
+                    active = new Dictionary<string, string>(inherited, StringComparer.Ordinal);
+                active[prefix] = attr.Value;
+            }
+            return active;
+        }
+
+        internal void WriteAttributesTo(XmlDocument doc, XmlElement el, Dictionary<string, string> namespaces)
         {
             foreach (var attr in m_CustomAttributes.Values)
             {
                 if (attr.Value == null) continue;
-                SetXmlAttr(doc, el, attr.Name, attr.Value, androidNs);
+                SetXmlAttr(doc, el, attr.Name, attr.Value, namespaces);
             }
             foreach (var attr in m_DefaultAttributes.Values)
             {
                 if (attr.Value == null) continue;
-                SetXmlAttr(doc, el, attr.Name, attr.Value, androidNs);
+                SetXmlAttr(doc, el, attr.Name, attr.Value, namespaces);
             }
         }
 
-        internal virtual void WriteChildrenTo(XmlDocument doc, XmlElement el, string androidNs)
+        internal virtual void WriteChildrenTo(XmlDocument doc, XmlElement el, Dictionary<string, string> namespaces)
         {
             foreach (var list in m_ElementLists)
             {
                 foreach (var item in list)
                 {
                     if (item is BaseElement child)
-                        child.WriteXml(doc, el, androidNs);
+                        child.WriteXml(doc, el, namespaces);
                 }
             }
             foreach (var custom in m_CustomElements)
-                custom.WriteXml(doc, el, androidNs);
+                custom.WriteXml(doc, el, namespaces);
         }
 
-        static void SetXmlAttr(XmlDocument doc, XmlElement el, string name, string value, string androidNs)
+        static void SetXmlAttr(XmlDocument doc, XmlElement el, string name, string value, Dictionary<string, string> namespaces)
         {
             if (name.StartsWith("xmlns:", StringComparison.Ordinal))
             {
                 var prefix = name.Substring("xmlns:".Length);
-                el.SetAttribute($"xmlns:{prefix}", value);
+                var nsAttr = doc.CreateAttribute("xmlns", prefix, "http://www.w3.org/2000/xmlns/");
+                nsAttr.Value = value;
+                el.Attributes.Append(nsAttr);
                 return;
             }
-            if (name.StartsWith("android:", StringComparison.Ordinal))
+            int colon = name.IndexOf(':');
+            if (colon > 0 && colon + 1 < name.Length)
             {
-                var local = name.Substring("android:".Length);
-                var attr = doc.CreateAttribute("android", local, androidNs);
-                attr.Value = value;
-                el.Attributes.Append(attr);
-                return;
+                var prefix = name.Substring(0, colon);
+                var local = name.Substring(colon + 1);
+                if (namespaces.TryGetValue(prefix, out var nsUri) && !string.IsNullOrEmpty(nsUri))
+                {
+                    var attr = doc.CreateAttribute(prefix, local, nsUri);
+                    attr.Value = value;
+                    el.Attributes.Append(attr);
+                    return;
+                }
             }
             el.SetAttribute(name, value);
         }
@@ -453,7 +511,9 @@ namespace Unity.Android.Gradle.Manifest
 
         public AndroidManifestFile(AndroidManifestFile androidManifestFile)
         {
-            m_Manifest = androidManifestFile?.m_Manifest ?? new Manifest();
+            m_Manifest = androidManifestFile?.m_Manifest != null
+                ? new Manifest(androidManifestFile.m_Manifest)
+                : new Manifest();
         }
 
         object ICloneable.Clone() => Clone();
@@ -481,7 +541,21 @@ namespace Unity.Android.Gradle.Manifest
             m_UsesPermissionSdk23List = AddElementsList(new ElementsList<UsesPermissionSdk23>(this));
         }
 
-        public Manifest(Manifest manifest) : this() { }
+        public Manifest(Manifest manifest) : this()
+        {
+            if (manifest == null) return;
+            CopyDefaultAttributesFrom(manifest);
+            CopyCustomStateFrom(manifest);
+            m_Application = manifest.m_Application != null
+                ? new Application(manifest.m_Application) { Parent = this }
+                : new Application { Parent = this };
+            foreach (var p in manifest.m_UsesPermissionList)
+                m_UsesPermissionList.AddElement(new UsesPermission(p));
+            foreach (var p in manifest.m_UsesPermissionSdk23List)
+                m_UsesPermissionSdk23List.AddElement(new UsesPermissionSdk23(p));
+        }
+
+        internal override BaseElement Clone() => new Manifest(this);
 
         public Application Application
         {
@@ -519,11 +593,11 @@ namespace Unity.Android.Gradle.Manifest
             return perm;
         }
 
-        internal override void WriteChildrenTo(XmlDocument doc, XmlElement el, string androidNs)
+        internal override void WriteChildrenTo(XmlDocument doc, XmlElement el, Dictionary<string, string> namespaces)
         {
             if (m_Application != null)
-                m_Application.WriteXml(doc, el, androidNs);
-            base.WriteChildrenTo(doc, el, androidNs);
+                m_Application.WriteXml(doc, el, namespaces);
+            base.WriteChildrenTo(doc, el, namespaces);
         }
 
         public unsafe sealed partial class AttributesContainer : BaseAttributesContainer
@@ -539,7 +613,13 @@ namespace Unity.Android.Gradle.Manifest
                 m_VersionCode = parent.AddDefaultAttribute(new AttributeInteger(parent, "android:versionCode"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Package.Value != null) m_Package.UpdateValue(container.m_Package.Value);
+                if (container.m_VersionName.Value != null) m_VersionName.UpdateValue(container.m_VersionName.Value);
+                if (container.m_VersionCode.Value != null) m_VersionCode.UpdateValue(container.m_VersionCode.Value);
+            }
 
             [Obsolete("Setting the Package attribute in manifests has been deprecated. Set the namespace in Gradle files instead using Unity.Android.Gradle.ModuleBuildGradleFile.Namespace")]
             public AttributeString Package => m_Package;
@@ -563,7 +643,20 @@ namespace Unity.Android.Gradle.Manifest
             m_ActivityList = AddElementsList(new ElementsList<Activity>(this));
         }
 
-        public Application(Application application) : this() { }
+        public Application(Application application) : this()
+        {
+            if (application == null) return;
+            CopyDefaultAttributesFrom(application);
+            CopyCustomStateFrom(application);
+            foreach (var r in application.m_ReceiverList)
+                m_ReceiverList.AddElement(new Receiver(r));
+            foreach (var m in application.m_MetaDataList)
+                m_MetaDataList.AddElement(new MetaData(m));
+            foreach (var a in application.m_ActivityList)
+                m_ActivityList.AddElement(new Activity(a));
+        }
+
+        internal override BaseElement Clone() => new Application(this);
 
         public AttributesContainer Attributes => m_Attributes;
         public ElementsList<Receiver> ReceiverList { get => m_ReceiverList; internal set => m_ReceiverList = value; }
@@ -615,7 +708,13 @@ namespace Unity.Android.Gradle.Manifest
                 m_Debuggable = parent.AddDefaultAttribute(new AttributeBoolean(parent, "android:debuggable"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_Label.Value != null) m_Label.UpdateValue(container.m_Label.Value);
+                if (container.m_Debuggable.Value != null) m_Debuggable.UpdateValue(container.m_Debuggable.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeString Label => m_Label;
@@ -636,7 +735,18 @@ namespace Unity.Android.Gradle.Manifest
             m_MetaDataList = AddElementsList(new ElementsList<MetaData>(this));
         }
 
-        public Activity(Activity activity) : this() { }
+        public Activity(Activity activity) : this()
+        {
+            if (activity == null) return;
+            CopyDefaultAttributesFrom(activity);
+            CopyCustomStateFrom(activity);
+            foreach (var f in activity.m_IntentFilterList)
+                m_IntentFilterList.AddElement(new IntentFilter(f));
+            foreach (var m in activity.m_MetaDataList)
+                m_MetaDataList.AddElement(new MetaData(m));
+        }
+
+        internal override BaseElement Clone() => new Activity(this);
 
         public AttributesContainer Attributes => m_Attributes;
         public ElementsList<IntentFilter> IntentFilterList { get => m_IntentFilterList; internal set => m_IntentFilterList = value; }
@@ -669,7 +779,12 @@ namespace Unity.Android.Gradle.Manifest
                 m_Exported = parent.AddDefaultAttribute(new AttributeBoolean(parent, "android:exported"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_Exported.Value != null) m_Exported.UpdateValue(container.m_Exported.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeBoolean Exported => m_Exported;
@@ -689,7 +804,18 @@ namespace Unity.Android.Gradle.Manifest
             m_IntentFilterList = AddElementsList(new ElementsList<IntentFilter>(this));
         }
 
-        public Receiver(Receiver receiver) : this() { }
+        public Receiver(Receiver receiver) : this()
+        {
+            if (receiver == null) return;
+            CopyDefaultAttributesFrom(receiver);
+            CopyCustomStateFrom(receiver);
+            foreach (var m in receiver.m_MetaDataList)
+                m_MetaDataList.AddElement(new MetaData(m));
+            foreach (var f in receiver.m_IntentFilterList)
+                m_IntentFilterList.AddElement(new IntentFilter(f));
+        }
+
+        internal override BaseElement Clone() => new Receiver(this);
 
         public AttributesContainer Attributes => m_Attributes;
         public ElementsList<MetaData> MetaDataList { get => m_MetaDataList; internal set => m_MetaDataList = value; }
@@ -710,7 +836,14 @@ namespace Unity.Android.Gradle.Manifest
                 m_Permission = parent.AddDefaultAttribute(new AttributeString(parent, "android:permission"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_Exported.Value != null) m_Exported.UpdateValue(container.m_Exported.Value);
+                if (container.m_Enabled.Value != null) m_Enabled.UpdateValue(container.m_Enabled.Value);
+                if (container.m_Permission.Value != null) m_Permission.UpdateValue(container.m_Permission.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeBoolean Exported => m_Exported;
@@ -732,7 +865,18 @@ namespace Unity.Android.Gradle.Manifest
             m_CategoryList = AddElementsList(new ElementsList<Category>(this));
         }
 
-        public IntentFilter(IntentFilter intentFilter) : this() { }
+        public IntentFilter(IntentFilter intentFilter) : this()
+        {
+            if (intentFilter == null) return;
+            CopyDefaultAttributesFrom(intentFilter);
+            CopyCustomStateFrom(intentFilter);
+            foreach (var a in intentFilter.m_ActionList)
+                m_ActionList.AddElement(new Action(a));
+            foreach (var c in intentFilter.m_CategoryList)
+                m_CategoryList.AddElement(new Category(c));
+        }
+
+        internal override BaseElement Clone() => new IntentFilter(this);
 
         public AttributesContainer Attributes => m_Attributes;
         public ElementsList<Action> ActionList { get => m_ActionList; internal set => m_ActionList = value; }
@@ -747,7 +891,11 @@ namespace Unity.Android.Gradle.Manifest
                 m_Priority = parent.AddDefaultAttribute(new AttributeInteger(parent, "android:priority"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Priority.Value != null) m_Priority.UpdateValue(container.m_Priority.Value);
+            }
 
             public AttributeInteger Priority => m_Priority;
         }
@@ -762,7 +910,14 @@ namespace Unity.Android.Gradle.Manifest
             m_Attributes = new AttributesContainer(this);
         }
 
-        public Action(Action action) : this() { }
+        public Action(Action action) : this()
+        {
+            if (action == null) return;
+            CopyDefaultAttributesFrom(action);
+            CopyCustomStateFrom(action);
+        }
+
+        internal override BaseElement Clone() => new Action(this);
 
         public AttributesContainer Attributes => m_Attributes;
 
@@ -775,7 +930,11 @@ namespace Unity.Android.Gradle.Manifest
                 m_Name = parent.AddDefaultAttribute(new AttributeString(parent, "android:name"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+            }
 
             public AttributeString Name => m_Name;
         }
@@ -790,7 +949,14 @@ namespace Unity.Android.Gradle.Manifest
             m_Attributes = new AttributesContainer(this);
         }
 
-        public Category(Category category) : this() { }
+        public Category(Category category) : this()
+        {
+            if (category == null) return;
+            CopyDefaultAttributesFrom(category);
+            CopyCustomStateFrom(category);
+        }
+
+        internal override BaseElement Clone() => new Category(this);
 
         public AttributesContainer Attributes => m_Attributes;
 
@@ -803,7 +969,11 @@ namespace Unity.Android.Gradle.Manifest
                 m_Name = parent.AddDefaultAttribute(new AttributeString(parent, "android:name"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+            }
 
             public AttributeString Name => m_Name;
         }
@@ -818,7 +988,14 @@ namespace Unity.Android.Gradle.Manifest
             m_Attributes = new AttributesContainer(this);
         }
 
-        public MetaData(MetaData metaData) : this() { }
+        public MetaData(MetaData metaData) : this()
+        {
+            if (metaData == null) return;
+            CopyDefaultAttributesFrom(metaData);
+            CopyCustomStateFrom(metaData);
+        }
+
+        internal override BaseElement Clone() => new MetaData(this);
 
         public AttributesContainer Attributes => m_Attributes;
 
@@ -835,7 +1012,13 @@ namespace Unity.Android.Gradle.Manifest
                 m_Resource = parent.AddDefaultAttribute(new AttributeString(parent, "android:resource"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_Value.Value != null) m_Value.UpdateValue(container.m_Value.Value);
+                if (container.m_Resource.Value != null) m_Resource.UpdateValue(container.m_Resource.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeString Value => m_Value;
@@ -852,7 +1035,14 @@ namespace Unity.Android.Gradle.Manifest
             m_Attributes = new AttributesContainer(this);
         }
 
-        public UsesPermission(UsesPermission usesPermission) : this() { }
+        public UsesPermission(UsesPermission usesPermission) : this()
+        {
+            if (usesPermission == null) return;
+            CopyDefaultAttributesFrom(usesPermission);
+            CopyCustomStateFrom(usesPermission);
+        }
+
+        internal override BaseElement Clone() => new UsesPermission(this);
 
         public AttributesContainer Attributes => m_Attributes;
 
@@ -867,7 +1057,12 @@ namespace Unity.Android.Gradle.Manifest
                 m_MaxSdkVersion = parent.AddDefaultAttribute(new AttributeInteger(parent, "android:maxSdkVersion"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_MaxSdkVersion.Value != null) m_MaxSdkVersion.UpdateValue(container.m_MaxSdkVersion.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeInteger MaxSdkVersion => m_MaxSdkVersion;
@@ -883,7 +1078,14 @@ namespace Unity.Android.Gradle.Manifest
             m_Attributes = new AttributesContainer(this);
         }
 
-        public UsesPermissionSdk23(UsesPermissionSdk23 usesPermissionSdk23) : this() { }
+        public UsesPermissionSdk23(UsesPermissionSdk23 usesPermissionSdk23) : this()
+        {
+            if (usesPermissionSdk23 == null) return;
+            CopyDefaultAttributesFrom(usesPermissionSdk23);
+            CopyCustomStateFrom(usesPermissionSdk23);
+        }
+
+        internal override BaseElement Clone() => new UsesPermissionSdk23(this);
 
         public AttributesContainer Attributes => m_Attributes;
 
@@ -898,7 +1100,12 @@ namespace Unity.Android.Gradle.Manifest
                 m_MaxSdkVersion = parent.AddDefaultAttribute(new AttributeInteger(parent, "android:maxSdkVersion"));
             }
 
-            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent) { }
+            internal AttributesContainer(BaseElement parent, AttributesContainer container) : this(parent)
+            {
+                if (container == null) return;
+                if (container.m_Name.Value != null) m_Name.UpdateValue(container.m_Name.Value);
+                if (container.m_MaxSdkVersion.Value != null) m_MaxSdkVersion.UpdateValue(container.m_MaxSdkVersion.Value);
+            }
 
             public AttributeString Name => m_Name;
             public AttributeInteger MaxSdkVersion => m_MaxSdkVersion;
@@ -908,15 +1115,19 @@ namespace Unity.Android.Gradle.Manifest
     internal unsafe static partial class AndroidManifestUtils
     {
         internal const string AndroidNamespaceUri = "http://schemas.android.com/apk/res/android";
+        internal const string ToolsNamespaceUri = "http://schemas.android.com/tools";
 
         internal static string GetXmlString(AndroidManifestFile manifestFile)
         {
             if (manifestFile?.Manifest == null) return string.Empty;
             var doc = new XmlDocument();
             doc.AppendChild(doc.CreateXmlDeclaration("1.0", "utf-8", null));
-            if (manifestFile.Manifest.GetCustomAttribute("xmlns:android") == null)
-                manifestFile.Manifest.SetCustomAttribute("xmlns:android", AndroidNamespaceUri);
-            manifestFile.Manifest.WriteXml(doc, null, AndroidNamespaceUri);
+            var namespaces = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["android"] = AndroidNamespaceUri,
+                ["tools"] = ToolsNamespaceUri,
+            };
+            manifestFile.Manifest.WriteXml(doc, null, namespaces, ensureAndroidXmlns: true);
 
             var sb = new StringBuilder();
             var settings = new XmlWriterSettings
