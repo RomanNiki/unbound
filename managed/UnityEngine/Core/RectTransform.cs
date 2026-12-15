@@ -341,16 +341,44 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>The Transform's fields, then those <see cref="ReadSerialized"/> reads, as a
-        /// RectTransform's document has them.</summary>
+        /// <summary>Serializes RectTransform fields matching Unity 6000.0.71f1 YAML saves:
+        /// m_LocalPosition always zeroes X/Y (preserving only Z, which is also zeroed when
+        /// AnchoredPositionZ is driven), and every property driven by an active driver
+        /// (<see cref="m_DrivenBy"/> + <see cref="m_DrivenProperties"/>) serializes its neutral
+        /// default (identity rotation, zero vector components) instead of live layout state.</summary>
         internal override void WriteSerialized(Unbound.Runtime.UnityYamlWriter.Writer w)
         {
-            base.WriteSerialized(w);
-            w.Vector2("m_AnchorMin", m_AnchorMin);
-            w.Vector2("m_AnchorMax", m_AnchorMax);
-            w.Vector2("m_AnchoredPosition", m_AnchoredPosition);
-            w.Vector2("m_SizeDelta", m_SizeDelta);
-            w.Vector2("m_Pivot", m_Pivot);
+            var driven = (m_DrivenBy != null && !m_DrivenBy.m_Destroyed)
+                ? m_DrivenProperties
+                : DrivenTransformProperties.None;
+            var rot = (driven & DrivenTransformProperties.Rotation) != 0 ? Quaternion.identity : m_LocalRotation;
+            var pos = new Vector3(0f, 0f, (driven & DrivenTransformProperties.AnchoredPositionZ) != 0 ? 0f : m_LocalPosition.z);
+            var scale = new Vector3(
+                (driven & DrivenTransformProperties.ScaleX) != 0 ? 0f : m_LocalScale.x,
+                (driven & DrivenTransformProperties.ScaleY) != 0 ? 0f : m_LocalScale.y,
+                (driven & DrivenTransformProperties.ScaleZ) != 0 ? 0f : m_LocalScale.z);
+            w.Quaternion("m_LocalRotation", rot);
+            w.Vector3("m_LocalPosition", pos);
+            w.Vector3("m_LocalScale", scale);
+            w.Bool("m_ConstrainProportionsScale", m_ConstrainProportionsScale);
+            w.RefList("m_Children", SavedChildren());
+            w.Ref("m_Father", m_Parent);
+            w.Vector3("m_LocalEulerAnglesHint", m_LocalEulerAnglesHint);
+            w.Vector2("m_AnchorMin", new Vector2(
+                (driven & DrivenTransformProperties.AnchorMinX) != 0 ? 0f : m_AnchorMin.x,
+                (driven & DrivenTransformProperties.AnchorMinY) != 0 ? 0f : m_AnchorMin.y));
+            w.Vector2("m_AnchorMax", new Vector2(
+                (driven & DrivenTransformProperties.AnchorMaxX) != 0 ? 0f : m_AnchorMax.x,
+                (driven & DrivenTransformProperties.AnchorMaxY) != 0 ? 0f : m_AnchorMax.y));
+            w.Vector2("m_AnchoredPosition", new Vector2(
+                (driven & DrivenTransformProperties.AnchoredPositionX) != 0 ? 0f : m_AnchoredPosition.x,
+                (driven & DrivenTransformProperties.AnchoredPositionY) != 0 ? 0f : m_AnchoredPosition.y));
+            w.Vector2("m_SizeDelta", new Vector2(
+                (driven & DrivenTransformProperties.SizeDeltaX) != 0 ? 0f : m_SizeDelta.x,
+                (driven & DrivenTransformProperties.SizeDeltaY) != 0 ? 0f : m_SizeDelta.y));
+            w.Vector2("m_Pivot", new Vector2(
+                (driven & DrivenTransformProperties.PivotX) != 0 ? 0f : m_Pivot.x,
+                (driven & DrivenTransformProperties.PivotY) != 0 ? 0f : m_Pivot.y));
         }
 
         public enum Edge

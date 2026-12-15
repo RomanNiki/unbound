@@ -1086,7 +1086,7 @@ namespace UnityEngine
 
         /// <summary>The children a saved file lists: not those of GameObjects that are not saved
         /// (HideFlags.DontSaveInEditor).</summary>
-        IEnumerable<Transform> SavedChildren()
+        internal IEnumerable<Transform> SavedChildren()
         {
             foreach (var child in m_Children)
                 if ((child.gameObject.HideFlagsNoThrow & HideFlags.DontSaveInEditor) == 0) yield return child;

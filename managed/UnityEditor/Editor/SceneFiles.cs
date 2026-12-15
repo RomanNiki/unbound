@@ -745,6 +745,37 @@ namespace Unbound.Runtime
             Overlay(body, written, ref unlocated);
         }
 
+        /// <summary>Whether two YAML nodes hold the same parsed value (ignoring line-wrapping and
+        /// quoting style differences) so unchanged properties keep their original file formatting
+        /// when overlaid on save.</summary>
+        static bool SameYamlValue(YText a, YText b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Kind != b.Kind) return false;
+            switch (a.Kind)
+            {
+                case YKind.Scalar:
+                    return string.Equals(a.Raw, b.Raw, StringComparison.Ordinal)
+                        || string.Equals(a.Text, b.Text, StringComparison.Ordinal);
+                case YKind.Map:
+                    if (a.Keys.Count != b.Keys.Count) return false;
+                    for (int i = 0; i < a.Keys.Count; i++)
+                    {
+                        if (!string.Equals(a.Keys[i], b.Keys[i], StringComparison.Ordinal)
+                            || !SameYamlValue(a.Values[i], b.Values[i]))
+                            return false;
+                    }
+                    return true;
+                case YKind.Seq:
+                    if (a.Items.Count != b.Items.Count) return false;
+                    for (int i = 0; i < a.Items.Count; i++)
+                        if (!SameYamlValue(a.Items[i], b.Items[i])) return false;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         internal static void Overlay(YText body, YText written, ref int unlocated)
         {
             int insertAt = 0;
@@ -762,7 +793,11 @@ namespace Unbound.Runtime
                 }
                 var old = body.Values[at];
                 if (old.Kind == YKind.Map && !old.Flow && value.Kind == YKind.Map && !value.Flow && value.Keys.Count > 0) Overlay(old, value, ref unlocated);
-                else body.Values[at] = Resolve(value, old, ref unlocated);
+                else
+                {
+                    var resolved = Resolve(value, old, ref unlocated);
+                    if (!SameYamlValue(old, resolved)) body.Values[at] = resolved;
+                }
                 insertAt = at + 1;
             }
         }

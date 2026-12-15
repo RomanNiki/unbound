@@ -561,5 +561,94 @@ namespace UnityEngine.Tests
             Assert.Equal(1, unlocated);
             Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(fresh.Get("m_Cookie")));
         }
+
+        [Fact]
+        public void RectTransformWriteSerializedMasksDrivenPropertiesAndZeroesLocalPositionXY()
+        {
+            var go = new GameObject("Canvas", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var rt = (RectTransform)go.transform;
+                var canvas = go.GetComponent<Canvas>();
+                rt.m_LocalRotation = Quaternion.Euler(0f, 0f, 30f);
+                rt.m_LocalPosition = new Vector3(640f, 360f, 12f);
+                rt.m_LocalScale = new Vector3(0.5f, 0.75f, 2f);
+                rt.m_AnchorMin = new Vector2(0.1f, 0.2f);
+                rt.m_AnchorMax = new Vector2(0.8f, 0.9f);
+                rt.m_AnchoredPosition = new Vector2(42f, -15f);
+                rt.m_SizeDelta = new Vector2(1920f, 1080f);
+                rt.m_Pivot = new Vector2(0.5f, 0.5f);
+
+                var ids = new Dictionary<Object, long> { [go] = 1, [rt] = 2, [canvas] = 3 };
+                YText WriteRt() => SceneFiles.Body(w => rt.WriteSerialized(w), ids, default);
+
+                // 1. Undriven RectTransform: m_LocalPosition zeroes X/Y while preserving Z and all RectTransform fields.
+                var undriven = WriteRt();
+                Assert.Equal("{x: 0, y: 0, z: 12}", UnityYamlText.FlowText(undriven.Get("m_LocalPosition")));
+                Assert.Equal("{x: 0.5, y: 0.75, z: 2}", UnityYamlText.FlowText(undriven.Get("m_LocalScale")));
+                Assert.Equal("{x: 42, y: -15}", UnityYamlText.FlowText(undriven.Get("m_AnchoredPosition")));
+                Assert.Equal("{x: 1920, y: 1080}", UnityYamlText.FlowText(undriven.Get("m_SizeDelta")));
+                Assert.Equal("{x: 0.5, y: 0.5}", UnityYamlText.FlowText(undriven.Get("m_Pivot")));
+
+                // 2. DrivenTransformProperties.All (e.g. ScreenSpaceOverlay/Camera Canvas): all driven fields serialize as neutral defaults.
+                rt.m_DrivenBy = canvas;
+                rt.m_DrivenProperties = DrivenTransformProperties.All;
+                var allDriven = WriteRt();
+                Assert.Equal("{x: 0, y: 0, z: 0, w: 1}", UnityYamlText.FlowText(allDriven.Get("m_LocalRotation")));
+                Assert.Equal("{x: 0, y: 0, z: 0}", UnityYamlText.FlowText(allDriven.Get("m_LocalPosition")));
+                Assert.Equal("{x: 0, y: 0, z: 0}", UnityYamlText.FlowText(allDriven.Get("m_LocalScale")));
+                Assert.Equal("{x: 0, y: 0}", UnityYamlText.FlowText(allDriven.Get("m_AnchorMin")));
+                Assert.Equal("{x: 0, y: 0}", UnityYamlText.FlowText(allDriven.Get("m_AnchorMax")));
+                Assert.Equal("{x: 0, y: 0}", UnityYamlText.FlowText(allDriven.Get("m_AnchoredPosition")));
+                Assert.Equal("{x: 0, y: 0}", UnityYamlText.FlowText(allDriven.Get("m_SizeDelta")));
+                Assert.Equal("{x: 0, y: 0}", UnityYamlText.FlowText(allDriven.Get("m_Pivot")));
+
+                // 3. Partial driven mask: only driven axes serialize as zero; non-driven axes remain intact.
+                rt.m_DrivenProperties = DrivenTransformProperties.ScaleX
+                    | DrivenTransformProperties.AnchoredPositionY
+                    | DrivenTransformProperties.SizeDeltaX
+                    | DrivenTransformProperties.PivotY;
+                var partial = WriteRt();
+                Assert.Equal("{x: 0, y: 0, z: 12}", UnityYamlText.FlowText(partial.Get("m_LocalPosition")));
+                Assert.Equal("{x: 0, y: 0.75, z: 2}", UnityYamlText.FlowText(partial.Get("m_LocalScale")));
+                Assert.Equal("{x: 42, y: 0}", UnityYamlText.FlowText(partial.Get("m_AnchoredPosition")));
+                Assert.Equal("{x: 0, y: 1080}", UnityYamlText.FlowText(partial.Get("m_SizeDelta")));
+                Assert.Equal("{x: 0.5, y: 0}", UnityYamlText.FlowText(partial.Get("m_Pivot")));
+
+                // 4. Control: once the driver is destroyed, live values serialize again.
+                Object.DestroyImmediate(canvas);
+                var released = WriteRt();
+                Assert.Equal("{x: 0.5, y: 0.75, z: 2}", UnityYamlText.FlowText(released.Get("m_LocalScale")));
+                Assert.Equal("{x: 1920, y: 1080}", UnityYamlText.FlowText(released.Get("m_SizeDelta")));
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void OverlayPreservesOriginalFormattingForUnchangedWrappedValues()
+        {
+            const string original = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &1\nMonoBehaviour:\n"
+                + "  m_Ref: {fileID: 11400000, guid: 51f58118c226b0841b6abd6de6607e4f,\n    type: 2}\n"
+                + "  m_Text: 'first part\n    second part'\n"
+                + "  m_Count: 3\n";
+            var docs = UnityYamlText.Parse(original);
+            var written = UnityYamlText.Parse("--- !u!114 &1\nMonoBehaviour:\n"
+                + "  m_Ref: {fileID: 11400000, guid: 51f58118c226b0841b6abd6de6607e4f, type: 2}\n"
+                + "  m_Text: 'first part second part'\n"
+                + "  m_Count: 3\n")[0].Body;
+            SceneFiles.Overlay(docs[0].Body, written);
+            Assert.Equal(original, UnityYamlText.Write(docs));
+
+            // Control: when a value genuinely changes, Overlay writes the updated value.
+            var changed = UnityYamlText.Parse("--- !u!114 &1\nMonoBehaviour:\n"
+                + "  m_Ref: {fileID: 11400000, guid: 51f58118c226b0841b6abd6de6607e4f, type: 3}\n"
+                + "  m_Text: 'different'\n"
+                + "  m_Count: 4\n")[0].Body;
+            SceneFiles.Overlay(docs[0].Body, changed);
+            var outText = UnityYamlText.Write(docs);
+            Assert.Contains("type: 3}", outText);
+            Assert.Contains("m_Text: 'different'", outText);
+            Assert.Contains("m_Count: 4", outText);
+        }
     }
 }
