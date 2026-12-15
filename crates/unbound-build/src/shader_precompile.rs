@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 9;
+const PRECOMPILE_CACHE_VERSION: u32 = 10;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -201,9 +201,11 @@ pub fn precompile_project_shaders(
     let mut index = ShaderIndex::scan_with(&roots, rules, Some(unbound_project::is_unbound_dir));
     index.set_pipeline(&active_pipeline);
 
-    // 2. Harvest project `.shader` GUIDs and `.mat` shader + keyword usage.
+    // 2. Harvest project `.shader` GUIDs, installed built-in shader fileIDs, and `.mat` usage.
     let guid_to_shader_name = collect_shader_guids(&roots);
-    let material_usage = harvest_material_keywords(project, &guid_to_shader_name);
+    let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
+    let material_usage =
+        harvest_material_keywords(project, &guid_to_shader_name, &builtin_file_ids);
 
     // 3. Build the closed set of shader names to pack and precompile.
     let mut wanted: BTreeSet<String> = BTreeSet::new();
@@ -236,7 +238,9 @@ pub fn precompile_project_shaders(
         }
     }
     // Include every shader listed in ProjectSettings/GraphicsSettings.asset `m_AlwaysIncludedShaders`.
-    for name in collect_always_included_shaders(&project.root, &guid_to_shader_name) {
+    for name in
+        collect_always_included_shaders(&project.root, &guid_to_shader_name, &builtin_file_ids)
+    {
         if index.path_of(&name).is_some() {
             wanted.insert(name);
         }
@@ -1112,6 +1116,7 @@ fn collect_package_resources_shader_files(package_roots: &[PathBuf]) -> Vec<Path
 fn collect_always_included_shaders(
     project_root: &Path,
     guid_to_shader_name: &HashMap<String, String>,
+    builtin_file_ids: &HashMap<(String, i64), String>,
 ) -> Vec<String> {
     let gs = project_root
         .join("ProjectSettings")
@@ -1132,7 +1137,9 @@ fn collect_always_included_shaders(
             continue;
         };
         for entry in entries {
-            if let Some(name) = resolve_material_shader_name(entry, guid_to_shader_name) {
+            if let Some(name) =
+                resolve_material_shader_name(entry, guid_to_shader_name, builtin_file_ids)
+            {
                 out.insert(name);
             }
         }
@@ -1140,9 +1147,48 @@ fn collect_always_included_shaders(
     out.into_iter().collect()
 }
 
+const BUILTIN_EXTRA_GUID: &str = "0000000000000000f000000000000000";
+const BUILTIN_DEFAULT_GUID: &str = "0000000000000000e000000000000000";
+
+/// Reads built-in `Shader` (`class_id == 48`) `(guid, fileID) -> shader_name` entries directly
+/// from the selected Unity installation's `Resources/unity_builtin_extra` and
+/// `Resources/unity default resources` serialized archives so every built-in shader referenced by
+/// `.mat` or `GraphicsSettings.asset` is discovered accurately for that Unity release.
+fn collect_builtin_shader_file_ids(unity_data: &Path) -> HashMap<(String, i64), String> {
+    let mut map = HashMap::new();
+    for (guid, rel) in [
+        (BUILTIN_EXTRA_GUID, "Resources/unity_builtin_extra"),
+        (BUILTIN_DEFAULT_GUID, "Resources/unity default resources"),
+    ] {
+        let path = unity_data.join(rel);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(file) = unbound_bundle::serialized::SerializedFile::parse(&bytes) else {
+            continue;
+        };
+        for object in file.objects.iter().filter(|o| o.class_id == 48) {
+            let Ok(shader) = file.read(object.path_id) else {
+                continue;
+            };
+            let name = shader
+                .get("m_ParsedForm")
+                .and_then(|p| p.get("m_Name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| shader.get("m_Name").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if !name.is_empty() {
+                map.insert((guid.to_string(), object.path_id), name.to_string());
+            }
+        }
+    }
+    map
+}
+
 fn harvest_material_keywords(
     project: &Project,
     guid_to_shader_name: &HashMap<String, String>,
+    builtin_file_ids: &HashMap<(String, i64), String>,
 ) -> BTreeMap<String, BTreeSet<Vec<String>>> {
     let mut out: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
     let mut scan_roots = vec![project.assets.clone()];
@@ -1180,7 +1226,8 @@ fn harvest_material_keywords(
                 let Some(shader_ref) = mat.get("m_Shader") else {
                     continue;
                 };
-                let shader_name = resolve_material_shader_name(shader_ref, guid_to_shader_name);
+                let shader_name =
+                    resolve_material_shader_name(shader_ref, guid_to_shader_name, builtin_file_ids);
                 let Some(shader_name) = shader_name else {
                     continue;
                 };
@@ -1213,6 +1260,7 @@ fn harvest_material_keywords(
 fn resolve_material_shader_name(
     shader_ref: &unbound_yaml::Value,
     guid_to_shader_name: &HashMap<String, String>,
+    builtin_file_ids: &HashMap<(String, i64), String>,
 ) -> Option<String> {
     let guid = shader_ref
         .get("guid")
@@ -1223,11 +1271,19 @@ fn resolve_material_shader_name(
         .get("fileID")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    if !guid.is_empty()
-        && guid != "0000000000000000f000000000000000"
-        && guid != "0000000000000000e000000000000000"
-    {
+    let is_builtin_guid =
+        guid.is_empty() || guid == BUILTIN_EXTRA_GUID || guid == BUILTIN_DEFAULT_GUID;
+    if !is_builtin_guid {
         if let Some(name) = guid_to_shader_name.get(&guid) {
+            return Some(name.clone());
+        }
+    } else {
+        let lookup_guid = if guid.is_empty() {
+            BUILTIN_EXTRA_GUID
+        } else {
+            guid.as_str()
+        };
+        if let Some(name) = builtin_file_ids.get(&(lookup_guid.to_string(), file_id)) {
             return Some(name.clone());
         }
     }
@@ -1242,8 +1298,6 @@ fn builtin_shader_name_for_file_id(file_id: i64) -> Option<&'static str> {
         104 => Some("Skybox/6 Sided"),
         105 => Some("Skybox/Panoramic"),
         106 => Some("Skybox/Procedural"),
-        200 => Some("Particles/Standard Unlit"),
-        201 => Some("Particles/Standard Surface"),
         10750 => Some("Unlit/Texture"),
         10751 => Some("Unlit/Transparent"),
         10752 => Some("Unlit/Transparent Cutout"),
@@ -1620,8 +1674,38 @@ GraphicsSettings:
             "aabbccdd11223344556677889900aabb".to_string(),
             "Custom/AlwaysIncluded".to_string(),
         );
-        let always = collect_always_included_shaders(&tmp, &guids);
+        let mut builtins = HashMap::new();
+        builtins.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 202),
+            "Legacy Shaders/Particles/Additive (Soft)".to_string(),
+        );
+        builtins.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 200),
+            "Legacy Shaders/Particles/Additive".to_string(),
+        );
+        let always = collect_always_included_shaders(&tmp, &guids, &builtins);
         assert_eq!(always, vec!["Custom/AlwaysIncluded".to_string()]);
+
+        // Verify built-in archive lookup resolves fileIDs beyond the static fallback table
+        // and takes precedence over fallback IDs for the active Unity release.
+        let mat_ref = unbound_yaml::parse_value(
+            "{fileID: 202, guid: 0000000000000000f000000000000000, type: 0}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_material_shader_name(&mat_ref, &guids, &builtins).as_deref(),
+            Some("Legacy Shaders/Particles/Additive (Soft)")
+        );
+        let mat_ref_200 = unbound_yaml::parse_value(
+            "{fileID: 200, guid: 0000000000000000f000000000000000, type: 0}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_material_shader_name(&mat_ref_200, &guids, &builtins).as_deref(),
+            Some("Legacy Shaders/Particles/Additive")
+        );
+        // Missing directory returns empty map without failing.
+        assert!(collect_builtin_shader_file_ids(&tmp.join("nonexistent")).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
