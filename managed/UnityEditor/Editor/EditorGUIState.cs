@@ -333,6 +333,11 @@ namespace UnityEditor
         {
             RequireGUI();
             if (Event.current.type != EventType.Repaint) return;
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordRectFill(rect, GUI.color * color, default, 0f, null);
+                return;
+            }
             GuiRender.FillRect(rect, GUI.color * color);
         }
 

@@ -78,6 +78,16 @@ namespace UnityEditor
 
         internal static void DrawTextureAlphaInternal(Rect position, Texture image, ScaleMode scaleMode, float imageAspect, float mipLevel)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                if (Event.current.type != EventType.Repaint || image == null) return;
+                if (imageAspect == 0f) imageAspect = image.width / (float)Math.Max(1, image.height);
+                Rect screenRect = default, sourceRect = default;
+                if (GUI.CalculateScaledTextureRects(position, scaleMode, imageAspect, ref screenRect, ref sourceRect))
+                    EditorGuiStream.RecordDrawTexture(screenRect, image, sourceRect, GUI.color, channelMask: 5, mipLevel);
+                return;
+            }
             var mat = UseVTMaterial(image) ? alphaVTMaterial : alphaMaterial;
             DrawPreviewTextureInternal(position, image, mat, scaleMode, imageAspect, mipLevel, ColorWriteMask.All, 0);
         }
@@ -92,6 +102,18 @@ namespace UnityEditor
             }
             if (imageAspect == 0f)
                 imageAspect = image.width / (float)image.height;
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                if (Event.current.type != EventType.Repaint) return;
+                if (image != null)
+                {
+                    Rect screenRect = default, sourceRect = default;
+                    if (GUI.CalculateScaledTextureRects(position, scaleMode, imageAspect, ref screenRect, ref sourceRect))
+                        EditorGuiStream.RecordDrawTexture(screenRect, image, sourceRect, GUI.color, channelMask: 0, mipLevel);
+                }
+                return;
+            }
             DrawTransparencyCheckerTexture(position, scaleMode, imageAspect);
             if (image != null)
             {
@@ -125,6 +147,16 @@ namespace UnityEditor
             if (Event.current.type != EventType.Repaint) return;
             if (imageAspect == 0)
                 imageAspect = image.width / (float)image.height;
+            if (EditorGuiStream.IsRecording && image != null)
+            {
+                Rect recScreen = default, recSource = default;
+                if (GUI.CalculateScaledTextureRects(position, scaleMode, imageAspect, ref recScreen, ref recSource))
+                {
+                    byte chMask = colorWriteMask == ColorWriteMask.Alpha ? (byte)5 : (byte)1;
+                    EditorGuiStream.RecordDrawTexture(recScreen, image, recSource, GUI.color, chMask, mipLevel);
+                }
+                return;
+            }
 
             Color colorMask = new Color(1, 1, 1, 1);
             if ((colorWriteMask & ColorWriteMask.Red) == 0) colorMask.r = 0;

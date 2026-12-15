@@ -3440,6 +3440,8 @@ pub fn show_object_picker_modal(
                     instance_id: crate::bridge::parse_instance_id_from_handle(&window_id)
                         .unwrap_or(0),
                     window_id,
+                    width: 0.0,
+                    height: 0.0,
                     events: gui_events().into(),
                 })
             }

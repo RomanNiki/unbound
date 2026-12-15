@@ -1349,4 +1349,22 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         return null;
     }
+
+    static BinVal? OpOpenSpriteEditor(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string assetPath = ReadUtf8(req, ref pos);
+        if (!string.IsNullOrEmpty(assetPath))
+        {
+            string validated = ValidateGuiReadPath(assetPath, "assetPath");
+            var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(validated)
+                ?? AssetDatabase.LoadMainAssetAtPath(validated);
+            if (tex != null)
+                Selection.activeObject = tex;
+        }
+        const string menuPath = "Window/2D/Sprite Editor";
+        if (!Menu.MenuItemExists(menuPath))
+            throw new GuiOpError("not_found", "Sprite Editor menu item is not registered in this project.");
+        EditorApplication.ExecuteMenuItem(menuPath);
+        return null;
+    }
 }

@@ -2644,7 +2644,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
                 .unwrap_or(unbound_editor_ui::ThemePreset::Noir);
             let gui_bridge = unbound_editor_ui::EditorBridge::new(mcp.shared().clone());
             let reopen_hub_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let editor_overlay = unbound_editor_ui::EditorApp::new(
+            let editor_overlay = unbound_editor_ui::EditorApp::new_headless(
                 gui_bridge.clone(),
                 initial_theme,
                 reopen_hub_flag,

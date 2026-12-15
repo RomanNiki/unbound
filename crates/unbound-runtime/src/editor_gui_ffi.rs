@@ -162,6 +162,7 @@ pub enum GuiOpCode {
     MenuList = 100,
     MenuExecute = 101,
     CustomWindowClose = 102,
+    OpenSpriteEditor = 103,
 
     // Settings, Packages & Validation (110..129)
     TagsLayersGet = 110,
@@ -708,6 +709,9 @@ pub struct NativeStatusSnapshot {
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
 type ReadBuf0Fn = unsafe extern "system" fn(*mut *mut u8, *mut i32) -> i32;
 type ReadBuf1I32Fn = unsafe extern "system" fn(i32, *mut *mut u8, *mut i32) -> i32;
+type ReadWindowRenderFn = unsafe extern "system" fn(i32, f32, f32, *mut *mut u8, *mut i32) -> i32;
+type DispatchWindowEventsFn =
+    unsafe extern "system" fn(i32, f32, f32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
 type DispatchEventsFn =
     unsafe extern "system" fn(i32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
 type ReadTransformFn = unsafe extern "system" fn(i32, *mut NativeTransformSnapshot) -> i32;
@@ -911,6 +915,17 @@ pub struct NativePropBlock {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeGuiTextureRef {
+    pub handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub uv: [f32; 4],
+    pub tint: [f32; 4],
+    pub channel_mask: u8,
+    pub mip_level: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeGuiCmd {
     pub id: String,
     pub kind: String,
@@ -926,6 +941,12 @@ pub struct NativeGuiCmd {
     pub bold: bool,
     pub indent: i32,
     pub object_type: String,
+    pub rect: Option<[f32; 4]>,
+    pub texture: Option<NativeGuiTextureRef>,
+    pub color: Option<[f32; 4]>,
+    pub stroke_color: Option<[f32; 4]>,
+    pub thickness: f32,
+    pub points: Vec<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -964,8 +985,8 @@ pub struct EditorGuiFfi {
     read_inspector_custom_gui: ReadBuf1I32Fn,
     dispatch_inspector_custom_gui_events: DispatchEventsFn,
     read_custom_windows: ReadBuf0Fn,
-    read_custom_window_render: ReadBuf1I32Fn,
-    dispatch_custom_window_events: DispatchEventsFn,
+    read_custom_window_render: ReadWindowRenderFn,
+    dispatch_custom_window_events: DispatchWindowEventsFn,
     read_runtime_stats: ReadRuntimeStatsFn,
     read_status: ReadBuf0Fn,
     execute_gui_op: DispatchEventsFn,
@@ -1167,10 +1188,17 @@ impl EditorGuiFfi {
         self.take_buffer(ptr, len, decode_custom_windows)
     }
 
-    pub fn read_custom_window_render(&self, instance_id: i32) -> Result<NativeGuiStreamSnapshot> {
+    pub fn read_custom_window_render(
+        &self,
+        instance_id: i32,
+        width: f32,
+        height: f32,
+    ) -> Result<NativeGuiStreamSnapshot> {
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
-        let rc = unsafe { (self.read_custom_window_render)(instance_id, &mut ptr, &mut len) };
+        let rc = unsafe {
+            (self.read_custom_window_render)(instance_id, width, height, &mut ptr, &mut len)
+        };
         if rc != 0 {
             if !ptr.is_null() {
                 unsafe { (self.free_buffer)(ptr) };
@@ -1183,6 +1211,8 @@ impl EditorGuiFfi {
     pub fn dispatch_custom_window_events(
         &self,
         instance_id: i32,
+        width: f32,
+        height: f32,
         events: &[NativeGuiEvent],
     ) -> Result<NativeGuiStreamSnapshot> {
         let encoded = encode_gui_events(events);
@@ -1191,6 +1221,8 @@ impl EditorGuiFfi {
         let rc = unsafe {
             (self.dispatch_custom_window_events)(
                 instance_id,
+                width,
+                height,
                 encoded.as_ptr(),
                 encoded.len() as i32,
                 &mut ptr,
@@ -1881,6 +1913,49 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
         for _ in 0..opt_count {
             options.push(r.read_str()?);
         }
+        let rect = if (opt_flags & 16) != 0 {
+            Some([r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?])
+        } else {
+            None
+        };
+        let texture = if (opt_flags & 32) != 0 {
+            let handle = r.read_u64()?;
+            let width = r.read_u32()?;
+            let height = r.read_u32()?;
+            let uv = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let tint = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let channel_mask = r.read_u8()?;
+            let mip_level = r.read_u8()?;
+            Some(NativeGuiTextureRef {
+                handle,
+                width,
+                height,
+                uv,
+                tint,
+                channel_mask,
+                mip_level,
+            })
+        } else {
+            None
+        };
+        let (color, stroke_color, thickness) = if (opt_flags & 64) != 0 {
+            let col = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let stroke = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let thick = r.read_f32()?;
+            (Some(col), Some(stroke), thick)
+        } else {
+            (None, None, 1.0)
+        };
+        let points = if (opt_flags & 128) != 0 {
+            let pt_count = (r.read_u32()? as usize).min(16384);
+            let mut pts = Vec::with_capacity(pt_count.min(256));
+            for _ in 0..pt_count {
+                pts.push([r.read_f32()?, r.read_f32()?]);
+            }
+            pts
+        } else {
+            Vec::new()
+        };
         commands.push(NativeGuiCmd {
             id,
             kind,
@@ -1896,6 +1971,12 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
             bold,
             indent,
             object_type,
+            rect,
+            texture,
+            color,
+            stroke_color,
+            thickness,
+            points,
         });
     }
     Ok(NativeGuiStreamSnapshot {
@@ -2774,5 +2855,65 @@ mod tests {
 
         // Reject bad magic
         assert!(decode_menu_list(&[0, 1, 2, 3, 4]).is_err());
+    }
+
+    #[test]
+    fn decode_gui_stream_rich_primitives_round_trip() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_GUI_STREAM.to_le_bytes());
+        buf.push(1); // has_custom_editor
+        push_str(&mut buf, "SampleWindow");
+        push_str(&mut buf, "Sample");
+        push_str(&mut buf, ""); // error
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 command
+
+        push_str(&mut buf, "ctrl_0");
+        push_str(&mut buf, "texture");
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        push_str(&mut buf, "Tip");
+        buf.push(0); // ValNull
+        let opt_flags: u8 = 4 | 16 | 32 | 64 | 128; // enabled + rect + texture + color + points
+        buf.push(opt_flags);
+        buf.extend_from_slice(&0i32.to_le_bytes()); // indent
+        push_str(&mut buf, ""); // message_type
+        push_str(&mut buf, ""); // object_type
+        buf.extend_from_slice(&0u32.to_le_bytes()); // options count
+        // rect
+        for f in [10.0f32, 20.0, 128.0, 64.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        // texture
+        buf.extend_from_slice(&42u64.to_le_bytes());
+        buf.extend_from_slice(&256u32.to_le_bytes());
+        buf.extend_from_slice(&128u32.to_le_bytes());
+        for f in [0.0f32, 0.0, 1.0, 1.0, 1.0, 0.5, 0.25, 1.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        buf.push(6u8); // channel_mask
+        buf.push(1u8); // mip_level
+        // color + stroke + thickness
+        for f in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 2.5] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        // points
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        for f in [1.0f32, 2.0, 3.0, 4.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let snap = decode_gui_stream(&buf).unwrap();
+        assert!(snap.has_custom_editor);
+        assert_eq!(snap.commands.len(), 1);
+        let c = &snap.commands[0];
+        assert_eq!(c.rect, Some([10.0, 20.0, 128.0, 64.0]));
+        let tex = c.texture.as_ref().unwrap();
+        assert_eq!(tex.handle, 42);
+        assert_eq!((tex.width, tex.height), (256, 128));
+        assert_eq!((tex.channel_mask, tex.mip_level), (6, 1));
+        assert_eq!(c.color, Some([0.1, 0.2, 0.3, 0.4]));
+        assert_eq!(c.stroke_color, Some([0.5, 0.6, 0.7, 0.8]));
+        assert_eq!(c.thickness, 2.5);
+        assert_eq!(c.points, vec![[1.0, 2.0], [3.0, 4.0]]);
     }
 }

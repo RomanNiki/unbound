@@ -358,6 +358,20 @@ namespace UnityEngine
         /// <summary>Draws the background then the content; a selection range highlights characters.</summary>
         void DrawStyle(Rect position, GUIContent content, bool isHover, bool isActive, bool on, bool focus, int selectFrom, int selectTo)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                if (content != null && (!string.IsNullOrEmpty(content.text) || content.image != null))
+                {
+                    EditorGuiStream.RecordPositionedLabel(position, content, this);
+                }
+                else if (position.width > 1f && position.height > 1f)
+                {
+                    var st = StateFor(isHover, isActive, on, focus);
+                    if (st.background != null || on)
+                        EditorGuiStream.RecordBox(position, content, this);
+                }
+                return;
+            }
             var state = StateFor(isHover, isActive, on, focus);
             var enabledAlpha = GUI.enabled ? 1f : 0.5f;
             if (m_Normal.background == null && Compat.InspectorGuiStylesMeasured && Native.IsReady

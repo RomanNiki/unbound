@@ -637,6 +637,7 @@ pub struct CustomWindowEntry {
     pub type_name: String,
     pub title: String,
     pub stream: GuiStreamSnapshot,
+    pub last_size: (f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -1448,6 +1449,7 @@ pub struct EditorState {
     pub assets_by_path: HashMap<String, usize>,
     pub assets_cache_version: u64,
     pub custom_windows: Vec<CustomWindowEntry>,
+    pub custom_gui_texture_ids: HashMap<crate::imgui_stream::CustomGuiTextureKey, egui::TextureId>,
     pub custom_window_foldouts: HashMap<String, bool>,
     pub last_custom_window_poll: Instant,
 
@@ -1780,6 +1782,7 @@ impl EditorState {
             assets_by_path: HashMap::new(),
             assets_cache_version: 0,
             custom_windows: Vec::new(),
+            custom_gui_texture_ids: HashMap::new(),
             custom_window_foldouts: HashMap::new(),
             last_custom_window_poll: now,
             fps_smoothed: 60.0,

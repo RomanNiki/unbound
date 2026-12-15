@@ -143,8 +143,10 @@ pub struct EditorApp {
     scene_viewport_target: Option<ViewportGpuTarget>,
     game_viewport_target: Option<ViewportGpuTarget>,
     asset_preview_target: Option<ViewportGpuTarget>,
+    custom_gui_textures: HashMap<imgui_stream::CustomGuiTextureKey, (ViewportGpuTarget, u64)>,
     state: EditorState,
     layout: EditorDockLayout,
+    persist_layout: bool,
     lock_tabs: bool,
     dock_targets: Vec<(EditorTab, usize, bool)>,
     bridge: Arc<EditorBridge>,
@@ -237,6 +239,25 @@ impl EditorApp {
         initial_theme: ThemePreset,
         reopen_launcher_flag: Arc<AtomicBool>,
     ) -> Self {
+        Self::new_with_persistence(bridge, initial_theme, reopen_launcher_flag, true)
+    }
+
+    /// Creates a headless overlay instance using a fresh default layout that never loads or
+    /// overwrites the user's persisted Editor dock layout on disk.
+    pub fn new_headless(
+        bridge: Arc<EditorBridge>,
+        initial_theme: ThemePreset,
+        reopen_launcher_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self::new_with_persistence(bridge, initial_theme, reopen_launcher_flag, false)
+    }
+
+    fn new_with_persistence(
+        bridge: Arc<EditorBridge>,
+        initial_theme: ThemePreset,
+        reopen_launcher_flag: Arc<AtomicBool>,
+        persist_layout: bool,
+    ) -> Self {
         let ctx = egui::Context::default();
         // Multi-window Editor UI manages its own native OS secondary windows via `unbound-app`
         // while sharing this single `egui::Context` and `egui_wgpu::Renderer` (and all GPU textures).
@@ -282,7 +303,11 @@ impl EditorApp {
             }
             state.inspector_dirty = true;
         }
-        let mut layout = EditorDockLayout::new();
+        let mut layout = if persist_layout {
+            EditorDockLayout::new()
+        } else {
+            EditorDockLayout::default()
+        };
         if let Ok(preset_env) = std::env::var("UNBOUND_EDIT_LAYOUT") {
             let preset = match preset_env.trim().to_ascii_lowercase().as_str() {
                 "default" => Some(crate::layout::LayoutPreset::Default),
@@ -321,8 +346,10 @@ impl EditorApp {
             scene_viewport_target: None,
             game_viewport_target: None,
             asset_preview_target: None,
+            custom_gui_textures: HashMap::new(),
             state,
             layout,
+            persist_layout,
             lock_tabs: false,
             dock_targets: Vec::new(),
             bridge,
@@ -1634,6 +1661,7 @@ impl EditorApp {
                             type_name: item.type_name,
                             title: item.title.clone(),
                             stream: GuiStreamSnapshot::default(),
+                            last_size: (0.0, 0.0),
                         });
                         self.layout.focus_or_open(EditorTab::CustomWindow {
                             window_id: item.window_id.clone(),
@@ -1641,10 +1669,20 @@ impl EditorApp {
                         });
                     }
                     if is_new || self.layout.is_custom_window_visible(&item.window_id) {
+                        let (w, h) = self
+                            .state
+                            .custom_windows
+                            .iter()
+                            .find(|w| w.window_id == item.window_id)
+                            .map(|w| w.last_size)
+                            .filter(|(w, h)| *w >= 64.0 && *h >= 64.0)
+                            .unwrap_or((840.0, 560.0));
                         self.bridge
                             .request_native(NativeGuiRequest::CustomWindowRender {
                                 window_id: item.window_id,
                                 instance_id: item.instance_id,
+                                width: w,
+                                height: h,
                             });
                     }
                 }
@@ -3084,6 +3122,34 @@ impl TabViewer for EditorTabViewer<'_> {
             }
             EditorTab::CustomWindow { window_id, .. } => {
                 let id_owned = window_id.clone();
+                let avail = ui.available_size();
+                let cur_w = avail.x.clamp(200.0, 4096.0);
+                let cur_h = avail.y.clamp(120.0, 4096.0);
+                let mut resized_to = None;
+                if let Some(entry_mut) = self
+                    .state
+                    .custom_windows
+                    .iter_mut()
+                    .find(|w| w.window_id == id_owned)
+                {
+                    if (entry_mut.last_size.0 - cur_w).abs() >= 2.0
+                        || (entry_mut.last_size.1 - cur_h).abs() >= 2.0
+                    {
+                        entry_mut.last_size = (cur_w, cur_h);
+                        resized_to = Some((cur_w, cur_h));
+                    }
+                }
+                if let Some((rw, rh)) = resized_to
+                    && let Some(inst_id) = parse_instance_id_from_handle(&id_owned)
+                {
+                    self.bridge
+                        .request_native(NativeGuiRequest::CustomWindowRender {
+                            window_id: id_owned.clone(),
+                            instance_id: inst_id,
+                            width: rw,
+                            height: rh,
+                        });
+                }
                 if let Some(entry) = self
                     .state
                     .custom_windows
@@ -3095,17 +3161,18 @@ impl TabViewer for EditorTabViewer<'_> {
                         .id_salt(("custom_win_scroll", &id_owned))
                         .show(ui, |ui| {
                             egui::Frame::NONE
-                                .inner_margin(egui::Margin::same(8))
+                                .inner_margin(egui::Margin::same(6))
                                 .show(ui, |ui| {
                                     if let Some(err) = &entry.stream.error {
                                         ui.colored_label(self.state.theme.sem_err, err);
                                     }
-                                    let mut events = imgui_stream::render_gui_stream(
+                                    let mut events = imgui_stream::render_gui_stream_with_textures(
                                         ui,
                                         &self.state.theme,
                                         &id_owned,
                                         &entry.stream.commands,
                                         &mut self.state.custom_window_foldouts,
+                                        &self.state.custom_gui_texture_ids,
                                     );
                                     panels::property_drawers::handle_picker_event(
                                         &mut events,
@@ -3121,6 +3188,8 @@ impl TabViewer for EditorTabViewer<'_> {
                                                 )
                                                 .unwrap_or(0),
                                                 window_id: id_owned.clone(),
+                                                width: cur_w,
+                                                height: cur_h,
                                                 events,
                                             },
                                         );
@@ -3737,10 +3806,20 @@ impl EditorOverlay for EditorApp {
         if self.state.reopen_launcher_requested {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
         }
-        let _ = self.layout.save_to_disk();
+        if self.persist_layout {
+            let _ = self.layout.save_to_disk();
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            for (_, (target, _)) in self.custom_gui_textures.drain() {
+                renderer.free_texture(&target.egui_id);
+            }
+        } else {
+            self.custom_gui_textures.clear();
+        }
         self.scene_viewport_target = None;
         self.game_viewport_target = None;
         self.asset_preview_target = None;
+        self.state.custom_gui_texture_ids.clear();
         self.state.project_thumbnails.release_gpu();
         self.renderer = None;
         self.winit_state = None;
@@ -3916,6 +3995,87 @@ impl EditorApp {
                 blitter,
                 self.frame_counter,
             );
+
+            // Blit native GPU textures referenced by visible CustomWindow streams (zero CPU
+            // pixel readback, zero JSON).
+            let mut active_tex_reqs: Vec<(imgui_stream::CustomGuiTextureKey, (u32, u32))> =
+                Vec::new();
+            for win in &self.state.custom_windows {
+                if !self.layout.is_custom_window_visible(&win.window_id) {
+                    continue;
+                }
+                for cmd in &win.stream.commands {
+                    if let Some(tex) = cmd.texture.as_ref()
+                        && tex.handle != 0
+                    {
+                        let key = tex.key();
+                        if !active_tex_reqs.iter().any(|(k, _)| *k == key) {
+                            let desired = (tex.width.clamp(16, 1024), tex.height.clamp(16, 1024));
+                            active_tex_reqs.push((key, desired));
+                            if active_tex_reqs.len() >= 48 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, desired) in &active_tex_reqs {
+                let (handle, channel_mask, mip_level) = *key;
+                let Some(tex_gen) = blitter.published_texture_generation(handle) else {
+                    continue;
+                };
+                if let Some((target, cached_gen)) = self.custom_gui_textures.get(key)
+                    && *cached_gen == tex_gen
+                    && target.size == *desired
+                {
+                    self.state
+                        .custom_gui_texture_ids
+                        .insert(*key, target.egui_id);
+                    continue;
+                }
+                let mut slot = self.custom_gui_textures.remove(key).map(|(t, _)| t);
+                if let Some((view, sz, fmt, egui_id)) = Self::ensure_named_viewport_target(
+                    renderer,
+                    &mut slot,
+                    "unbound editor custom gui texture",
+                    device,
+                    *desired,
+                ) && blitter
+                    .blit_published_texture(
+                        encoder,
+                        view,
+                        sz,
+                        fmt,
+                        handle,
+                        channel_mask,
+                        u32::from(mip_level),
+                    )
+                    .is_some()
+                {
+                    self.state.custom_gui_texture_ids.insert(*key, egui_id);
+                    if let Some(slot) = slot {
+                        self.custom_gui_textures.insert(*key, (slot, tex_gen));
+                    }
+                } else if let Some(slot) = slot {
+                    renderer.free_texture(&slot.egui_id);
+                }
+            }
+            if self.custom_gui_textures.len() > 64
+                || (active_tex_reqs.is_empty() && !self.custom_gui_textures.is_empty())
+            {
+                let stale_keys: Vec<imgui_stream::CustomGuiTextureKey> = self
+                    .custom_gui_textures
+                    .keys()
+                    .copied()
+                    .filter(|k| !active_tex_reqs.iter().any(|(ak, _)| ak == k))
+                    .collect();
+                for stale in stale_keys {
+                    if let Some((target, _)) = self.custom_gui_textures.remove(&stale) {
+                        renderer.free_texture(&target.egui_id);
+                    }
+                    self.state.custom_gui_texture_ids.remove(&stale);
+                }
+            }
         }
     }
 

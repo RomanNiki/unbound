@@ -265,10 +265,20 @@ namespace Unbound.Runtime
 
         // --- EditorGuiStream recording ---
         void RecordGuiLabel(GUIContent label, GUIContent content, GUIStyle style);
+        void RecordGuiPositionedLabel(Rect position, GUIContent content, GUIStyle style);
+        void RecordGuiBox(Rect position, GUIContent content, GUIStyle style);
         bool RecordGuiButton(GUIContent content);
+        bool RecordGuiPositionedButton(Rect position, GUIContent content);
         bool RecordGuiToggle(GUIContent content, bool value);
+        bool RecordGuiPositionedToggle(Rect position, GUIContent content, bool value);
+        int RecordGuiToolbar(int selected, GUIContent[] contents);
         string RecordGuiText(GUIContent label, string text, bool multiline);
         float RecordGuiSlider(GUIContent label, float value, float start, float end);
+        void RecordGuiDrawTexture(Rect position, Texture image, Rect uvRect, Color tint, byte channelMask, float mipLevel);
+        void RecordGuiRectFill(Rect position, Color fill, Color outline, float thickness, string text);
+        void RecordGuiLines(float[] xyPoints, Color color, float thickness, bool isStrip);
+        void RecordGuiBeginClip(Rect rect);
+        void RecordGuiEndClip();
         void RecordGuiBeginScrollView();
         void RecordGuiEndScrollView();
         void RecordGuiSpace(float pixels);
@@ -567,10 +577,20 @@ namespace Unbound.Runtime
         public void ReleaseGeneratedTexture(string key) { }
 
         public void RecordGuiLabel(GUIContent label, GUIContent content, GUIStyle style) { }
+        public void RecordGuiPositionedLabel(Rect position, GUIContent content, GUIStyle style) { }
+        public void RecordGuiBox(Rect position, GUIContent content, GUIStyle style) { }
         public bool RecordGuiButton(GUIContent content) => false;
+        public bool RecordGuiPositionedButton(Rect position, GUIContent content) => false;
         public bool RecordGuiToggle(GUIContent content, bool value) => value;
+        public bool RecordGuiPositionedToggle(Rect position, GUIContent content, bool value) => value;
+        public int RecordGuiToolbar(int selected, GUIContent[] contents) => selected;
         public string RecordGuiText(GUIContent label, string text, bool multiline) => text;
         public float RecordGuiSlider(GUIContent label, float value, float start, float end) => value;
+        public void RecordGuiDrawTexture(Rect position, Texture image, Rect uvRect, Color tint, byte channelMask, float mipLevel) { }
+        public void RecordGuiRectFill(Rect position, Color fill, Color outline, float thickness, string text) { }
+        public void RecordGuiLines(float[] xyPoints, Color color, float thickness, bool isStrip) { }
+        public void RecordGuiBeginClip(Rect rect) { }
+        public void RecordGuiEndClip() { }
         public void RecordGuiBeginScrollView() { }
         public void RecordGuiEndScrollView() { }
         public void RecordGuiSpace(float pixels) { }
@@ -673,12 +693,30 @@ namespace Unbound.Runtime
 
         internal static void RecordLabel(GUIContent label, GUIContent content, GUIStyle style) =>
             EditorHooks.Current.RecordGuiLabel(label, content, style);
+        internal static void RecordPositionedLabel(Rect position, GUIContent content, GUIStyle style) =>
+            EditorHooks.Current.RecordGuiPositionedLabel(position, content, style);
+        internal static void RecordBox(Rect position, GUIContent content, GUIStyle style) =>
+            EditorHooks.Current.RecordGuiBox(position, content, style);
         internal static bool RecordButton(GUIContent content) => EditorHooks.Current.RecordGuiButton(content);
+        internal static bool RecordPositionedButton(Rect position, GUIContent content) =>
+            EditorHooks.Current.RecordGuiPositionedButton(position, content);
         internal static bool RecordToggle(GUIContent content, bool value) => EditorHooks.Current.RecordGuiToggle(content, value);
+        internal static bool RecordPositionedToggle(Rect position, GUIContent content, bool value) =>
+            EditorHooks.Current.RecordGuiPositionedToggle(position, content, value);
+        internal static int RecordToolbar(int selected, GUIContent[] contents) =>
+            EditorHooks.Current.RecordGuiToolbar(selected, contents);
         internal static string RecordText(GUIContent label, string text, bool multiline) =>
             EditorHooks.Current.RecordGuiText(label, text, multiline);
         internal static float RecordSlider(GUIContent label, float value, float start, float end) =>
             EditorHooks.Current.RecordGuiSlider(label, value, start, end);
+        internal static void RecordDrawTexture(Rect position, Texture image, Rect uvRect, Color tint, byte channelMask, float mipLevel) =>
+            EditorHooks.Current.RecordGuiDrawTexture(position, image, uvRect, tint, channelMask, mipLevel);
+        internal static void RecordRectFill(Rect position, Color fill, Color outline, float thickness, string text) =>
+            EditorHooks.Current.RecordGuiRectFill(position, fill, outline, thickness, text);
+        internal static void RecordLines(float[] xyPoints, Color color, float thickness, bool isStrip) =>
+            EditorHooks.Current.RecordGuiLines(xyPoints, color, thickness, isStrip);
+        internal static void RecordBeginClip(Rect rect) => EditorHooks.Current.RecordGuiBeginClip(rect);
+        internal static void RecordEndClip() => EditorHooks.Current.RecordGuiEndClip();
         internal static void RecordBeginScrollView() => EditorHooks.Current.RecordGuiBeginScrollView();
         internal static void RecordEndScrollView() => EditorHooks.Current.RecordGuiEndScrollView();
         internal static void RecordSpace(float pixels) => EditorHooks.Current.RecordGuiSpace(pixels);

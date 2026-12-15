@@ -496,6 +496,20 @@ namespace Unbound.Runtime
             Mode = -1;
             int n = s_Vertices.Count;
             if (n == 0) return;
+            if (EditorGuiStream.IsRecording && UnityEngine.Camera.current == null && UnityEngine.RenderTexture.active == null
+                && (mode == UnityEngine.GL.LINES || mode == UnityEngine.GL.LINE_STRIP) && n >= 2)
+            {
+                var xy = new float[n * 2];
+                for (int i = 0; i < n; i++)
+                {
+                    var p = ModelView.MultiplyPoint3x4(s_Vertices[i]);
+                    xy[i * 2] = p.x;
+                    xy[i * 2 + 1] = p.y;
+                }
+                var col = s_Colors.Count > 0 ? s_Colors[0] : Color;
+                EditorGuiStream.RecordLines(xy, col, 1.5f, mode == UnityEngine.GL.LINE_STRIP);
+                return;
+            }
             var indices = new List<int>();
             var topology = UnityEngine.MeshTopology.Triangles;
             switch (mode)

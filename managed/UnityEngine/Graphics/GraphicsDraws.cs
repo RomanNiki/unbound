@@ -575,6 +575,16 @@ namespace UnityEngine
             Color color, Material mat, int pass)
         {
             if (texture == null) throw new ArgumentNullException(nameof(texture));
+            if (EditorGuiStream.IsRecording && RenderTexture.active == null)
+            {
+                var recTint = new Color(
+                    Mathf.Clamp01(color.r * 2f),
+                    Mathf.Clamp01(color.g * 2f),
+                    Mathf.Clamp01(color.b * 2f),
+                    Mathf.Clamp01(color.a * 2f));
+                EditorGuiStream.RecordDrawTexture(screenRect, texture, sourceRect, recTint, channelMask: 6, mipLevel: 0f);
+                return;
+            }
             if ((leftBorder | rightBorder | topBorder | bottomBorder) != 0 && !s_WarnedBorders)
             {
                 s_WarnedBorders = true;

@@ -28,6 +28,7 @@ namespace UnityEditor
     {
         public MonoCecilHelper() { }
 
+        [Unbound.EditorFaithful("Unbound does not open external IDE source locations via Mono.Cecil")]
         public IFileOpenInfo TryGetCecilFileOpenInfo(Type type, MethodInfo methodInfo) => null;
     }
 
@@ -123,15 +124,16 @@ namespace UnityEditor
             GUIStyleExtensions.FromUSS(baseStyle, ussStyleRuleName, ussInPlaceStyleOverride);
     }
 
+    [Serializable]
     internal partial class TickHandler
     {
-        float[] m_TickModulos = Array.Empty<float>();
-        float[] m_TickStrengths = Array.Empty<float>();
-        int m_SmallestTick;
-        int m_BiggestTick = -1;
-        float m_MinValue;
-        float m_MaxValue = 1f;
-        float m_PixelRange = 1f;
+        [SerializeField] float[] m_TickModulos = Array.Empty<float>();
+        [SerializeField] float[] m_TickStrengths = Array.Empty<float>();
+        [SerializeField] int m_SmallestTick;
+        [SerializeField] int m_BiggestTick = -1;
+        [SerializeField] float m_MinValue;
+        [SerializeField] float m_MaxValue = 1f;
+        [SerializeField] float m_PixelRange = 1f;
 
         public TickHandler() { }
 
@@ -243,17 +245,22 @@ namespace UnityEditor
             if (idx < 0 || idx >= m_TickModulos.Length) return;
             float period = m_TickModulos[idx];
             if (period <= 0f || !float.IsFinite(period)) return;
+            if (!float.IsFinite(m_MinValue) || !float.IsFinite(m_MaxValue) || m_MaxValue < m_MinValue) return;
 
-            int start = Mathf.FloorToInt(m_MinValue / period);
-            int end = Mathf.CeilToInt(m_MaxValue / period);
-            int maxTicks = 256;
+            double rawStart = Math.Floor((double)m_MinValue / period);
+            double rawEnd = Math.Ceiling((double)m_MaxValue / period);
+            if (!double.IsFinite(rawStart) || !double.IsFinite(rawEnd)) return;
+            const long maxIndex = 1_000_000_000L;
+            long start = (long)Math.Clamp(rawStart, -maxIndex, maxIndex);
+            long end = (long)Math.Clamp(rawEnd, -maxIndex, maxIndex);
+            const long maxTicks = 256;
             if (end - start > maxTicks) end = start + maxTicks;
-            for (int i = start; i <= end; i++)
+            for (long i = start; i <= end; i++)
             {
                 if (excludeTicksFromHigherlevels && idx + 1 < m_TickModulos.Length)
                 {
                     float nextPeriod = m_TickModulos[idx + 1];
-                    if (nextPeriod > 0f)
+                    if (nextPeriod > 0f && float.IsFinite(nextPeriod))
                     {
                         float ratio = nextPeriod / period;
                         int step = Mathf.RoundToInt(ratio);
@@ -261,7 +268,7 @@ namespace UnityEditor
                             continue;
                     }
                 }
-                list.Add(i * period);
+                list.Add((float)(i * (double)period));
             }
         }
     }
@@ -299,7 +306,9 @@ namespace UnityEditor
             shownArea = r;
         }
 
+        [Unbound.EditorFaithful("host Editor viewport handles pan/zoom input outside IMGUI repaint")]
         public void BeginViewGUI() { }
+        [Unbound.EditorFaithful("host Editor viewport handles pan/zoom input outside IMGUI repaint")]
         public void EndViewGUI() { }
 
         public float TimeToPixel(float time, Rect rect)
@@ -425,6 +434,7 @@ namespace UnityEditor
         }
 
         public void AddSingleGO(GameObject go) => m_PreviewScene?.AddGameObject(go);
+        [Obsolete("AddSingleGO(GameObject go, bool instantiateAtZero) has been deprecated, use AddSingleGo(GameObject go) instead. instantiateAtZero has no effect and is not supported.")]
         public void AddSingleGO(GameObject go, bool instantiateAtZero) => m_PreviewScene?.AddGameObject(go);
         internal void AddManagedGO(GameObject go) => m_PreviewScene?.AddManagedGO(go);
 
@@ -436,7 +446,12 @@ namespace UnityEditor
             return inst;
         }
 
-        public float GetScaleFactor(float width, float height) => 1f;
+        public float GetScaleFactor(float width, float height)
+        {
+            float scaleX = Mathf.Max(Mathf.Min(width * 2f, 1024f), width) / Mathf.Max(1f, width);
+            float scaleY = Mathf.Max(Mathf.Min(height * 2f, 1024f), height) / Mathf.Max(1f, height);
+            return Mathf.Min(scaleX, scaleY) * EditorGUIUtility.pixelsPerPoint;
+        }
 
         void EnsureRenderTexture(Rect r)
         {
@@ -518,6 +533,7 @@ namespace UnityEditor
         }
     }
 
+    [Serializable]
     internal partial class TimeArea : ZoomableArea
     {
         internal const int kTickRulerDistMin = 3;
@@ -542,8 +558,8 @@ namespace UnityEditor
             Cancel = 4,
         }
 
-        TickHandler m_HTicks = new TickHandler();
-        TickHandler m_VTicks = new TickHandler();
+        [SerializeField] TickHandler m_HTicks = new TickHandler();
+        [SerializeField] TickHandler m_VTicks = new TickHandler();
 
         public TickHandler hTicks
         {
@@ -630,9 +646,11 @@ namespace UnityEditor
         public static void DrawVerticalLineFast(float x, float minY, float maxY, Color color) =>
             DrawVerticalLine(x, minY, maxY, color);
 
+        [Unbound.EditorFaithful("ruler drag interaction returns None when no mouse drag event is active")]
         public TimeRulerDragMode BrowseRuler(Rect position, ref float time, float frameRate, bool pickAnywhere, GUIStyle thumbStyle) =>
             TimeRulerDragMode.None;
 
+        [Unbound.EditorFaithful("ruler drag interaction returns None when no mouse drag event is active")]
         public TimeRulerDragMode BrowseRuler(Rect position, int id, ref float time, float frameRate, bool pickAnywhere, GUIStyle thumbStyle) =>
             TimeRulerDragMode.None;
 
@@ -666,7 +684,14 @@ namespace UnityEditor
             return Mathf.Round(time * frameRate) / frameRate;
         }
 
-        public void DrawTimeOnSlider(float time, Color c, float maxTime, float leftSidePadding = 0f, float rightSidePadding = 0f) { }
+        public void DrawTimeOnSlider(float time, Color c, float maxTime, float leftSidePadding = 0f, float rightSidePadding = 0f)
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+            var r = drawRect;
+            float x = TimeToPixel(Mathf.Clamp(time, 0f, MathF.Max(0f, maxTime)), r);
+            if (x >= r.xMin + leftSidePadding && x <= r.xMax - rightSidePadding)
+                DrawVerticalLine(x, r.yMin, r.yMax, c);
+        }
     }
 }
 
@@ -724,11 +749,53 @@ namespace UnityEditor.StyleSheets
         any = -9223372036854775808L,
     }
 
+    internal unsafe partial class StyleCatalog { }
+
+    internal unsafe partial struct StyleValue : IEquatable<StyleValue>
+    {
+        public int key;
+        public Type type;
+        public int index;
+        public StyleState state;
+
+        public enum Type
+        {
+            Undefined = -1,
+            Keyword = 1,
+            Number = 2,
+            Color = 4,
+            Text = 9,
+            Rect = 10,
+            Group = 11,
+            Function = 12,
+            Any = 2147483647,
+        }
+
+        public bool Equals(StyleValue other) =>
+            key == other.key && type == other.type && index == other.index && state == other.state;
+        public override bool Equals(object obj) => obj is StyleValue other && Equals(other);
+        public override int GetHashCode() => HashCode.Combine(key, (int)type, index, state);
+    }
+
     internal readonly partial struct StyleBlock
     {
-        public bool IsValid() => false;
-        public bool HasKeyword(int key) => false;
-        public bool HasKeyword(string key) => false;
+        public readonly int name;
+        public readonly StyleState[] states;
+        public readonly StyleValue[] values;
+        public readonly StyleCatalog catalog;
+
+        public bool IsValid() => name != 0 && values != null && values.Length > 0;
+
+        public bool HasKeyword(int key)
+        {
+            if (values == null) return false;
+            for (int i = 0; i < values.Length; i++)
+                if (values[i].key == key && values[i].type == StyleValue.Type.Keyword)
+                    return true;
+            return false;
+        }
+
+        public bool HasKeyword(string key) => !string.IsNullOrEmpty(key) && HasKeyword(key.GetHashCode());
         public bool GetBool(int key, bool defaultValue = false) => defaultValue;
         public bool GetBool(string key, bool defaultValue = false) => defaultValue;
         public float GetFloat(int key, float defaultValue = 0f) => defaultValue;
@@ -739,7 +806,9 @@ namespace UnityEditor.StyleSheets
         public string GetText(string key, string defaultValue = "") => defaultValue;
         public int GetInt(int key, int defaultValue = 0) => defaultValue;
         public int GetInt(string key, int defaultValue = 0) => defaultValue;
+        [Unbound.EditorFaithful("StyleCatalog texture lookup returns null when no USS style catalog is loaded")]
         public Texture2D GetTexture(int key, bool autoScale = false) => null;
+        [Unbound.EditorFaithful("StyleCatalog texture lookup returns null when no USS style catalog is loaded")]
         public Texture2D GetTexture(string key) => null;
     }
 
@@ -843,8 +912,10 @@ namespace UnityEditor.ShortcutManagement
         IEnumerable<string> GetAllProfileIds();
     }
 
+    [Serializable]
     internal partial class ShortcutProfile
     {
+        internal ShortcutProfile() { }
     }
 
     internal partial interface IShortcutProfileManager
@@ -936,6 +1007,7 @@ namespace UnityEditor.ShortcutManagement
         internal string GetKeyCombinationFor(string shortcutId) => "";
     }
 
+    [InitializeOnLoad]
     internal static partial class ShortcutIntegration
     {
         static ShortcutController s_Instance;

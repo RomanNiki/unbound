@@ -98,6 +98,14 @@ namespace UnityEditor
 
         internal static void DrawLineImpl(Vector3 p1, Vector3 p2, float thickness)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                var hm = matrix;
+                Vector3 a = hm.MultiplyPoint3x4(p1);
+                Vector3 b = hm.MultiplyPoint3x4(p2);
+                EditorGuiStream.RecordLines(new[] { a.x, a.y, b.x, b.y }, color, thickness > 0f ? thickness : 1f, isStrip: false);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawLine))) return;
             float halfPx = ThicknessToPixels(thickness);
             if (halfPx > 0f && HandleUtility.handleArcMaterial is { } arcMat)
@@ -276,6 +284,21 @@ namespace UnityEditor
 
         static void DrawAAPolyLineInternal(Texture2D lineTex, float width, Vector3[] points, Color[] colors, int count, Color defaultColor)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                if (!ValidateAAPolyLineInputs(points, colors, count, out int rn)) return;
+                var hm = matrix;
+                var xy = new float[rn * 2];
+                for (int i = 0; i < rn; i++)
+                {
+                    Vector3 pt = hm.MultiplyPoint3x4(points[i]);
+                    xy[i * 2] = pt.x;
+                    xy[i * 2 + 1] = pt.y;
+                }
+                Color c = colors != null && colors.Length > 0 ? colors[0] : (color * defaultColor);
+                EditorGuiStream.RecordLines(xy, c, width > 0f ? width : 1.5f, isStrip: true);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawAAPolyLine))) return;
             if (!ValidateAAPolyLineInputs(points, colors, count, out int n)) return;
             if (lineTex != null)
@@ -493,6 +516,20 @@ namespace UnityEditor
 
         public static void DrawPolyLine(params Vector3[] points)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                if (points == null || points.Length < 2) return;
+                var hm = matrix;
+                var xy = new float[points.Length * 2];
+                for (int i = 0; i < points.Length; i++)
+                {
+                    Vector3 pt = hm.MultiplyPoint3x4(points[i]);
+                    xy[i * 2] = pt.x;
+                    xy[i * 2 + 1] = pt.y;
+                }
+                EditorGuiStream.RecordLines(xy, color * s_LineTransparency, 1f, isStrip: true);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawPolyLine))) return;
             if (points == null || points.Length < 2) return;
             if (!HandleUtility.TryApplyWireMaterial(zTest)) return;
@@ -506,6 +543,21 @@ namespace UnityEditor
 
         public static void DrawLines(Vector3[] lineSegments)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                if (lineSegments == null || lineSegments.Length < 2) return;
+                var hm = matrix;
+                int segCount = lineSegments.Length & ~1;
+                var xy = new float[segCount * 2];
+                for (int i = 0; i < segCount; i++)
+                {
+                    Vector3 pt = hm.MultiplyPoint3x4(lineSegments[i]);
+                    xy[i * 2] = pt.x;
+                    xy[i * 2 + 1] = pt.y;
+                }
+                EditorGuiStream.RecordLines(xy, color * s_LineTransparency, 1f, isStrip: false);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawLines))) return;
             if (lineSegments == null || lineSegments.Length < 2) return;
             if (!HandleUtility.TryApplyWireMaterial(zTest)) return;
@@ -677,6 +729,16 @@ namespace UnityEditor
 
         public static void DrawSolidRectangleWithOutline(Rect rectangle, Color faceColor, Color outlineColor)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                var hm = matrix;
+                Vector3 a = hm.MultiplyPoint3x4(new Vector3(rectangle.xMin, rectangle.yMin, 0f));
+                Vector3 b = hm.MultiplyPoint3x4(new Vector3(rectangle.xMax, rectangle.yMax, 0f));
+                var r = Rect.MinMaxRect(MathF.Min(a.x, b.x), MathF.Min(a.y, b.y), MathF.Max(a.x, b.x), MathF.Max(a.y, b.y));
+                Color baseCol = color;
+                EditorGuiStream.RecordRectFill(r, faceColor * baseCol, outlineColor * baseCol, 1f, null);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawSolidRectangleWithOutline))) return;
             s_RectVerts[0] = new Vector3(rectangle.xMin, rectangle.yMin, 0f);
             s_RectVerts[1] = new Vector3(rectangle.xMax, rectangle.yMin, 0f);
@@ -687,6 +749,24 @@ namespace UnityEditor
 
         public static void DrawSolidRectangleWithOutline(Vector3[] verts, Color faceColor, Color outlineColor)
         {
+            if (EditorGuiStream.IsRecording && Camera.current == null && RenderTexture.active == null && Event.current != null && Event.current.type == EventType.Repaint)
+            {
+                if (verts == null || verts.Length < 4) return;
+                var hm = matrix;
+                float minX = float.PositiveInfinity, minY = float.PositiveInfinity;
+                float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity;
+                for (int i = 0; i < 4; i++)
+                {
+                    Vector3 v = hm.MultiplyPoint3x4(verts[i]);
+                    if (v.x < minX) minX = v.x;
+                    if (v.y < minY) minY = v.y;
+                    if (v.x > maxX) maxX = v.x;
+                    if (v.y > maxY) maxY = v.y;
+                }
+                Color baseCol = color;
+                EditorGuiStream.RecordRectFill(Rect.MinMaxRect(minX, minY, maxX, maxY), faceColor * baseCol, outlineColor * baseCol, 1f, null);
+                return;
+            }
             if (!CanDraw("Handles." + nameof(DrawSolidRectangleWithOutline))) return;
             if (verts == null || verts.Length < 4) return;
             DrawSolidRectangleWithOutlineCore(verts, faceColor, outlineColor);

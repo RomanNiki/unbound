@@ -1165,7 +1165,11 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
-                var r = new Rect(0f, 0f, Math.Max(maxWidth, 240f), Math.Max(maxHeight, 18f));
+                float rw = maxWidth > 0f && maxWidth < 4096f ? maxWidth : Math.Max(minWidth, 720f);
+                float rh = maxHeight > 0f && maxHeight < 4096f ? maxHeight : Math.Max(minHeight, 240f);
+                if (maxWidth <= 0f && minWidth <= 0f) rw = 240f;
+                if (maxHeight <= 0f && minHeight <= 0f) rh = 18f;
+                var r = new Rect(0f, 0f, rw, rh);
                 var entry = new GUILayoutEntry(minWidth, maxWidth, minHeight, maxHeight, style, options) { rect = r };
                 current.groups.Peek().Add(entry);
                 return r;
@@ -1229,8 +1233,15 @@ namespace UnityEngine
         public static void Label(string text, GUIStyle style, params GUILayoutOption[] options) => DoLabel(GUIContent.Temp(text), style, options);
         public static void Label(GUIContent content, GUIStyle style, params GUILayoutOption[] options) => DoLabel(content, style, options);
 
-        static void DoLabel(GUIContent content, GUIStyle style, GUILayoutOption[] options) =>
+        static void DoLabel(GUIContent content, GUIStyle style, GUILayoutOption[] options)
+        {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordLabel(null, content, style);
+                return;
+            }
             GUI.Label(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
 
         public static void Box(Texture image, params GUILayoutOption[] options) => DoBox(GUIContent.Temp(image), GUI.skin.box, options);
         public static void Box(string text, params GUILayoutOption[] options) => DoBox(GUIContent.Temp(text), GUI.skin.box, options);
@@ -1239,8 +1250,16 @@ namespace UnityEngine
         public static void Box(string text, GUIStyle style, params GUILayoutOption[] options) => DoBox(GUIContent.Temp(text), style, options);
         public static void Box(GUIContent content, GUIStyle style, params GUILayoutOption[] options) => DoBox(content, style, options);
 
-        static void DoBox(GUIContent content, GUIStyle style, GUILayoutOption[] options) =>
+        static void DoBox(GUIContent content, GUIStyle style, GUILayoutOption[] options)
+        {
+            if (EditorGuiStream.IsRecording)
+            {
+                if (content != null && !string.IsNullOrEmpty(content.text))
+                    EditorGuiStream.RecordLabel(null, content, style);
+                return;
+            }
             GUI.Box(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
 
         public static bool Button(Texture image, params GUILayoutOption[] options) => DoButton(GUIContent.Temp(image), GUI.skin.button, options);
         public static bool Button(string text, params GUILayoutOption[] options) => DoButton(GUIContent.Temp(text), GUI.skin.button, options);
@@ -1249,8 +1268,12 @@ namespace UnityEngine
         public static bool Button(string text, GUIStyle style, params GUILayoutOption[] options) => DoButton(GUIContent.Temp(text), style, options);
         public static bool Button(GUIContent content, GUIStyle style, params GUILayoutOption[] options) => DoButton(content, style, options);
 
-        static bool DoButton(GUIContent content, GUIStyle style, GUILayoutOption[] options) =>
-            GUI.Button(GUILayoutUtility.GetRect(content, style, options), content, style);
+        static bool DoButton(GUIContent content, GUIStyle style, GUILayoutOption[] options)
+        {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordButton(content);
+            return GUI.Button(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
 
         public static bool RepeatButton(Texture image, params GUILayoutOption[] options) => DoRepeatButton(GUIContent.Temp(image), GUI.skin.button, options);
         public static bool RepeatButton(string text, params GUILayoutOption[] options) => DoRepeatButton(GUIContent.Temp(text), GUI.skin.button, options);
@@ -1259,8 +1282,12 @@ namespace UnityEngine
         public static bool RepeatButton(string text, GUIStyle style, params GUILayoutOption[] options) => DoRepeatButton(GUIContent.Temp(text), style, options);
         public static bool RepeatButton(GUIContent content, GUIStyle style, params GUILayoutOption[] options) => DoRepeatButton(content, style, options);
 
-        static bool DoRepeatButton(GUIContent content, GUIStyle style, GUILayoutOption[] options) =>
-            GUI.RepeatButton(GUILayoutUtility.GetRect(content, style, options), content, style);
+        static bool DoRepeatButton(GUIContent content, GUIStyle style, GUILayoutOption[] options)
+        {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordButton(content);
+            return GUI.RepeatButton(GUILayoutUtility.GetRect(content, style, options), content, style);
+        }
 
         public static string TextField(string text, params GUILayoutOption[] options) => DoTextField(text, -1, false, GUI.skin.textField, options);
         public static string TextField(string text, int maxLength, params GUILayoutOption[] options) => DoTextField(text, maxLength, false, GUI.skin.textField, options);
@@ -1296,8 +1323,12 @@ namespace UnityEngine
         public static bool Toggle(bool value, string text, GUIStyle style, params GUILayoutOption[] options) => DoToggle(value, GUIContent.Temp(text), style, options);
         public static bool Toggle(bool value, GUIContent content, GUIStyle style, params GUILayoutOption[] options) => DoToggle(value, content, style, options);
 
-        static bool DoToggle(bool value, GUIContent content, GUIStyle style, GUILayoutOption[] options) =>
-            GUI.Toggle(GUILayoutUtility.GetRect(content, style, options), value, content, style);
+        static bool DoToggle(bool value, GUIContent content, GUIStyle style, GUILayoutOption[] options)
+        {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordToggle(content, value);
+            return GUI.Toggle(GUILayoutUtility.GetRect(content, style, options), value, content, style);
+        }
 
         public static int Toolbar(int selected, string[] texts, params GUILayoutOption[] options) => Toolbar(selected, GUIContent.Temp(texts), GUI.skin.button, options);
         public static int Toolbar(int selected, Texture[] images, params GUILayoutOption[] options) => Toolbar(selected, GUIContent.Temp(images), GUI.skin.button, options);
@@ -1310,6 +1341,8 @@ namespace UnityEngine
 
         public static int Toolbar(int selected, GUIContent[] contents, GUIStyle style, GUI.ToolbarButtonSize buttonSize, params GUILayoutOption[] options)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordToolbar(selected, contents);
             var rect = GridRect(contents, contents?.Length ?? 0, style, options, buttonSize);
             return GUI.Toolbar(rect, selected, contents, style, buttonSize);
         }
@@ -1437,6 +1470,12 @@ namespace UnityEngine
             {
                 if (vertical) EditorGuiStream.RecordBeginVertical();
                 else EditorGuiStream.RecordBeginHorizontal();
+                if (group.rect.width <= 0f || group.rect.height <= 0f)
+                {
+                    float gw = group.maxWidth > 0f && group.maxWidth < 4096f ? group.maxWidth : (group.minWidth > 0f ? group.minWidth : 720f);
+                    float gh = group.maxHeight > 0f && group.maxHeight < 4096f ? group.maxHeight : (group.minHeight > 0f ? group.minHeight : (vertical ? 260f : 22f));
+                    group.rect = new Rect(0f, 0f, gw, gh);
+                }
                 return group.rect;
             }
             if (style != GUIStyle.none || content != GUIContent.none)
@@ -1469,6 +1508,13 @@ namespace UnityEngine
                 g.minWidth = g.maxWidth = screenRect.width;
                 g.minHeight = g.maxHeight = screenRect.height;
                 g.rect = Rect.MinMaxRect(screenRect.xMin, screenRect.yMin, g.rect.xMax, g.rect.yMax);
+            }
+            else if (EditorGuiStream.IsLayoutStreamActive)
+            {
+                g.resetCoords = true;
+                g.minWidth = g.maxWidth = screenRect.width;
+                g.minHeight = g.maxHeight = screenRect.height;
+                g.rect = screenRect;
             }
             GUI.BeginGroup(g.rect, content, style);
         }

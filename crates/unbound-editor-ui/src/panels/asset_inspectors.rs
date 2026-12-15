@@ -117,6 +117,7 @@ pub fn show_specialized_asset_inspector(
                 tex,
                 &mut state.inspected_importer_platform_tab,
                 asset_path,
+                bridge,
             );
             show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
             true
@@ -534,6 +535,7 @@ fn show_texture_importer(
     tex: &mut TextureImporterData,
     platform_tab: &mut usize,
     asset_path: &str,
+    bridge: &EditorBridge,
 ) {
     card_frame(ui, theme, |ui| {
         ui.horizontal(|ui| {
@@ -608,6 +610,21 @@ fn show_texture_importer(
             });
             widgets::property_row(ui, theme, "Generate Physics Shape", false, |ui| {
                 ui.checkbox(&mut tex.sprite_generate_fallback_physics_shape, "");
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(widgets::action_button(theme, "Open Sprite Editor"))
+                    .clicked()
+                {
+                    bridge.send_command(
+                        NativeGuiCommand::OpenSpriteEditor {
+                            asset_path: asset_path.to_string(),
+                        },
+                        "Open Sprite Editor",
+                        RefreshFlags::NONE,
+                    );
+                }
             });
             ui.separator();
         }

@@ -125,6 +125,7 @@ public static unsafe partial class EditorGuiNativeBridge
         MenuList = 100,
         MenuExecute = 101,
         CustomWindowClose = 102,
+        OpenSpriteEditor = 103,
 
         TagsLayersGet = 110,
         TagsLayersSet = 111,
@@ -1891,7 +1892,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    static int EvaluateCustomWindow(int instanceId, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
+    static int EvaluateCustomWindow(int instanceId, float width, float height, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
     {
         EditorWindow? win = null;
         var open = EditorWindow.OpenWindows;
@@ -1907,6 +1908,23 @@ public static unsafe partial class EditorGuiNativeBridge
         if (win == null)
             return 0;
 
+        float effectiveW = float.IsFinite(width) && width >= 64f ? width : (win.position.width >= 64f ? win.position.width : 840f);
+        float effectiveH = float.IsFinite(height) && height >= 64f ? height : (win.position.height >= 64f ? win.position.height : 560f);
+        if (MathF.Abs(win.position.width - effectiveW) >= 1f || MathF.Abs(win.position.height - effectiveH) >= 1f)
+            win.position = new Rect(win.position.x, win.position.y, effectiveW, effectiveH);
+        EditorGuiStream.SetCurrentWindowSize(effectiveW, effectiveH);
+        if (win.rootVisualElement != null)
+        {
+            win.rootVisualElement.style.width = effectiveW;
+            win.rootVisualElement.style.height = effectiveH;
+            if (win.rootVisualElement.elementPanel is Panel vePanel)
+            {
+                vePanel.visualTree.style.width = effectiveW;
+                vePanel.visualTree.style.height = effectiveH;
+                try { vePanel.ValidateLayout(); } catch { }
+            }
+        }
+
         string title = WindowTitle(win);
         string typeName = win.GetType().FullName ?? win.GetType().Name;
         List<GuiStreamCommand> cmds;
@@ -1914,7 +1932,8 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var onGui = ScriptMessages.Find(win.GetType(), "OnGUI", Type.EmptyTypes);
-            if (onGui != null)
+            bool hasRootVe = win.rootVisualElement != null && win.rootVisualElement.childCount > 0;
+            if (onGui != null && !hasRootVe)
             {
                 cmds = EditorGuiStream.Record(
                     win.GetInstanceID(),
@@ -1928,6 +1947,23 @@ public static unsafe partial class EditorGuiNativeBridge
                         null,
                         win.GetInstanceID(),
                         events,
+                        out _);
+                }
+            }
+            else if (hasRootVe)
+            {
+                cmds = EditorGuiStream.RecordVisualElement(
+                    win.rootVisualElement!,
+                    null,
+                    win.GetInstanceID(),
+                    events,
+                    out _);
+                if (cmds.Count == 0 && onGui != null)
+                {
+                    cmds = EditorGuiStream.Record(
+                        win.GetInstanceID(),
+                        events,
+                        () => onGui.Invoke(win, null),
                         out _);
                 }
             }
@@ -1967,14 +2003,14 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     [UnmanagedCallersOnly]
-    public static int ReadCustomWindowRender(int instanceId, byte** outPtr, int* outLen)
+    public static int ReadCustomWindowRender(int instanceId, float width, float height, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
         {
-            return EvaluateCustomWindow(instanceId, s_EmptyEvents, outPtr, outLen);
+            return EvaluateCustomWindow(instanceId, width, height, s_EmptyEvents, outPtr, outLen);
         }
         catch (Exception e)
         {
@@ -1984,7 +2020,7 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     [UnmanagedCallersOnly]
-    public static int DispatchCustomWindowEvents(int instanceId, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
+    public static int DispatchCustomWindowEvents(int instanceId, float width, float height, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
@@ -1992,7 +2028,7 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var events = DecodeGuiEvents(eventsPtr, eventsLen);
-            return EvaluateCustomWindow(instanceId, events, outPtr, outLen);
+            return EvaluateCustomWindow(instanceId, width, height, events, outPtr, outLen);
         }
         catch (Exception e)
         {
@@ -2134,6 +2170,10 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (c.Max.HasValue) optFlags |= 2;
                 if (c.Enabled) optFlags |= 4;
                 if (c.Bold) optFlags |= 8;
+                if (c.Rect.HasValue) optFlags |= 16;
+                if (c.Texture != null) optFlags |= 32;
+                if (c.Color.HasValue || c.StrokeColor.HasValue) optFlags |= 64;
+                if (c.Points != null && c.Points.Length >= 2) optFlags |= 128;
                 w.Write(optFlags);
                 if (c.Min.HasValue) w.Write(c.Min.Value);
                 if (c.Max.HasValue) w.Write(c.Max.Value);
@@ -2144,6 +2184,55 @@ public static unsafe partial class EditorGuiNativeBridge
                 w.Write((uint)optCount);
                 for (int j = 0; j < optCount; j++)
                     WriteUtf8(w, c.Options![j]);
+                if (c.Rect.HasValue)
+                {
+                    var r = c.Rect.Value;
+                    w.Write(r.x);
+                    w.Write(r.y);
+                    w.Write(r.width);
+                    w.Write(r.height);
+                }
+                if (c.Texture != null)
+                {
+                    var t = c.Texture;
+                    w.Write(t.Handle);
+                    w.Write(t.Width);
+                    w.Write(t.Height);
+                    w.Write(t.U0);
+                    w.Write(t.V0);
+                    w.Write(t.U1);
+                    w.Write(t.V1);
+                    w.Write(t.R);
+                    w.Write(t.G);
+                    w.Write(t.B);
+                    w.Write(t.A);
+                    w.Write(t.ChannelMask);
+                    w.Write(t.MipLevel);
+                }
+                if (c.Color.HasValue || c.StrokeColor.HasValue)
+                {
+                    var col = c.Color ?? default;
+                    var sc = c.StrokeColor ?? default;
+                    w.Write(col.r);
+                    w.Write(col.g);
+                    w.Write(col.b);
+                    w.Write(col.a);
+                    w.Write(sc.r);
+                    w.Write(sc.g);
+                    w.Write(sc.b);
+                    w.Write(sc.a);
+                    w.Write(c.Thickness);
+                }
+                if (c.Points != null && c.Points.Length >= 2)
+                {
+                    int ptCount = Math.Min(c.Points.Length / 2, 16384);
+                    w.Write((uint)ptCount);
+                    for (int p = 0; p < ptCount; p++)
+                    {
+                        w.Write(c.Points[p * 2]);
+                        w.Write(c.Points[p * 2 + 1]);
+                    }
+                }
             }
             w.Flush();
         }
@@ -2712,6 +2801,7 @@ public static unsafe partial class EditorGuiNativeBridge
         // Menus & Custom Windows
         GuiOp.MenuExecute => OpMenuExecute(req, ref pos),
         GuiOp.CustomWindowClose => OpCustomWindowClose(req, ref pos),
+        GuiOp.OpenSpriteEditor => OpOpenSpriteEditor(req, ref pos),
 
         // Settings, Packages & Validation
         GuiOp.TagsLayersGet => OpTagsLayersGet(),

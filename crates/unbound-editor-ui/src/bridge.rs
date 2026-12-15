@@ -137,10 +137,14 @@ pub enum NativeGuiRequest {
     CustomWindowRender {
         window_id: String,
         instance_id: i32,
+        width: f32,
+        height: f32,
     },
     CustomWindowEvents {
         window_id: String,
         instance_id: i32,
+        width: f32,
+        height: f32,
         events: Vec<GuiEvent>,
     },
     RuntimeStats,
@@ -542,6 +546,9 @@ pub enum NativeGuiCommand {
         window_id: String,
         instance_id: i32,
     },
+    OpenSpriteEditor {
+        asset_path: String,
+    },
     ScriptsCompile {
         reload: bool,
         force: bool,
@@ -719,6 +726,7 @@ impl NativeGuiCommand {
             Self::AssetReimport { .. } => "asset_reimport",
             Self::MenuExecute { .. } => "menu_execute",
             Self::CustomWindowClose { .. } => "custom_window_close",
+            Self::OpenSpriteEditor { .. } => "open_sprite_editor",
             Self::ScriptsCompile { .. } => "scripts_compile",
             Self::TagsLayersSet { .. } => "tags_layers_set",
             Self::RenderSettingsSet { .. } => "render_settings_set",

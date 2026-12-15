@@ -201,6 +201,12 @@ pub trait ViewportBlitter {
         None
     }
 
+    /// Returns the monotonic publication generation for `expected_handle` if it is currently
+    /// published (without allocating or blitting), or `None` if not yet published.
+    fn published_texture_generation(&self, _expected_handle: u64) -> Option<u64> {
+        None
+    }
+
     /// Blits any published native GPU texture (`expected_handle`, searched in both published
     /// thumbnails/custom textures and the active asset preview) into `target_view` with zero CPU
     /// pixel readback. `channel_mask`: `0 = RGBA (checkerboard)`, `1 = RGB`, `2 = R`, `3 = G`,

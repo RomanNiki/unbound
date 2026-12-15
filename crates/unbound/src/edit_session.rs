@@ -206,7 +206,7 @@ impl EditSession {
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
                 );
-                if is_playing || max_frames.is_some() || overlay.is_some() {
+                if is_playing || max_frames.is_some() {
                     self.drain_commands();
                 } else {
                     // In idle Edit mode, block briefly for immediate <1 ms MCP response with near-zero CPU.
@@ -517,6 +517,7 @@ impl EditSession {
                 | NativeGuiCommand::AudioMixerMasterSet { .. }
                 | NativeGuiCommand::AudioMixerGroupSet { .. }
                 | NativeGuiCommand::AudioMixerSnapshotSet { .. }
+                | NativeGuiCommand::OpenSpriteEditor { .. }
         );
         let is_asset_mut = refresh.assets
             || matches!(
@@ -975,8 +976,10 @@ impl EditSession {
             NativeGuiRequest::CustomWindowRender {
                 window_id,
                 instance_id,
+                width,
+                height,
             } => {
-                let stream = match ffi.read_custom_window_render(instance_id) {
+                let stream = match ffi.read_custom_window_render(instance_id, width, height) {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native custom window render failed: {err:#}");
@@ -988,10 +991,17 @@ impl EditSession {
             NativeGuiRequest::CustomWindowEvents {
                 window_id,
                 instance_id,
+                width,
+                height,
                 events,
             } => {
                 let native_events = convert_gui_events_to_native(events);
-                let stream = match ffi.dispatch_custom_window_events(instance_id, &native_events) {
+                let stream = match ffi.dispatch_custom_window_events(
+                    instance_id,
+                    width,
+                    height,
+                    &native_events,
+                ) {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native custom window event dispatch failed: {err:#}");
@@ -4293,6 +4303,11 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             w.write_i32(*instance_id);
             (GuiOpCode::CustomWindowClose, w.finish())
         }
+        NativeGuiCommand::OpenSpriteEditor { asset_path } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(asset_path);
+            (GuiOpCode::OpenSpriteEditor, w.finish())
+        }
         NativeGuiCommand::ScriptsCompile { .. } => (GuiOpCode::AssetRefresh, Vec::new()),
         NativeGuiCommand::TagsLayersSet { patch } => {
             let mut w = BinOpWriter::new();
@@ -5163,6 +5178,22 @@ fn convert_native_gui_stream(
                 bold: c.bold,
                 indent: c.indent,
                 object_type: c.object_type,
+                rect: c.rect,
+                texture: c
+                    .texture
+                    .map(|t| unbound_editor_ui::imgui_stream::GuiTextureRef {
+                        handle: t.handle,
+                        width: t.width,
+                        height: t.height,
+                        uv: t.uv,
+                        tint: t.tint,
+                        channel_mask: t.channel_mask,
+                        mip_level: t.mip_level,
+                    }),
+                color: c.color,
+                stroke_color: c.stroke_color,
+                thickness: c.thickness,
+                points: c.points,
             })
             .collect(),
         error: s.error,

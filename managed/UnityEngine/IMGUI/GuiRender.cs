@@ -144,6 +144,11 @@ namespace UnityEngine
         /// origin is its corner moved by <paramref name="scrollOffset"/>.</summary>
         internal static void Push(Rect screenRect, Vector2 scrollOffset, Vector2 renderOffset, bool resetOffset)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                var absClip = resetOffset ? screenRect : new Rect(screenRect.position + Top.Offset, screenRect.size);
+                EditorGuiStream.RecordBeginClip(absClip);
+            }
             var parent = Top;
             var abs = resetOffset ? screenRect : new Rect(screenRect.position + parent.Offset, screenRect.size);
             var visible = Intersect(parent.Visible, abs);
@@ -163,6 +168,8 @@ namespace UnityEngine
             s_Stack.RemoveAt(s_Stack.Count - 1);
             RecomputeEnabled();
             ApplyMouse();
+            if (EditorGuiStream.IsRecording)
+                EditorGuiStream.RecordEndClip();
         }
 
         /// <summary>Gives the current event the pass's mouse position in the current clip and matrix.</summary>

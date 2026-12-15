@@ -34,6 +34,8 @@ namespace UnityEditor
         internal static string ToolbarSearchField(int id, Rect position, string text, GUIStyle searchFieldStyle, GUIStyle cancelButtonStyle)
         {
             RequireGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordSearchField(text);
             Event evt = Event.current;
 
             Rect cancelRect = SliceRightEdge(position, ToolbarCancelButtonWidth);
@@ -115,6 +117,8 @@ namespace UnityEditor
         {
             int controlId = GUIUtility.GetControlID(s_SearchControlHint, FocusType.Keyboard, position);
             RequireGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordSearchField(text);
 
             Rect textRect = new Rect(position.x, position.y, position.width - ClassicSearchCancelWidth, position.height);
             text = DoTextField(s_RecycledEditor, controlId, textRect, text, EditorStyles.searchField, null, out _, false, false, false);

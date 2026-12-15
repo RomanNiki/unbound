@@ -467,7 +467,7 @@ namespace UnityEditor
 
         public static bool DropdownButton(Rect position, GUIContent content, FocusType focusType, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordButton(content);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDropdownButton(position, content);
             if (!PickerFieldsMeasured("DropdownButton")) return false;
             int id = GUIUtility.GetControlID(s_DropdownButtonHash, focusType, position);
             return DropdownButton(id, position, content, style);

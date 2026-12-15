@@ -545,12 +545,30 @@ namespace UnityEditor
         // --- EditorGuiStream recording ---
         public void RecordGuiLabel(GUIContent label, GUIContent content, GUIStyle style) =>
             Unbound.Editor.EditorGuiStream.RecordLabel(label, content, style);
+        public void RecordGuiPositionedLabel(Rect position, GUIContent content, GUIStyle style) =>
+            Unbound.Editor.EditorGuiStream.RecordPositionedLabel(position, content, style);
+        public void RecordGuiBox(Rect position, GUIContent content, GUIStyle style) =>
+            Unbound.Editor.EditorGuiStream.RecordBox(position, content, style);
         public bool RecordGuiButton(GUIContent content) => Unbound.Editor.EditorGuiStream.RecordButton(content);
+        public bool RecordGuiPositionedButton(Rect position, GUIContent content) =>
+            Unbound.Editor.EditorGuiStream.RecordPositionedButton(position, content);
         public bool RecordGuiToggle(GUIContent content, bool value) => Unbound.Editor.EditorGuiStream.RecordToggle(content, value);
+        public bool RecordGuiPositionedToggle(Rect position, GUIContent content, bool value) =>
+            Unbound.Editor.EditorGuiStream.RecordPositionedToggle(position, content, value);
+        public int RecordGuiToolbar(int selected, GUIContent[] contents) =>
+            Unbound.Editor.EditorGuiStream.RecordToolbar(selected, contents);
         public string RecordGuiText(GUIContent label, string text, bool multiline) =>
             Unbound.Editor.EditorGuiStream.RecordText(label, text, multiline);
         public float RecordGuiSlider(GUIContent label, float value, float start, float end) =>
             Unbound.Editor.EditorGuiStream.RecordSlider(label, value, start, end);
+        public void RecordGuiDrawTexture(Rect position, Texture image, Rect uvRect, Color tint, byte channelMask, float mipLevel) =>
+            Unbound.Editor.EditorGuiStream.RecordDrawTexture(position, image, uvRect, tint, channelMask, mipLevel);
+        public void RecordGuiRectFill(Rect position, Color fill, Color outline, float thickness, string text) =>
+            Unbound.Editor.EditorGuiStream.RecordRectFill(position, fill, outline, thickness, text);
+        public void RecordGuiLines(float[] xyPoints, Color color, float thickness, bool isStrip) =>
+            Unbound.Editor.EditorGuiStream.RecordLines(xyPoints, color, thickness, isStrip);
+        public void RecordGuiBeginClip(Rect rect) => Unbound.Editor.EditorGuiStream.RecordBeginClip(rect);
+        public void RecordGuiEndClip() => Unbound.Editor.EditorGuiStream.RecordEndClip();
         public void RecordGuiBeginScrollView() => Unbound.Editor.EditorGuiStream.RecordBeginScrollView();
         public void RecordGuiEndScrollView() => Unbound.Editor.EditorGuiStream.RecordEndScrollView();
         public void RecordGuiSpace(float pixels) => Unbound.Editor.EditorGuiStream.RecordSpace(pixels);

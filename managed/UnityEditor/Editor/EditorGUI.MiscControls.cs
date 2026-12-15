@@ -626,6 +626,8 @@ namespace UnityEditor
 
         public static bool DropdownButton(GUIContent content, FocusType focusType, GUIStyle style, params GUILayoutOption[] options)
         {
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordDropdownButton(default, content, isLayout: true);
             if (!EditorGUI.MiscMeasured("UnityEditor.EditorGUILayout.DropdownButton")) return false;
             s_LastRect = GUILayoutUtility.GetRect(content, style, options);
             return EditorGUI.DropdownButton(s_LastRect, content, focusType, style);

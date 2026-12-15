@@ -263,7 +263,7 @@ namespace UnityEngine
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
             {
-                EditorGuiStream.RecordLabel(null, content, style);
+                EditorGuiStream.RecordPositionedLabel(position, content, style);
                 return;
             }
             if (Current.type != EventType.Repaint) return;
@@ -282,8 +282,7 @@ namespace UnityEngine
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
             {
-                if (content != null && !string.IsNullOrEmpty(content.text))
-                    EditorGuiStream.RecordLabel(null, content, style);
+                EditorGuiStream.RecordBox(position, content, style);
                 return;
             }
             int id = GUIUtility.GetControlID(s_BoxHint, FocusType.Passive);
@@ -333,6 +332,11 @@ namespace UnityEngine
             var source = default(Rect);
             if (!CalculateScaledTextureRects(position, scaleMode, imageAspect, ref screen, ref source)) return;
             var tint = DrawTextureTint(color);
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordDrawTexture(screen, image, source, tint, alphaBlend ? (byte)6 : (byte)1, 0f);
+                return;
+            }
             if (!DrawTextureNeedsShape(borderWidths, borderRadiuses))
             {
                 GuiRender.DrawTexture(screen, image, source, tint, alphaBlend);
@@ -421,7 +425,13 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (Current.type != EventType.Repaint || image == null) return;
-            GuiRender.DrawTexture(position, image, texCoords, DrawTextureTint(color), alphaBlend);
+            var tint = DrawTextureTint(color);
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordDrawTexture(position, image, texCoords, tint, alphaBlend ? (byte)6 : (byte)1, 0f);
+                return;
+            }
+            GuiRender.DrawTexture(position, image, texCoords, tint, alphaBlend);
         }
 
         static Color DrawTextureTint(Color tint)
@@ -442,7 +452,7 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordButton(content);
+                return EditorGuiStream.RecordPositionedButton(position, content);
             int id = GUIUtility.GetControlID(s_ButtonHint, FocusType.Passive, position);
             return Button(position, id, content, style);
         }
@@ -515,7 +525,7 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordButton(content);
+                return EditorGuiStream.RecordPositionedButton(position, content);
             int id = GUIUtility.GetControlID(s_RepeatButtonHint, focusType, position);
             var e = Current;
             switch (e.GetTypeForControl(id))
@@ -552,7 +562,7 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordToggle(content, value);
+                return EditorGuiStream.RecordPositionedToggle(position, content, value);
             return DoToggle(position, GUIUtility.GetControlID(s_ToggleHint, FocusType.Passive, position), value, content, style);
         }
 
@@ -560,7 +570,7 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordToggle(content, value);
+                return EditorGuiStream.RecordPositionedToggle(position, content, value);
             return DoToggle(position, id, value, content, style);
         }
 
@@ -621,6 +631,8 @@ namespace UnityEngine
         static int DoButtonGrid(Rect position, int selected, GUIContent[] contents, int xCount, GUIStyle style, ToolbarButtonSize buttonSize)
         {
             GUIUtility.CheckOnGUI();
+            if (EditorGuiStream.IsRecording)
+                return EditorGuiStream.RecordToolbar(selected, contents);
             int count = contents?.Length ?? 0;
             if (count == 0) return selected;
             if (xCount <= 0)
@@ -1059,7 +1071,12 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             int id = GUIUtility.GetControlID(s_BeginGroupHint, FocusType.Passive);
-            if (content != GUIContent.none || style != GUIStyle.none)
+            if (EditorGuiStream.IsRecording)
+            {
+                if (content != GUIContent.none && !string.IsNullOrEmpty(content?.text))
+                    EditorGuiStream.RecordBox(position, content, style);
+            }
+            else if (content != GUIContent.none || style != GUIStyle.none)
             {
                 if (Current.type == EventType.Repaint) style.Draw(position, content, id);
                 else if (GUIUtility.HitTest(position, Current)) GUIUtility.mouseUsed = true;
@@ -1205,8 +1222,6 @@ namespace UnityEngine
         public static void EndScrollView(bool handleScrollWheel)
         {
             GUIUtility.CheckOnGUI();
-            if (EditorGuiStream.IsRecording)
-                EditorGuiStream.RecordEndScrollView();
             if (s_ScrollViewStates == null || s_ScrollViewStates.Count == 0)
             {
                 Debug.LogError("Unmatched EndScrollView");
@@ -1214,6 +1229,8 @@ namespace UnityEngine
             }
             var state = (ScrollViewState)s_ScrollViewStates.Pop();
             GUIClip.Pop();
+            if (EditorGuiStream.IsRecording)
+                EditorGuiStream.RecordEndScrollView();
             var e = Current;
             if (handleScrollWheel && e.type == EventType.ScrollWheel && state.position.Contains(e.mousePosition))
             {
