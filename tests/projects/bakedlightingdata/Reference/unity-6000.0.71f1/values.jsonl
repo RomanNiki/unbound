@@ -1,0 +1,45 @@
+{"key":"baked.ambientProbe","value":[0.3489802,0.1546148,-0.0395198762,0.024690086,0.0207638666,-0.03323315,0.0190298855,-0.0278345551,0.0435765721,0.278791726,0.145829469,-0.03234741,0.0202115178,0.0166108441,-0.02658446,0.0191224478,-0.0249831546,0.0452621281,0.274326622,0.1674373,-0.0338265151,0.0211359262,0.01744746,-0.0279233642,0.0193229653,-0.0256607626,0.0455301553]}
+{"key":"baked.ambientMode","value":0}
+{"key":"baked.lightmapsCount","value":1}
+{"key":"baked.lightmapsMode","value":"NonDirectional"}
+{"key":"baked.lightmap.0","value":"Lightmap-0_comp_light 128x128 RGBAHalf dir:False mask:False"}
+{"key":"baked.probes.exists","value":true}
+{"key":"baked.probes.count","value":18}
+{"key":"baked.probes.cellCount","value":56}
+{"key":"baked.probes.positionsLength","value":18}
+{"key":"baked.probes.bakedProbesLength","value":18}
+{"key":"baked.probes.position.0","value":[-2,0.199999988,-2]}
+{"key":"baked.probes.position.last","value":[2,2.2,2]}
+{"key":"baked.probes.baked.0","value":[2.60260534,0.9163245,1.45925379,0.517617345,0.2746229,0.7580061,0.167091772,0.131530419,-0.250723779,0.8220432,0.248886883,-0.08132875,0.254736871,0.14427954,-0.120180659,0.01662734,-0.05296881,-0.0107346205,0.77110374,0.20992215,-0.0614057258,0.335693479,0.1388733,-0.116559669,0.003949751,-0.0002754764,0.03572534]}
+{"key":"baked.probes.baked.last","value":[0.74996835,0.191050574,-0.225453109,0.06508103,0.0377956033,-0.0524155125,0.00145444716,-0.02034392,-0.010010235,0.8158991,0.0805427,-0.37560153,0.0564150028,0.0287887584,-0.0129775805,0.0133654643,-0.0164588429,-0.0119494079,1.10364938,-0.07797258,-0.67387867,0.02010792,0.0242927931,0.0485068634,0.03275829,-0.00304365,-0.01524454]}
+{"key":"baked.renderer.Dynamic Sphere","value":[-1,1,1,0,0]}
+{"key":"baked.renderer.Ground","value":[0,0.625,0.625,0,0]}
+{"key":"baked.renderer.Mirror Sphere","value":[-1,1,1,0,0]}
+{"key":"baked.renderer.PrefabCubePlain","value":[0,0.1888974,0.1888974,0.6398589,0.139858872]}
+{"key":"baked.renderer.PrefabCubeStripped","value":[0,0.1888974,0.1888974,0.6398589,-0.0007661237]}
+{"key":"baked.holderTarget","value":[0,0.1888974,0.1888974,0.6398589,-0.0007661237]}
+{"key":"baked.light.Cool Point Light","value":"2 -1 Baked IndirectOnly True"}
+{"key":"baked.light.Sun Light","value":"0 -1 Baked IndirectOnly True"}
+{"key":"baked.light.Warm Point Light","value":"1 -1 Baked IndirectOnly True"}
+{"key":"baked.reflection.Reflection Probe","value":"Cubemap 64x64 Cube"}
+{"key":"baked.interp.left","value":[2.63295174,0.765993536,-0.026935339,0.194741249,0.242064282,-0.0106931031,0.0301888846,0.07997979,-0.1839278,0.9320663,0.200365037,-0.23048313,0.317536354,0.11672724,-0.1305604,-0.00292856526,-0.0989080146,0.003619019,1.08173656,0.119775712,-0.268230557,0.574647665,0.11676985,-0.107551686,-0.0217109881,-0.135663167,0.0566537343]}
+{"key":"baked.interp.center","value":[1.83197725,0.3294606,-0.208338141,-0.733065367,-0.122266605,-0.121354252,-0.0319084376,-0.07382775,0.07771946,1.10787153,0.225196943,-0.203724235,0.405283779,0.158591717,-0.11497499,-0.0124298288,-0.08808362,0.0265291,1.63186955,0.234821856,-0.171719387,0.947124839,0.283409774,-0.06907071,-0.0384520441,-0.0975983441,0.0885754]}
+{"key":"baked.interp.right","value":[1.27992642,0.309429675,-0.0432384461,-0.316444576,-0.0150863556,-0.06644276,-0.005883754,-0.196038276,0.03553898,1.472649,0.271623164,-0.411004,0.0407323763,0.06282267,-0.190166518,-0.003752489,0.00126770907,-0.08459866,2.61994624,0.363693148,-0.745147467,-0.0227906629,0.0423936881,-0.293441981,-0.0181842167,0.135007963,-0.1967296]}
+{"key":"unbaked.ambientProbe","value":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"key":"unbaked.ambientMode","value":0}
+{"key":"unbaked.lightmapsCount","value":0}
+{"key":"unbaked.lightmapsMode","value":"Single, Dual"}
+{"key":"unbaked.probes.exists","value":false}
+{"key":"unbaked.renderer.Dynamic Sphere","value":[-1,1,1,0,0]}
+{"key":"unbaked.renderer.Ground","value":[-1,1,1,0,0]}
+{"key":"unbaked.renderer.Mirror Sphere","value":[-1,1,1,0,0]}
+{"key":"unbaked.renderer.PrefabCubePlain","value":[-1,1,1,0,0]}
+{"key":"unbaked.renderer.PrefabCubeStripped","value":[-1,1,1,0,0]}
+{"key":"unbaked.holderTarget","value":[-1,1,1,0,0]}
+{"key":"unbaked.light.Cool Point Light","value":"-1 -1 Realtime Shadowmask False"}
+{"key":"unbaked.light.Sun Light","value":"-1 -1 Realtime Shadowmask False"}
+{"key":"unbaked.light.Warm Point Light","value":"-1 -1 Realtime Shadowmask False"}
+{"key":"unbaked.reflection.Reflection Probe","value":"null"}
+{"key":"inline_ctrl.renderer.Ground","value":[0,0.625,0.625,0,0]}
+{"key":"inline_ctrl.ambientProbe","value":[0.3489802,0.1546148,-0.0395198762,0.024690086,0.0207638666,-0.03323315,0.0190298855,-0.0278345551,0.0435765721,0.278791726,0.145829469,-0.03234741,0.0202115178,0.0166108441,-0.02658446,0.0191224478,-0.0249831546,0.0452621281,0.274326622,0.1674373,-0.0338265151,0.0211359262,0.01744746,-0.0279233642,0.0193229653,-0.0256607626,0.0455301553]}
+{"key":"complete","value":"1"}
