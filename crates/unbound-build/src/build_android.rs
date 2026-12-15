@@ -758,11 +758,14 @@ pub(crate) fn build_android_with_runtime(
     } else {
         prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?
     };
+    let mut additional_streaming_assets = Vec::new();
     if callbacks_state.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
-        let invoked = invoke_build_callbacks(
+        let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
             rt,
             "preprocess",
+            "Android",
+            None,
             &args.out,
             None,
             args.release,
@@ -771,9 +774,10 @@ pub(crate) fn build_android_with_runtime(
             started.elapsed().as_secs_f64() * 1000.0,
             true,
         )?;
-        if !invoked.is_empty() {
-            println!("Preprocess build callbacks: {}", invoked.join(", "));
+        if !pre.invoked.is_empty() {
+            println!("Preprocess build callbacks: {}", pre.invoked.join(", "));
         }
+        additional_streaming_assets = pre.additional_streaming_assets;
     }
 
     // Stage all build intermediates under Library/Unbound/android-build/ (never touching Assets/).
@@ -923,19 +927,26 @@ pub(crate) fn build_android_with_runtime(
         tex_mode,
     )?;
 
-    // 4b. Stage prebuilt Addressables bundles (`Library/com.unity.addressables/aa/Android` or
-    //     `Assets/StreamingAssets/aa`) into `assets/unbound/assets/Assets/StreamingAssets/aa/`
-    //     (so `Application.streamingAssetsPath + "/aa/settings.json"` resolves cleanly on Android)
-    //     and APK `assets/aa/`.
-    let addressables_count = stage_addressables(
-        &project.root,
+    // 4b. Stage Addressables & BuildPlayerProcessor additional StreamingAssets into
+    //     `assets/unbound/assets/Assets/StreamingAssets/...` and APK `assets/...`.
+    let mut addressables_count = stage_additional_android_streaming_assets(
+        &additional_streaming_assets,
         &assets_stage,
         &unbound_assets,
         &mut packed_assets,
     )?;
+    if addressables_count == 0 {
+        addressables_count = stage_addressables(
+            &project.root,
+            &project.unbound_dir(),
+            &assets_stage,
+            &unbound_assets,
+            &mut packed_assets,
+        )?;
+    }
     if addressables_count > 0 {
         println!(
-            "Staged {addressables_count} Addressables file(s) into StreamingAssets/aa/ and assets/aa/"
+            "Staged {addressables_count} Addressables/StreamingAssets file(s) into StreamingAssets/ and APK assets/"
         );
     }
 
@@ -3064,20 +3075,59 @@ fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
     project.root.join(unity_path)
 }
 
-/// Stages prebuilt Addressables data (`Library/com.unity.addressables/aa/Android`,
-/// `Library/com.unity.addressables/aa`, or `Assets/StreamingAssets/aa`) into both
-/// `assets/unbound/assets/Assets/StreamingAssets/aa/` (extracted to `Application.streamingAssetsPath`)
-/// and APK `assets/aa/`, matching Unity's Android player layout.
-fn stage_addressables(
-    project_root: &Path,
+fn stage_additional_android_streaming_assets(
+    entries: &[crate::build_callbacks::AdditionalStreamingAsset],
     assets_stage: &Path,
     unbound_assets: &Path,
     packed_assets: &mut Vec<String>,
 ) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let streaming_root = unbound_assets.join("assets/Assets/StreamingAssets");
+    let copied =
+        crate::build_callbacks::stage_additional_streaming_assets(entries, &streaming_root)?;
+    let _ = crate::build_callbacks::stage_additional_streaming_assets(entries, assets_stage)?;
+    if copied > 0 {
+        let mut existing: BTreeSet<String> = packed_assets.iter().cloned().collect();
+        for entry in WalkDir::new(&streaming_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(unbound_assets) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if existing.insert(rel_str.clone()) {
+                    packed_assets.push(rel_str);
+                }
+            }
+        }
+        packed_assets.sort();
+    }
+    Ok(copied)
+}
+
+/// Stages prebuilt Addressables data (`Library/Unbound/Library/com.unity.addressables/aa/Android`,
+/// `Library/com.unity.addressables/aa/Android`, `Library/com.unity.addressables/aa`, or
+/// `Assets/StreamingAssets/aa`) into both `assets/unbound/assets/Assets/StreamingAssets/aa/`
+/// (extracted to `Application.streamingAssetsPath`) and APK `assets/aa/`, matching Unity's
+/// Android player layout.
+fn stage_addressables(
+    project_root: &Path,
+    unbound_dir: &Path,
+    assets_stage: &Path,
+    unbound_assets: &Path,
+    packed_assets: &mut Vec<String>,
+) -> Result<usize> {
+    let unbound_android_aa = unbound_dir.join("Library/com.unity.addressables/aa/Android");
     let android_aa = project_root.join("Library/com.unity.addressables/aa/Android");
     let lib_aa = project_root.join("Library/com.unity.addressables/aa");
     let streaming_aa = project_root.join("Assets/StreamingAssets/aa");
-    let src_root = if android_aa.join("settings.json").is_file() {
+    let src_root = if unbound_android_aa.join("settings.json").is_file() {
+        unbound_android_aa
+    } else if android_aa.join("settings.json").is_file() {
         android_aa
     } else if lib_aa.is_dir() {
         lib_aa
@@ -4111,8 +4161,14 @@ mod tests {
         let assets_stage = dir.join("stage/assets");
         let unbound_assets = dir.join("stage/assets/unbound");
         let mut packed_assets = Vec::new();
-        let count =
-            stage_addressables(&dir, &assets_stage, &unbound_assets, &mut packed_assets).unwrap();
+        let count = stage_addressables(
+            &dir,
+            &dir.join("Library/Unbound"),
+            &assets_stage,
+            &unbound_assets,
+            &mut packed_assets,
+        )
+        .unwrap();
         assert_eq!(count, 2);
         assert!(assets_stage.join("aa/Android/group_all.bundle").is_file());
         assert!(
