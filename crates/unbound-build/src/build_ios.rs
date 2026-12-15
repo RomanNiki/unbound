@@ -3799,19 +3799,24 @@ pub(crate) fn generate_ios_xcode_project(
     } else {
         prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?
     };
+    let mut additional_streaming_assets = Vec::new();
     if callbacks.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
-        let invoked = invoke_ios_build_callbacks(
+        let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
             rt,
             "preprocess",
-            sdk,
+            "iOS",
+            Some(sdk.unity_sdk_version()),
             &xcode_dir,
+            None,
             args.release,
+            false,
             0,
             start.elapsed().as_secs_f64() * 1000.0,
             true,
         )?;
-        println!("Ran {} iOS preprocess callback(s)", invoked.len());
+        println!("Ran {} iOS preprocess callback(s)", pre.invoked.len());
+        additional_streaming_assets = pre.additional_streaming_assets;
     }
 
     // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
@@ -3876,29 +3881,44 @@ pub(crate) fn generate_ios_xcode_project(
             );
         }
     }
-    // Pack Addressables iOS catalog/bundles if built under Library/com.unity.addressables/aa/iOS.
-    // Unity's Addressables build root (`Library/com.unity.addressables/aa/iOS`) may either hold
-    // `settings.json`/`catalog.*` alongside an `iOS/` bundle folder (maps to `Data/Raw/aa/`),
-    // or directly hold `.bundle` files (maps to `Data/Raw/aa/iOS/`).
-    let aa_lib_root = project_root.join("Library/com.unity.addressables/aa/iOS");
-    if aa_lib_root.is_dir() {
-        if aa_lib_root.join("settings.json").is_file() {
-            let aa_dst = raw_dst.join("aa");
-            if !aa_dst.join("settings.json").is_file() {
-                copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
-                println!(
-                    "Packed Addressables iOS payload from {}",
-                    aa_lib_root.display()
-                );
-            }
-        } else {
-            let aa_dst = raw_dst.join("aa/iOS");
-            if !aa_dst.exists() {
-                copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
-                println!(
-                    "Packed Addressables iOS payload from {}",
-                    aa_lib_root.display()
-                );
+    let extra_ios_streaming = crate::build_callbacks::stage_additional_streaming_assets(
+        &additional_streaming_assets,
+        &raw_dst,
+    )?;
+    if extra_ios_streaming > 0 {
+        println!(
+            "Packed {extra_ios_streaming} additional iOS StreamingAssets file(s) from build processors"
+        );
+    }
+    // Pack Addressables iOS catalog/bundles if built under Unbound's Library or project Library.
+    let aa_lib_candidates = [
+        project
+            .unbound_dir()
+            .join("Library/com.unity.addressables/aa/iOS"),
+        project_root.join("Library/com.unity.addressables/aa/iOS"),
+    ];
+    for aa_lib_root in aa_lib_candidates {
+        if aa_lib_root.is_dir() {
+            if aa_lib_root.join("settings.json").is_file() {
+                let aa_dst = raw_dst.join("aa");
+                if !aa_dst.join("settings.json").is_file() {
+                    copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
+                    println!(
+                        "Packed Addressables iOS payload from {}",
+                        aa_lib_root.display()
+                    );
+                }
+                break;
+            } else {
+                let aa_dst = raw_dst.join("aa/iOS");
+                if !aa_dst.exists() {
+                    copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
+                    println!(
+                        "Packed Addressables iOS payload from {}",
+                        aa_lib_root.display()
+                    );
+                }
+                break;
             }
         }
     }

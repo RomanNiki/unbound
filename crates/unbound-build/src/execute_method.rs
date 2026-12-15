@@ -497,6 +497,8 @@ fn handle_native_build_player_request(
                 skip_scripts: ctx.overrides.skip_scripts,
                 extra_scripting_defines: req.extra_scripting_defines,
                 no_build_player_handler: true,
+                run_build_callbacks: ctx.overrides.run_build_callbacks,
+                no_build_callbacks: ctx.overrides.no_build_callbacks,
             };
             let report = build_desktop_with_runtime(
                 &desktop_args,
@@ -784,6 +786,11 @@ fn prepare_editor_build_domain(
         }),
     )?;
 
+    let editor_plugin_dlls: Vec<PathBuf> = plugins
+        .iter()
+        .filter(|p| !p.analyzer && p.compatible_with("Editor"))
+        .map(|p| p.file.clone())
+        .collect();
     let prep: BuildCallbacksPrepareResponse = runtime.call(
         "prepare-build-callbacks",
         &json!({
@@ -795,6 +802,7 @@ fn prepare_editor_build_domain(
             "platform": graph_target,
             "frameworkDir": project.install.data.join("MonoBleedingEdge/lib/mono/4.5"),
             "deferInitializeOnLoad": true,
+            "extraPlugins": editor_plugin_dlls,
             "scripts": scripts_by_asm,
             "assemblyMeta": assembly_meta,
             "packages": packages_json,

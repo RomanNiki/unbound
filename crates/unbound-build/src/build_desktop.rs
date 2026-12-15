@@ -91,6 +91,10 @@ pub struct DesktopBuildArgs {
     /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
     /// `BuildPipeline.BuildPlayer` execution).
     pub no_build_player_handler: bool,
+    /// Force running Editor build callbacks even when auto-discovery finds no markers.
+    pub run_build_callbacks: bool,
+    /// Disable Editor build callbacks even when Editor scripts/plugins implement them.
+    pub no_build_callbacks: bool,
 }
 
 /// Structured result produced by [`build_desktop`].
@@ -536,9 +540,12 @@ pub(crate) fn build_desktop_with_runtime(
     let project = Project::open(&project_root)?;
 
     // Check for registered BuildPlayerWindow handlers before running the standard build.
+    let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
+    let mut _preloaded_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
     if !from_build_pipeline
         && !args.no_build_player_handler
-        && !args.skip_scripts
+        && !args.no_build_callbacks
+        && !(args.skip_scripts && !args.run_build_callbacks)
         && let crate::execute_method::RuntimeHandle::Owned(ref mut owned_slot) = managed_runtime
     {
         let unity_target = match args.target {
@@ -553,41 +560,57 @@ pub(crate) fn build_desktop_with_runtime(
             product_name: args.product_name.clone(),
             min_macos_version: args.min_macos_version.clone(),
             skip_scripts: args.skip_scripts,
+            run_build_callbacks: args.run_build_callbacks,
+            no_build_callbacks: args.no_build_callbacks,
             ..Default::default()
         };
-        if let crate::execute_method::BuildHandlerCheck::Handled(outcome) =
-            crate::execute_method::try_run_build_player_handler(
-                &project,
-                "Standalone",
-                unity_target,
-                crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
-                &args.out,
-                &args.scenes,
-                is_dev,
-                &args.extra_scripting_defines,
-                overrides,
-                owned_slot,
-            )?
-        {
-            let artifact_path = outcome.last_output_path.unwrap_or_else(|| args.out.clone());
-            let product_name = args
-                .product_name
-                .clone()
-                .unwrap_or_else(|| project.settings.product_name.trim().to_string());
-            let bundle_id = args.bundle_id.clone().unwrap_or_default();
-            return Ok(DesktopBuildReport {
-                target: args.target.as_str().to_string(),
-                executable_path: artifact_path.clone(),
-                artifact_path,
-                product_name,
-                bundle_id,
-                version: project.settings.bundle_version.clone(),
-                development: is_dev,
-                scenes: args.scenes.clone(),
-                compiled_assemblies: Vec::new(),
-                packed_assets: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
+        match crate::execute_method::try_run_build_player_handler(
+            &project,
+            "Standalone",
+            unity_target,
+            crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
+            &args.out,
+            &args.scenes,
+            is_dev,
+            &args.extra_scripting_defines,
+            overrides,
+            owned_slot,
+        )? {
+            crate::execute_method::BuildHandlerCheck::Handled(outcome) => {
+                let artifact_path = outcome.last_output_path.unwrap_or_else(|| args.out.clone());
+                let product_name = args
+                    .product_name
+                    .clone()
+                    .unwrap_or_else(|| project.settings.product_name.trim().to_string());
+                let bundle_id = args.bundle_id.clone().unwrap_or_default();
+                return Ok(DesktopBuildReport {
+                    target: args.target.as_str().to_string(),
+                    executable_path: artifact_path.clone(),
+                    artifact_path,
+                    product_name,
+                    bundle_id,
+                    version: project.settings.bundle_version.clone(),
+                    development: is_dev,
+                    scenes: args.scenes.clone(),
+                    compiled_assemblies: Vec::new(),
+                    packed_assets: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            crate::execute_method::BuildHandlerCheck::DomainPreparedWithoutHandler {
+                preprocess_count,
+                postprocess_count,
+                native_api,
+                ..
+            } => {
+                _preloaded_native_api = Some(native_api);
+                preloaded_callbacks = Some(crate::build_callbacks::PreparedBuildCallbacks {
+                    preprocess_count,
+                    post_generate_gradle_count: 0,
+                    postprocess_count,
+                });
+            }
+            crate::execute_method::BuildHandlerCheck::NotPresent => {}
         }
     }
 
@@ -642,6 +665,63 @@ pub(crate) fn build_desktop_with_runtime(
 
     let paths = resolve_desktop_output_paths(args.target, &args.out, &product_name)?;
     validate_output_not_inside_project_sources(&project_root, &paths.bundle_root)?;
+
+    // Prepare and invoke Editor preprocess build callbacks (BuildPlayerProcessor +
+    // IPreprocessBuildWithReport / IPreprocessBuild) before asset discovery so any assets or
+    // StreamingAssets generated by callbacks are included in the standalone player.
+    let callback_platform = match args.target {
+        DesktopTarget::Macos => "StandaloneOSX",
+        DesktopTarget::Linux => "StandaloneLinux64",
+        DesktopTarget::Windows => "StandaloneWindows64",
+    };
+    let callbacks_state = if let Some(preloaded) = preloaded_callbacks {
+        preloaded
+    } else if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
+        crate::build_callbacks::PreparedBuildCallbacks::default()
+    } else {
+        match &mut managed_runtime {
+            crate::execute_method::RuntimeHandle::Shared(_) => {
+                crate::build_callbacks::PreparedBuildCallbacks {
+                    preprocess_count: 1,
+                    post_generate_gradle_count: 0,
+                    postprocess_count: 1,
+                }
+            }
+            crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
+                crate::build_callbacks::prepare_editor_build_callbacks(
+                    &project,
+                    "Standalone",
+                    None,
+                    &[],
+                    args.run_build_callbacks,
+                    args.no_build_callbacks,
+                    args.skip_scripts,
+                    owned_slot,
+                )?
+            }
+        }
+    };
+    let mut additional_streaming_assets = Vec::new();
+    if callbacks_state.has_preprocess() {
+        let rt = managed_runtime.get_or_init()?;
+        let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
+            rt,
+            "preprocess",
+            callback_platform,
+            None,
+            &paths.bundle_root,
+            None,
+            !is_dev,
+            false,
+            0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !pre.invoked.is_empty() {
+            println!("Preprocess build callbacks: {}", pre.invoked.join(", "));
+        }
+        additional_streaming_assets = pre.additional_streaming_assets;
+    }
 
     println!(
         "Building standalone {} player ({config_label}) for '{}' ({bundle_id}) -> {}",
@@ -721,7 +801,7 @@ pub(crate) fn build_desktop_with_runtime(
 
     // 2. Stage standalone Game/ directory (ProjectSettings, reachable assets, shaders,
     //    StreamingAssets, runtime scripts, non-builtin packages).
-    let packed_assets = stage_desktop_game_project(
+    let mut packed_assets = stage_desktop_game_project(
         &project_root,
         &project,
         &discovered.all_reachable_files,
@@ -729,6 +809,45 @@ pub(crate) fn build_desktop_with_runtime(
         rewrite_build_settings,
         &paths.game_dir,
     )?;
+
+    // 2b. Stage additional StreamingAssets registered by BuildPlayerProcessor callbacks (e.g.
+    //     Addressables) or prebuilt in Unbound's Library/com.unity.addressables/aa/<Target>.
+    let streaming_dst = paths.game_dir.join("Assets/StreamingAssets");
+    let extra_staged = crate::build_callbacks::stage_additional_streaming_assets(
+        &additional_streaming_assets,
+        &streaming_dst,
+    )?;
+    if extra_staged > 0 {
+        packed_assets += extra_staged;
+        println!("Staged {extra_staged} additional StreamingAssets file(s) from build processors");
+    } else {
+        let aa_sub = match args.target {
+            DesktopTarget::Macos => "OSX",
+            DesktopTarget::Linux => "Linux",
+            DesktopTarget::Windows => "Windows",
+        };
+        let fallback_candidates = [
+            project
+                .unbound_dir()
+                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
+            project
+                .root
+                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
+        ];
+        if let Some(src) = fallback_candidates
+            .into_iter()
+            .find(|p| p.join("settings.json").is_file())
+        {
+            let aa_copied = crate::build_callbacks::stage_additional_streaming_assets(
+                &[crate::build_callbacks::AdditionalStreamingAsset {
+                    source_path: src,
+                    target_relative_path: "aa".to_string(),
+                }],
+                &streaming_dst,
+            )?;
+            packed_assets += aa_copied;
+        }
+    }
 
     // 3. Compile managed scripts for the staged standalone player (CompileMode::Player, Standalone)
     //    and stage compiled .dll (+ .pdb in development builds) into Assemblies/.
@@ -792,6 +911,26 @@ pub(crate) fn build_desktop_with_runtime(
         paths.data_dir.join("manifest.json"),
         serde_json::to_string_pretty(&manifest)?,
     )?;
+
+    if callbacks_state.has_postprocess() {
+        let rt = managed_runtime.get_or_init()?;
+        let invoked = crate::build_callbacks::invoke_build_callbacks(
+            rt,
+            "postprocess",
+            callback_platform,
+            None,
+            &artifact_path,
+            None,
+            !is_dev,
+            false,
+            0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !invoked.is_empty() {
+            println!("Postprocess build callbacks: {}", invoked.join(", "));
+        }
+    }
 
     println!(
         "Built standalone {} player in {:.2}s ({} scene(s), {} assembly(ies), {} asset file(s))",

@@ -499,6 +499,12 @@ struct DesktopBuildCliArgs {
     /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
     #[arg(long)]
     no_build_player_handler: bool,
+    /// Discover and run Editor build callbacks (`BuildPlayerProcessor`, `IPreprocessBuildWithReport`, `IPostprocessBuildWithReport`, `[PostProcessBuild]`). Auto-enabled when Editor scripts/plugins implement them.
+    #[arg(long, conflicts_with = "no_build_callbacks")]
+    run_build_callbacks: bool,
+    /// Disable Editor build callbacks even if Editor scripts/plugins implement them.
+    #[arg(long)]
+    no_build_callbacks: bool,
     /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
     #[arg(last = true)]
     unity_args: Vec<String>,
@@ -1195,6 +1201,8 @@ fn main() -> anyhow::Result<()> {
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
                                             skip_scripts: a.skip_scripts,
+                                            run_build_callbacks: a.run_build_callbacks,
+                                            no_build_callbacks: a.no_build_callbacks,
                                             ..Default::default()
                                         },
                                 },
@@ -1226,6 +1234,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler: a.no_build_player_handler,
+                                run_build_callbacks: a.run_build_callbacks,
+                                no_build_callbacks: a.no_build_callbacks,
                             },
                         )?;
                         Ok(())
@@ -1248,6 +1258,8 @@ fn main() -> anyhow::Result<()> {
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
                                             skip_scripts: a.skip_scripts,
+                                            run_build_callbacks: a.run_build_callbacks,
+                                            no_build_callbacks: a.no_build_callbacks,
                                             ..Default::default()
                                         },
                                 },
@@ -1279,6 +1291,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler: a.no_build_player_handler,
+                                run_build_callbacks: a.run_build_callbacks,
+                                no_build_callbacks: a.no_build_callbacks,
                             },
                         )?;
                         Ok(())
@@ -1301,6 +1315,8 @@ fn main() -> anyhow::Result<()> {
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
                                             skip_scripts: a.skip_scripts,
+                                            run_build_callbacks: a.run_build_callbacks,
+                                            no_build_callbacks: a.no_build_callbacks,
                                             ..Default::default()
                                         },
                                 },
@@ -1332,6 +1348,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler: a.no_build_player_handler,
+                                run_build_callbacks: a.run_build_callbacks,
+                                no_build_callbacks: a.no_build_callbacks,
                             },
                         )?;
                         Ok(())
@@ -1630,6 +1648,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                run_build_callbacks: false,
+                                no_build_callbacks: false,
                             },
                         )?;
                         Ok(())
@@ -1649,6 +1669,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                run_build_callbacks: false,
+                                no_build_callbacks: false,
                             },
                         )?;
                         Ok(())
@@ -1668,6 +1690,8 @@ fn main() -> anyhow::Result<()> {
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                run_build_callbacks: false,
+                                no_build_callbacks: false,
                             },
                         )?;
                         Ok(())
