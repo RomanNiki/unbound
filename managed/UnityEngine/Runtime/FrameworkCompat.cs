@@ -650,6 +650,8 @@ namespace Unbound
             System.IO.Stream serializationStream)
         {
             if (formatter is null) throw new NullReferenceException();
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+                return NrbfBinaryFormatter.Deserialize(serializationStream, formatter.Binder);
             Assembly caller;
             try { caller = Assembly.GetCallingAssembly(); }
             catch (PlatformNotSupportedException) { caller = null; }
@@ -664,12 +666,45 @@ namespace Unbound
             if (formatter is null) throw new NullReferenceException();
             if (formatter is System.Runtime.Serialization.Formatters.Binary.BinaryFormatter bf)
             {
+                if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+                    return NrbfBinaryFormatter.Deserialize(serializationStream, bf.Binder);
                 Assembly caller;
                 try { caller = Assembly.GetCallingAssembly(); }
                 catch (PlatformNotSupportedException) { caller = null; }
                 return DeserializeCore(bf, serializationStream, caller);
             }
             return formatter.Deserialize(serializationStream);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static void Serialize(
+            System.Runtime.Serialization.Formatters.Binary.BinaryFormatter formatter,
+            System.IO.Stream serializationStream,
+            object graph)
+        {
+            if (formatter is null) throw new NullReferenceException();
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            {
+                NrbfBinaryFormatter.Serialize(serializationStream, graph, formatter.Binder);
+                return;
+            }
+            formatter.Serialize(serializationStream, graph);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static void Serialize(
+            System.Runtime.Serialization.IFormatter formatter,
+            System.IO.Stream serializationStream,
+            object graph)
+        {
+            if (formatter is null) throw new NullReferenceException();
+            if (formatter is System.Runtime.Serialization.Formatters.Binary.BinaryFormatter bf
+                && !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            {
+                NrbfBinaryFormatter.Serialize(serializationStream, graph, bf.Binder);
+                return;
+            }
+            formatter.Serialize(serializationStream, graph);
         }
 
         internal static object DeserializeCore(

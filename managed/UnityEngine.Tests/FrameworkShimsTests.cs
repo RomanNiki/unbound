@@ -1810,7 +1810,8 @@ namespace UnityEngine.Tests
                 var readerPath = Path.Combine(tempDir, readerName + ".dll");
                 File.WriteAllBytes(readerPath, readerBytes);
 
-                // Player-only redirect must leave BinaryFormatter.Deserialize unredirected.
+                // Player-only redirect routes BinaryFormatter Serialize/Deserialize through MonoBinaryFormatter
+                // so zero-JIT NativeAOT hosts use NrbfBinaryFormatter while CoreCLR JIT players pass through.
                 var playerRedirected = FrameworkShims.RedirectForPlayer(readerBytes);
                 using (var playerStream = new MemoryStream(playerRedirected))
                 using (var playerModule = ModuleDefinition.ReadModule(playerStream))
@@ -1821,7 +1822,7 @@ namespace UnityEngine.Tests
                         .Select(i => i.Operand as MethodReference)
                         .Where(r => r != null && r.DeclaringType.FullName == typeof(Unbound.MonoBinaryFormatter).FullName)
                         .ToList();
-                    Assert.Empty(calls);
+                    Assert.NotEmpty(calls);
                 }
 
                 var gameAssemblies = new List<Unbound.Runtime.GameAssembly>
@@ -1884,6 +1885,124 @@ namespace UnityEngine.Tests
                 failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e);
             }
             return (rawWeak, fixedWeak, failure);
+        }
+
+        [Serializable]
+        enum NrbfTestKind { Alpha = 1, Beta = 2 }
+
+        [Serializable]
+        class NrbfBaseEntity
+        {
+            public string Id;
+            private int _secret = 7;
+            public int Secret { get => _secret; set => _secret = value; }
+        }
+
+        [Serializable]
+        sealed class NrbfDerivedEntity : NrbfBaseEntity
+        {
+            public NrbfTestKind Kind;
+            public List<NrbfNestedChild> Children;
+            public Dictionary<string, Dictionary<string, string>> LocMap;
+            public Guid Token;
+            public DateTime Timestamp;
+            public TimeSpan Duration;
+            public decimal Price;
+            public int[] Scores;
+            public NrbfBaseEntity SelfRef;
+
+            [Serializable]
+            public sealed class NrbfNestedChild
+            {
+                public string Label;
+                public float Weight;
+            }
+        }
+
+        [Fact]
+        public void NrbfBinaryFormatterInteropsWithCoreClrBinaryFormatterAndRoundTrips()
+        {
+            var original = new List<NrbfBaseEntity>
+            {
+                new NrbfDerivedEntity
+                {
+                    Id = "row-1",
+                    Secret = 42,
+                    Kind = NrbfTestKind.Beta,
+                    Children = new List<NrbfDerivedEntity.NrbfNestedChild>
+                    {
+                        new NrbfDerivedEntity.NrbfNestedChild { Label = "c1", Weight = 1.5f },
+                        new NrbfDerivedEntity.NrbfNestedChild { Label = "c2", Weight = 2.25f },
+                    },
+                    LocMap = new Dictionary<string, Dictionary<string, string>>
+                    {
+                        ["en"] = new Dictionary<string, string> { ["ok"] = "OK", ["cancel"] = "Cancel" },
+                        ["ru"] = new Dictionary<string, string> { ["ok"] = "Хорошо" },
+                    },
+                    Token = new Guid("12345678-1234-5678-9abc-def012345678"),
+                    Timestamp = new DateTime(2026, 6, 15, 12, 30, 0, DateTimeKind.Utc),
+                    Duration = TimeSpan.FromSeconds(95),
+                    Price = 19.99m,
+                    Scores = new[] { 10, 20, 30 },
+                },
+            };
+            ((NrbfDerivedEntity)original[0]).SelfRef = original[0];
+
+#pragma warning disable SYSLIB0011
+            // 1) CoreCLR BinaryFormatter.Serialize -> NrbfBinaryFormatter.Deserialize
+            byte[] bclBytes;
+            using (var ms = new MemoryStream())
+            {
+                new System.Runtime.Serialization.Formatters.Binary.BinaryFormatter().Serialize(ms, original);
+                bclBytes = ms.ToArray();
+            }
+
+            var fromBcl = Assert.IsType<List<NrbfBaseEntity>>(
+                Unbound.NrbfBinaryFormatter.Deserialize(new MemoryStream(bclBytes)));
+            Assert.Single(fromBcl);
+            var d1 = Assert.IsType<NrbfDerivedEntity>(fromBcl[0]);
+            Assert.Equal("row-1", d1.Id);
+            Assert.Equal(42, d1.Secret);
+            Assert.Equal(NrbfTestKind.Beta, d1.Kind);
+            Assert.Equal(2, d1.Children.Count);
+            Assert.Equal("c1", d1.Children[0].Label);
+            Assert.Equal(2.25f, d1.Children[1].Weight);
+            Assert.Equal("Cancel", d1.LocMap["en"]["cancel"]);
+            Assert.Equal("Хорошо", d1.LocMap["ru"]["ok"]);
+            Assert.Equal(new Guid("12345678-1234-5678-9abc-def012345678"), d1.Token);
+            Assert.Equal(new DateTime(2026, 6, 15, 12, 30, 0, DateTimeKind.Utc), d1.Timestamp);
+            Assert.Equal(TimeSpan.FromSeconds(95), d1.Duration);
+            Assert.Equal(19.99m, d1.Price);
+            Assert.Equal(new[] { 10, 20, 30 }, d1.Scores);
+            Assert.Same(d1, d1.SelfRef);
+
+            // 2) NrbfBinaryFormatter.Serialize -> NrbfBinaryFormatter.Deserialize AND CoreCLR BinaryFormatter.Deserialize
+            byte[] nrbfBytes;
+            using (var ms = new MemoryStream())
+            {
+                Unbound.NrbfBinaryFormatter.Serialize(ms, original);
+                nrbfBytes = ms.ToArray();
+            }
+
+            var fromNrbf = Assert.IsType<List<NrbfBaseEntity>>(
+                Unbound.NrbfBinaryFormatter.Deserialize(new MemoryStream(nrbfBytes)));
+            var d2 = Assert.IsType<NrbfDerivedEntity>(Assert.Single(fromNrbf));
+            Assert.Equal("row-1", d2.Id);
+            Assert.Equal(42, d2.Secret);
+            Assert.Equal("OK", d2.LocMap["en"]["ok"]);
+            Assert.Same(d2, d2.SelfRef);
+
+            var backInBcl = Assert.IsType<List<NrbfBaseEntity>>(
+                new System.Runtime.Serialization.Formatters.Binary.BinaryFormatter().Deserialize(new MemoryStream(nrbfBytes)));
+            var d3 = Assert.IsType<NrbfDerivedEntity>(Assert.Single(backInBcl));
+            Assert.Equal("row-1", d3.Id);
+            Assert.Equal(42, d3.Secret);
+            Assert.Equal(2, d3.Children.Count);
+            Assert.Equal("c2", d3.Children[1].Label);
+            Assert.Equal("Хорошо", d3.LocMap["ru"]["ok"]);
+            Assert.Equal(new Guid("12345678-1234-5678-9abc-def012345678"), d3.Token);
+            Assert.Same(d3, d3.SelfRef);
+#pragma warning restore SYSLIB0011
         }
     }
 }

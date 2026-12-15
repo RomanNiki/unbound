@@ -6175,7 +6175,7 @@ fn build_game_binary_formatter_rd_xml(compiled: &IosCompiledManaged) -> Option<S
     );
     for ty in &compiled.binary_formatter_rd_types {
         rd_xml.push_str(&format!(
-            "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
+            "      <Type Name=\"{}\">\n        <Method Name=\".ctor\" Dynamic=\"Required\" />\n      </Type>\n",
             xml_escape(ty)
         ));
     }

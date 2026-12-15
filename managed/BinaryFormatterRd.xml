@@ -1,21 +1,27 @@
 <Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata">
-  <!-- Closed BCL Runtime Directives required for BinaryFormatter deserialization of common
-       string/primitive dictionaries and lists under .NET 10 NativeAOT full trimming, without
-       open-generic reflection bloat across unrelated instantiations. -->
+  <!-- Minimal constructor-only Runtime Directives for common BCL collection types materialized by
+       NrbfBinaryFormatter under .NET 10 NativeAOT full trimming. Only parameterless .ctor is
+       rooted (no Dynamic="Required All", avoiding ArraySortHelper/ReadOnlyCollection bloat). -->
   <Application>
     <Assembly Name="System.Private.CoreLib">
-      <Type Name="System.Collections.Generic.GenericEqualityComparer`1[[System.String, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.ObjectEqualityComparer`1[[System.String, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.GenericEqualityComparer`1[[System.Int32, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.KeyValuePair`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.KeyValuePair`2[[System.String, System.Private.CoreLib],[System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.Object, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.KeyValuePair`2[[System.String, System.Private.CoreLib],[System.Object, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.String, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Int32, System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Object, System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.Dictionary`2[[System.String, System.Private.CoreLib],[System.Object, System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.String, System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Int32, System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Object, System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
     </Assembly>
   </Application>
 </Directives>
