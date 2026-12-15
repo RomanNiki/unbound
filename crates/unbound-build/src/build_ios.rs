@@ -6036,6 +6036,10 @@ struct IosCompiledManaged {
     /// Data-only `[Serializable]` `(assembly, full_type_name)` entries preserved with fields and
     /// constructors only (`preserve="fields"` + `.ctor`), keeping unused methods trimmed.
     serializable_types: BTreeMap<String, BTreeSet<String>>,
+    /// Closed BCL collection Runtime Directives (`rd.xml` `<Type Name="..." Dynamic="Required All" />`)
+    /// needed for `BinaryFormatter` deserialization of `[Serializable]` `List<T>` types in
+    /// assemblies that reference `BinaryFormatter`.
+    binary_formatter_rd_types: BTreeSet<String>,
     /// Aggregated Unity `link.xml` rules converted into `LinkXmlTrimRoots.xml`.
     link_rules: UnityLinkRules,
     /// Assemblies to scan for `[RuntimeInitializeOnLoadMethod]` at runtime.
@@ -6162,11 +6166,29 @@ fn build_link_trim_roots_xml(compiled: &IosCompiledManaged) -> Option<String> {
     generate_nativeaot_trim_descriptor(&extra_link_rules, &available_assemblies)
 }
 
+fn build_game_binary_formatter_rd_xml(compiled: &IosCompiledManaged) -> Option<String> {
+    if compiled.binary_formatter_rd_types.is_empty() {
+        return None;
+    }
+    let mut rd_xml = String::from(
+        "<Directives xmlns=\"http://schemas.microsoft.com/netfx/2013/01/metadata\">\n  <Application>\n    <Assembly Name=\"System.Private.CoreLib\">\n",
+    );
+    for ty in &compiled.binary_formatter_rd_types {
+        rd_xml.push_str(&format!(
+            "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
+            xml_escape(ty)
+        ));
+    }
+    rd_xml.push_str("    </Assembly>\n  </Application>\n</Directives>\n");
+    Some(rd_xml)
+}
+
 fn render_ios_game_props(
     libs_output_dir_prop: &str,
     ref_paths: &[String],
     root_assemblies: &[String],
     descriptor_paths: &[String],
+    rd_xml_paths: &[String],
 ) -> String {
     let mut props = String::new();
     props.push_str("<Project>\n  <PropertyGroup>\n");
@@ -6188,6 +6210,12 @@ fn render_ios_game_props(
         props.push_str(&format!(
             "    <TrimmerRootDescriptor Include=\"{}\" />\n",
             xml_escape(desc)
+        ));
+    }
+    for rd_path in rd_xml_paths {
+        props.push_str(&format!(
+            "    <RdXmlFile Include=\"{}\" />\n",
+            xml_escape(rd_path)
         ));
     }
     props.push_str("  </ItemGroup>\n</Project>\n");
@@ -6251,12 +6279,19 @@ fn stage_portable_managed_aot_inputs(
         descriptor_paths.push("$(MSBuildThisFileDirectory)LinkXmlTrimRoots.xml".to_string());
     }
 
+    let mut rd_xml_paths: Vec<String> = Vec::new();
+    if let Some(bf_rd_xml) = build_game_binary_formatter_rd_xml(compiled) {
+        fs::write(managed_root.join("GameBinaryFormatterRd.xml"), &bf_rd_xml)?;
+        rd_xml_paths.push("$(MSBuildThisFileDirectory)GameBinaryFormatterRd.xml".to_string());
+    }
+
     if manifest.has_managed_aot {
         let props = render_ios_game_props(
             "<UnboundIosLibsOutputDir Condition=\"'$(UnboundIosLibsOutputDir)' == ''\">$(MSBuildThisFileDirectory)../Libraries</UnboundIosLibsOutputDir>",
             &ref_paths,
             &compiled.root_assembly_names,
             &descriptor_paths,
+            &rd_xml_paths,
         );
         fs::write(managed_root.join("ios_game.props"), props)?;
     }
@@ -6586,6 +6621,13 @@ fn build_managed_ios_aot(
         descriptor_paths.push(link_roots_path.to_string_lossy().into_owned());
     }
 
+    let mut rd_xml_paths: Vec<String> = Vec::new();
+    if let Some(bf_rd_xml) = build_game_binary_formatter_rd_xml(compiled) {
+        let bf_rd_path = aot_work_dir.join("GameBinaryFormatterRd.xml");
+        fs::write(&bf_rd_path, &bf_rd_xml)?;
+        rd_xml_paths.push(bf_rd_path.to_string_lossy().into_owned());
+    }
+
     let libs_prop = format!(
         "<UnboundIosLibsOutputDir>{}</UnboundIosLibsOutputDir>",
         xml_escape(&libs_dir.to_string_lossy())
@@ -6595,6 +6637,7 @@ fn build_managed_ios_aot(
         &ref_paths,
         &compiled.root_assembly_names,
         &descriptor_paths,
+        &rd_xml_paths,
     );
     let props_path = aot_work_dir.join("ios_game.props");
     fs::write(&props_path, &props)?;
@@ -7836,6 +7879,8 @@ fn compile_ios_scripts(
             #[serde(default)]
             serializable_types: Vec<ScannedPluginType>,
             #[serde(default)]
+            binary_formatter_rd_types: Vec<String>,
+            #[serde(default)]
             root_assemblies: Vec<String>,
             #[serde(default)]
             initializer_assemblies: Vec<String>,
@@ -7863,6 +7908,11 @@ fn compile_ios_scripts(
                         .entry(ty.assembly)
                         .or_default()
                         .insert(ty.full_name);
+                }
+            }
+            for rd_ty in resp.binary_formatter_rd_types {
+                if !rd_ty.is_empty() {
+                    result.binary_formatter_rd_types.insert(rd_ty);
                 }
             }
             for asm in resp.root_assemblies {

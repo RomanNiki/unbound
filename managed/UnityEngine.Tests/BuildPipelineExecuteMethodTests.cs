@@ -938,6 +938,67 @@ namespace UnityEngine.Tests
                 Assert.Empty(playerSerTypes);
                 Assert.Contains("SamplePlugin.BaseEntity", pluginSerTypes);
                 Assert.DoesNotContain("SamplePlugin.UnrelatedPluginDto", pluginSerTypes);
+                Assert.Empty(resp.BinaryFormatterRdTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void ScanPluginTypes_CollectsClosedBinaryFormatterListRdTypesOnlyForBinaryFormatterAssemblies()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-scan-bf-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string pluginDll = Path.Combine(tempDir, "SamplePlugin.Base.dll");
+                EmitAssemblyWithUnityRef(pluginDll, "SamplePlugin.Base", """
+                    using System;
+                    namespace SamplePlugin
+                    {
+                        [Serializable]
+                        public abstract class BaseEntity { public string Id; }
+                    }
+                    """);
+
+                string bfDll = Path.Combine(tempDir, "SampleGame.BfLoader.dll");
+                EmitAssemblyWithUnityRef(bfDll, "SampleGame.BfLoader", """
+                    using System;
+                    using System.Collections.Generic;
+                    using System.IO;
+                    using System.Runtime.Serialization.Formatters.Binary;
+                    namespace SampleGame
+                    {
+                        [Serializable]
+                        public sealed class MapRow : SamplePlugin.BaseEntity
+                        {
+                            public List<SubItem> SubItems;
+                            public List<NotSerializable> Ignored;
+                        }
+                        [Serializable]
+                        public sealed class SubItem { public int Id; }
+                        public sealed class NotSerializable { }
+                        public static class Loader
+                        {
+                            public static List<SamplePlugin.BaseEntity> Load(byte[] bytes)
+                            {
+                                return (List<SamplePlugin.BaseEntity>)new BinaryFormatter().Deserialize(new MemoryStream(bytes));
+                            }
+                        }
+                    }
+                    """, extraRefs: new[] { pluginDll, typeof(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter).Assembly.Location });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { pluginDll },
+                    PreserveScanDllPaths = new List<string> { pluginDll, bfDll },
+                });
+
+                Assert.Contains("System.Collections.Generic.List`1[[SamplePlugin.BaseEntity, SamplePlugin.Base]]", resp.BinaryFormatterRdTypes);
+                Assert.Contains("System.Collections.Generic.List`1[[SampleGame.SubItem, SampleGame.BfLoader]]", resp.BinaryFormatterRdTypes);
+                Assert.DoesNotContain("System.Collections.Generic.List`1[[SampleGame.NotSerializable, SampleGame.BfLoader]]", resp.BinaryFormatterRdTypes);
             }
             finally
             {

@@ -134,6 +134,7 @@ internal sealed class ScanPluginTypesResponse
 {
     public List<ScannedPluginType> Types { get; set; } = new();
     public List<ScannedPluginType> SerializableTypes { get; set; } = new();
+    public List<string> BinaryFormatterRdTypes { get; set; } = new();
     public List<string> RootAssemblies { get; set; } = new();
     public List<string> InitializerAssemblies { get; set; } = new();
     public Dictionary<string, List<string>> AssemblyReferences { get; set; } = new(StringComparer.Ordinal);
@@ -902,6 +903,8 @@ public static class BuildCallbacksHost
         }
 
         var definedTypesByAsm = new Dictionary<string, (string CanonicalAsm, HashSet<string> Types)>(StringComparer.OrdinalIgnoreCase);
+        var allSerializableTypes = new HashSet<(string Assembly, string FullName)>();
+        var bfCandidateDlls = new List<string>();
 
         foreach (string dllPath in hierarchyScanPaths)
         {
@@ -932,6 +935,15 @@ public static class BuildCallbacksHost
                     if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                         continue;
                     asmTypes.Types.Add(fullName);
+#pragma warning disable SYSLIB0050 // Detecting [Serializable] metadata for Unity/BinaryFormatter parity.
+                    if (!IsSystemOrUnityEngineAssembly(asmName)
+                        && (td.Attributes & TypeAttributes.Interface) == 0
+                        && (td.Attributes & TypeAttributes.Serializable) != 0
+                        && !fullName.Contains('`'))
+                    {
+                        allSerializableTypes.Add((asmName, fullName));
+                    }
+#pragma warning restore SYSLIB0050
                     if (td.BaseType.IsNil) continue;
                     string simpleName = rawName;
                     bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0
@@ -1158,11 +1170,13 @@ public static class BuildCallbacksHost
                             });
                         }
                     }
+#pragma warning disable SYSLIB0050 // Detecting [Serializable] metadata for Unity/BinaryFormatter parity.
                     else if (scanSerializableInAsm
                         && !isInterface
                         && (td.Attributes & TypeAttributes.Serializable) != 0
                         && !fullName.Contains('`')
                         && !IsExcludedSerializableBase(directBase))
+#pragma warning restore SYSLIB0050
                     {
                         if (!fromPluginDll)
                         {
@@ -1182,6 +1196,9 @@ public static class BuildCallbacksHost
 
                 if ((asmPreserve || (asmAlwaysLink && preservedInAsm == 0)) && rootAsmSet.Add(asmName))
                     response.RootAssemblies.Add(asmName);
+
+                if (!fromPluginDll && !IsSystemOrUnityEngineAssembly(asmName) && ReferencesBinaryFormatter(reader))
+                    bfCandidateDlls.Add(dllPath);
 
                 // Scan IL user string literals (`#US` heap) for assembly-qualified type names
                 // (`"Namespace.Type, TargetAssembly"`) that match an actual TypeDefinition in a
@@ -1235,6 +1252,36 @@ public static class BuildCallbacksHost
                 }
                 if (!string.IsNullOrEmpty(baseInfo.BaseFull))
                     pendingSerializableBases.Enqueue(baseInfo.BaseFull);
+            }
+        }
+
+        // For compiled player assemblies that reference BinaryFormatter, extract closed
+        // `System.Collections.Generic.List<T>` TypeSpecifications where `T` is a `[Serializable]`
+        // non-UnityEngine.Object type so NativeAOT retains reflection metadata for `_items`/`_size`
+        // without rooting open-generic `List<T>` across the entire application.
+        if (bfCandidateDlls.Count > 0)
+        {
+            var unityObjKeySet = new HashSet<(string, string)>();
+            foreach (var ue in unityEntries)
+                unityObjKeySet.Add((ue.Assembly, ue.FullName));
+            var bfRdSet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string bfDllPath in bfCandidateDlls)
+            {
+                try
+                {
+                    using var fs = File.OpenRead(bfDllPath);
+                    using var pe = new PEReader(fs);
+                    if (!pe.HasMetadata) continue;
+                    var reader = pe.GetMetadataReader();
+                    string asmName = reader.IsAssembly
+                        ? reader.GetString(reader.GetAssemblyDefinition().Name)
+                        : Path.GetFileNameWithoutExtension(bfDllPath);
+                    CollectBinaryFormatterListRdTypes(reader, asmName, allSerializableTypes, unityObjKeySet, bfRdSet, response.BinaryFormatterRdTypes);
+                }
+                catch
+                {
+                    // Skip unreadable DLLs cleanly.
+                }
             }
         }
 
@@ -1296,6 +1343,128 @@ public static class BuildCallbacksHost
             return true;
         }
         return false;
+    }
+
+    static bool ReferencesBinaryFormatter(MetadataReader reader)
+    {
+        foreach (var trHandle in reader.TypeReferences)
+        {
+            var tr = reader.GetTypeReference(trHandle);
+            if (reader.GetString(tr.Name) == "BinaryFormatter"
+                && reader.GetString(tr.Namespace) == "System.Runtime.Serialization.Formatters.Binary")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void CollectBinaryFormatterListRdTypes(
+        MetadataReader reader,
+        string currentAsmName,
+        HashSet<(string Assembly, string FullName)> allSerializableTypes,
+        HashSet<(string Assembly, string FullName)> unityObjectTypes,
+        HashSet<string> emitted,
+        List<string> output)
+    {
+        var provider = new BinaryFormatterListTypeProvider(currentAsmName);
+        int typeSpecCount = reader.GetTableRowCount(TableIndex.TypeSpec);
+        for (int row = 1; row <= typeSpecCount; row++)
+        {
+            var tsHandle = MetadataTokens.TypeSpecificationHandle(row);
+            try
+            {
+                var decoded = reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
+                if (decoded is { IsListOfType: true, ElementAssembly: string elemAsm, ElementFullName: string elemFull }
+                    && allSerializableTypes.Contains((elemAsm, elemFull))
+                    && !unityObjectTypes.Contains((elemAsm, elemFull)))
+                {
+                    string rdName = $"System.Collections.Generic.List`1[[{elemFull}, {elemAsm}]]";
+                    if (emitted.Add(rdName))
+                        output.Add(rdName);
+                }
+            }
+            catch
+            {
+                // Ignore unsupported or malformed TypeSpecifications.
+            }
+        }
+    }
+
+    sealed class BfDecodedType
+    {
+        public string? Assembly;
+        public string? FullName;
+        public bool IsListOfType;
+        public string? ElementAssembly;
+        public string? ElementFullName;
+    }
+
+    sealed class BinaryFormatterListTypeProvider : ISignatureTypeProvider<BfDecodedType?, object?>
+    {
+        readonly string _currentAsm;
+        public BinaryFormatterListTypeProvider(string currentAsm) => _currentAsm = currentAsm;
+
+        public BfDecodedType? GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
+        {
+            string full = GetFullTypeName(reader, handle);
+            return string.IsNullOrEmpty(full) ? null : new BfDecodedType { Assembly = _currentAsm, FullName = full };
+        }
+
+        public BfDecodedType? GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
+        {
+            var tr = reader.GetTypeReference(handle);
+            string name = reader.GetString(tr.Name);
+            string ns = reader.GetString(tr.Namespace);
+            string full;
+            string? asm = null;
+            if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            {
+                var parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
+                if (parent == null || string.IsNullOrEmpty(parent.FullName)) return null;
+                full = parent.FullName + "+" + name;
+                asm = parent.Assembly;
+            }
+            else
+            {
+                full = string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+                if (tr.ResolutionScope.Kind == HandleKind.AssemblyReference)
+                    asm = reader.GetString(reader.GetAssemblyReference((AssemblyReferenceHandle)tr.ResolutionScope).Name);
+                else if (tr.ResolutionScope.Kind == HandleKind.ModuleDefinition)
+                    asm = _currentAsm;
+            }
+            return new BfDecodedType { Assembly = asm, FullName = full };
+        }
+
+        public BfDecodedType? GetGenericInstantiation(BfDecodedType? genericType, System.Collections.Immutable.ImmutableArray<BfDecodedType?> typeArguments)
+        {
+            if (genericType?.FullName == "System.Collections.Generic.List`1"
+                && typeArguments.Length == 1
+                && typeArguments[0] is { Assembly: string elemAsm, FullName: string elemFull }
+                && !string.IsNullOrEmpty(elemAsm)
+                && !string.IsNullOrEmpty(elemFull))
+            {
+                return new BfDecodedType
+                {
+                    IsListOfType = true,
+                    ElementAssembly = elemAsm,
+                    ElementFullName = elemFull,
+                };
+            }
+            return null;
+        }
+
+        public BfDecodedType? GetPrimitiveType(PrimitiveTypeCode typeCode) => null;
+        public BfDecodedType? GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind) => null;
+        public BfDecodedType? GetSZArrayType(BfDecodedType? elementType) => null;
+        public BfDecodedType? GetArrayType(BfDecodedType? elementType, ArrayShape shape) => null;
+        public BfDecodedType? GetByReferenceType(BfDecodedType? elementType) => null;
+        public BfDecodedType? GetPointerType(BfDecodedType? elementType) => null;
+        public BfDecodedType? GetPinnedType(BfDecodedType? elementType) => null;
+        public BfDecodedType? GetModifiedType(BfDecodedType? modifier, BfDecodedType? unmodifiedType, bool isRequired) => unmodifiedType;
+        public BfDecodedType? GetFunctionPointerType(MethodSignature<BfDecodedType?> signature) => null;
+        public BfDecodedType? GetGenericMethodParameter(object? genericContext, int index) => null;
+        public BfDecodedType? GetGenericTypeParameter(object? genericContext, int index) => null;
     }
 
     static bool IsSystemOrUnityEngineAssembly(string asmName)

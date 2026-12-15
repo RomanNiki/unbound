@@ -2,17 +2,10 @@
   <!-- Preserve core UnityEngine types' constructors, fields, ReadSerialized, and CloneObject
        (plus [ClassId] attributes) for ObjectGraphBuilder, ClassCoverage, Object.Instantiate, and
        Resources.Load*, without forcing NativeAOT to compile unused desktop/Editor methods. -->
-  <!-- Preserve mscorlib's assembly identity (zero forwarded types rooted) and core BCL collection
-       serialization members so BinaryFormatter works under .NET 10 NativeAOT full trimming. -->
+  <!-- Preserve mscorlib's assembly identity (zero forwarded types rooted) so BinaryFormatter's
+       Converter..cctor() resolves mscorlib under .NET 10 NativeAOT full trimming without bloat. -->
   <assembly fullname="mscorlib">
     <type fullname="System.Object" preserve="nothing" />
-  </assembly>
-  <assembly fullname="System.Private.CoreLib">
-    <type fullname="System.Collections.Generic.Dictionary`2" preserve="nothing">
-      <method signature="System.Void .ctor(System.Runtime.Serialization.SerializationInfo,System.Runtime.Serialization.StreamingContext)" />
-    </type>
-    <type fullname="System.Collections.Generic.KeyValuePair`2" preserve="fields" />
-    <type fullname="System.Collections.Generic.List`1" preserve="fields" />
   </assembly>
   <!-- Keep the UnityEngine type-forwarding facade's Application/RuntimePlatform forwarders
        so plugins reflecting `Assembly("UnityEngine").GetType("UnityEngine.Application")`
