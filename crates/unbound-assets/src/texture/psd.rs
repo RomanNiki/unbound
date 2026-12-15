@@ -83,7 +83,7 @@ const MAX_CHANNELS: usize = 56;
 /// (`TextureImporter`'s Remove Matte) the white Photoshop blends into the flattened colour of a
 /// file whose first extra channel is the flattened transparency (a negative layer count) is taken
 /// out again.
-pub(super) fn decode(bytes: &[u8], remove_matte: bool) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode(bytes: &[u8], remove_matte: bool) -> Result<(u32, u32, Vec<u8>)> {
     let mut r = Reader { data: bytes, at: 0 };
     ensure!(r.take(4)? == b"8BPS", "psd: not a Photoshop file");
     let version = r.u16()?;

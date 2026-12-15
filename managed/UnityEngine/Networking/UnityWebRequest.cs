@@ -183,7 +183,7 @@ namespace UnityEngine.Networking
                 if (queryOrFrag >= 0)
                     rest = rest.Substring(0, queryOrFrag);
                 var unescaped = Uri.UnescapeDataString(rest);
-                return unescaped.StartsWith("/", StringComparison.Ordinal) ? unescaped : "/" + unescaped;
+                return "/" + unescaped.TrimStart('/');
             }
             return target.LocalPath;
         }

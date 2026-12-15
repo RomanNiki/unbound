@@ -362,10 +362,10 @@ fn fit_etc2_planar(block: &[[u8; 4]; 16]) -> (i64, [u8; 8]) {
         for x in 0..4i32 {
             let t = block[(y * 4 + x) as usize];
             for c in 0..3 {
-                let pred = ((x * (h_exp[c] - o_exp[c]) + y * (v_exp[c] - o_exp[c]) + 4 * o_exp[c]
-                    + 2)
-                    >> 2)
-                    .clamp(0, 255);
+                let pred =
+                    ((x * (h_exp[c] - o_exp[c]) + y * (v_exp[c] - o_exp[c]) + 4 * o_exp[c] + 2)
+                        >> 2)
+                        .clamp(0, 255);
                 let d = pred - i32::from(t[c]);
                 err += i64::from(d * d);
             }
@@ -543,14 +543,19 @@ fn pack_etc2_h(c0: [u8; 3], c1: [u8; 3], dist_idx: usize, indices: &[u32; 16]) -
     let d2 = ((c0[2] & 1) << 7) | ((c1[0] & 0x0f) << 3) | ((c1[1] >> 1) & 7);
     let d3 = ((c1[1] & 1) << 7)
         | ((c1[2] & 0x0f) << 3)
-        | (((dist_idx as u8) & 4))
+        | ((dist_idx as u8) & 4)
         | 2
         | (((dist_idx as u8) >> 1) & 1);
     let idx = pack_etc2_indices(indices);
     [d0, d1, d2, d3, idx[0], idx[1], idx[2], idx[3]]
 }
 
-fn fit_etc2_t(block: &[[u8; 4]; 16], ca: [u8; 3], cb: [u8; 3], mut bound: i64) -> Option<(i64, [u8; 8])> {
+fn fit_etc2_t(
+    block: &[[u8; 4]; 16],
+    ca: [u8; 3],
+    cb: [u8; 3],
+    mut bound: i64,
+) -> Option<(i64, [u8; 8])> {
     let mut best: Option<(i64, [u8; 3], [u8; 3], usize, [u32; 16])> = None;
     for (c0, c1) in [(ca, cb), (cb, ca)] {
         let p0 = [expand4(c0[0]), expand4(c0[1]), expand4(c0[2])];
@@ -580,7 +585,12 @@ fn fit_etc2_t(block: &[[u8; 4]; 16], ca: [u8; 3], cb: [u8; 3], mut bound: i64) -
     best.map(|(err, c0, c1, dist_idx, indices)| (err, pack_etc2_t(c0, c1, dist_idx, &indices)))
 }
 
-fn fit_etc2_h(block: &[[u8; 4]; 16], ca: [u8; 3], cb: [u8; 3], mut bound: i64) -> Option<(i64, [u8; 8])> {
+fn fit_etc2_h(
+    block: &[[u8; 4]; 16],
+    ca: [u8; 3],
+    cb: [u8; 3],
+    mut bound: i64,
+) -> Option<(i64, [u8; 8])> {
     let mut best: Option<(i64, [u8; 3], [u8; 3], usize, [u32; 16])> = None;
     let (hi, lo) = if ca >= cb { (ca, cb) } else { (cb, ca) };
     let same = hi == lo;

@@ -53,9 +53,29 @@ namespace UnityEngine
 
         internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset)
         {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            if (string.IsNullOrEmpty(path))
             {
                 LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path ?? ""));
+                return null;
+            }
+            if (ProjectInfo.IsAndroidPlayer
+                && !File.Exists(path)
+                && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
+                && path.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
+            {
+                try
+                {
+                    var encoded = JsonEncodedText.Encode(path);
+                    Native.Call("ensure-asset", $"{{\"path\":\"{encoded}\"}}");
+                }
+                catch
+                {
+                    // Fall through to File.Exists check below so standard Unity error messages run.
+                }
+            }
+            if (!File.Exists(path))
+            {
+                LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
                 return null;
             }
             if (!LoadErrors.IsArchive(path, offset))

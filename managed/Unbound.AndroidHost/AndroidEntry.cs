@@ -190,6 +190,18 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_call", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeCall(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_call_binary", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeCallBinary(
+        byte* method, int methodLen,
+        byte* req, int reqLen,
+        byte* blob, long blobLen,
+        NativeBuffer* outJson, NativeBuffer* outBlob);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_texture_decode_blocks", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeTextureDecodeBlocks(
+        int format, uint width, uint height, uint flags,
+        byte* blocks, long blocksLen, NativeBuffer* outBuf);
+
     [DllImport(Lib, EntryPoint = "unbound_android_load_documents", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeLoadDocuments(byte* path, int length, NativeBuffer* outBuf);
 
@@ -346,6 +358,20 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     static int CallTrampoline(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf) =>
         NativeCall(method, methodLen, req, reqLen, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int CallBinaryTrampoline(
+        byte* method, int methodLen,
+        byte* req, int reqLen,
+        byte* blob, long blobLen,
+        NativeBuffer* outJson, NativeBuffer* outBlob) =>
+        NativeCallBinary(method, methodLen, req, reqLen, blob, blobLen, outJson, outBlob);
+
+    [UnmanagedCallersOnly]
+    static int TextureDecodeBlocksTrampoline(
+        int format, uint width, uint height, uint flags,
+        byte* blocks, long blocksLen, NativeBuffer* outBuf) =>
+        NativeTextureDecodeBlocks(format, width, height, flags, blocks, blocksLen, outBuf);
 
     [UnmanagedCallersOnly]
     static int LoadDocumentsTrampoline(byte* path, int length, NativeBuffer* outBuf) =>
@@ -542,6 +568,8 @@ public static unsafe class AndroidEntry
                 Version = NativeApi.CurrentVersion,
                 Log = &LogTrampoline,
                 Call = &CallTrampoline,
+                CallBinary = &CallBinaryTrampoline,
+                TextureDecodeBlocks = &TextureDecodeBlocksTrampoline,
                 FreeBuffer = &FreeBufferTrampoline,
                 LoadDocuments = &LoadDocumentsTrampoline,
                 SubmitCommands = &SubmitCommandsTrampoline,

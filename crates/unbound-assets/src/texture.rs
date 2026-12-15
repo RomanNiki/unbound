@@ -4442,7 +4442,7 @@ pub fn convolve_cube(size: u32, faces: &[Vec<f32>; 6]) -> Vec<[Vec<f32>; 6]> {
 
 mod cubemap;
 mod mipmaps;
-mod psd;
+pub(crate) mod psd;
 mod resize;
 mod rgbm;
 mod specular;

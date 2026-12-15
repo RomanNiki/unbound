@@ -32,8 +32,31 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
 }
 
 /// Decodes image bytes using magic-byte detection first and falling back to the path extension
-/// for headerless formats such as TGA.
+/// for headerless formats such as TGA (and Photoshop PSD via our own decoder).
 pub fn decode_for_path(path: &Path, bytes: &[u8]) -> Result<Decoded> {
+    if bytes.starts_with(b"8BPS")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+    {
+        let (width, height, mut rgba) = crate::texture::psd::decode(bytes, false)?;
+        // `psd::decode` returns top-down RGBA; flip to bottom-up to match `Decoded`.
+        let row_bytes = (width as usize) * 4;
+        let h = height as usize;
+        for y in 0..(h / 2) {
+            let top = y * row_bytes;
+            let bot = (h - 1 - y) * row_bytes;
+            let (first, second) = rgba.split_at_mut(bot);
+            first[top..top + row_bytes].swap_with_slice(&mut second[..row_bytes]);
+        }
+        return Ok(Decoded {
+            width,
+            height,
+            rgba,
+            jpeg: false,
+        });
+    }
     let format = image::guess_format(bytes)
         .or_else(|_| ImageFormat::from_path(path))
         .context("not a known image format")?;

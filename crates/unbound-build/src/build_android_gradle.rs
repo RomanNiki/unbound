@@ -1591,14 +1591,34 @@ fn ensure_lib_name_meta(activity_xml: &str, screen_orientation: &str) -> String 
         if !header.contains("android:exported=") {
             extra_attrs.push_str(" android:exported=\"true\"");
         }
-        if !header.contains("android:screenOrientation=") && !screen_orientation.is_empty() {
-            extra_attrs.push_str(&format!(
-                " android:screenOrientation=\"{}\"",
-                xml_escape(screen_orientation)
-            ));
+        if !screen_orientation.is_empty() {
+            if let Some(attr_start) = header.find("android:screenOrientation=\"") {
+                let val_start = attr_start + "android:screenOrientation=\"".len();
+                if let Some(rel_end) = header[val_start..].find('"') {
+                    let existing = &header[val_start..val_start + rel_end];
+                    // Unity's Android manifest merge replaces default `fullSensor` / `unspecified`
+                    // on the launcher activity with the PlayerSettings orientation (e.g.
+                    // `sensorLandscape` when only landscape autorotation is enabled).
+                    if (existing == "fullSensor" || existing == "unspecified")
+                        && existing != screen_orientation
+                    {
+                        out.replace_range(
+                            val_start..val_start + rel_end,
+                            &xml_escape(screen_orientation),
+                        );
+                    }
+                }
+            } else {
+                extra_attrs.push_str(&format!(
+                    " android:screenOrientation=\"{}\"",
+                    xml_escape(screen_orientation)
+                ));
+            }
         }
-        if !extra_attrs.is_empty() {
-            out.insert_str(tag_end, &extra_attrs);
+        if !extra_attrs.is_empty()
+            && let Some(new_tag_end) = out.find('>')
+        {
+            out.insert_str(new_tag_end, &extra_attrs);
         }
     }
     if out.contains("android.app.lib_name") {
@@ -4597,5 +4617,18 @@ dependencies {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_activity_replaces_default_full_sensor_with_player_settings_orientation() {
+        let activity = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="fullSensor"><intent-filter><action android:name="android.intent.action.MAIN" /></intent-filter></activity>"#;
+        let updated = ensure_lib_name_meta(activity, "sensorLandscape");
+        assert!(updated.contains("android:screenOrientation=\"sensorLandscape\""));
+        assert!(!updated.contains("android:screenOrientation=\"fullSensor\""));
+
+        // Explicit non-default orientation (e.g. portrait) in a project manifest is preserved.
+        let explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="portrait"></activity>"#;
+        let kept = ensure_lib_name_meta(explicit, "sensorLandscape");
+        assert!(kept.contains("android:screenOrientation=\"portrait\""));
     }
 }

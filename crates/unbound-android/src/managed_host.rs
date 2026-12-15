@@ -827,10 +827,10 @@ pub unsafe extern "C" fn unbound_android_resolve_native_library(
     crate::plugins::ensure_plugin_loaded_handle(&so_name)
 }
 
-fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
+fn resolve_document_candidate(req_path: &str) -> Option<(String, PathBuf)> {
     let trimmed = req_path.strip_prefix("raw:").unwrap_or(req_path);
     let normalized = trimmed.replace('\\', "/");
-    let candidate = extracted_assets().lock().ok().and_then(|table| {
+    extracted_assets().lock().ok().and_then(|table| {
         let lower = normalized.to_ascii_lowercase();
         if let Some(indexed) = table.by_guid.get(&lower) {
             return Some((indexed.pack_path.clone(), indexed.local_file.clone()));
@@ -861,19 +861,37 @@ fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
             return Some((pack, under_assets));
         }
         None
-    });
-    if let Some((pack_path, local_file)) = candidate
+    })
+}
+
+fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
+    if let Some((pack_path, local_file)) = resolve_document_candidate(req_path)
         && let Some(resolved) = ensure_extracted_asset(&pack_path, &local_file)
     {
         return Some(resolved);
     }
+    let trimmed = req_path.strip_prefix("raw:").unwrap_or(req_path);
+    let normalized = trimmed.replace('\\', "/");
     let as_path = PathBuf::from(&normalized);
     ensure_extracted_local_path(&as_path)
 }
 
-fn decode_image_bytes_bottom_up(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
+fn decode_image_bytes_bottom_up(
+    path_hint: Option<&std::path::Path>,
+    bytes: &[u8],
+) -> Option<(u32, u32, bool, Vec<u8>)> {
     let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = image::load_from_memory(bytes)
+        .or_else(|e| {
+            if let Some(p) = path_hint
+                && let Ok(fmt) = image::ImageFormat::from_path(p)
+            {
+                image::load_from_memory_with_format(bytes, fmt)
+            } else {
+                Err(e)
+            }
+        })
+        .ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut raw = rgba.into_raw();
@@ -898,7 +916,7 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         .ok()?;
         (utex.width, utex.height, rgba)
     } else {
-        let (w, h, _, rgba) = decode_image_bytes_bottom_up(&file_bytes)?;
+        let (w, h, _, rgba) = decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)?;
         (w, h, rgba)
     };
     if let Ok(mut table) = extracted_assets().lock() {
@@ -1003,7 +1021,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             (w, h, mips, srgb, proto_fmt, unity_fmt, is_cube, bytes)
         } else {
             let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
-                decode_image_bytes_bottom_up(&file_bytes)
+                decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)
             else {
                 return 1;
             };
@@ -1111,7 +1129,7 @@ pub unsafe extern "C" fn unbound_android_image_decode(
         return 0;
     }
     let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-    let Some((w, h, is_jpeg, raw)) = decode_image_bytes_bottom_up(slice) else {
+    let Some((w, h, is_jpeg, raw)) = decode_image_bytes_bottom_up(None, slice) else {
         unsafe { *out_buf = NativeBuffer::empty() };
         return 0;
     };
@@ -1730,8 +1748,181 @@ pub unsafe extern "C" fn unbound_android_call(
     }
 }
 
-/// Loads a Unity YAML document (`.unity`, `.prefab`, `.mat`, `.asset`) from extracted APK assets
-/// and returns its binary node encoding via `unbound_scene::encode_documents`.
+/// Resolves the compatibility profile for a packed Unity version string (falling back to the
+/// measured `6000.0.71f1` profile if parsing fails).
+pub(crate) fn compat_profile_for_version(unity_version: &str) -> Option<unbound_compat::Profile> {
+    let version = unity_version
+        .parse::<unbound_compat::UnityVersion>()
+        .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
+    unbound_compat::Profile::for_version(version)
+        .or_else(|_| {
+            unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
+        })
+        .ok()
+}
+
+/// Returns the compatibility-profile feature names enabled for `unity_version`,
+/// matching desktop `Unbound.Host` (`ProjectInfo.Features`) so legacy script GUID
+/// remapping (e.g. `ImplicitUguiReferences` for pre-package `UnityEngine.UI.dll`
+/// GUIDs) resolves identically on Android.
+pub(crate) fn compat_features_for_version(unity_version: &str) -> Vec<&'static str> {
+    let Some(profile) = compat_profile_for_version(unity_version) else {
+        return Vec::new();
+    };
+    unbound_compat::Feature::ALL
+        .iter()
+        .copied()
+        .filter(|&feature| profile.has(feature))
+        .map(unbound_compat::Feature::name)
+        .collect()
+}
+
+/// Returns the built-in resource table JSON for `unity_version`.
+#[cfg(target_os = "android")]
+fn builtin_resources_for_version(unity_version: &str) -> serde_json::Value {
+    let Some(profile) = compat_profile_for_version(unity_version) else {
+        return serde_json::Value::Object(Default::default());
+    };
+    let mut table: serde_json::Value =
+        serde_json::from_str(profile.builtin_resources()).unwrap_or(serde_json::Value::Null);
+    if let Some(map) = table.as_object_mut() {
+        map.remove("source");
+        map.remove("removed");
+    }
+    table
+}
+
+/// Handles a binary `Native.CallBinary` request (`bundle-open`) on Android without Base64
+/// overhead, keeping raw downloaded AssetBundle bytes in a direct slice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_call_binary(
+    method: *const u8,
+    method_len: i32,
+    req: *const u8,
+    req_len: i32,
+    blob: *const u8,
+    blob_len: i64,
+    out_json: *mut NativeBuffer,
+    out_blob: *mut NativeBuffer,
+) -> i32 {
+    if out_json.is_null() || out_blob.is_null() {
+        return 1;
+    }
+    unsafe {
+        *out_json = NativeBuffer::empty();
+        *out_blob = NativeBuffer::empty();
+    }
+    if method.is_null() || method_len <= 0 {
+        return 1;
+    }
+    let method_str =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(method, method_len as usize) });
+    let req_str = if !req.is_null() && req_len > 0 {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(req, req_len as usize) })
+            .into_owned()
+    } else {
+        String::new()
+    };
+    let blob_slice: &[u8] = if !blob.is_null() && blob_len > 0 {
+        unsafe { std::slice::from_raw_parts(blob, blob_len as usize) }
+    } else {
+        &[]
+    };
+
+    match method_str.as_ref() {
+        "bundle-open" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                #[serde(default)]
+                crc: u32,
+                #[serde(default)]
+                report_crc: bool,
+            }
+            let parsed: Req = match serde_json::from_str(&req_str) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("bundle-open invalid request: {err}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    return 1;
+                }
+            };
+            let opened = crate::bundles::open_owned(blob_slice.to_vec(), parsed.crc);
+            let reply = match opened {
+                Ok(ok) => Ok(ok),
+                Err(err) if parsed.report_crc => {
+                    match err.downcast_ref::<unbound_bundle::bundle::CrcMismatch>() {
+                        Some(m) => Ok(serde_json::json!({
+                            "crcMismatch": { "expected": m.expected, "actual": m.actual }
+                        })
+                        .to_string()),
+                        None => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match reply {
+                Ok(json_str) => {
+                    unsafe { *out_json = NativeBuffer::from_vec(json_str.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        other => {
+            let msg = format!("unsupported Android binary call '{other}'");
+            unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
+        }
+    }
+}
+
+/// Decodes a Unity block-compressed texture level (BC/ETC2/ASTC/DXT) to RGBA8 via direct binary
+/// FFI without Base64-in-JSON overhead.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    _flags: u32,
+    blocks: *const u8,
+    blocks_len: i64,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 1;
+    }
+    unsafe { *out_buf = NativeBuffer::empty() };
+    if blocks.is_null() || blocks_len <= 0 || width == 0 || height == 0 {
+        let msg = b"invalid block texture decode arguments".to_vec();
+        unsafe { *out_buf = NativeBuffer::from_vec(msg) };
+        return 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(blocks, blocks_len as usize) };
+    match unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+        format,
+        slice,
+        width as usize,
+        height as usize,
+    ) {
+        Some(rgba) => {
+            unsafe { *out_buf = NativeBuffer::from_vec(rgba) };
+            0
+        }
+        None => {
+            let msg = format!("failed decoding block format {format} ({width}x{height})");
+            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
+        }
+    }
+}
+
+/// Loads a Unity YAML or host-baked `.udoc` binary document (`.unity`, `.prefab`, `.mat`, `.asset`,
+/// `.udoc`, `.umesh`) from APK assets and returns its `UYB2` binary node encoding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_load_documents(
     path: *const u8,
@@ -1760,11 +1951,58 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             }
         }
     }
+    // Fast path: if the resolved asset is a host-baked `.udoc` (`UYB2` binary), read its bytes
+    // directly from the APK (or disk) without extracting to `/data` or parsing YAML on device!
+    if let Some((pack_path, local_file)) = resolve_document_candidate(&req)
+        && local_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
+    {
+        match read_asset_bytes(&pack_path, &local_file) {
+            Some(bytes) if bytes.len() >= 4 && &bytes[..4] == unbound_scene::BINARY_MAGIC => {
+                unsafe { *out_buf = NativeBuffer::from_vec(bytes) };
+                return 0;
+            }
+            Some(_) => {
+                let err = format!("invalid .udoc header in {}", local_file.display());
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+            None => {
+                let err = format!("failed reading .udoc {}", local_file.display());
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+        }
+    }
     let Some(local) = resolve_local_document_path(&req) else {
         let err = format!("Android asset not found: {req}");
         unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
         return 1;
     };
+    if local
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
+    {
+        match std::fs::read(&local) {
+            Ok(bytes) if bytes.len() >= 4 && &bytes[..4] == unbound_scene::BINARY_MAGIC => {
+                unsafe { *out_buf = NativeBuffer::from_vec(bytes) };
+                return 0;
+            }
+            Ok(_) => {
+                let err = format!("invalid .udoc header in {}", local.display());
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+            Err(e) => {
+                let err = format!("failed reading .udoc {}: {e:#}", local.display());
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+        }
+    }
     if local
         .extension()
         .and_then(|e| e.to_str())
@@ -1827,27 +2065,6 @@ pub(crate) fn merge_mono_debug_option(existing: Option<&str>, opt: &str) -> Stri
         parts.push(opt);
     }
     parts.join(",")
-}
-
-/// Returns the compatibility-profile feature names enabled for `unity_version`,
-/// matching desktop `Unbound.Host` (`ProjectInfo.Features`) so legacy script GUID
-/// remapping (e.g. `ImplicitUguiReferences` for pre-package `UnityEngine.UI.dll`
-/// GUIDs) resolves identically on Android.
-pub(crate) fn compat_features_for_version(unity_version: &str) -> Vec<&'static str> {
-    let version = unity_version
-        .parse::<unbound_compat::UnityVersion>()
-        .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
-    let Ok(profile) = unbound_compat::Profile::for_version(version).or_else(|_| {
-        unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
-    }) else {
-        return Vec::new();
-    };
-    unbound_compat::Feature::ALL
-        .iter()
-        .copied()
-        .filter(|&feature| profile.has(feature))
-        .map(unbound_compat::Feature::name)
-        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -1921,24 +2138,6 @@ mod android_coreclr {
                 shutdown,
             });
         }
-    }
-
-    fn builtin_resources_for_version(unity_version: &str) -> serde_json::Value {
-        let version = unity_version
-            .parse::<unbound_compat::UnityVersion>()
-            .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
-        let Ok(profile) = unbound_compat::Profile::for_version(version).or_else(|_| {
-            unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
-        }) else {
-            return serde_json::Value::Object(Default::default());
-        };
-        let mut table: serde_json::Value =
-            serde_json::from_str(profile.builtin_resources()).unwrap_or(serde_json::Value::Null);
-        if let Some(map) = table.as_object_mut() {
-            map.remove("source");
-            map.remove("removed");
-        }
-        table
     }
 
     #[derive(Serialize)]
@@ -2633,8 +2832,8 @@ mod android_coreclr {
                 color_space: manifest.color_space,
                 transparency_sort_mode: manifest.transparency_sort_mode,
                 transparency_sort_axis: manifest.transparency_sort_axis,
-                builtins: builtin_resources_for_version(&manifest.unity_version),
-                features: compat_features_for_version(&manifest.unity_version),
+                builtins: super::builtin_resources_for_version(&manifest.unity_version),
+                features: super::compat_features_for_version(&manifest.unity_version),
                 shader_guids: manifest
                     .asset_index
                     .iter()
@@ -3334,6 +3533,10 @@ mod tests {
         let f2022 = compat_features_for_version("2022.3.20f1");
         assert!(f2022.contains(&"ImplicitUguiReferences"));
         assert!(!f2022.contains(&"RigidbodyLinearVelocity"));
+
+        // Unparseable version falls back to the measured 6000.0 profile rather than empty.
+        let fallback = compat_features_for_version("not-a-version");
+        assert!(fallback.contains(&"ImplicitUguiReferences"));
     }
 
     #[test]
@@ -3408,5 +3611,101 @@ mod tests {
                 .map(String::as_str),
             Some("22222222222222222222222222222222")
         );
+    }
+
+    #[test]
+    fn load_documents_reads_prebaked_udoc_directly() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_android_udoc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let yaml_path = dir.join("Sample.asset");
+        std::fs::write(
+            &yaml_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Sample\n",
+        )
+        .unwrap();
+        let docs = unbound_scene::read_documents(&yaml_path).unwrap();
+        let udoc_bytes = unbound_scene::encode_documents(&docs);
+        let udoc_path = dir.join("Sample.asset.udoc");
+        std::fs::write(&udoc_path, &udoc_bytes).unwrap();
+
+        let path_str = udoc_path.to_string_lossy().into_owned();
+        let mut out = NativeBuffer::empty();
+        let rc = unsafe {
+            unbound_android_load_documents(path_str.as_ptr(), path_str.len() as i32, &mut out)
+        };
+        assert_eq!(rc, 0, "expected udoc load to succeed");
+        let got = unsafe { std::slice::from_raw_parts(out.data, out.length as usize) };
+        assert_eq!(got, udoc_bytes.as_slice());
+        unsafe { unbound_android_free_buffer(out) };
+
+        // Reject corrupt .udoc header cleanly.
+        let bad_path = dir.join("Corrupt.asset.udoc");
+        std::fs::write(&bad_path, b"NOPE1234").unwrap();
+        let bad_str = bad_path.to_string_lossy().into_owned();
+        let mut bad_out = NativeBuffer::empty();
+        let bad_rc = unsafe {
+            unbound_android_load_documents(bad_str.as_ptr(), bad_str.len() as i32, &mut bad_out)
+        };
+        assert_ne!(bad_rc, 0);
+        unsafe { unbound_android_free_buffer(bad_out) };
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_binary_rejects_unknown_method_and_empty_bundle() {
+        let mut out_json = NativeBuffer::empty();
+        let mut out_blob = NativeBuffer::empty();
+        let method = "unknown-op";
+        let req = "{}";
+        let rc = unsafe {
+            unbound_android_call_binary(
+                method.as_ptr(),
+                method.len() as i32,
+                req.as_ptr(),
+                req.len() as i32,
+                std::ptr::null(),
+                0,
+                &mut out_json,
+                &mut out_blob,
+            )
+        };
+        assert_ne!(rc, 0);
+        let err_text = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                out_json.data,
+                out_json.length as usize,
+            ))
+            .into_owned()
+        };
+        assert!(err_text.contains("unsupported Android binary call"));
+        unsafe {
+            unbound_android_free_buffer(out_json);
+            unbound_android_free_buffer(out_blob);
+        }
+
+        let mut out_json2 = NativeBuffer::empty();
+        let mut out_blob2 = NativeBuffer::empty();
+        let method2 = "bundle-open";
+        let rc2 = unsafe {
+            unbound_android_call_binary(
+                method2.as_ptr(),
+                method2.len() as i32,
+                req.as_ptr(),
+                req.len() as i32,
+                std::ptr::null(),
+                0,
+                &mut out_json2,
+                &mut out_blob2,
+            )
+        };
+        assert_ne!(rc2, 0);
+        unsafe {
+            unbound_android_free_buffer(out_json2);
+            unbound_android_free_buffer(out_blob2);
+        }
     }
 }

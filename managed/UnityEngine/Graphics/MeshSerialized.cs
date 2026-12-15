@@ -86,22 +86,35 @@ namespace UnityEngine
             var positions = Channel(0);
             var verts = new Vector3[count];
             if (positions != null)
+            {
+                int d0 = Dim(0);
                 for (int v = 0; v < count; v++)
-                    verts[v] = new Vector3(positions[v * Dim(0)], Dim(0) > 1 ? positions[v * Dim(0) + 1] : 0f, Dim(0) > 2 ? positions[v * Dim(0) + 2] : 0f);
-            vertices = verts;
+                {
+                    int b = v * d0;
+                    verts[v] = new Vector3(positions[b], d0 > 1 ? positions[b + 1] : 0f, d0 > 2 ? positions[b + 2] : 0f);
+                }
+            }
+            AdoptVertices(verts);
             var normalValues = Channel(1);
             if (normalValues != null)
             {
                 var n = new Vector3[count];
                 for (int v = 0; v < count; v++) n[v] = new Vector3(normalValues[v * 3], normalValues[v * 3 + 1], normalValues[v * 3 + 2]);
-                normals = n;
+                m_Normals = n;
+                InvalidatePackedChannel(VertexAttribute.Normal);
             }
             var tangentValues = Channel(2);
             if (tangentValues != null)
             {
                 var t = new Vector4[count];
-                for (int v = 0; v < count; v++) t[v] = new Vector4(tangentValues[v * 4], tangentValues[v * 4 + 1], tangentValues[v * 4 + 2], Dim(2) > 3 ? tangentValues[v * 4 + 3] : 1f);
-                tangents = t;
+                int d2 = Dim(2);
+                for (int v = 0; v < count; v++)
+                {
+                    int b = v * d2;
+                    t[v] = new Vector4(tangentValues[b], d2 > 1 ? tangentValues[b + 1] : 0f, d2 > 2 ? tangentValues[b + 2] : 0f, d2 > 3 ? tangentValues[b + 3] : 1f);
+                }
+                m_Tangents = t;
+                InvalidatePackedChannel(VertexAttribute.Tangent);
             }
             var colorValues = Channel(3);
             if (colorValues != null)
@@ -109,30 +122,24 @@ namespace UnityEngine
                 var c = new Color[count];
                 int d = Dim(3);
                 for (int v = 0; v < count; v++)
-                    c[v] = new Color(colorValues[v * d], d > 1 ? colorValues[v * d + 1] : 0f, d > 2 ? colorValues[v * d + 2] : 0f, d > 3 ? colorValues[v * d + 3] : 1f);
-                colors = c;
+                {
+                    int b = v * d;
+                    c[v] = new Color(colorValues[b], d > 1 ? colorValues[b + 1] : 0f, d > 2 ? colorValues[b + 2] : 0f, d > 3 ? colorValues[b + 3] : 1f);
+                }
+                SetColorsFloatSpan(c);
             }
             for (int uv = 0; uv < 8; uv++)
             {
                 var values = Channel(4 + uv);
                 if (values == null) continue;
                 int d = Dim(4 + uv);
-                var list = new List<Vector4>(count);
+                var arr = new Vector4[count];
                 for (int v = 0; v < count; v++)
-                    list.Add(new Vector4(values[v * d], d > 1 ? values[v * d + 1] : 0f, d > 2 ? values[v * d + 2] : 0f, d > 3 ? values[v * d + 3] : 0f));
-                if (d <= 2)
                 {
-                    var two = new List<Vector2>(count);
-                    foreach (var x in list) two.Add(x);
-                    SetUVs(uv, two);
+                    int b = v * d;
+                    arr[v] = new Vector4(values[b], d > 1 ? values[b + 1] : 0f, d > 2 ? values[b + 2] : 0f, d > 3 ? values[b + 3] : 0f);
                 }
-                else if (d == 3)
-                {
-                    var three = new List<Vector3>(count);
-                    foreach (var x in list) three.Add(x);
-                    SetUVs(uv, three);
-                }
-                else SetUVs(uv, list);
+                SetUVsInternal(uv, arr, d <= 2 ? 2 : (d == 3 ? 3 : 4));
             }
             var weights = Channel(12);
             var bones = Channel(13);

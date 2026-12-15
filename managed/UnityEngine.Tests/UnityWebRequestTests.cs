@@ -270,6 +270,19 @@ namespace UnityEngine.Tests
                     var withQuery = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.OriginalString + "?v=1#frag");
                     Assert.Equal(resolved, withQuery);
 
+                    // Four-slash POSIX file:////... URIs (produced by concatenating "file:///" + "/abs/path")
+                    // must normalize to a single leading slash rather than "//abs/path".
+                    var fourSlash = "file:///" + path;
+                    var fourSlashUri = new Uri(fourSlash);
+                    var resolvedFour = UnityWebRequest.ResolveLocalFilePath(fourSlashUri, fourSlash);
+                    Assert.Equal(path, resolvedFour);
+                    Assert.False(resolvedFour.StartsWith("//", StringComparison.Ordinal));
+                    using var reqFourSlash = UnityWebRequest.Get(fourSlash);
+                    reqFourSlash.SendWebRequest();
+                    Wait(reqFourSlash);
+                    Assert.Equal(UnityWebRequest.Result.Success, reqFourSlash.result);
+                    Assert.Equal("from disk", reqFourSlash.downloadHandler.text);
+
                     // Non-file:// UNC syntax Uris must retain their file:// scheme rather than falling through to http://.
                     var uncUri = new Uri(@"\\host\share\file.txt");
                     using var reqUnc = new UnityWebRequest();
