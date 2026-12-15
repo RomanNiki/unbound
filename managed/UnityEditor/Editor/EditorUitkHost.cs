@@ -32,9 +32,7 @@ namespace Unbound.Editor
 
         sealed class PanelInteractionState
         {
-            internal WeakReference<VisualElement> LastPressed;
             internal Vector2 LastPointerPos;
-            internal int PressedButtonsMask;
         }
 
         static PanelInteractionState StateFor(Panel panel) => s_PanelStates.GetOrCreateValue(panel);
@@ -126,13 +124,11 @@ namespace Unbound.Editor
             var pos = new Vector2(x, y);
 
             state.LastPointerPos = pos;
-            if (button >= 0 && button < 5) state.PressedButtonsMask |= 1 << button;
 
             PointerDeviceState.SavePointerPosition(PointerId.mousePointerId, pos, panel, panel.contextType);
             PointerDeviceState.PressButton(PointerId.mousePointerId, button);
 
             var picked = panel.Pick(pos) ?? root;
-            state.LastPressed = new WeakReference<VisualElement>(picked);
 
             // Focus nearest focusable ancestor when clicking inside the panel.
             for (var cur = picked; cur != null; cur = cur.hierarchy.parent)
@@ -182,7 +178,6 @@ namespace Unbound.Editor
             var mods = DecodeModifiers(obj);
             var pos = new Vector2(x, y);
             state.LastPointerPos = pos;
-            if (button >= 0 && button < 5) state.PressedButtonsMask &= ~(1 << button);
 
             PointerDeviceState.SavePointerPosition(PointerId.mousePointerId, pos, panel, panel.contextType);
             PointerDeviceState.ReleaseButton(PointerId.mousePointerId, button);
@@ -196,7 +191,6 @@ namespace Unbound.Editor
                 pe.target = target;
                 panel.SendEvent(pe);
             }
-            state.LastPressed = null;
         }
 
         static void DispatchWheel(Panel panel, VisualElement root, JsonObject obj)
@@ -296,20 +290,6 @@ namespace Unbound.Editor
             }
         }
 
-        static VisualElement FindCommonAncestor(VisualElement a, VisualElement b)
-        {
-            if (a == null || b == null) return null;
-            if (ReferenceEquals(a, b)) return a;
-            for (var ca = a; ca != null; ca = ca.hierarchy.parent)
-            {
-                for (var cb = b; cb != null; cb = cb.hierarchy.parent)
-                {
-                    if (ReferenceEquals(ca, cb)) return ca;
-                }
-            }
-            return null;
-        }
-
         // ── 2. Layout-Driven UI Toolkit VisualElement Stream Emitter ─────────────────────────────
 
         internal static List<GuiStreamCommand> RecordVisualElementCanvas(
@@ -323,7 +303,7 @@ namespace Unbound.Editor
             out bool changed)
         {
             bool panelEventDispatched = DispatchPanelEvents(panel, root, events);
-            if (panel != null && !panel.disposed)
+            if (!panelEventDispatched && panel != null && !panel.disposed)
                 EditorWindow.TickPanel(panel);
 
             var cmds = EditorGuiStream.Record(scopeId, events, () =>
@@ -387,7 +367,13 @@ namespace Unbound.Editor
                 }
 
                 // 2. Custom generateVisualContent (Painter2D strokes/fills, MeshGenerationContext.Allocate/DrawMesh/DrawVectorImage).
-                if (hasArea && el.generateVisualContent != null && !(el is ImmediateModeElement))
+                // Skip built-in TextElement/Image/IMGUIContainer/ImmediateModeElement handlers to avoid redundant shaping or duplicate VectorImage meshes.
+                if (hasArea
+                    && el.generateVisualContent != null
+                    && !(el is ImmediateModeElement)
+                    && !(el is Image)
+                    && !(el is IMGUIContainer)
+                    && !(el is TextElement && ReferenceEquals(el.generateVisualContent.Target, el)))
                 {
                     EmitGenerateVisualContent(el, opacity);
                 }
@@ -597,9 +583,12 @@ namespace Unbound.Editor
                         var so = propField.serializedObject ?? serializedObject;
                         if (hasArea && so != null && !string.IsNullOrEmpty(propField.bindingPath))
                         {
+                            bool ownSo = !ReferenceEquals(so, serializedObject);
+                            if (ownSo) so.UpdateIfRequiredOrScript();
                             var prop = so.FindProperty(propField.bindingPath);
                             if (prop != null)
                             {
+                                bool prevGuiChanged = GUI.changed;
                                 EditorGuiStream.Emit(new GuiStreamCommand
                                 {
                                     Id = EditorGuiStream.NextId(),
@@ -615,6 +604,9 @@ namespace Unbound.Editor
                                     Kind = "imgui_substream_end",
                                     Enabled = GUI.enabled,
                                 });
+                                if (ownSo && GUI.changed)
+                                    so.ApplyModifiedProperties();
+                                if (prevGuiChanged) GUI.changed = true;
                             }
                         }
                         return;
@@ -965,9 +957,12 @@ namespace Unbound.Editor
             bool open = foldout.value;
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadBool(ev.Value, out bool next))
             {
+                bool expanding = !open && next;
                 foldout.value = next;
                 open = foldout.value;
                 EditorGuiStream.MarkChanged();
+                if (expanding && foldout.elementPanel is Panel fp && !fp.disposed)
+                    EditorWindow.TickPanel(fp);
             }
 
             Rect headerRect = new Rect(wb.x, wb.y, wb.width, MathF.Min(22f, wb.height));
@@ -1122,6 +1117,9 @@ namespace Unbound.Editor
                 value = next;
                 EditorGuiStream.MarkChanged();
             }
+            double safeLow = float.IsFinite(low) ? low : 0.0;
+            double safeHigh = float.IsFinite(high) ? high : Math.Max(safeLow + 1.0, 1.0);
+            double safeVal = float.IsFinite(value) ? value : safeLow;
             EditorGuiStream.Emit(new GuiStreamCommand
             {
                 Id = id,
@@ -1130,9 +1128,9 @@ namespace Unbound.Editor
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
-                Value = JsonValue.Create(float.IsFinite(value) ? value : low),
-                Min = float.IsFinite(low) ? low : 0.0,
-                Max = float.IsFinite(high) ? high : 1.0,
+                Value = JsonValue.Create(safeVal),
+                Min = safeLow,
+                Max = safeHigh,
                 Enabled = GUI.enabled,
             });
         }
@@ -1228,13 +1226,39 @@ namespace Unbound.Editor
             var curVal = enumFlagsField.value;
             if (curVal == null) return;
             var enumType = curVal.GetType();
-            var names = Enum.GetNames(enumType);
-            int mask = Convert.ToInt32(curVal);
-            string id = EditorGuiStream.NextId();
-            if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadInt(ev.Value, out int nextMask))
+            var rawNames = Enum.GetNames(enumType);
+            var rawValues = Enum.GetValues(enumType);
+            var flagNames = new List<string>(rawNames.Length);
+            var flagBits = new List<long>(rawNames.Length);
+            for (int i = 0; i < rawNames.Length && flagNames.Count < 32; i++)
             {
-                enumFlagsField.value = (Enum)Enum.ToObject(enumType, nextMask);
-                mask = nextMask;
+                long bv = Convert.ToInt64(rawValues.GetValue(i));
+                if (bv == 0 || bv == -1) continue;
+                flagNames.Add(rawNames[i]);
+                flagBits.Add(bv);
+            }
+            long curRaw = Convert.ToInt64(curVal);
+            int uiMask = 0;
+            for (int i = 0; i < flagBits.Count; i++)
+            {
+                if ((curRaw & flagBits[i]) == flagBits[i])
+                    uiMask |= 1 << i;
+            }
+            string id = EditorGuiStream.NextId();
+            if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadInt(ev.Value, out int nextUiMask))
+            {
+                long nextRaw = 0;
+                for (int i = 0; i < flagBits.Count; i++)
+                {
+                    if ((nextUiMask & (1 << i)) != 0)
+                        nextRaw |= flagBits[i];
+                }
+                var underlying = Enum.GetUnderlyingType(enumType);
+                object typed = underlying == typeof(ulong)
+                    ? (object)unchecked((ulong)nextRaw)
+                    : Convert.ChangeType(nextRaw, underlying);
+                enumFlagsField.value = (Enum)Enum.ToObject(enumType, typed);
+                uiMask = nextUiMask;
                 EditorGuiStream.MarkChanged();
             }
             EditorGuiStream.Emit(new GuiStreamCommand
@@ -1245,8 +1269,8 @@ namespace Unbound.Editor
                 Tooltip = enumFlagsField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
-                Value = JsonValue.Create(mask),
-                Options = names,
+                Value = JsonValue.Create(uiMask),
+                Options = flagNames.ToArray(),
                 Enabled = GUI.enabled,
             });
         }
@@ -1342,6 +1366,7 @@ namespace Unbound.Editor
 
         static void EmitPositionedToolbarMenu(ToolbarMenu tMenu, IResolvedStyle rs, Rect wb, float opacity)
         {
+            tMenu.menu?.PrepareForDisplay(null);
             var items = tMenu.menu?.MenuItems();
             var actions = new List<DropdownMenuAction>();
             var names = new List<string>();
@@ -1349,7 +1374,9 @@ namespace Unbound.Editor
             {
                 for (int i = 0; i < items.Count; i++)
                 {
-                    if (items[i] is DropdownMenuAction act)
+                    if (items[i] is DropdownMenuAction act
+                        && (act.status & DropdownMenuAction.Status.Hidden) == 0
+                        && (act.status & DropdownMenuAction.Status.Disabled) == 0)
                     {
                         actions.Add(act);
                         names.Add(act.name ?? "");
@@ -1566,7 +1593,7 @@ namespace Unbound.Editor
             if (!float.IsFinite(vpH) || !float.IsFinite(cH) || cH <= vpH + 2f || vpH <= 16f) return;
 
             float ratio = Mathf.Clamp01(vpH / cH);
-            float thumbH = MathF.Max(20f, vpH * ratio);
+            float thumbH = MathF.Min(vpH, MathF.Max(20f, vpH * ratio));
             float maxScroll = MathF.Max(1f, cH - vpH);
             float frac = Mathf.Clamp01(sv.scrollOffset.y / maxScroll);
             float thumbY = wb.y + frac * (vpH - thumbH);

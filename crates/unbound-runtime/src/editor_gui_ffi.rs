@@ -1989,14 +1989,20 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
             (0.0, 3, false, false)
         };
         let mesh = if (ext_flags & 4) != 0 {
-            let vert_count = (r.read_u32()? as usize).min(65536);
+            let vert_count = r.read_u32()? as usize;
+            if vert_count > 65536 {
+                bail!("GUI stream mesh vertex count {vert_count} exceeds limit 65536");
+            }
             let mut positions = Vec::with_capacity(vert_count.min(1024));
             let mut colors = Vec::with_capacity(vert_count.min(1024));
             for _ in 0..vert_count {
                 positions.push([r.read_f32()?, r.read_f32()?]);
                 colors.push([r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?]);
             }
-            let idx_count = (r.read_u32()? as usize).min(196608);
+            let idx_count = r.read_u32()? as usize;
+            if idx_count > 196608 {
+                bail!("GUI stream mesh index count {idx_count} exceeds limit 196608");
+            }
             let mut indices = Vec::with_capacity(idx_count.min(2048));
             for _ in 0..idx_count {
                 indices.push(r.read_u32()?);
@@ -3067,5 +3073,36 @@ mod tests {
         assert_eq!(m.indices, vec![0, 1, 2]);
         assert_eq!(c.border_widths, Some([1.0, 0.0, 2.0, 0.0]));
         assert_eq!(c.border_colors.unwrap()[2], [0.2, 0.6, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn decode_gui_stream_v2_rejects_excessive_mesh_counts() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_GUI_STREAM_V2.to_le_bytes());
+        buf.push(1);
+        push_str(&mut buf, "W");
+        push_str(&mut buf, "T");
+        push_str(&mut buf, "");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        push_str(&mut buf, "m0");
+        push_str(&mut buf, "mesh");
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        buf.push(0); // ValNull
+        buf.push(4); // enabled
+        buf.push(4); // ext_flags: mesh
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        buf.extend_from_slice(&0u32.to_le_bytes()); // options
+        buf.extend_from_slice(&70_000u32.to_le_bytes()); // exceeds 65536 cap
+
+        let err = decode_gui_stream(&buf).expect_err("excessive vert_count must be rejected");
+        assert!(
+            err.to_string().contains("vertex count"),
+            "unexpected error: {err}"
+        );
     }
 }

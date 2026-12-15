@@ -349,5 +349,71 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain(win, EditorWindow.OpenWindows);
             EditorWindow.TickOpenPanels();
         }
+
+        [Fact]
+        public void ExpandingFoldoutViaEventImmediatelyReLayoutsAndEmitsChildrenSameFrame()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var win = EditorWindow.GetWindow<UitkHostTestWindow>("UITK Foldout");
+            try
+            {
+                win.ParamsFoldout.value = false;
+                var panel = win.EnsureEditorPanelReady(840f, 520f, 1f);
+                var collapsed = EditorUitkHost.RecordVisualElementCanvas(
+                    win.rootVisualElement, panel, 840f, 520f, null, win.GetInstanceID(),
+                    Array.Empty<GuiStreamEvent>(), out _);
+
+                var foldCmd = collapsed.Find(c => c.Kind == "foldout" && c.Label == "Settings");
+                Assert.NotNull(foldCmd);
+                Assert.DoesNotContain(collapsed, c => c.Kind == "float" && c.Label == "Intensity");
+
+                var expanded = EditorUitkHost.RecordVisualElementCanvas(
+                    win.rootVisualElement, panel, 840f, 520f, null, win.GetInstanceID(),
+                    new[] { new GuiStreamEvent { ControlId = foldCmd.Id, Kind = "change", Value = JsonValue.Create(true) } },
+                    out bool changed);
+
+                Assert.True(changed);
+                Assert.True(win.ParamsFoldout.value);
+                Assert.Contains(expanded, c => c.Kind == "float" && c.Label == "Intensity");
+            }
+            finally
+            {
+                win.Close();
+            }
+        }
+
+        private class SelfClosingUitkWindow : EditorWindow
+        {
+            public int UpdateTicks;
+            void Update()
+            {
+                UpdateTicks++;
+                Close();
+            }
+        }
+
+        [Fact]
+        public void TickOpenPanelsHandlesWindowSelfCloseWithoutSkippingSiblings()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var closing = EditorWindow.CreateInstance<SelfClosingUitkWindow>();
+            closing.Show();
+            var sibling = EditorWindow.CreateInstance<UitkHostTestWindow>();
+            sibling.Show();
+            try
+            {
+                sibling.EnsureEditorPanelReady(640f, 400f, 1f);
+                int siblingUpdatesBefore = sibling.UpdateCount;
+                EditorWindow.TickOpenPanels();
+                Assert.Equal(1, closing.UpdateTicks);
+                Assert.DoesNotContain(closing, EditorWindow.OpenWindows);
+                Assert.Equal(siblingUpdatesBefore + 1, sibling.UpdateCount);
+            }
+            finally
+            {
+                closing.Close();
+                sibling.Close();
+            }
+        }
     }
 }

@@ -805,7 +805,24 @@ namespace Unbound.UIElements
                 isHighDpi = obj is Texture2D;
             }
             if (obj == null) obj = EditorLoad(pathName);
-            if (obj == null && EditorHooks.IsEditorLoaded && (type == null || type == typeof(Texture2D)))
+            if (obj != null && type != null && !type.IsInstanceOfType(obj)) obj = null;
+            if (obj == null && Native.IsReady) obj = Resources.Load(pathName, type);
+            if (obj == null)
+            {
+                try
+                {
+                    var info = AssetDatabaseRuntime.InfoByPath(pathName);
+                    if (info != null && !string.IsNullOrEmpty(info.Guid)) obj = AssetDatabaseRuntime.LoadMain(info.Guid, type);
+                }
+                catch (Exception)
+                {
+                }
+            }
+            if (obj == null
+                && EditorHooks.IsEditorLoaded
+                && (type == null || type == typeof(Texture2D))
+                && !pathName.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                && !pathName.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
             {
                 string stem = System.IO.Path.GetFileNameWithoutExtension(pathName);
                 if (!string.IsNullOrEmpty(stem))
@@ -818,19 +835,7 @@ namespace Unbound.UIElements
                         obj = EditorLoad("icons/processed/" + stem + ".asset")
                             ?? EditorLoad("icons/" + pathName)
                             ?? EditorLoadByName(stem);
-                }
-            }
-            if (obj != null && type != null && !type.IsInstanceOfType(obj)) obj = null;
-            if (obj == null && Native.IsReady) obj = Resources.Load(pathName, type);
-            if (obj == null)
-            {
-                try
-                {
-                    var info = AssetDatabaseRuntime.InfoByPath(pathName);
-                    if (info != null && !string.IsNullOrEmpty(info.Guid)) obj = AssetDatabaseRuntime.LoadMain(info.Guid, type);
-                }
-                catch (Exception)
-                {
+                    if (obj != null && type != null && !type.IsInstanceOfType(obj)) obj = null;
                 }
             }
             if (obj is Texture2D texture)

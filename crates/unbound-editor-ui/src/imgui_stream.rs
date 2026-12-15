@@ -574,6 +574,7 @@ fn render_canvas(
     let origin = canvas_rect.min;
     let mut clip_stack: Vec<Rect> = vec![canvas_rect];
     let mut widget_consumed_pointer = false;
+    let mut text_widget_focused = false;
     let events_before = events.len();
 
     while *idx < cmds.len() {
@@ -587,13 +588,8 @@ fn render_canvas(
 
         match cmd.kind.as_str() {
             "clip_begin" => {
-                if let Some(r) = cmd.rect {
-                    let next = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(0.0), r[3].max(0.0)),
-                    )
-                    .intersect(current_clip);
-                    clip_stack.push(next);
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 0.0, 0.0)) {
+                    clip_stack.push(dst.intersect(current_clip));
                 } else {
                     clip_stack.push(current_clip);
                 }
@@ -610,12 +606,20 @@ fn render_canvas(
                 {
                     let vcount = gmesh.positions.len();
                     let mut emesh = egui::Mesh::default();
+                    let mut valid_vert = vec![false; vcount];
                     emesh.vertices.reserve(vcount);
                     for i in 0..vcount {
                         let p = gmesh.positions[i];
+                        let ok = p[0].is_finite() && p[1].is_finite();
+                        valid_vert[i] = ok;
+                        let pos = if ok {
+                            origin + Vec2::new(p[0], p[1])
+                        } else {
+                            origin
+                        };
                         let c = gmesh.colors.get(i).copied().unwrap_or([255, 255, 255, 255]);
                         emesh.vertices.push(egui::epaint::Vertex {
-                            pos: origin + Vec2::new(p[0], p[1]),
+                            pos,
                             uv: egui::epaint::WHITE_UV,
                             color: Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
                         });
@@ -623,7 +627,13 @@ fn render_canvas(
                     emesh.indices.reserve(gmesh.indices.len());
                     for tri in gmesh.indices.chunks_exact(3) {
                         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                        if i0 < vcount && i1 < vcount && i2 < vcount {
+                        if i0 < vcount
+                            && i1 < vcount
+                            && i2 < vcount
+                            && valid_vert[i0]
+                            && valid_vert[i1]
+                            && valid_vert[i2]
+                        {
                             emesh.indices.push(tri[0]);
                             emesh.indices.push(tri[1]);
                             emesh.indices.push(tri[2]);
@@ -635,45 +645,40 @@ fn render_canvas(
                 }
             }
             "texture" => {
-                if let (Some(r), Some(tex)) = (cmd.rect, cmd.texture.as_ref()) {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(0.0), r[3].max(0.0)),
-                    );
-                    if dst.width() > 0.5 && dst.height() > 0.5 && dst.intersects(current_clip) {
-                        paint_texture_in_rect(&painter, theme, dst, tex, textures);
-                    }
+                if let (Some(dst), Some(tex)) = (
+                    cmd.rect.and_then(|r| finite_rect(origin, r, 0.0, 0.0)),
+                    cmd.texture.as_ref(),
+                ) && dst.width() > 0.5
+                    && dst.height() > 0.5
+                    && dst.intersects(current_clip)
+                {
+                    paint_texture_in_rect(&painter, theme, dst, tex, textures);
                 }
             }
             "rect_fill" | "box" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(0.0), r[3].max(0.0)),
-                    );
-                    if dst.width() > 0.0 && dst.height() > 0.0 && dst.intersects(current_clip) {
-                        let radius = corner_radii_to_egui(cmd.corner_radii, is_uitk_root);
-                        if let Some(c) = cmd.color {
-                            let fill = rgba_f32_to_color32(c);
-                            if fill.a() > 0 {
-                                painter.rect_filled(dst, radius, fill);
-                            }
-                        } else if !is_uitk_root {
-                            painter.rect_filled(dst, radius, theme.panel_alt);
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 0.0, 0.0))
+                    && dst.width() > 0.0
+                    && dst.height() > 0.0
+                    && dst.intersects(current_clip)
+                {
+                    let radius = corner_radii_to_egui(cmd.corner_radii, is_uitk_root);
+                    if let Some(c) = cmd.color {
+                        let fill = rgba_f32_to_color32(c);
+                        if fill.a() > 0 {
+                            painter.rect_filled(dst, radius, fill);
                         }
-                        paint_borders(&painter, dst, radius, cmd);
-                        if !cmd.text.is_empty() {
-                            painter.text(
-                                dst.center(),
-                                egui::Align2::CENTER_CENTER,
-                                &cmd.text,
-                                FontId::proportional(effective_font_size(
-                                    cmd.font_size,
-                                    LABEL_FONT,
-                                )),
-                                theme.text,
-                            );
-                        }
+                    } else if !is_uitk_root {
+                        painter.rect_filled(dst, radius, theme.panel_alt);
+                    }
+                    paint_borders(&painter, dst, radius, cmd);
+                    if !cmd.text.is_empty() {
+                        painter.text(
+                            dst.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &cmd.text,
+                            FontId::proportional(effective_font_size(cmd.font_size, LABEL_FONT)),
+                            theme.text,
+                        );
                     }
                 }
             }
@@ -703,17 +708,16 @@ fn render_canvas(
                     let pts: Vec<Pos2> = cmd
                         .points
                         .iter()
+                        .filter(|p| p[0].is_finite() && p[1].is_finite())
                         .map(|p| origin + Vec2::new(p[0], p[1]))
                         .collect();
-                    painter.add(egui::Shape::line(pts, stroke));
+                    if pts.len() >= 2 {
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
                 }
             }
             "label" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(0.0), r[3].max(0.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 0.0, 0.0)) {
                     let text = if cmd.text.is_empty() {
                         &cmd.label
                     } else {
@@ -761,11 +765,7 @@ fn render_canvas(
                 }
             }
             "button" | "toolbar_button" | "dropdown_button" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(14.0), r[3].max(14.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 14.0, 14.0)) {
                     if dst.intersects(current_clip) {
                         let title = if cmd.text.is_empty() {
                             &cmd.label
@@ -834,8 +834,10 @@ fn render_canvas(
                                 text_col,
                             );
                         }
-                        if cmd.enabled && resp.clicked() {
+                        if resp.hovered() || resp.is_pointer_button_down_on() || resp.clicked() {
                             widget_consumed_pointer = true;
+                        }
+                        if cmd.enabled && resp.clicked() {
                             events.push(GuiEvent {
                                 control_id: cmd.id.clone(),
                                 kind: "click".into(),
@@ -849,11 +851,7 @@ fn render_canvas(
                 }
             }
             "toggle" | "toolbar_toggle" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(14.0), r[3].max(14.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 14.0, 14.0)) {
                     if dst.intersects(current_clip) {
                         let cur = cmd.value.as_bool().unwrap_or(false);
                         let id = ui.make_persistent_id((id_prefix, "ctog", &cmd.id, *idx));
@@ -984,8 +982,10 @@ fn render_canvas(
                                 }
                             }
                         }
-                        if cmd.enabled && resp.clicked() {
+                        if resp.hovered() || resp.is_pointer_button_down_on() || resp.clicked() {
                             widget_consumed_pointer = true;
+                        }
+                        if cmd.enabled && resp.clicked() {
                             events.push(GuiEvent {
                                 control_id: cmd.id.clone(),
                                 kind: "change".into(),
@@ -999,11 +999,7 @@ fn render_canvas(
                 }
             }
             "foldout" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(20.0), r[3].max(16.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 20.0, 16.0)) {
                     if dst.intersects(current_clip) {
                         let open = cmd.value.as_bool().unwrap_or(true);
                         let id = ui.make_persistent_id((id_prefix, "cfold", &cmd.id, *idx));
@@ -1052,8 +1048,10 @@ fn render_canvas(
                                 theme.text_3
                             },
                         );
-                        if cmd.enabled && resp.clicked() {
+                        if resp.hovered() || resp.is_pointer_button_down_on() || resp.clicked() {
                             widget_consumed_pointer = true;
+                        }
+                        if cmd.enabled && resp.clicked() {
                             events.push(GuiEvent {
                                 control_id: cmd.id.clone(),
                                 kind: "change".into(),
@@ -1064,11 +1062,7 @@ fn render_canvas(
                 }
             }
             "text" | "text_area" | "search_field" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(24.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 24.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let mut val = cmd.value.as_str().unwrap_or("").to_string();
                         let is_search = cmd.kind == "search_field";
@@ -1119,7 +1113,14 @@ fn render_canvas(
                                 )))
                         };
                         let resp = child.add_sized(input_rect.size(), edit);
-                        if resp.hovered() || resp.has_focus() || resp.clicked() {
+                        if resp.has_focus() {
+                            text_widget_focused = true;
+                        }
+                        if resp.hovered()
+                            || resp.is_pointer_button_down_on()
+                            || resp.has_focus()
+                            || resp.clicked()
+                        {
                             widget_consumed_pointer = true;
                         }
                         if resp.changed() {
@@ -1133,11 +1134,7 @@ fn render_canvas(
                 }
             }
             "float" | "double" | "int" | "long" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(28.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 28.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1186,18 +1183,22 @@ fn render_canvas(
                             }
                             r
                         };
-                        if resp.hovered() || resp.has_focus() || resp.clicked() || resp.dragged() {
+                        if resp.has_focus() {
+                            text_widget_focused = true;
+                        }
+                        if resp.hovered()
+                            || resp.is_pointer_button_down_on()
+                            || resp.has_focus()
+                            || resp.clicked()
+                            || resp.dragged()
+                        {
                             widget_consumed_pointer = true;
                         }
                     }
                 }
             }
             "slider" | "int_slider" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(48.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 48.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1232,15 +1233,38 @@ fn render_canvas(
                         );
                         let (mut t, value_text) = if cmd.kind == "int_slider" {
                             let val = cmd.value.as_i64().unwrap_or(0);
-                            let min = cmd.min.unwrap_or(0.0) as i64;
-                            let max = (cmd.max.unwrap_or(100.0) as i64).max(min.saturating_add(1));
-                            let frac = ((val - min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
+                            let min_f = cmd.min.filter(|v| v.is_finite()).unwrap_or(0.0);
+                            let max_f = cmd.max.filter(|v| v.is_finite()).unwrap_or(100.0);
+                            let min = min_f.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                            let max = (max_f.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+                                .max(min.saturating_add(1));
+                            let span = (max as f64 - min as f64).max(1.0);
+                            let frac = ((val as f64 - min as f64) / span).clamp(0.0, 1.0) as f32;
                             (frac, val.to_string())
                         } else {
-                            let val = cmd.value.as_f64().unwrap_or(0.0) as f32;
-                            let min = cmd.min.unwrap_or(0.0) as f32;
-                            let max = (cmd.max.unwrap_or(1.0) as f32).max(min + 1e-4);
-                            let frac = ((val - min) / (max - min)).clamp(0.0, 1.0);
+                            let min = cmd
+                                .min
+                                .filter(|v| v.is_finite())
+                                .map(|v| v as f32)
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(0.0);
+                            let max = cmd
+                                .max
+                                .filter(|v| v.is_finite())
+                                .map(|v| v as f32)
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(1.0)
+                                .max(min + 1e-4);
+                            let val = cmd
+                                .value
+                                .as_f64()
+                                .filter(|v| v.is_finite())
+                                .map(|v| v as f32)
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(min);
+                            let span = (max - min).max(1e-4);
+                            let frac = ((val - min) / span).clamp(0.0, 1.0);
+                            let frac = if frac.is_finite() { frac } else { 0.0 };
                             (frac, format!("{val:.2}"))
                         };
                         if cmd.enabled
@@ -1251,18 +1275,35 @@ fn render_canvas(
                             widget_consumed_pointer = true;
                             t = ((pos.x - track_area.min.x) / track_area.width()).clamp(0.0, 1.0);
                             if cmd.kind == "int_slider" {
-                                let min = cmd.min.unwrap_or(0.0) as i64;
-                                let max =
-                                    (cmd.max.unwrap_or(100.0) as i64).max(min.saturating_add(1));
-                                let next = min + ((max - min) as f32 * t).round() as i64;
+                                let min_f = cmd.min.filter(|v| v.is_finite()).unwrap_or(0.0);
+                                let max_f = cmd.max.filter(|v| v.is_finite()).unwrap_or(100.0);
+                                let min = min_f.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                                let max = (max_f.clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+                                    .max(min.saturating_add(1));
+                                let span = (max as f64 - min as f64).max(1.0);
+                                let next = (min as f64 + span * (t as f64))
+                                    .round()
+                                    .clamp(min as f64, max as f64)
+                                    as i64;
                                 events.push(GuiEvent {
                                     control_id: cmd.id.clone(),
                                     kind: "change".into(),
                                     value: json!(next),
                                 });
                             } else {
-                                let min = cmd.min.unwrap_or(0.0) as f32;
-                                let max = (cmd.max.unwrap_or(1.0) as f32).max(min + 1e-4);
+                                let min = cmd
+                                    .min
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| v as f32)
+                                    .filter(|v| v.is_finite())
+                                    .unwrap_or(0.0);
+                                let max = cmd
+                                    .max
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| v as f32)
+                                    .filter(|v| v.is_finite())
+                                    .unwrap_or(1.0)
+                                    .max(min + 1e-4);
                                 let next = min + (max - min) * t;
                                 events.push(GuiEvent {
                                     control_id: cmd.id.clone(),
@@ -1270,7 +1311,7 @@ fn render_canvas(
                                     value: json!(next),
                                 });
                             }
-                        } else if resp.hovered() {
+                        } else if resp.hovered() || resp.is_pointer_button_down_on() {
                             widget_consumed_pointer = true;
                         }
                         let rail_h = 4.0;
@@ -1328,11 +1369,7 @@ fn render_canvas(
                 }
             }
             "color" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(32.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 32.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1368,11 +1405,7 @@ fn render_canvas(
                 }
             }
             "popup" | "enum_popup" | "mask" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 36.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1487,11 +1520,7 @@ fn render_canvas(
                 }
             }
             "object_field" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 36.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1560,11 +1589,7 @@ fn render_canvas(
                 }
             }
             "curve" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 36.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1590,6 +1615,7 @@ fn render_canvas(
                             let pts: Vec<Pos2> = cmd
                                 .points
                                 .iter()
+                                .filter(|p| p[0].is_finite() && p[1].is_finite())
                                 .map(|p| {
                                     Pos2::new(
                                         input_rect.min.x
@@ -1599,17 +1625,15 @@ fn render_canvas(
                                     )
                                 })
                                 .collect();
-                            painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+                            if pts.len() >= 2 {
+                                painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+                            }
                         }
                     }
                 }
             }
             "gradient" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 36.0, 18.0)) {
                     if dst.intersects(current_clip) {
                         let input_rect = paint_positioned_field_label(
                             &painter,
@@ -1629,6 +1653,7 @@ fn render_canvas(
                                 let t = stop
                                     .get("t")
                                     .and_then(Value::as_f64)
+                                    .filter(|v| v.is_finite())
                                     .unwrap_or(0.0)
                                     .clamp(0.0, 1.0) as f32;
                                 let x = inner.min.x + t * inner.width();
@@ -1669,13 +1694,14 @@ fn render_canvas(
                 }
             }
             "progress_bar" => {
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(32.0), r[3].max(14.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 32.0, 14.0)) {
                     if dst.intersects(current_clip) {
-                        let frac = cmd.value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                        let frac = cmd
+                            .value
+                            .as_f64()
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0) as f32;
                         painter.rect_filled(dst, CornerRadius::same(3), theme.input);
                         if frac > 0.0 {
                             let fill_rect = Rect::from_min_size(
@@ -1709,18 +1735,18 @@ fn render_canvas(
             "imgui_substream_begin" => {
                 let end_idx =
                     find_matching_end(cmds, *idx, "imgui_substream_begin", "imgui_substream_end");
-                if let Some(r) = cmd.rect {
-                    let dst = Rect::from_min_size(
-                        origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(16.0), r[3].max(16.0)),
-                    );
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 16.0, 16.0)) {
+                    let clipped_dst = dst.intersect(current_clip);
                     if dst.intersects(current_clip) {
+                        if ui.rect_contains_pointer(clipped_dst) {
+                            widget_consumed_pointer = true;
+                        }
                         let mut child = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(dst)
                                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
                         );
-                        child.set_clip_rect(dst.intersect(current_clip));
+                        child.set_clip_rect(clipped_dst);
                         let mut sub_idx = *idx;
                         render_slice(
                             &mut child,
@@ -1746,9 +1772,28 @@ fn render_canvas(
     }
 
     // Forward real UI Toolkit pointer, wheel, drag, keyboard, and context-menu events into IPanel.
-    if is_uitk_root && events.len() == events_before && !widget_consumed_pointer {
-        collect_uitk_panel_events(ui, &canvas_resp, canvas_rect, origin, events);
+    if is_uitk_root {
+        let suppress_pointer_buttons = widget_consumed_pointer || events.len() != events_before;
+        collect_uitk_panel_events(
+            ui,
+            &canvas_resp,
+            canvas_rect,
+            origin,
+            suppress_pointer_buttons,
+            text_widget_focused,
+            events,
+        );
     }
+}
+
+fn finite_rect(origin: Pos2, r: [f32; 4], min_w: f32, min_h: f32) -> Option<Rect> {
+    if !r.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(Rect::from_min_size(
+        origin + Vec2::new(r[0], r[1]),
+        Vec2::new(r[2].max(min_w), r[3].max(min_h)),
+    ))
 }
 
 fn corner_radii_to_egui(radii: [f32; 4], zero_default: bool) -> CornerRadius {
@@ -1777,11 +1822,12 @@ fn effective_font_size(fs: f32, fallback: f32) -> f32 {
 }
 
 fn brighten_color32(c: Color32, delta: u8) -> Color32 {
+    let a = c.a();
     Color32::from_rgba_premultiplied(
-        c.r().saturating_add(delta),
-        c.g().saturating_add(delta),
-        c.b().saturating_add(delta),
-        c.a(),
+        c.r().saturating_add(delta).min(a),
+        c.g().saturating_add(delta).min(a),
+        c.b().saturating_add(delta).min(a),
+        a,
     )
 }
 
@@ -2032,13 +2078,16 @@ fn collect_uitk_panel_events(
     canvas_resp: &egui::Response,
     canvas_rect: Rect,
     origin: Pos2,
+    suppress_pointer_buttons: bool,
+    text_widget_focused: bool,
     events: &mut Vec<GuiEvent>,
 ) {
     let hovered = canvas_resp.hovered();
     let dragging = canvas_resp.dragged();
-    let has_focus = canvas_resp.has_focus();
-    let wants_kb = ui.ctx().egui_wants_keyboard_input();
+    let pointer_over_canvas = hovered || ui.rect_contains_pointer(canvas_rect);
+    let mut has_focus = canvas_resp.has_focus();
 
+    let mut request_canvas_focus = false;
     ui.input(|inp| {
         let mods = egui_modifiers_bits(inp.modifiers);
         for ev in &inp.events {
@@ -2048,9 +2097,13 @@ fn collect_uitk_panel_events(
                     button,
                     pressed,
                     modifiers,
-                } => {
-                    if !canvas_rect.contains(*pos) && !dragging {
+                } if !suppress_pointer_buttons => {
+                    if !((hovered && canvas_rect.contains(*pos)) || dragging) {
                         continue;
+                    }
+                    if *pressed && *button == egui::PointerButton::Primary {
+                        request_canvas_focus = true;
+                        has_focus = true;
                     }
                     let local = *pos - origin;
                     let btn = match button {
@@ -2075,7 +2128,7 @@ fn collect_uitk_panel_events(
                             "mods": mb,
                         }),
                     });
-                    if !*pressed && btn == 1 && canvas_rect.contains(*pos) {
+                    if !*pressed && btn == 1 && hovered && canvas_rect.contains(*pos) {
                         events.push(GuiEvent {
                             control_id: "__uitk__".into(),
                             kind: "context_menu".into(),
@@ -2088,7 +2141,7 @@ fn collect_uitk_panel_events(
                     pressed,
                     modifiers,
                     ..
-                } if has_focus && !wants_kb => {
+                } if has_focus && !text_widget_focused => {
                     let kc = egui_key_to_unity_keycode(*key);
                     if kc != 0 {
                         events.push(GuiEvent {
@@ -2106,7 +2159,7 @@ fn collect_uitk_panel_events(
                         });
                     }
                 }
-                egui::Event::Text(txt) if has_focus && !wants_kb && !txt.is_empty() => {
+                egui::Event::Text(txt) if has_focus && !text_widget_focused && !txt.is_empty() => {
                     events.push(GuiEvent {
                         control_id: "__uitk__".into(),
                         kind: "key_down".into(),
@@ -2121,7 +2174,8 @@ fn collect_uitk_panel_events(
             }
         }
 
-        if dragging
+        if !suppress_pointer_buttons
+            && dragging
             && let Some(pos) = inp.pointer.interact_pos()
             && inp.pointer.delta().length_sq() > 0.25
         {
@@ -2151,7 +2205,7 @@ fn collect_uitk_panel_events(
             });
         }
 
-        if hovered && inp.smooth_scroll_delta.length_sq() > 0.01 {
+        if pointer_over_canvas && inp.smooth_scroll_delta.length_sq() > 0.01 {
             let pos = inp
                 .pointer
                 .hover_pos()
@@ -2170,6 +2224,9 @@ fn collect_uitk_panel_events(
             });
         }
     });
+    if request_canvas_focus {
+        canvas_resp.request_focus();
+    }
 }
 
 fn paint_texture_in_rect(
@@ -3264,6 +3321,159 @@ mod tests {
                 .any(|e| e.control_id == "__uitk__" && e.kind == "pointer_down"),
             "expected __uitk__ pointer_down event, got {events:?}"
         );
+
+        // 3. After clicking the empty canvas it holds focus and forwards key_down to __uitk__.
+        let mut key_input = egui::RawInput::default();
+        key_input.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_test_ui(&ctx, key_input, |ui| {
+            ui.set_width(640.0);
+            ui.set_height(420.0);
+            events = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:uitk:1",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| e.control_id == "__uitk__" && e.kind == "key_down"),
+            "focused UITK canvas must forward key_down, got {events:?}"
+        );
+
+        // 4. Scrolling the mouse wheel while hovering over a positioned slider still forwards wheel to __uitk__.
+        let slider_pos = Pos2::new(120.0, 162.0);
+        let mut wheel_input = egui::RawInput::default();
+        wheel_input
+            .events
+            .push(egui::Event::PointerMoved(slider_pos));
+        wheel_input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_test_ui(&ctx, wheel_input, |ui| {
+            ui.set_width(640.0);
+            ui.set_height(420.0);
+            events = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:uitk:1",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| e.control_id == "__uitk__" && e.kind == "wheel"),
+            "wheel over positioned child control must still forward to __uitk__, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn uitk_canvas_handles_non_finite_and_extreme_values_without_panic() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let mut foldouts = HashMap::new();
+        let textures = HashMap::new();
+        let cmds = vec![
+            GuiCmd {
+                id: "__uitk_root__".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 400.0, 300.0]),
+                value: Value::Bool(true),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "nan_rect".into(),
+                kind: "rect_fill".into(),
+                rect: Some([f32::NAN, 0.0, f32::INFINITY, 20.0]),
+                color: Some([1.0, 0.0, 0.0, 1.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "nan_mesh".into(),
+                kind: "mesh".into(),
+                enabled: true,
+                mesh: Some(GuiMesh {
+                    positions: vec![[f32::NAN, 1.0], [10.0, f32::INFINITY], [20.0, 20.0]],
+                    colors: vec![[255, 255, 255, 255]; 3],
+                    indices: vec![0, 1, 2],
+                }),
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "nan_poly".into(),
+                kind: "polyline".into(),
+                points: vec![[f32::NAN, 0.0], [10.0, 10.0]],
+                thickness: f32::NAN,
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "nan_curve".into(),
+                kind: "curve".into(),
+                rect: Some([10.0, 10.0, 120.0, 20.0]),
+                points: vec![[f32::NAN, 0.5], [0.5, f32::INFINITY]],
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "extreme_int_slider".into(),
+                kind: "int_slider".into(),
+                label: "Wide".into(),
+                rect: Some([10.0, 40.0, 200.0, 20.0]),
+                value: json!(0),
+                min: Some(i64::MIN as f64),
+                max: Some(i64::MAX as f64),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "nan_slider".into(),
+                kind: "slider".into(),
+                label: "Bad".into(),
+                rect: Some([10.0, 70.0, 200.0, 20.0]),
+                value: json!(0.5),
+                min: Some(f64::NAN),
+                max: Some(f64::INFINITY),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "__uitk_root_end__".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_width(400.0);
+            ui.set_height(300.0);
+            let _ = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:uitk:edge",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
     }
 
     #[test]

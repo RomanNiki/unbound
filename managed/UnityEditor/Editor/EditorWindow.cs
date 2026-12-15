@@ -482,38 +482,33 @@ namespace UnityEditor
         static bool s_DefaultEditorLightLoaded;
         static StyleSheet s_FallbackEditorDarkSheet;
         static StyleSheet s_FallbackEditorLightSheet;
+        static readonly List<EditorWindow> s_TickScratch = new List<EditorWindow>();
 
         internal static StyleSheet LoadDefaultEditorStyleSheet(bool dark)
         {
             if (dark)
             {
-                if (!s_DefaultEditorDarkLoaded)
+                if (!s_DefaultEditorDarkLoaded && Native.IsReady)
                 {
                     s_DefaultEditorDarkLoaded = true;
-                    if (Native.IsReady)
-                    {
-                        s_DefaultEditorDarkSheet =
-                            (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark_inter.uss.asset")
-                                ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark.uss.asset")) as StyleSheet;
-                        if (s_DefaultEditorDarkSheet != null)
-                            s_DefaultEditorDarkSheet.isDefaultStyleSheet = true;
-                    }
+                    s_DefaultEditorDarkSheet =
+                        (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark_inter.uss.asset")
+                            ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark.uss.asset")) as StyleSheet;
+                    if (s_DefaultEditorDarkSheet != null)
+                        s_DefaultEditorDarkSheet.isDefaultStyleSheet = true;
                 }
-                return s_DefaultEditorDarkSheet ??= BuildFallbackEditorStyleSheet(dark: true);
+                return s_DefaultEditorDarkSheet ?? BuildFallbackEditorStyleSheet(dark: true);
             }
-            if (!s_DefaultEditorLightLoaded)
+            if (!s_DefaultEditorLightLoaded && Native.IsReady)
             {
                 s_DefaultEditorLightLoaded = true;
-                if (Native.IsReady)
-                {
-                    s_DefaultEditorLightSheet =
-                        (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight_inter.uss.asset")
-                            ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight.uss.asset")) as StyleSheet;
-                    if (s_DefaultEditorLightSheet != null)
-                        s_DefaultEditorLightSheet.isDefaultStyleSheet = true;
-                }
+                s_DefaultEditorLightSheet =
+                    (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight_inter.uss.asset")
+                        ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight.uss.asset")) as StyleSheet;
+                if (s_DefaultEditorLightSheet != null)
+                    s_DefaultEditorLightSheet.isDefaultStyleSheet = true;
             }
-            return s_DefaultEditorLightSheet ??= BuildFallbackEditorStyleSheet(dark: false);
+            return s_DefaultEditorLightSheet ?? BuildFallbackEditorStyleSheet(dark: false);
         }
 
         static StyleSheet BuildFallbackEditorStyleSheet(bool dark)
@@ -577,7 +572,7 @@ namespace UnityEditor
         /// <summary>Ensures this window's Editor UI Toolkit panel is created, themed with Unity's
         /// default Editor USS stylesheet, sized to the native host viewport, initialized via
         /// <c>CreateGUI</c> once, and updated for layout, bindings, timers, and animations.</summary>
-        internal Panel EnsureEditorPanelReady(float width, float height, float pixelsPerPoint = 1f)
+        internal Panel EnsureEditorPanelReady(float width, float height, float pixelsPerPoint = 1f, bool tickPanel = true)
         {
             if (m_Panel == null || m_Panel.disposed)
             {
@@ -608,7 +603,7 @@ namespace UnityEditor
                 Message(this, "CreateGUI");
             }
 
-            TickPanel(m_Panel);
+            if (tickPanel) TickPanel(m_Panel);
             return m_Panel;
         }
 
@@ -629,19 +624,37 @@ namespace UnityEditor
         {
             int count = s_Open.Count;
             if (count == 0) return;
-            for (int i = 0; i < s_Open.Count; i++)
+            s_TickScratch.Clear();
+            for (int i = 0; i < count; i++)
+                s_TickScratch.Add(s_Open[i]);
+            try
             {
-                var w = s_Open[i];
-                if (w == null || w.m_Destroyed) continue;
-                Message(w, "Update");
-                var p = w.m_Panel;
-                if (p != null && !p.disposed)
+                for (int i = 0; i < s_TickScratch.Count; i++)
                 {
-                    p.uaScheduler.UpdateScheduledEvents();
-                    p.UaProcessPendingBindingRequests();
-                    p.UaUpdateDataBindingForRepaint();
-                    p.UpdateAnimations();
+                    var w = s_TickScratch[i];
+                    if (w == null || w.m_Destroyed) continue;
+                    Message(w, "Update");
+                    if (w.m_Destroyed) continue;
+                    var p = w.m_Panel;
+                    if (p != null && !p.disposed)
+                    {
+                        try
+                        {
+                            p.uaScheduler.UpdateScheduledEvents();
+                            p.UaProcessPendingBindingRequests();
+                            p.UaUpdateDataBindingForRepaint();
+                            p.UpdateAnimations();
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e, w);
+                        }
+                    }
                 }
+            }
+            finally
+            {
+                s_TickScratch.Clear();
             }
         }
 

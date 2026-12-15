@@ -174,7 +174,8 @@ namespace Unbound.UIElements
             if (s_Warned.Add(message)) Debug.LogWarning("UI Toolkit: " + message);
         }
 
-        static UaPainter s_EditorCapture;
+        [ThreadStatic] static UaPainter s_EditorCapture;
+        int[] m_CaptureRemap = Array.Empty<int>();
 
         /// <summary>Captures solid/vector geometry emitted by <paramref name="ve"/>'s
         /// <see cref="VisualElement.generateVisualContent"/> callback (Painter2D strokes/fills,
@@ -281,8 +282,10 @@ namespace Unbound.UIElements
                 return indices.Count >= 3;
             }
             // Filter out non-solid (text/texture) triangles while keeping solid Painter2D/VectorImage triangles.
-            var remap = new int[vCount];
-            Array.Fill(remap, -1);
+            if (p.m_CaptureRemap.Length < vCount)
+                p.m_CaptureRemap = new int[Math.Max(vCount, p.m_CaptureRemap.Length * 2)];
+            var remap = p.m_CaptureRemap;
+            Array.Fill(remap, -1, 0, vCount);
             for (int i = 0; i + 2 < iCount; i += 3)
             {
                 int a = p.Indices[i], b = p.Indices[i + 1], cIdx = p.Indices[i + 2];

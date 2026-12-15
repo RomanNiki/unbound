@@ -1921,7 +1921,7 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var onGui = ScriptMessages.Find(win.GetType(), "OnGUI", Type.EmptyTypes);
-            var vePanel = win.EnsureEditorPanelReady(effectiveW, effectiveH, pixelsPerPoint: 1f);
+            var vePanel = win.EnsureEditorPanelReady(effectiveW, effectiveH, pixelsPerPoint: 1f, tickPanel: false);
             bool hasRootVe = win.rootVisualElement != null
                 && (win.rootVisualElement.childCount > 0 || win.rootVisualElement.generateVisualContent != null);
             if (hasRootVe)
