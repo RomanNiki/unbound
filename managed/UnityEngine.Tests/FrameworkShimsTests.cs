@@ -2386,9 +2386,168 @@ public static class LoadFileProbe
                     ProjectInfo.UnboundDirectoryPath = savedUnbound;
                 }
             }
+                finally
+                {
+                    try { Directory.Delete(tempDir, recursive: true); } catch { }
+                }
+        }
+
+        [Fact]
+        public void LegacyStaticFieldToPropertyRedirect_RewritesRecycledEditorLdsfldToGetter()
+        {
+            // Synthesize a Unity 2021/2022-style precompiled editor assembly containing
+            // `ldsfld UnityEditor.EditorGUI::s_RecycledEditor; ret`.
+            var asmName = new AssemblyNameDefinition("LegacyEditorFieldProbe_" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+            using var asmDef = AssemblyDefinition.CreateAssembly(asmName, "LegacyEditorFieldProbe.dll", ModuleKind.Dll);
+            var module = asmDef.MainModule;
+
+            var objectType = module.ImportReference(typeof(object));
+            var editorGuiType = module.ImportReference(typeof(UnityEditor.EditorGUI));
+            var recycledType = module.ImportReference(typeof(UnityEditor.EditorGUI).GetNestedType("RecycledTextEditor", BindingFlags.NonPublic));
+            var legacyField = new FieldReference("s_RecycledEditor", recycledType, editorGuiType);
+
+            var probeType = new TypeDefinition("", "LegacyFieldProbe",
+                Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Abstract | Mono.Cecil.TypeAttributes.Sealed | Mono.Cecil.TypeAttributes.BeforeFieldInit,
+                objectType);
+            module.Types.Add(probeType);
+
+            var readMethod = new MethodDefinition("ReadRecycledEditor",
+                Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static,
+                objectType);
+            var il = readMethod.Body.GetILProcessor();
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ldsfld, legacyField);
+            il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+            probeType.Methods.Add(readMethod);
+
+            using var rawStream = new MemoryStream();
+            asmDef.Write(rawStream);
+            byte[] rawImage = rawStream.ToArray();
+
+            // Control: player redirect leaves editor-only static field loads untouched.
+            Assert.Same(rawImage, FrameworkShims.RedirectForPlayer(rawImage));
+
+            // Editor redirect rewrites ldsfld -> call UnityEditor.EditorGUI::get_s_RecycledEditor
+            // and adds IgnoresAccessChecksTo so calling the internal getter succeeds.
+            byte[] redirected = FrameworkShims.Redirect(rawImage);
+            Assert.NotSame(rawImage, redirected);
+
+            CollectibleContexts.Use(nameof(LegacyStaticFieldToPropertyRedirect_RewritesRecycledEditorLdsfldToGetter), context =>
+            {
+                var loaded = context.LoadFromStream(new MemoryStream(redirected));
+                var result = loaded.GetType("LegacyFieldProbe").GetMethod("ReadRecycledEditor").Invoke(null, null);
+                Assert.NotNull(result);
+                Assert.Same(UnityEditor.EditorGUI.s_RecycledEditor, result);
+            });
+        }
+
+        [Fact]
+        public void DragAndDrop_GenericData_ExposesHashtableFieldAndClearsOnPrepareStartDrag()
+        {
+            var field = typeof(UnityEditor.DragAndDrop).GetField("s_GenericData", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(field);
+            Assert.Equal(typeof(System.Collections.Hashtable), field.FieldType);
+
+            try
+            {
+                UnityEditor.DragAndDrop.PrepareStartDrag();
+                UnityEditor.DragAndDrop.SetGenericData("probe-key", "probe-value");
+                var table = Assert.IsType<System.Collections.Hashtable>(field.GetValue(null));
+                Assert.Equal("probe-value", table["probe-key"]);
+                Assert.Equal("probe-value", UnityEditor.DragAndDrop.GetGenericData("probe-key"));
+
+                UnityEditor.DragAndDrop.PrepareStartDrag();
+                Assert.Null(UnityEditor.DragAndDrop.GetGenericData("probe-key"));
+                Assert.Empty(table);
+            }
             finally
             {
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
+                UnityEditor.DragAndDrop.PrepareStartDrag();
+            }
+        }
+
+        sealed class CountingNestedPropertyDrawer : UnityEditor.PropertyDrawer
+        {
+            public int OnGuiCalls;
+            public int GetHeightCalls;
+
+            public override float GetPropertyHeight(UnityEditor.SerializedProperty property, GUIContent label)
+            {
+                GetHeightCalls++;
+                return UnityEditor.EditorGUI.GetPropertyHeight(property, label, includeChildren: false) + 12f;
+            }
+
+            public override void OnGUI(Rect position, UnityEditor.SerializedProperty property, GUIContent label)
+            {
+                OnGuiCalls++;
+                // Calling EditorGUI.PropertyField inside a PropertyDrawer must advance nesting rather
+                // than re-entering the same drawer.
+                UnityEditor.EditorGUI.PropertyField(position, property, label, includeChildren: false);
+            }
+        }
+
+        sealed class PropertyHandlerProbeHolder : ScriptableObject
+        {
+            public int value = 7;
+        }
+
+        [Fact]
+        public void PropertyHandler_ExposesPropertyDrawersFieldAndCacheForCustomDrawerNesting()
+        {
+            var handlerType = typeof(UnityEditor.Editor).Assembly.GetType("UnityEditor.PropertyHandler");
+            var cacheType = typeof(UnityEditor.Editor).Assembly.GetType("UnityEditor.PropertyHandlerCache");
+            var sauType = typeof(UnityEditor.Editor).Assembly.GetType("UnityEditor.ScriptAttributeUtility");
+            Assert.NotNull(handlerType);
+            Assert.NotNull(cacheType);
+            Assert.NotNull(sauType);
+
+            var drawersField = handlerType.GetField("m_PropertyDrawers", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(drawersField);
+            Assert.Equal(typeof(List<UnityEditor.PropertyDrawer>), drawersField.FieldType);
+
+            var holder = ScriptableObject.CreateInstance<PropertyHandlerProbeHolder>();
+            try
+            {
+                var so = new UnityEditor.SerializedObject(holder);
+                var prop = so.FindProperty("value");
+                Assert.NotNull(prop);
+
+                var drawer = new CountingNestedPropertyDrawer();
+                var handler = new UnityEditor.PropertyHandler();
+                Assert.True(handler.empty);
+                drawersField.SetValue(handler, new List<UnityEditor.PropertyDrawer> { drawer });
+                Assert.True(handler.hasPropertyDrawer);
+                Assert.False(handler.empty);
+                Assert.Same(drawer, handler.propertyDrawer);
+
+                var cache = UnityEditor.ScriptAttributeUtility.propertyHandlerCache;
+                Assert.NotNull(cache);
+                cache.SetHandler(prop, handler);
+                Assert.Same(handler, cache.GetHandler(prop));
+                Assert.Same(handler, UnityEditor.ScriptAttributeUtility.GetHandler(prop));
+
+                float h = UnityEditor.EditorGUI.GetPropertyHeight(prop, new GUIContent("Value"), includeChildren: false);
+                Assert.Equal(1, drawer.GetHeightCalls);
+                Assert.Equal(UnityEditor.EditorGUIUtility.singleLineHeight + 12f, h);
+
+                var prevEvent = Event.current;
+                try
+                {
+                    Event.current = new Event { type = EventType.Repaint };
+                    UnityEditor.EditorGUI.PropertyField(new Rect(0, 0, 200, h), prop, new GUIContent("Value"), includeChildren: false);
+                    Assert.Equal(1, drawer.OnGuiCalls);
+                }
+                finally
+                {
+                    Event.current = prevEvent;
+                }
+
+                UnityEditor.ScriptAttributeUtility.ClearGlobalCache();
+                Assert.Null(UnityEditor.ScriptAttributeUtility.propertyHandlerCache.GetHandler(prop));
+            }
+            finally
+            {
+                UnityEditor.ScriptAttributeUtility.ClearGlobalCache();
+                Object.DestroyImmediate(holder);
             }
         }
     }

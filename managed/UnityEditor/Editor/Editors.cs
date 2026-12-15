@@ -1777,7 +1777,7 @@ namespace UnityEditor
     {
         static Object[] s_Objects = Array.Empty<Object>();
         static string[] s_Paths = Array.Empty<string>();
-        static readonly Dictionary<string, object> s_Data = new Dictionary<string, object>();
+        static System.Collections.Hashtable s_GenericData = new System.Collections.Hashtable();
 
         public static Object[] objectReferences { get => s_Objects; set => s_Objects = value ?? Array.Empty<Object>(); }
 
@@ -1794,7 +1794,7 @@ namespace UnityEditor
         {
             s_Objects = Array.Empty<Object>();
             s_Paths = Array.Empty<string>();
-            s_Data.Clear();
+            s_GenericData?.Clear();
             visualMode = DragAndDropVisualMode.None;
         }
 
@@ -1804,9 +1804,13 @@ namespace UnityEditor
         [Unbound.EditorFaithful("no view takes a drop (measured: tests/projects/editorui DragAndDrop.AcceptDrag)")]
         public static void AcceptDrag() { }
 
-        public static object GetGenericData(string type) => type != null && s_Data.TryGetValue(type, out var v) ? v : null;
+        public static object GetGenericData(string type) => type != null && s_GenericData != null ? s_GenericData[type] : null;
 
-        public static void SetGenericData(string type, object data) => s_Data[type] = data;
+        public static void SetGenericData(string type, object data)
+        {
+            s_GenericData ??= new System.Collections.Hashtable();
+            s_GenericData[type] = data;
+        }
 
         // Drop handlers by the destination view's id. The table starts with the Editor's own
         // handlers for the project browser, the inspector and the hierarchy (in that order) when it

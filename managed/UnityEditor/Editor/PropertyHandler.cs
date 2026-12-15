@@ -142,6 +142,7 @@ namespace UnityEditor
             s_DrawerForType.Clear();
             s_Sets.Clear();
             s_Checked.Clear();
+            ScriptAttributeUtility.ClearGlobalCache();
         }
         static readonly Dictionary<(int, string, int), DrawerSet> s_Sets = new Dictionary<(int, string, int), DrawerSet>();
         static readonly Regex s_ArrayIndex = new Regex(@"\.Array\.data\[[0-9]+\]", RegexOptions.Compiled);
@@ -381,6 +382,216 @@ namespace UnityEditor
             }
             picked = supported ?? byBase ?? any ?? default;
             return supported != null || byBase != null || any != null;
+        }
+    }
+
+    internal partial class PropertyHandler : IDisposable
+    {
+        private List<PropertyDrawer> m_PropertyDrawers;
+        private List<DecoratorDrawer> m_DecoratorDrawers;
+        private int m_NestingLevel;
+        public string tooltip;
+        public List<ContextMenuItemAttribute> contextMenuItems;
+
+        public PropertyHandler() { }
+
+        internal PropertyHandler(DrawerSet set)
+        {
+            if (set == null) return;
+            if (set.PropertyDrawers != null && set.PropertyDrawers.Count > 0)
+                m_PropertyDrawers = new List<PropertyDrawer>(set.PropertyDrawers);
+            if (set.Decorators != null && set.Decorators.Count > 0)
+                m_DecoratorDrawers = new List<DecoratorDrawer>(set.Decorators);
+            skipDecoratorDrawers = set.SkipDecorators;
+        }
+
+        public bool hasPropertyDrawer => m_PropertyDrawers != null && m_PropertyDrawers.Count > 0;
+
+        internal PropertyDrawer propertyDrawer =>
+            hasPropertyDrawer
+                ? m_PropertyDrawers[m_NestingLevel < m_PropertyDrawers.Count ? m_NestingLevel : m_PropertyDrawers.Count - 1]
+                : null;
+
+        internal List<DecoratorDrawer> decoratorDrawers => m_DecoratorDrawers;
+
+        internal bool skipDecoratorDrawers { get; set; }
+
+        public bool empty =>
+            !hasPropertyDrawer
+            && (m_DecoratorDrawers == null || m_DecoratorDrawers.Count == 0)
+            && string.IsNullOrEmpty(tooltip)
+            && (contextMenuItems == null || contextMenuItems.Count == 0);
+
+        public bool OnGUI(Rect position, SerializedProperty property, GUIContent label, bool includeChildren)
+        {
+            EditorGUI.RequireGUI();
+            if (m_NestingLevel == 0 && !skipDecoratorDrawers && m_DecoratorDrawers != null)
+            {
+                float bottom = position.yMax;
+                foreach (var decorator in m_DecoratorDrawers)
+                {
+                    position.height = PropertyHeights.OfDecorator(decorator);
+                    if (DrawerNesting.IsGameDrawer(decorator))
+                    {
+                        float labelWidth = EditorGUIUtility.labelWidth, fieldWidth = EditorGUIUtility.fieldWidth;
+                        decorator.OnGUI(position);
+                        EditorGUIUtility.labelWidth = labelWidth;
+                        EditorGUIUtility.fieldWidth = fieldWidth;
+                    }
+                    else if (Unbound.Editor.EditorGuiStream.IsRecording)
+                    {
+                        if (decorator.attribute is HeaderAttribute ha)
+                            Unbound.Editor.EditorGuiStream.RecordHeader(ha.header);
+                        else if (decorator.attribute is SpaceAttribute sa)
+                            Unbound.Editor.EditorGuiStream.RecordSpace(sa.height);
+                    }
+                    position.y += position.height;
+                }
+                position.height = bottom - position.y;
+            }
+            var drawer = m_PropertyDrawers != null && m_NestingLevel < m_PropertyDrawers.Count
+                ? m_PropertyDrawers[m_NestingLevel]
+                : null;
+            if (!DrawerNesting.IsGameDrawer(drawer))
+                return EditorGUIControls.Property(position, property, label);
+            float oldLabelWidth = EditorGUIUtility.labelWidth, oldFieldWidth = EditorGUIUtility.fieldWidth;
+            m_NestingLevel++;
+            try
+            {
+                drawer.OnGUI(position, property.Copy(), label ?? new GUIContent(property.displayName));
+            }
+            finally
+            {
+                m_NestingLevel--;
+                EditorGUIUtility.labelWidth = oldLabelWidth;
+                EditorGUIUtility.fieldWidth = oldFieldWidth;
+            }
+            return false;
+        }
+
+        public float GetHeight(SerializedProperty property, GUIContent label, bool includeChildren)
+        {
+            float height = 0f;
+            if (m_NestingLevel == 0 && !skipDecoratorDrawers && m_DecoratorDrawers != null)
+            {
+                foreach (var decorator in m_DecoratorDrawers)
+                    height += PropertyHeights.OfDecorator(decorator);
+            }
+            var drawer = m_PropertyDrawers != null && m_NestingLevel < m_PropertyDrawers.Count
+                ? m_PropertyDrawers[m_NestingLevel]
+                : null;
+            if (DrawerNesting.IsGameDrawer(drawer))
+            {
+                m_NestingLevel++;
+                try
+                {
+                    return height + drawer.GetPropertyHeight(property.Copy(), label ?? new GUIContent(property.displayName));
+                }
+                finally
+                {
+                    m_NestingLevel--;
+                }
+            }
+            return height + PropertyHeights.OfBuiltIn(property, drawer, label, includeChildren);
+        }
+
+        public void AddMenuItems(SerializedProperty property, GenericMenu menu)
+        {
+            if (contextMenuItems == null || menu == null || property == null) return;
+            var targets = property.serializedObject?.targetObjects;
+            if (targets == null || targets.Length == 0) return;
+            var targetType = targets[0]?.GetType();
+            if (targetType == null) return;
+            foreach (var item in contextMenuItems)
+            {
+                if (item == null || string.IsNullOrEmpty(item.function)) continue;
+                var method = targetType.GetMethod(item.function,
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null, Type.EmptyTypes, null);
+                if (method == null) continue;
+                menu.AddItem(new GUIContent(item.name), false, () =>
+                {
+                    foreach (var t in targets)
+                        if (t != null) method.Invoke(t, null);
+                });
+            }
+        }
+
+        public void Dispose() { }
+    }
+
+    internal partial class PropertyHandlerCache : IDisposable
+    {
+        protected internal readonly Dictionary<int, PropertyHandler> m_PropertyHandlers = new Dictionary<int, PropertyHandler>();
+
+        public PropertyHandlerCache() { }
+
+        internal static int GetPropertyHash(SerializedProperty property)
+        {
+            if (property == null || !property.isValid) return 0;
+            var target = property.serializedObject?.targetObject;
+            if (target == null) return 0;
+            int hash = target.GetInstanceID() ^ (property.propertyPath?.GetHashCode() ?? 0);
+            if (property.propertyType == SerializedPropertyType.ObjectReference)
+                hash ^= property.objectReferenceInstanceIDValue;
+            return hash;
+        }
+
+        internal PropertyHandler GetHandler(SerializedProperty property)
+        {
+            int key = GetPropertyHash(property);
+            return key != 0 && m_PropertyHandlers.TryGetValue(key, out var handler) ? handler : null;
+        }
+
+        internal void SetHandler(SerializedProperty property, PropertyHandler handler)
+        {
+            int key = GetPropertyHash(property);
+            if (key == 0) return;
+            if (handler == null) m_PropertyHandlers.Remove(key);
+            else m_PropertyHandlers[key] = handler;
+        }
+
+        public void Clear() => m_PropertyHandlers.Clear();
+
+        public void Dispose() => m_PropertyHandlers.Clear();
+    }
+
+    internal partial class ScriptAttributeUtility
+    {
+        static PropertyHandlerCache s_GlobalCache = new PropertyHandlerCache();
+        static PropertyHandlerCache s_CurrentCache;
+        internal static Stack<PropertyDrawer> s_DrawerStack = new Stack<PropertyDrawer>();
+
+        internal static PropertyHandlerCache propertyHandlerCache
+        {
+            get => s_CurrentCache ?? (s_GlobalCache ??= new PropertyHandlerCache());
+            set => s_CurrentCache = value;
+        }
+
+        internal static bool TryGetCachedHandler(SerializedProperty property, out PropertyHandler handler)
+        {
+            var cache = s_CurrentCache ?? s_GlobalCache;
+            handler = cache?.GetHandler(property);
+            return handler != null;
+        }
+
+        internal static PropertyHandler GetHandler(SerializedProperty property)
+        {
+            if (property == null || !property.isValid) return new PropertyHandler();
+            var cache = propertyHandlerCache;
+            var cached = cache.GetHandler(property);
+            if (cached != null) return cached;
+            var handler = new PropertyHandler(DrawerDispatch.For(property));
+            cache.SetHandler(property, handler);
+            return handler;
+        }
+
+        internal static void ClearGlobalCache()
+        {
+            s_GlobalCache?.Clear();
+            s_CurrentCache?.Clear();
+            s_CurrentCache = null;
+            s_DrawerStack?.Clear();
         }
     }
 }

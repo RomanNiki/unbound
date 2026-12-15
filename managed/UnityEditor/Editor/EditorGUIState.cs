@@ -248,6 +248,8 @@ namespace UnityEditor
         public static bool PropertyField(Rect position, SerializedProperty property, GUIContent label, bool includeChildren)
         {
             RequireGUI();
+            if (ScriptAttributeUtility.TryGetCachedHandler(property, out var cachedHandler))
+                return cachedHandler.OnGUI(position, property, label, includeChildren);
             var drawers = DrawerDispatch.For(property);
             int level = DrawerNesting.LevelFor(property, out bool decorated);
             if (decorated && drawers.Decorators != null)
@@ -861,6 +863,8 @@ namespace UnityEditor
 
         internal static float Of(SerializedProperty property, GUIContent label, bool includeChildren)
         {
+            if (ScriptAttributeUtility.TryGetCachedHandler(property, out var cachedHandler))
+                return cachedHandler.GetHeight(property, label, includeChildren);
             var drawers = DrawerDispatch.For(property);
             float height = 0f;
             // A drawer measuring its own property again gets the next drawer, without the
@@ -876,14 +880,19 @@ namespace UnityEditor
                 using (DrawerNesting.Enter(property, level))
                     return height + drawer.GetPropertyHeight(property.Copy(), label ?? new GUIContent(property.displayName));
             }
+            return height + OfBuiltIn(property, drawer, label, includeChildren);
+        }
+
+        internal static float OfBuiltIn(SerializedProperty property, PropertyDrawer drawer, GUIContent label, bool includeChildren)
+        {
             switch (drawer?.attribute)
             {
                 case MultilineAttribute multiline:
-                    return height + (!EditorGUIUtility.wideMode ? Line : 0f) + Line + (multiline.lines - 1) * 13f;
+                    return (!EditorGUIUtility.wideMode ? Line : 0f) + Line + (multiline.lines - 1) * 13f;
                 case TextAreaAttribute area:
-                    return height + OfTextArea(property, area);
+                    return OfTextArea(property, area);
             }
-            return height + OfProperty(property, label, includeChildren);
+            return OfProperty(property, label, includeChildren);
         }
 
         static float OfProperty(SerializedProperty property, GUIContent label, bool includeChildren)

@@ -28,6 +28,7 @@ static class FrameworkShims
         s_Names = new HashSet<string>(s_Shims.Select(m => m.Name), StringComparer.Ordinal);
         foreach (var replaced in s_Replaced.Keys) s_Names.Add(replaced.Name);
         foreach (var replaced in s_ReplacedFields.Keys) s_Names.Add(replaced.Name);
+        foreach (var replaced in s_FieldToGetter.Keys) s_Names.Add(replaced.Name);
         foreach (var replaced in s_ReplacedWithArguments.Keys) s_Names.Add(replaced.Name);
         s_Names.Add("get_Shared");
     }
@@ -140,6 +141,19 @@ static class FrameworkShims
         [("System.Diagnostics.Stopwatch", "Frequency")] = typeof(Unbound.MonoStopwatch).GetField(nameof(Unbound.MonoStopwatch.Frequency))!,
     };
 
+    /// <summary>Static Unity fields that became static properties in Unity 6000.0: precompiled
+    /// plugins built against older Unity releases emit <c>ldsfld</c>, which Unity's AssemblyUpdater
+    /// rewrites to the matching property getter on import.</summary>
+    static readonly Dictionary<(string Type, string Name), System.Reflection.MethodInfo> s_FieldToGetter = new()
+    {
+        [("UnityEditor.EditorGUI", "s_RecycledEditor")] =
+            typeof(UnityEditor.EditorGUI).GetMethod("get_s_RecycledEditor",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)!,
+        [("UnityEngine.GUIUtility", "s_EditorScreenPointOffset")] =
+            typeof(UnityEngine.GUIUtility).GetMethod("get_s_EditorScreenPointOffset",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)!,
+    };
+
     /// <summary>Entries in <see cref="s_Replaced"/> that only apply inside the Editor host (not
     /// standalone mobile/player builds).</summary>
     static readonly HashSet<(string Type, string Name)> s_EditorOnlyReplaced = new()
@@ -179,6 +193,18 @@ static class FrameworkShims
                         && s_ReplacedFields.TryGetValue((field.DeclaringType.FullName, field.Name), out var replacementField))
                     {
                         instruction.Operand = module.ImportReference(replacementField);
+                        changed = true;
+                        continue;
+                    }
+                    if (!playerOnly
+                        && instruction.OpCode == OpCodes.Ldsfld
+                        && instruction.Operand is FieldReference getterField
+                        && s_FieldToGetter.TryGetValue((getterField.DeclaringType.FullName, getterField.Name), out var getterMethod))
+                    {
+                        instruction.OpCode = OpCodes.Call;
+                        instruction.Operand = module.ImportReference(getterMethod);
+                        if (!getterMethod.IsPublic && getterMethod.DeclaringType?.Assembly.GetName().Name is string targetAsm)
+                            AccessChecks.IgnoreChecksTo(module, targetAsm);
                         changed = true;
                         continue;
                     }

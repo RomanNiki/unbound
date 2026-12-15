@@ -894,6 +894,7 @@ namespace UnityEditor
             StripInstanceDelegates(AppDomain.CurrentDomain, oldContext);
             StripInstanceDelegates(AssemblyLoadContext.Default, oldContext);
             DragAndDrop.ClearDropHandlers();
+            DragAndDrop.PrepareStartDrag();
         }
 
         static void StripInstanceDelegates(object target, AssemblyLoadContext oldContext)
