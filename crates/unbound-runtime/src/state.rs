@@ -89,7 +89,7 @@ pub struct RuntimeState {
     /// Monotonic epoch bumped whenever in-memory import settings, prefab writes, postprocessor
     /// hooks, or scripted importer registrations change during a session.
     session_yaml_epoch: AtomicU64,
-    loader: DocumentLoader<Locator>,
+    pub(crate) loader: DocumentLoader<Locator>,
     /// Lowercased path below a `Resources` folder, without extension → assets.
     resources: RwLock<HashMap<String, Vec<Guid>>>,
     /// The asset database's roots (`Assets` and each package), as the project scanned them.
@@ -120,7 +120,7 @@ pub struct RuntimeState {
     /// TextCore's COLR layers select native hinting in the measured release family.
     pub(crate) font_colr_native_hinting: bool,
     backend: RwLock<Arc<dyn RenderBackend>>,
-    imports: AssetCache,
+    pub(crate) imports: AssetCache,
     /// Imports textures with the active build target's overrides.
     texture_importer: RwLock<TextureImporter>,
     /// Imports models as the project's release does.
@@ -2177,6 +2177,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::bundles::close(r.id);
             Ok("{}".into())
         }
+        "content-build-inspect-asset" => crate::content_build::inspect_asset(s, request),
+        "content-build-write-serialized" => crate::content_build::write_serialized(s, request),
+        "content-build-archive-bundle" => crate::content_build::archive_bundle(request),
         // What shaders declare, served directly by `RuntimeState` (with or without a renderer).
         "shader-declarations" => s.shader_declarations_req()?.shader_request(request),
         "compute-declarations" => s.shader_declarations_req()?.compute_request(request),
@@ -5575,6 +5578,10 @@ fn read_asset_script_ref(file: &Path) -> Option<(String, i64)> {
 }
 
 /// The documents of a model's prefab.
+pub(crate) fn model_documents_for_guid(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
+    model_documents(guid)
+}
+
 fn model_documents(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
     let model = imported_model(guid)?;
     let s = state();
@@ -7288,6 +7295,16 @@ fn texture_importer(s: &RuntimeState) -> TextureImporter {
     TextureImporter {
         compress: GPU_BC.load(std::sync::atomic::Ordering::Relaxed),
         ..s.texture_importer.read_or_recover().clone()
+    }
+}
+
+impl RuntimeState {
+    pub(crate) fn current_texture_importer(&self) -> TextureImporter {
+        texture_importer(self)
+    }
+
+    pub(crate) fn current_audio_importer(&self) -> AudioImporter {
+        self.audio_importer.read_or_recover().clone()
     }
 }
 

@@ -773,6 +773,687 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Result of serializing documents into a Unity binary SerializedFile (format 22).
+#[derive(Debug, Clone)]
+pub struct WrittenSerializedFile {
+    pub bytes: Vec<u8>,
+    /// Per serialized object: `(path_id, absolute_byte_offset, byte_size)`.
+    pub objects: Vec<(i64, u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FieldSchema {
+    Null,
+    Bool,
+    SInt32,
+    SInt64,
+    String,
+    TypelessData,
+    PPtr,
+    RefData,
+    Seq(Box<FieldSchema>),
+    Map(Vec<(String, FieldSchema)>),
+}
+
+type RefTypeKey = (String, String, String);
+
+fn is_pptr_map(map: &Map) -> bool {
+    map.0.len() == 2 && map.0[0].0 == "m_FileID" && map.0[1].0 == "m_PathID"
+}
+
+fn ref_entry_type_key(map: &Map) -> Option<RefTypeKey> {
+    let ty = map.get("type")?.as_map()?;
+    let get_str = |k: &str| {
+        ty.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    if ty.get("class").is_some() && map.get("data").is_some() {
+        Some((get_str("class"), get_str("ns"), get_str("asm")))
+    } else {
+        None
+    }
+}
+
+fn merge_schema(a: FieldSchema, b: FieldSchema) -> FieldSchema {
+    use FieldSchema::*;
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (Null, other) | (other, Null) => other,
+        (Seq(ea), Seq(eb)) => Seq(Box::new(merge_schema(*ea, *eb))),
+        (Map(mut ma), Map(mb)) => {
+            for (k, vb) in mb {
+                if let Some((_, va)) = ma.iter_mut().find(|(ka, _)| ka == &k) {
+                    let prev = std::mem::replace(va, Null);
+                    *va = merge_schema(prev, vb);
+                } else {
+                    ma.push((k, vb));
+                }
+            }
+            Map(ma)
+        }
+        (PPtr, Map(m)) | (Map(m), PPtr) => {
+            let pptr_map = vec![("m_FileID".into(), SInt32), ("m_PathID".into(), SInt64)];
+            merge_schema(Map(pptr_map), Map(m))
+        }
+        (Bool | SInt32 | SInt64 | String, Bool | SInt32 | SInt64 | String) => String,
+        // Preserve structured maps/seqs if mixed with a scalar/null fallback.
+        (Map(m), _) | (_, Map(m)) => Map(m),
+        (Seq(s), _) | (_, Seq(s)) => Seq(s),
+        (_, other) => other,
+    }
+}
+
+fn infer_schema(
+    field_name: &str,
+    value: &Value,
+    ref_schemas: &mut Vec<(RefTypeKey, FieldSchema)>,
+) -> FieldSchema {
+    match value {
+        Value::Null => FieldSchema::Null,
+        Value::Scalar(_) => match field_name {
+            "image data" => FieldSchema::TypelessData,
+            "m_IsStreamedSceneAssetBundle" => FieldSchema::Bool,
+            "m_PathFlags" | "preloadIndex" | "preloadSize" | "m_FileID" => FieldSchema::SInt32,
+            "m_PathID" => FieldSchema::SInt64,
+            _ => FieldSchema::String,
+        },
+        Value::Seq(items) => {
+            let mut elem = FieldSchema::Null;
+            for item in items {
+                let s = infer_schema("data", item, ref_schemas);
+                elem = merge_schema(elem, s);
+            }
+            if elem == FieldSchema::Null {
+                elem = FieldSchema::String;
+            }
+            FieldSchema::Seq(Box::new(elem))
+        }
+        Value::Map(map) => {
+            if is_pptr_map(map) {
+                return FieldSchema::PPtr;
+            }
+            let ref_key = ref_entry_type_key(map);
+            let mut fields: Vec<(String, FieldSchema)> = Vec::with_capacity(map.0.len());
+            for (k, v) in &map.0 {
+                let child = if k == "data" && ref_key.is_some() {
+                    if let Some(ref key) = ref_key
+                        && !key.0.is_empty()
+                    {
+                        let data_schema = infer_schema("Base", v, ref_schemas);
+                        if let Some((_, existing)) =
+                            ref_schemas.iter_mut().find(|(rk, _)| rk == key)
+                        {
+                            let prev = std::mem::replace(existing, FieldSchema::Null);
+                            *existing = merge_schema(prev, data_schema);
+                        } else {
+                            ref_schemas.push((key.clone(), data_schema));
+                        }
+                    }
+                    FieldSchema::RefData
+                } else {
+                    infer_schema(k, v, ref_schemas)
+                };
+                if let Some((_, existing)) = fields.iter_mut().find(|(ek, _)| ek == k) {
+                    let prev = std::mem::replace(existing, FieldSchema::Null);
+                    *existing = merge_schema(prev, child);
+                } else {
+                    fields.push((k.clone(), child));
+                }
+            }
+            FieldSchema::Map(fields)
+        }
+    }
+}
+
+fn build_type_nodes(
+    root_type_name: &str,
+    root_field_name: &str,
+    schema: &FieldSchema,
+    level: u8,
+    out: &mut Vec<TypeNode>,
+) {
+    match schema {
+        FieldSchema::Null | FieldSchema::String => {
+            out.push(TypeNode {
+                level,
+                type_name: "string".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: -1,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(1),
+                type_name: "Array".to_string(),
+                name: "Array".to_string(),
+                byte_size: -1,
+                meta_flag: ALIGN,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(2),
+                type_name: "int".to_string(),
+                name: "size".to_string(),
+                byte_size: 4,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(2),
+                type_name: "char".to_string(),
+                name: "data".to_string(),
+                byte_size: 1,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::Bool => {
+            out.push(TypeNode {
+                level,
+                type_name: "bool".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 1,
+                meta_flag: ALIGN,
+            });
+        }
+        FieldSchema::SInt32 => {
+            out.push(TypeNode {
+                level,
+                type_name: "SInt32".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 4,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::SInt64 => {
+            out.push(TypeNode {
+                level,
+                type_name: "SInt64".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 8,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::TypelessData => {
+            out.push(TypeNode {
+                level,
+                type_name: "TypelessData".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: -1,
+                meta_flag: ALIGN,
+            });
+        }
+        FieldSchema::PPtr => {
+            out.push(TypeNode {
+                level,
+                type_name: "PPtr<Object>".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 12,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(1),
+                type_name: "int".to_string(),
+                name: "m_FileID".to_string(),
+                byte_size: 4,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(1),
+                type_name: "SInt64".to_string(),
+                name: "m_PathID".to_string(),
+                byte_size: 8,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::RefData => {
+            out.push(TypeNode {
+                level,
+                type_name: REFERENCED_DATA.to_string(),
+                name: root_field_name.to_string(),
+                byte_size: -1,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::Seq(elem) => {
+            out.push(TypeNode {
+                level,
+                type_name: "vector".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: -1,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(1),
+                type_name: "Array".to_string(),
+                name: "Array".to_string(),
+                byte_size: -1,
+                meta_flag: 0,
+            });
+            out.push(TypeNode {
+                level: level.saturating_add(2),
+                type_name: "int".to_string(),
+                name: "size".to_string(),
+                byte_size: 4,
+                meta_flag: 0,
+            });
+            build_type_nodes("Generic", "data", elem, level.saturating_add(2), out);
+        }
+        FieldSchema::Map(fields) => {
+            if fields.is_empty() && level > 0 {
+                // Unity represents an empty nested YAML map `{}` (e.g. AnimatorStateMachine
+                // `m_StateMachineTransitions: {}`) as a 0-length `map` container rather than a
+                // childless leaf node.
+                out.push(TypeNode {
+                    level,
+                    type_name: "map".to_string(),
+                    name: root_field_name.to_string(),
+                    byte_size: -1,
+                    meta_flag: 0,
+                });
+                out.push(TypeNode {
+                    level: level.saturating_add(1),
+                    type_name: "Array".to_string(),
+                    name: "Array".to_string(),
+                    byte_size: -1,
+                    meta_flag: 0,
+                });
+                out.push(TypeNode {
+                    level: level.saturating_add(2),
+                    type_name: "int".to_string(),
+                    name: "size".to_string(),
+                    byte_size: 4,
+                    meta_flag: 0,
+                });
+                out.push(TypeNode {
+                    level: level.saturating_add(2),
+                    type_name: "pair".to_string(),
+                    name: "data".to_string(),
+                    byte_size: -1,
+                    meta_flag: 0,
+                });
+                build_type_nodes(
+                    "Generic",
+                    "first",
+                    &FieldSchema::String,
+                    level.saturating_add(3),
+                    out,
+                );
+                build_type_nodes(
+                    "Generic",
+                    "second",
+                    &FieldSchema::String,
+                    level.saturating_add(3),
+                    out,
+                );
+            } else {
+                out.push(TypeNode {
+                    level,
+                    type_name: root_type_name.to_string(),
+                    name: root_field_name.to_string(),
+                    byte_size: -1,
+                    meta_flag: 0,
+                });
+                for (k, child) in fields {
+                    build_type_nodes("Generic", k, child, level.saturating_add(1), out);
+                }
+            }
+        }
+    }
+}
+
+fn align4(buf: &mut Vec<u8>) {
+    while buf.len() & 3 != 0 {
+        buf.push(0);
+    }
+}
+
+fn write_hex_bytes(hex: &str) -> Vec<u8> {
+    let raw = hex.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let nib = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    for pair in raw.chunks_exact(2) {
+        if let (Some(hi), Some(lo)) = (nib(pair[0]), nib(pair[1])) {
+            out.push((hi << 4) | lo);
+        }
+    }
+    out
+}
+
+fn write_value_by_schema(
+    schema: &FieldSchema,
+    value: &Value,
+    ref_schemas: &[(RefTypeKey, FieldSchema)],
+    is_root: bool,
+    out: &mut Vec<u8>,
+) {
+    match schema {
+        FieldSchema::Null | FieldSchema::String => {
+            let s = match value {
+                Value::Scalar(s) => s.as_bytes(),
+                _ => &[],
+            };
+            out.extend_from_slice(&(s.len() as i32).to_le_bytes());
+            out.extend_from_slice(s);
+            align4(out);
+        }
+        FieldSchema::Bool => {
+            let b = match value {
+                Value::Scalar(s) => matches!(s.as_str(), "1" | "true" | "True"),
+                _ => false,
+            };
+            out.push(u8::from(b));
+            align4(out);
+        }
+        FieldSchema::SInt32 => {
+            let v = match value {
+                Value::Scalar(s) => s.parse::<i32>().unwrap_or(0),
+                _ => 0,
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldSchema::SInt64 => {
+            let v = match value {
+                Value::Scalar(s) => s.parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldSchema::TypelessData => {
+            let bytes = match value {
+                Value::Scalar(hex) => write_hex_bytes(hex),
+                _ => Vec::new(),
+            };
+            out.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+            align4(out);
+        }
+        FieldSchema::PPtr => {
+            let (file_id, path_id) = match value {
+                Value::Map(m) => {
+                    let f = m
+                        .get("m_FileID")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let p = m
+                        .get("m_PathID")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    (f, p)
+                }
+                _ => (0, 0),
+            };
+            out.extend_from_slice(&file_id.to_le_bytes());
+            out.extend_from_slice(&path_id.to_le_bytes());
+        }
+        FieldSchema::RefData => {
+            // Handled by parent Map where sibling `type` gives the concrete RefTypeKey.
+        }
+        FieldSchema::Seq(elem_schema) => match value {
+            Value::Seq(items) => {
+                out.extend_from_slice(&(items.len() as i32).to_le_bytes());
+                for item in items {
+                    write_value_by_schema(elem_schema, item, ref_schemas, false, out);
+                }
+            }
+            _ => {
+                out.extend_from_slice(&0i32.to_le_bytes());
+            }
+        },
+        FieldSchema::Map(fields) => {
+            if fields.is_empty() && !is_root {
+                out.extend_from_slice(&0i32.to_le_bytes());
+                return;
+            }
+            let empty_map = Map::default();
+            let map = match value {
+                Value::Map(m) => m,
+                _ => &empty_map,
+            };
+            let ref_key = ref_entry_type_key(map);
+            for (k, child_schema) in fields {
+                let child_val = map.get(k).unwrap_or(&Value::Null);
+                if matches!(child_schema, FieldSchema::RefData) {
+                    if let Some(ref key) = ref_key
+                        && !key.0.is_empty()
+                        && let Some((_, ref_schema)) = ref_schemas.iter().find(|(rk, _)| rk == key)
+                    {
+                        if let FieldSchema::Map(ref_fields) = ref_schema {
+                            let ref_map = match child_val {
+                                Value::Map(m) => m,
+                                _ => &empty_map,
+                            };
+                            for (rk, rf_schema) in ref_fields {
+                                let rv = ref_map.get(rk).unwrap_or(&Value::Null);
+                                write_value_by_schema(rf_schema, rv, ref_schemas, false, out);
+                            }
+                        } else {
+                            write_value_by_schema(ref_schema, child_val, ref_schemas, true, out);
+                        }
+                    }
+                } else {
+                    write_value_by_schema(child_schema, child_val, ref_schemas, false, out);
+                }
+            }
+        }
+    }
+}
+
+fn write_type_entry(
+    meta: &mut Vec<u8>,
+    class_id: i32,
+    script_index: i16,
+    nodes: &[TypeNode],
+    ref_names: Option<&RefTypeKey>,
+) {
+    meta.extend_from_slice(&class_id.to_le_bytes());
+    meta.push(0); // is_stripped_type
+    meta.extend_from_slice(&script_index.to_le_bytes());
+    let is_ref = ref_names.is_some();
+    let has_script = if is_ref {
+        script_index >= 0
+    } else {
+        class_id == 114 || class_id < 0
+    };
+    if has_script {
+        meta.extend_from_slice(&[0u8; 16]);
+    }
+    meta.extend_from_slice(&[0u8; 16]); // old_type_hash
+
+    // Build local string buffer for this type tree.
+    let mut strings = Vec::new();
+    let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(nodes.len());
+    let mut intern = |s: &str| -> u32 {
+        let off = strings.len() as u32;
+        strings.extend_from_slice(s.as_bytes());
+        strings.push(0);
+        off
+    };
+    for node in nodes {
+        let t_off = intern(&node.type_name);
+        let n_off = intern(&node.name);
+        offsets.push((t_off, n_off));
+    }
+
+    meta.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+    meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    for (k, (node, &(t_off, n_off))) in nodes.iter().zip(offsets.iter()).enumerate() {
+        let type_flags: u8 = u8::from(node.type_name == "Array");
+        meta.extend_from_slice(&1u16.to_le_bytes()); // version
+        meta.push(node.level);
+        meta.push(type_flags);
+        meta.extend_from_slice(&t_off.to_le_bytes());
+        meta.extend_from_slice(&n_off.to_le_bytes());
+        meta.extend_from_slice(&node.byte_size.to_le_bytes());
+        meta.extend_from_slice(&(k as i32).to_le_bytes());
+        meta.extend_from_slice(&node.meta_flag.to_le_bytes());
+        meta.extend_from_slice(&0u64.to_le_bytes()); // ref_type_hash (version >= 19)
+    }
+    meta.extend_from_slice(&strings);
+    if let Some((class, ns, asm)) = ref_names {
+        meta.extend_from_slice(class.as_bytes());
+        meta.push(0);
+        meta.extend_from_slice(ns.as_bytes());
+        meta.push(0);
+        meta.extend_from_slice(asm.as_bytes());
+        meta.push(0);
+    } else {
+        meta.extend_from_slice(&0u32.to_le_bytes()); // type_dependencies_count
+    }
+}
+
+/// Serializes `docs` and `externals` into a Unity format-22 little-endian binary `SerializedFile`
+/// with full type trees (including polymorphic `[SerializeReference]` ref types), readable by
+/// [`SerializedFile::parse`] and [`documents_with`].
+pub fn write_serialized_file(
+    unity_version: &str,
+    target_platform: i32,
+    docs: &[unbound_yaml::Document],
+    externals: &[External],
+) -> Result<WrittenSerializedFile> {
+    const VERSION: u32 = 22;
+
+    let mut ref_schemas: Vec<(RefTypeKey, FieldSchema)> = Vec::new();
+    let mut doc_schemas: Vec<FieldSchema> = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let mut schema = infer_schema("Base", &doc.body, &mut ref_schemas);
+        if !matches!(schema, FieldSchema::Map(ref f) if !f.is_empty()) {
+            schema = FieldSchema::Map(vec![("m_Name".to_string(), FieldSchema::String)]);
+        }
+        doc_schemas.push(schema);
+    }
+
+    // Deduplicate identical (class_id, type_name, schema) entries to keep metadata compact.
+    let mut types: Vec<(i32, String, FieldSchema, Vec<TypeNode>)> = Vec::new();
+    let mut doc_type_indices: Vec<usize> = Vec::with_capacity(docs.len());
+    for (doc, schema) in docs.iter().zip(doc_schemas.iter()) {
+        if let Some(idx) = types.iter().position(|(cid, tname, s, _)| {
+            *cid == doc.class_id && tname == &doc.type_name && s == schema
+        }) {
+            doc_type_indices.push(idx);
+        } else {
+            let mut nodes = Vec::new();
+            build_type_nodes(&doc.type_name, "Base", schema, 0, &mut nodes);
+            let idx = types.len();
+            types.push((doc.class_id, doc.type_name.clone(), schema.clone(), nodes));
+            doc_type_indices.push(idx);
+        }
+    }
+
+    // Encode each object's binary payload with 8-byte alignment between objects.
+    let mut data_section = Vec::new();
+    let mut obj_entries: Vec<(i64, u64, u32, u32)> = Vec::with_capacity(docs.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        while data_section.len() & 7 != 0 {
+            data_section.push(0);
+        }
+        let start = data_section.len() as u64;
+        write_value_by_schema(
+            &doc_schemas[idx],
+            &doc.body,
+            &ref_schemas,
+            true,
+            &mut data_section,
+        );
+        let size = (data_section.len() as u64 - start) as u32;
+        obj_entries.push((doc.file_id, start, size, doc_type_indices[idx] as u32));
+    }
+
+    // Build metadata section.
+    let mut meta = Vec::new();
+    meta.extend_from_slice(unity_version.as_bytes());
+    meta.push(0);
+    meta.extend_from_slice(&target_platform.to_le_bytes());
+    meta.push(1); // enable_type_tree = true
+
+    meta.extend_from_slice(&(types.len() as u32).to_le_bytes());
+    let mut next_script_idx: i16 = 0;
+    for (class_id, _, _, nodes) in &types {
+        let script_idx = if *class_id == 114 {
+            let s = next_script_idx;
+            next_script_idx = next_script_idx.wrapping_add(1);
+            s
+        } else {
+            -1
+        };
+        write_type_entry(&mut meta, *class_id, script_idx, nodes, None);
+    }
+
+    meta.extend_from_slice(&(obj_entries.len() as u32).to_le_bytes());
+    for &(path_id, byte_start, byte_size, type_index) in &obj_entries {
+        align4(&mut meta);
+        meta.extend_from_slice(&path_id.to_le_bytes());
+        meta.extend_from_slice(&byte_start.to_le_bytes());
+        meta.extend_from_slice(&byte_size.to_le_bytes());
+        meta.extend_from_slice(&type_index.to_le_bytes());
+    }
+
+    // Script types table (empty).
+    meta.extend_from_slice(&0u32.to_le_bytes());
+
+    // External file references.
+    meta.extend_from_slice(&(externals.len() as u32).to_le_bytes());
+    for ext in externals {
+        meta.push(0); // temp_empty
+        meta.extend_from_slice(&ext.guid);
+        meta.extend_from_slice(&0i32.to_le_bytes()); // external type
+        meta.extend_from_slice(ext.path.as_bytes());
+        meta.push(0);
+    }
+
+    // Managed reference types (`[SerializeReference]`).
+    meta.extend_from_slice(&(ref_schemas.len() as u32).to_le_bytes());
+    for (key, schema) in &ref_schemas {
+        let mut nodes = Vec::new();
+        let root_schema = if matches!(schema, FieldSchema::Map(_)) {
+            schema.clone()
+        } else {
+            FieldSchema::Map(Vec::new())
+        };
+        build_type_nodes(&key.0, "Base", &root_schema, 0, &mut nodes);
+        write_type_entry(&mut meta, -2, -1, &nodes, Some(key));
+    }
+
+    meta.push(0); // user_information
+
+    let metadata_size = meta.len() as u32;
+    let header_and_meta = 48usize + meta.len();
+    let data_offset = header_and_meta.next_multiple_of(16) as u64;
+    let file_size = data_offset + data_section.len() as u64;
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(&0u32.to_be_bytes()); // legacy metadata_size
+    out.extend_from_slice(&0u32.to_be_bytes()); // legacy file_size
+    out.extend_from_slice(&VERSION.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // legacy data_offset
+    out.push(0); // big_endian = false
+    out.extend_from_slice(&[0u8; 3]); // reserved
+    out.extend_from_slice(&metadata_size.to_be_bytes());
+    out.extend_from_slice(&file_size.to_be_bytes());
+    out.extend_from_slice(&data_offset.to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes()); // unknown
+    out.extend_from_slice(&meta);
+    out.resize(data_offset as usize, 0);
+    out.extend_from_slice(&data_section);
+
+    let objects = obj_entries
+        .into_iter()
+        .map(|(path_id, start, size, _)| (path_id, data_offset + start, u64::from(size)))
+        .collect();
+
+    Ok(WrittenSerializedFile {
+        bytes: out,
+        objects,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +1500,204 @@ mod tests {
         assert_eq!(table[6], vec![7]);
         assert!(table[7].is_empty());
         assert!(children_table(&[]).is_empty());
+    }
+
+    #[test]
+    fn write_serialized_file_round_trips_objects_externals_typeless_data_and_managed_references() {
+        let ab_doc = unbound_yaml::Document {
+            class_id: 142,
+            file_id: 1,
+            type_name: "AssetBundle".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("test_bundle".into())),
+                (
+                    "m_Container".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![
+                        ("first".into(), Value::Scalar("assets/demo.asset".into())),
+                        (
+                            "second".into(),
+                            Value::Map(Map::from(vec![
+                                ("preloadIndex".into(), Value::Scalar("0".into())),
+                                ("preloadSize".into(), Value::Scalar("1".into())),
+                                (
+                                    "asset".into(),
+                                    Value::Map(Map::from(vec![
+                                        ("m_FileID".into(), Value::Scalar("0".into())),
+                                        ("m_PathID".into(), Value::Scalar("200".into())),
+                                    ])),
+                                ),
+                            ])),
+                        ),
+                    ]))]),
+                ),
+            ])),
+            stripped: false,
+        };
+
+        let script_doc = unbound_yaml::Document {
+            class_id: 115,
+            file_id: 100,
+            type_name: "MonoScript".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("SampleAsset".into())),
+                ("m_ClassName".into(), Value::Scalar("SampleAsset".into())),
+                ("m_Namespace".into(), Value::Scalar("Demo".into())),
+                (
+                    "m_AssemblyName".into(),
+                    Value::Scalar("Assembly-CSharp.dll".into()),
+                ),
+            ])),
+            stripped: false,
+        };
+
+        // MonoBehaviour with polymorphic [SerializeReference] ManagedReferencesRegistry and external PPtr.
+        let mb_doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 200,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("DemoData".into())),
+                ("m_Enabled".into(), Value::Scalar("1".into())),
+                (
+                    "m_Script".into(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".into(), Value::Scalar("0".into())),
+                        ("m_PathID".into(), Value::Scalar("100".into())),
+                    ])),
+                ),
+                (
+                    "externalRef".into(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".into(), Value::Scalar("1".into())),
+                        ("m_PathID".into(), Value::Scalar("999".into())),
+                    ])),
+                ),
+                ("m_EmptyTransitions".into(), Value::Map(Map::default())),
+                (
+                    "references".into(),
+                    Value::Map(Map::from(vec![
+                        ("version".into(), Value::Scalar("2".into())),
+                        (
+                            "RefIds".into(),
+                            Value::Seq(vec![Value::Map(Map::from(vec![
+                                ("rid".into(), Value::Scalar("7".into())),
+                                (
+                                    "type".into(),
+                                    Value::Map(Map::from(vec![
+                                        ("class".into(), Value::Scalar("Payload".into())),
+                                        ("ns".into(), Value::Scalar("Demo".into())),
+                                        ("asm".into(), Value::Scalar("Assembly-CSharp".into())),
+                                    ])),
+                                ),
+                                (
+                                    "data".into(),
+                                    Value::Map(Map::from(vec![
+                                        ("label".into(), Value::Scalar("hello".into())),
+                                        ("count".into(), Value::Scalar("42".into())),
+                                    ])),
+                                ),
+                            ]))]),
+                        ),
+                    ])),
+                ),
+            ])),
+            stripped: false,
+        };
+
+        // Texture2D with TypelessData hex image payload.
+        let tex_doc = unbound_yaml::Document {
+            class_id: 28,
+            file_id: 300,
+            type_name: "Texture2D".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Pixel".into())),
+                ("m_Width".into(), Value::Scalar("1".into())),
+                ("m_Height".into(), Value::Scalar("1".into())),
+                ("image data".into(), Value::Scalar("ff0080ff".into())),
+            ])),
+            stripped: false,
+        };
+
+        // Second Texture2D with identical schema to verify type deduplication.
+        let tex_doc2 = unbound_yaml::Document {
+            class_id: 28,
+            file_id: 301,
+            type_name: "Texture2D".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Pixel2".into())),
+                ("m_Width".into(), Value::Scalar("2".into())),
+                ("m_Height".into(), Value::Scalar("2".into())),
+                ("image data".into(), Value::Scalar("01020304".into())),
+            ])),
+            stripped: false,
+        };
+
+        let externals = vec![External {
+            guid: [0x11; 16],
+            path: "archive:/CAB-shared/CAB-shared".to_string(),
+        }];
+
+        let written = write_serialized_file(
+            "6000.0.71f1",
+            13,
+            &[ab_doc, script_doc, mb_doc, tex_doc, tex_doc2],
+            &externals,
+        )
+        .expect("write_serialized_file");
+
+        assert_eq!(written.objects.len(), 5);
+        for &(pid, offset, size) in &written.objects {
+            assert!(pid > 0);
+            assert!(offset as usize + size as usize <= written.bytes.len());
+            assert!(size > 0);
+        }
+
+        let parsed = SerializedFile::parse(&written.bytes).expect("SerializedFile::parse");
+        assert_eq!(parsed.unity_version, "6000.0.71f1");
+        assert_eq!(parsed.objects.len(), 5);
+        // 5 objects across 4 distinct schemas -> Texture2D deduplicated.
+        assert_eq!(parsed.types.len(), 4);
+        assert_eq!(parsed.externals.len(), 1);
+        assert_eq!(parsed.externals[0].path, "archive:/CAB-shared/CAB-shared");
+
+        let decoded =
+            documents_with(&written.bytes, |ext| ext.path.clone()).expect("documents_with");
+        assert_eq!(decoded.len(), 5);
+
+        let mb = decoded.iter().find(|d| d.file_id == 200).unwrap();
+        assert_eq!(mb.class_id, 114);
+        let mb_map = mb.body.as_map().unwrap();
+        assert_eq!(mb_map.get("m_Name").unwrap().as_str(), Some("DemoData"));
+        let ext_ref = mb_map.get("externalRef").unwrap().as_map().unwrap();
+        assert_eq!(
+            ext_ref.get("guid").unwrap().as_str(),
+            Some("archive:/CAB-shared/CAB-shared")
+        );
+        let ref_ids = mb_map
+            .get("references")
+            .unwrap()
+            .as_map()
+            .unwrap()
+            .get("RefIds")
+            .unwrap()
+            .as_seq()
+            .unwrap();
+        assert_eq!(ref_ids.len(), 1);
+        let entry = ref_ids[0].as_map().unwrap();
+        assert_eq!(entry.get("rid").unwrap().as_i64(), Some(7));
+        let data = entry.get("data").unwrap().as_map().unwrap();
+        assert_eq!(data.get("label").unwrap().as_str(), Some("hello"));
+        assert_eq!(data.get("count").unwrap().as_i64(), Some(42));
+
+        let tex = decoded.iter().find(|d| d.file_id == 300).unwrap();
+        assert_eq!(
+            tex.body
+                .as_map()
+                .unwrap()
+                .get("image data")
+                .unwrap()
+                .as_str(),
+            Some("ff0080ff")
+        );
     }
 }

@@ -1228,10 +1228,26 @@ impl Bundle {
     /// Serializes this archive as a UnityFS format 8 bundle (128 KiB LZ4 blocks, LZ4-compressed
     /// block and directory table at the end), readable by [`Bundle::parse`] and Unity 6000.0.
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_compression(2, false)
+            .expect("LZ4 bundle serialization cannot fail")
+            .0
+    }
+
+    /// Serializes this archive as a UnityFS format 8 bundle using the requested Unity
+    /// `CompressionType` (`0` = None, `1` = LZMA, `2` = LZ4, `3` = LZ4HC) and optional
+    /// `strip_unity_version` (`0.0.0`). Returns `(archive_bytes, uncompressed_content_crc32)`.
+    pub fn write_with_compression(
+        &self,
+        compression_type: u32,
+        strip_unity_version: bool,
+    ) -> Result<(Vec<u8>, u32)> {
         const VERSION: u32 = 8;
         const CHUNK: usize = 128 * 1024;
         const COMP_NONE: u16 = 0;
+        const COMP_LZMA: u16 = 1;
         const COMP_LZ4: u16 = 2;
+        const COMP_LZ4HC: u16 = 3;
+        const FLAGS_INFO_AT_END_NONE: u32 = 0x40 | 0x80;
         const FLAGS_INFO_AT_END_LZ4: u32 = 0x02 | 0x40 | 0x80;
 
         // Concatenate all files into a contiguous uncompressed stream and record directory nodes.
@@ -1243,22 +1259,68 @@ impl Bundle {
             stream.extend_from_slice(&f.data);
             nodes.push((offset, size, f.flags, f.path.as_str()));
         }
+        let crc = crc32fast::hash(&stream);
 
-        // Split the stream into 128 KiB blocks, LZ4-compressing each when it shrinks.
         let mut blocks = Vec::new();
         let mut body = Vec::new();
-        for chunk in stream.chunks(CHUNK) {
-            let compressed = lz4_flex::block::compress(chunk);
-            if compressed.len() < chunk.len() {
-                blocks.push((chunk.len() as u32, compressed.len() as u32, COMP_LZ4));
-                body.extend_from_slice(&compressed);
-            } else {
-                blocks.push((chunk.len() as u32, chunk.len() as u32, COMP_NONE));
-                body.extend_from_slice(chunk);
+        match compression_type {
+            0 => {
+                // Uncompressed (single block or 128 KiB chunks).
+                if stream.is_empty() {
+                    blocks.push((0u32, 0u32, COMP_NONE));
+                } else {
+                    for chunk in stream.chunks(CHUNK) {
+                        blocks.push((chunk.len() as u32, chunk.len() as u32, COMP_NONE));
+                        body.extend_from_slice(chunk);
+                    }
+                }
             }
+            1 => {
+                // LZMA1 UnityFS single block: [5-byte props][raw LZMA1 stream] (no 8-byte size).
+                if stream.is_empty() {
+                    blocks.push((0u32, 0u32, COMP_NONE));
+                } else {
+                    let mut lzma_out = Vec::new();
+                    lzma_rs::lzma_compress(&mut std::io::Cursor::new(&stream), &mut lzma_out)
+                        .map_err(|e| anyhow::anyhow!("LZMA bundle compression failed: {e}"))?;
+                    if lzma_out.len() >= 13 && (lzma_out.len() - 8) < stream.len() {
+                        let mut unity_lzma = Vec::with_capacity(lzma_out.len() - 8);
+                        unity_lzma.extend_from_slice(&lzma_out[..5]);
+                        unity_lzma.extend_from_slice(&lzma_out[13..]);
+                        blocks.push((stream.len() as u32, unity_lzma.len() as u32, COMP_LZMA));
+                        body.extend_from_slice(&unity_lzma);
+                    } else {
+                        blocks.push((stream.len() as u32, stream.len() as u32, COMP_NONE));
+                        body.extend_from_slice(&stream);
+                    }
+                }
+            }
+            2 | 3 => {
+                // Chunked 128 KiB LZ4 / LZ4HC blocks.
+                let comp_flag = if compression_type == 3 {
+                    COMP_LZ4HC
+                } else {
+                    COMP_LZ4
+                };
+                if stream.is_empty() {
+                    blocks.push((0u32, 0u32, COMP_NONE));
+                } else {
+                    for chunk in stream.chunks(CHUNK) {
+                        let compressed = compress_lz4_chunk(chunk, compression_type == 3);
+                        if compressed.len() < chunk.len() {
+                            blocks.push((chunk.len() as u32, compressed.len() as u32, comp_flag));
+                            body.extend_from_slice(&compressed);
+                        } else {
+                            blocks.push((chunk.len() as u32, chunk.len() as u32, COMP_NONE));
+                            body.extend_from_slice(chunk);
+                        }
+                    }
+                }
+            }
+            other => bail!("unsupported bundle compression type {other}"),
         }
 
-        // Build and LZ4-compress the block and directory info table.
+        // Build block and directory info table.
         let mut info = Vec::new();
         info.extend_from_slice(&[0u8; 16]);
         info.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
@@ -1275,26 +1337,40 @@ impl Bundle {
             info.extend_from_slice(path.as_bytes());
             info.push(0);
         }
-        let compressed_info = lz4_flex::block::compress(&info);
+        let (stored_info, header_flags) = if compression_type == 0 {
+            (info.clone(), FLAGS_INFO_AT_END_NONE)
+        } else {
+            let compressed_info = lz4_flex::block::compress(&info);
+            if compressed_info.len() < info.len() {
+                (compressed_info, FLAGS_INFO_AT_END_LZ4)
+            } else {
+                (info.clone(), FLAGS_INFO_AT_END_NONE)
+            }
+        };
 
         // Write header, 16-byte align, data blocks, then info table at end.
+        let unity_ver = if strip_unity_version {
+            "0.0.0"
+        } else {
+            self.unity_version.as_str()
+        };
         let mut out = Vec::new();
         out.extend_from_slice(b"UnityFS\0");
         out.extend_from_slice(&VERSION.to_be_bytes());
         out.extend_from_slice(b"5.x.x\0");
-        out.extend_from_slice(self.unity_version.as_bytes());
+        out.extend_from_slice(unity_ver.as_bytes());
         out.push(0);
         let size_at = out.len();
         out.extend_from_slice(&[0u8; 8]);
-        out.extend_from_slice(&(compressed_info.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(stored_info.len() as u32).to_be_bytes());
         out.extend_from_slice(&(info.len() as u32).to_be_bytes());
-        out.extend_from_slice(&FLAGS_INFO_AT_END_LZ4.to_be_bytes());
+        out.extend_from_slice(&header_flags.to_be_bytes());
         out.resize(out.len().next_multiple_of(16), 0);
         out.extend_from_slice(&body);
-        out.extend_from_slice(&compressed_info);
+        out.extend_from_slice(&stored_info);
         let total = out.len() as i64;
         out[size_at..size_at + 8].copy_from_slice(&total.to_be_bytes());
-        out
+        Ok((out, crc))
     }
 
     /// The serialized files (CAB files and built scenes).
@@ -1330,6 +1406,32 @@ impl Bundle {
     pub fn prepare_documents(&self, docs: &mut [unbound_yaml::Document]) -> Result<()> {
         prepare_documents_with(self, docs)
     }
+}
+
+fn compress_lz4_chunk(chunk: &[u8], hc: bool) -> Vec<u8> {
+    #[cfg(feature = "lz4-hc")]
+    if hc {
+        let bound = unsafe { lz4_sys::LZ4_compressBound(chunk.len() as i32) };
+        if bound > 0 {
+            let mut out = vec![0u8; bound as usize];
+            let written = unsafe {
+                lz4_sys::LZ4_compress_HC(
+                    chunk.as_ptr() as *const std::ffi::c_char,
+                    out.as_mut_ptr() as *mut std::ffi::c_char,
+                    chunk.len() as i32,
+                    bound,
+                    9,
+                )
+            };
+            if written > 0 {
+                out.truncate(written as usize);
+                return out;
+            }
+        }
+    }
+    #[cfg(not(feature = "lz4-hc"))]
+    let _ = hc;
+    lz4_flex::block::compress(chunk)
 }
 
 fn prepare_documents_with(
@@ -2610,5 +2712,68 @@ mod crc_tests {
             trd.get("serializedVersion"),
             Some(&Value::Scalar("2".into()))
         );
+    }
+
+    #[test]
+    fn write_with_compression_round_trips_all_modes_crc_and_version_stripping() {
+        let payload_a: Vec<u8> = (0..180_000).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let payload_b = b"stream-resource-payload-1234567890".to_vec();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![
+                BundleFile {
+                    path: "CAB-test0001".to_string(),
+                    flags: NODE_SERIALIZED,
+                    data: payload_a.clone(),
+                },
+                BundleFile {
+                    path: "CAB-test0001.resS".to_string(),
+                    flags: 0,
+                    data: payload_b.clone(),
+                },
+            ],
+        };
+
+        let mut expected_crc = None;
+        for compression in [0u32, 1, 2, 3] {
+            let (bytes, crc) = bundle
+                .write_with_compression(compression, false)
+                .unwrap_or_else(|e| panic!("compression {compression} failed: {e}"));
+            if let Some(prev) = expected_crc {
+                assert_eq!(crc, prev, "CRC must be identical across compression modes");
+            } else {
+                expected_crc = Some(crc);
+            }
+
+            let parsed = Bundle::parse_with_crc(&bytes, crc)
+                .unwrap_or_else(|e| panic!("parse_with_crc compression {compression}: {e}"));
+            assert_eq!(parsed.unity_version, "6000.0.71f1");
+            assert_eq!(parsed.files.len(), 2);
+            assert_eq!(parsed.files[0].path, "CAB-test0001");
+            assert_eq!(parsed.files[0].flags, NODE_SERIALIZED);
+            assert_eq!(parsed.files[0].data, payload_a);
+            assert_eq!(parsed.files[1].path, "CAB-test0001.resS");
+            assert_eq!(parsed.files[1].data, payload_b);
+
+            // Wrong CRC must be rejected.
+            assert!(Bundle::parse_with_crc(&bytes, crc ^ 1).is_err());
+
+            // Archive::open_slice must also read every file cleanly.
+            let arch = Archive::open_slice(&bytes, crc)
+                .unwrap_or_else(|e| panic!("Archive::open_slice compression {compression}: {e}"));
+            assert_eq!(
+                arch.file_bytes("CAB-test0001").unwrap().as_ref(),
+                payload_a.as_slice()
+            );
+            assert_eq!(
+                arch.file_bytes("CAB-test0001.resS").unwrap().as_ref(),
+                payload_b.as_slice()
+            );
+        }
+
+        // strip_unity_version writes 0.0.0 in the UnityFS header.
+        let (stripped, crc) = bundle.write_with_compression(2, true).unwrap();
+        let parsed = Bundle::parse_with_crc(&stripped, crc).unwrap();
+        assert_eq!(parsed.unity_version, "0.0.0");
     }
 }

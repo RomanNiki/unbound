@@ -5,6 +5,7 @@ pub mod baked_gi;
 pub mod bundles;
 pub mod clipboard;
 pub mod config;
+pub mod content_build;
 pub mod cursor;
 pub mod display;
 pub mod editor_gui_ffi;
