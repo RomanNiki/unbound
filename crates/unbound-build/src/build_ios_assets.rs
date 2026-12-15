@@ -1656,13 +1656,14 @@ pub fn collect_serialize_reference_types(
         if class.is_empty() || asm.is_empty() {
             return;
         }
-        // Strip optional `.dll` suffix or assembly-qualified trailing metadata if present.
-        let asm_clean = asm
-            .split(',')
-            .next()
-            .unwrap_or(asm)
-            .trim()
-            .trim_end_matches(".dll");
+        // Strip optional `.dll` suffix (case-insensitively) or assembly-qualified trailing metadata.
+        let asm_head = asm.split(',').next().unwrap_or(asm).trim();
+        let asm_clean =
+            if asm_head.len() >= 4 && asm_head[asm_head.len() - 4..].eq_ignore_ascii_case(".dll") {
+                &asm_head[..asm_head.len() - 4]
+            } else {
+                asm_head
+            };
         if asm_clean.is_empty() {
             return;
         }
@@ -2494,6 +2495,29 @@ MonoBehaviour:
         assert!(out.contains(&(
             "Game.Core".to_string(),
             "Game.Data.GenericBox`1".to_string(),
+        )));
+
+        // Legacy Unity `version: 1` hex-keyed `references:` table plus empty sentinel and `.DLL` suffix.
+        let legacy_yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400001
+MonoBehaviour:
+  m_Name: LegacySettings
+  references:
+    version: 1
+    00000000:
+      type: {class: '', ns: '', asm: ''}
+    00000001:
+      type: {class: LegacyEntry, ns: Game.Legacy, asm: Game.Core.DLL}
+      data: {}
+"#;
+        let legacy_docs = unbound_yaml::parse_documents(legacy_yaml).unwrap();
+        let mut legacy_out = BTreeSet::new();
+        collect_serialize_reference_types(&legacy_docs, &mut legacy_out);
+        assert_eq!(legacy_out.len(), 1);
+        assert!(legacy_out.contains(&(
+            "Game.Core".to_string(),
+            "Game.Legacy.LegacyEntry".to_string(),
         )));
     }
 }

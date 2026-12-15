@@ -68,6 +68,9 @@ public static class Probe
     // A null delegate of a generic type passed to the P/Invoke (no item to compare, so qsort
     // never calls it): it reaches the native function as 0.
     public static void SortNothing() => qsort(IntPtr.Zero, UIntPtr.Zero, (UIntPtr)4, null);
+    // Non-by-value delegate P/Invoke parameters (ref/array) must not be rewritten into invalid IL.
+    [DllImport(""libc"")] public static extern void non_value_ref_delegate(ref Plain cb);
+    [DllImport(""libc"")] public static extern void non_value_array_delegate(Plain[] cbs);
     public static IntPtr WithMarshalling() => Marshal.GetFunctionPointerForDelegate(new Marshalled<int>(Ignore));
 }";
 
@@ -211,6 +214,19 @@ public static class Probe
         {
             var error = Assert.Throws<NotSupportedException>(() => Call(Compiled(redirected: true), "WithMarshalling"));
             Assert.Contains("[MarshalAs]", error.Message);
+        }
+
+        [Fact]
+        public void RefAndArrayDelegatePInvokesAreNotRewrittenIntoInvalidIl()
+        {
+            var probe = Compiled(redirected: true);
+            var probeType = probe.GetType("Probe")!;
+            var refMethod = probeType.GetMethod("non_value_ref_delegate")!;
+            var arrayMethod = probeType.GetMethod("non_value_array_delegate")!;
+            Assert.True((refMethod.Attributes & MethodAttributes.PinvokeImpl) != 0);
+            Assert.True((arrayMethod.Attributes & MethodAttributes.PinvokeImpl) != 0);
+            Assert.Null(probeType.GetMethod("non_value_ref_delegate__native", BindingFlags.NonPublic | BindingFlags.Static));
+            Assert.Null(probeType.GetMethod("non_value_array_delegate__native", BindingFlags.NonPublic | BindingFlags.Static));
         }
 
         [Fact]

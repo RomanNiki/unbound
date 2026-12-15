@@ -58,7 +58,7 @@ static class NativeCallbacks
 
     static bool IsDelegate(Mono.Cecil.TypeReference type)
     {
-        if (type.IsByReference) return false;
+        if (type.IsByReference || type.IsArray || type.IsPointer || type.IsPinned) return false;
         try
         {
             var definition = type.Resolve();

@@ -1748,11 +1748,13 @@ public static class BuildCallbacksHost
 
     sealed class OdinRdTypeProvider : ISignatureTypeProvider<OdinDecodedType?, object?>
     {
+        const int MaxRecursionDepth = 32;
         readonly string _currentAsm;
         readonly Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> _definedTypesByAsm;
         readonly HashSet<(string Assembly, string FullName)> _enumTypes;
         readonly HashSet<(string Assembly, string FullName)> _structTypes;
         readonly Action<string, System.Collections.Immutable.ImmutableArray<OdinDecodedType?>> _onGeneric;
+        int _depth;
 
         public OdinRdTypeProvider(
             string currentAsm,
@@ -1832,7 +1834,9 @@ public static class BuildCallbacksHost
                 }
                 return null;
             }
-            if (rawAsm.Equals("System.Collections", StringComparison.OrdinalIgnoreCase)
+            if ((rawAsm.Equals("System.Collections", StringComparison.OrdinalIgnoreCase)
+                    || rawAsm.Equals("System.Core", StringComparison.OrdinalIgnoreCase)
+                    || rawAsm.Equals("System", StringComparison.OrdinalIgnoreCase))
                 && fullName is "System.Collections.Generic.HashSet`1"
                     or "System.Collections.Generic.Queue`1"
                     or "System.Collections.Generic.Stack`1")
@@ -1886,27 +1890,37 @@ public static class BuildCallbacksHost
 
         public OdinDecodedType? GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
         {
-            var tr = reader.GetTypeReference(handle);
-            string name = reader.GetString(tr.Name);
-            string ns = reader.GetString(tr.Namespace);
-            string full;
-            string? asm = null;
-            if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            if (_depth >= MaxRecursionDepth)
+                return null;
+            _depth++;
+            try
             {
-                var parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
-                if (parent == null || string.IsNullOrEmpty(parent.FullName)) return null;
-                full = parent.FullName + "/" + name;
-                asm = parent.Assembly;
+                var tr = reader.GetTypeReference(handle);
+                string name = reader.GetString(tr.Name);
+                string ns = reader.GetString(tr.Namespace);
+                string full;
+                string? asm = null;
+                if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+                {
+                    var parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
+                    if (parent == null || string.IsNullOrEmpty(parent.FullName)) return null;
+                    full = parent.FullName + "/" + name;
+                    asm = parent.Assembly;
+                }
+                else
+                {
+                    full = string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+                    if (tr.ResolutionScope.Kind == HandleKind.AssemblyReference)
+                        asm = reader.GetString(reader.GetAssemblyReference((AssemblyReferenceHandle)tr.ResolutionScope).Name);
+                    else if (tr.ResolutionScope.Kind == HandleKind.ModuleDefinition)
+                        asm = _currentAsm;
+                }
+                return MakeType(asm, full);
             }
-            else
+            finally
             {
-                full = string.IsNullOrEmpty(ns) ? name : ns + "." + name;
-                if (tr.ResolutionScope.Kind == HandleKind.AssemblyReference)
-                    asm = reader.GetString(reader.GetAssemblyReference((AssemblyReferenceHandle)tr.ResolutionScope).Name);
-                else if (tr.ResolutionScope.Kind == HandleKind.ModuleDefinition)
-                    asm = _currentAsm;
+                _depth--;
             }
-            return MakeType(asm, full);
         }
 
         public OdinDecodedType? GetGenericInstantiation(OdinDecodedType? genericType, System.Collections.Immutable.ImmutableArray<OdinDecodedType?> typeArguments)
@@ -1953,7 +1967,19 @@ public static class BuildCallbacksHost
         }
 
         public OdinDecodedType? GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind)
-            => reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+        {
+            if (_depth >= MaxRecursionDepth)
+                return null;
+            _depth++;
+            try
+            {
+                return reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
         public OdinDecodedType? GetArrayType(OdinDecodedType? elementType, ArrayShape shape) => null;
         public OdinDecodedType? GetByReferenceType(OdinDecodedType? elementType) => null;
         public OdinDecodedType? GetPointerType(OdinDecodedType? elementType) => null;

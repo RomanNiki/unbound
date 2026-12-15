@@ -4752,9 +4752,25 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
             );
             let mut last_output = None;
             let max_attempts = 5u32;
-            let http1_curl_home =
-                std::env::temp_dir().join(format!("unbound-pod-curl-{}", std::process::id()));
+            static POD_CURL_HOME_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            struct TempDirGuard(Option<PathBuf>);
+            impl Drop for TempDirGuard {
+                fn drop(&mut self) {
+                    if let Some(dir) = self.0.take() {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                }
+            }
+            let curl_home_seq =
+                POD_CURL_HOME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let http1_curl_home = std::env::temp_dir().join(format!(
+                "unbound-pod-curl-{}-{curl_home_seq}",
+                std::process::id()
+            ));
+            let mut curl_home_guard = TempDirGuard(None);
             let mut created_curl_home = false;
+            let caller_set_curl_home = std::env::var_os("CURL_HOME").is_some();
             for attempt in 1..=max_attempts {
                 let mut pod_cmd = Command::new(pod_bin);
                 pod_cmd
@@ -4764,8 +4780,9 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                     .env("LC_ALL", "en_US.UTF-8");
                 // After an HTTP/2 mid-transfer drop, fall back to HTTP/1.1 via a temporary
                 // `.curlrc` when the caller did not specify a custom `CURL_HOME`.
-                if attempt >= 2 && std::env::var_os("CURL_HOME").is_none() {
+                if attempt >= 2 && !caller_set_curl_home {
                     if !created_curl_home && fs::create_dir_all(&http1_curl_home).is_ok() {
+                        curl_home_guard.0 = Some(http1_curl_home.clone());
                         if fs::write(http1_curl_home.join(".curlrc"), "http1.1\n").is_ok() {
                             created_curl_home = true;
                         }
@@ -4799,14 +4816,18 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                 if !transient_net || attempt == max_attempts {
                     break;
                 }
-                println!(
-                    "`pod install` hit transient network transfer drop (attempt {attempt}/{max_attempts}); retrying with HTTP/1.1..."
-                );
+                if caller_set_curl_home {
+                    println!(
+                        "`pod install` hit transient network transfer drop (attempt {attempt}/{max_attempts}); retrying..."
+                    );
+                } else {
+                    println!(
+                        "`pod install` hit transient network transfer drop (attempt {attempt}/{max_attempts}); retrying with HTTP/1.1..."
+                    );
+                }
                 std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt) * 2));
             }
-            if created_curl_home {
-                let _ = fs::remove_dir_all(&http1_curl_home);
-            }
+            drop(curl_home_guard);
             let output = last_output.expect("pod install ran at least once");
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -7885,6 +7906,7 @@ fn compile_ios_scripts(
     let graph_plugin_paths: HashSet<&Path> = graph
         .assemblies
         .iter()
+        .filter(|asm| !is_excluded_asm(&asm.name))
         .flat_map(|asm| asm.plugins.iter().map(PathBuf::as_path))
         .collect();
     let eligible_plugins: Vec<&Plugin> = plugins
