@@ -1643,6 +1643,27 @@ pub(crate) fn merge_mono_debug_option(existing: Option<&str>, opt: &str) -> Stri
     parts.join(",")
 }
 
+/// Returns the compatibility-profile feature names enabled for `unity_version`,
+/// matching desktop `Unbound.Host` (`ProjectInfo.Features`) so legacy script GUID
+/// remapping (e.g. `ImplicitUguiReferences` for pre-package `UnityEngine.UI.dll`
+/// GUIDs) resolves identically on Android.
+pub(crate) fn compat_features_for_version(unity_version: &str) -> Vec<&'static str> {
+    let version = unity_version
+        .parse::<unbound_compat::UnityVersion>()
+        .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
+    let Ok(profile) = unbound_compat::Profile::for_version(version).or_else(|_| {
+        unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
+    }) else {
+        return Vec::new();
+    };
+    unbound_compat::Feature::ALL
+        .iter()
+        .copied()
+        .filter(|&feature| profile.has(feature))
+        .map(unbound_compat::Feature::name)
+        .collect()
+}
+
 // -----------------------------------------------------------------------------
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
@@ -1771,6 +1792,7 @@ mod android_coreclr {
         transparency_sort_mode: i32,
         transparency_sort_axis: [f32; 3],
         builtins: serde_json::Value,
+        features: Vec<&'static str>,
     }
 
     #[derive(Serialize)]
@@ -2347,6 +2369,7 @@ mod android_coreclr {
                 transparency_sort_mode: manifest.transparency_sort_mode,
                 transparency_sort_axis: manifest.transparency_sort_axis,
                 builtins: builtin_resources_for_version(&manifest.unity_version),
+                features: compat_features_for_version(&manifest.unity_version),
             };
             let cfg_bytes = serde_json::to_vec(&cfg)?;
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
@@ -3008,5 +3031,21 @@ mod tests {
             ),
             "casts,explicit-null-checks,gdb"
         );
+    }
+
+    #[test]
+    fn compat_features_for_version_matches_release_profile() {
+        let f6000 = compat_features_for_version("6000.0.71f1");
+        assert!(f6000.contains(&"ImplicitUguiReferences"));
+        assert!(f6000.contains(&"RigidbodyLinearVelocity"));
+        assert!(f6000.contains(&"UguiContainsTextMeshPro"));
+
+        let f2019_1 = compat_features_for_version("2019.1.0f1");
+        assert!(!f2019_1.contains(&"ImplicitUguiReferences"));
+        assert!(!f2019_1.contains(&"RigidbodyLinearVelocity"));
+
+        let f2022 = compat_features_for_version("2022.3.20f1");
+        assert!(f2022.contains(&"ImplicitUguiReferences"));
+        assert!(!f2022.contains(&"RigidbodyLinearVelocity"));
     }
 }

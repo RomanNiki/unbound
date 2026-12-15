@@ -46,6 +46,8 @@ internal sealed class AndroidBootConfig
     public int TransparencySortMode { get; set; }
     public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
     public Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> Builtins { get; set; } = new();
+    public List<string> Features { get; set; } = new();
+    public bool HasFeatures { get; set; }
 }
 
 internal sealed class AndroidBuiltinEntry
@@ -595,6 +597,20 @@ public static unsafe class AndroidEntry
             ProjectInfo.PersistentDataPath = Path.Combine(cfg.DataDir, "persistent");
             ProjectInfo.TemporaryCachePathOverride = Path.Combine(cfg.DataDir, "cache");
             ProjectInfo.ReadOnly = true;
+            ProjectInfo.Features.Clear();
+            if (cfg.HasFeatures)
+            {
+                foreach (var feature in cfg.Features)
+                {
+                    if (!string.IsNullOrEmpty(feature))
+                        ProjectInfo.Features.Add(feature);
+                }
+            }
+            else
+            {
+                // Fallback when boot config omits `features`: enable legacy UnityEngine.UI GUID remapping.
+                ProjectInfo.Features.Add("ImplicitUguiReferences");
+            }
             Directory.CreateDirectory(ProjectInfo.PersistentDataPath);
             Directory.CreateDirectory(ProjectInfo.TemporaryCachePathOverride);
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
@@ -1187,6 +1203,12 @@ public static unsafe class AndroidEntry
                 }
                 cfg.Builtins[tableProp.Name] = table;
             }
+        }
+        if (root.TryGetProperty("features", out var features) && features.ValueKind == JsonValueKind.Array)
+        {
+            cfg.HasFeatures = true;
+            foreach (var v in features.EnumerateArray())
+                if (v.ValueKind == JsonValueKind.String) cfg.Features.Add(v.GetString() ?? "");
         }
         return cfg;
     }
