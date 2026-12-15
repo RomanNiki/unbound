@@ -2231,6 +2231,13 @@ android {{
     Ok(())
 }
 
+/// Asset ignore pattern matching Unity 6000.0.71f1's Android Gradle templates
+/// (`mainTemplate.gradle` / `launcherTemplate.gradle`). Explicitly overrides
+/// AGP's default pattern, which includes `<dir>_*` and `.*` and would otherwise
+/// silently drop assets inside underscore-prefixed Unity folders (e.g. `_Project`, `_Scenes`).
+const ANDROID_IGNORE_ASSETS_PATTERN: &str =
+    "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~";
+
 fn emit_androidlib_subproject(
     gradle_root: &Path,
     lib: &AndroidLibModule,
@@ -2310,6 +2317,10 @@ android {{
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }}
+
+    androidResources {{
+        ignoreAssetsPattern = "{ignore_assets_pattern}"
+    }}
 }}
 
 dependencies {{
@@ -2320,6 +2331,7 @@ dependencies {{
         namespace = lib.namespace,
         target_sdk = cfg.target_sdk,
         min_sdk = cfg.min_sdk,
+        ignore_assets_pattern = ANDROID_IGNORE_ASSETS_PATTERN,
     );
     fs::write(mod_dir.join("build.gradle"), build_gradle)?;
     Ok(())
@@ -2638,6 +2650,10 @@ android {{
         targetCompatibility JavaVersion.VERSION_17
     }}
 
+    androidResources {{
+        ignoreAssetsPattern = "{ignore_assets_pattern}"
+    }}
+
     packaging {{
         jniLibs {{
             useLegacyPackaging = true
@@ -2685,6 +2701,7 @@ dependencies {{
         min_sdk = cfg.min_sdk,
         version_code = cfg.version_code,
         version_name = groovy_escape(cfg.version_name),
+        ignore_assets_pattern = ANDROID_IGNORE_ASSETS_PATTERN,
     ))
 }
 
@@ -4470,6 +4487,114 @@ dependencies {
             xml,
             generate_crashlytics_build_id_xml("com.example.crash", "2.1.0", 42, "6000.0.71f1")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_android_resources_preserves_underscore_asset_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ignore_assets_pattern_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage_res");
+        let stage_java = dir.join("stage_java");
+        let stage_libs = dir.join("stage_libs");
+        let stage_assets = dir.join("stage_assets");
+        fs::create_dir_all(stage_assets.join("unbound/assets/Assets/_Project/Resources")).unwrap();
+        fs::write(
+            stage_assets.join("unbound/assets/Assets/_Project/Resources/data.txt"),
+            "ok",
+        )
+        .unwrap();
+        fs::create_dir_all(&stage_res).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+
+        let lib_src = dir.join("Sample.androidlib");
+        fs::create_dir_all(lib_src.join("assets/_Data")).unwrap();
+        fs::write(lib_src.join("assets/_Data/item.txt"), "ok").unwrap();
+        fs::write(
+            lib_src.join("AndroidManifest.xml"),
+            "<manifest package=\"com.example.samplelib\" />",
+        )
+        .unwrap();
+
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.androidlibs.push(AndroidLibModule {
+            module_name: "androidlib_sample".to_string(),
+            namespace: "com.example.samplelib".to_string(),
+            manifest: Some(lib_src.join("AndroidManifest.xml")),
+            res_dir: None,
+            assets_dir: Some(lib_src.join("assets")),
+            java_sources: Vec::new(),
+            kotlin_sources: Vec::new(),
+            jars: Vec::new(),
+            aars: Vec::new(),
+            native_libs: BTreeMap::new(),
+        });
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: PathBuf::new(),
+            ndk_llvm_bin: PathBuf::new(),
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let out = dir.join("gradle_out");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out,
+            package_name: "com.example.app",
+            product_name: "App",
+            version_name: "1.0.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            signing: None,
+        })
+        .unwrap();
+
+        let expected = format!("ignoreAssetsPattern = \"{ANDROID_IGNORE_ASSETS_PATTERN}\"");
+        for gradle_path in [
+            out.join("app/build.gradle"),
+            out.join("androidlib_sample/build.gradle"),
+        ] {
+            let text = fs::read_to_string(&gradle_path).unwrap();
+            assert!(
+                text.contains(&expected),
+                "{} missing expected ignoreAssetsPattern:\n{text}",
+                gradle_path.display()
+            );
+            assert!(
+                !text.contains("<dir>_*"),
+                "{} must not exclude underscore directories",
+                gradle_path.display()
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
