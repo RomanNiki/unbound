@@ -219,15 +219,31 @@ static class AccessChecks
 /// <summary>Resolves the game's assemblies by name to their files, the rest in search directories.</summary>
 sealed class GameAssemblyResolver : DefaultAssemblyResolver
 {
+    static readonly string s_RuntimeDir = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
     readonly IReadOnlyDictionary<string, string> m_Game;
     readonly Dictionary<string, AssemblyDefinition> m_GameCache = new(StringComparer.Ordinal);
 
     internal GameAssemblyResolver(IReadOnlyDictionary<string, string> game) => m_Game = game;
 
-    public override AssemblyDefinition Resolve(AssemblyNameReference name)
+    AssemblyDefinition? TryResolveCachedOrPriority(AssemblyNameReference name)
     {
         if (m_GameCache.TryGetValue(name.Name, out var cached))
             return cached;
+        // CoreCLR's runtime BCL assemblies always win over project-local net45/netstandard shim
+        // plugins in AssemblyLoadContext.Default. Preferring the runtime BCL here avoids
+        // cross-directory ExportedType forwarding cycles (for example CoreCLR System.dll <->
+        // a plugin's net45 System.ComponentModel.TypeConverter.dll).
+        if (!string.IsNullOrEmpty(s_RuntimeDir))
+        {
+            var runtimePath = Path.Combine(s_RuntimeDir, name.Name + ".dll");
+            if (File.Exists(runtimePath))
+            {
+                var assembly = AssemblyDefinition.ReadAssembly(runtimePath, new ReaderParameters { AssemblyResolver = this });
+                m_GameCache[name.Name] = assembly;
+                RegisterAssembly(assembly);
+                return assembly;
+            }
+        }
         if (m_Game.TryGetValue(name.Name, out var path) && File.Exists(path))
         {
             var assembly = AssemblyDefinition.ReadAssembly(path, new ReaderParameters { AssemblyResolver = this });
@@ -235,8 +251,14 @@ sealed class GameAssemblyResolver : DefaultAssemblyResolver
             RegisterAssembly(assembly);
             return assembly;
         }
-        return base.Resolve(name);
+        return null;
     }
+
+    public override AssemblyDefinition Resolve(AssemblyNameReference name) =>
+        TryResolveCachedOrPriority(name) ?? base.Resolve(name);
+
+    public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters) =>
+        TryResolveCachedOrPriority(name) ?? base.Resolve(name, parameters);
 
     protected override void Dispose(bool disposing)
     {

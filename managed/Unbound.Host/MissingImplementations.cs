@@ -58,11 +58,14 @@ static class MissingImplementations
     {
         // The class and its bases, the class first, each with its reference (generic arguments).
         var chain = new List<(TypeDefinition Definition, TypeReference Reference)>();
+        var visitedBases = new HashSet<string>(StringComparer.Ordinal);
         TypeReference reference = type;
         while (reference != null)
         {
             var definition = Resolve(reference);
             if (definition == null) return null;
+            var key = $"{definition.Module.Assembly.Name.Name}!{definition.FullName}";
+            if (!visitedBases.Add(key)) return null;
             chain.Add((definition, reference));
             reference = definition.BaseType == null ? null : Substitute(definition.BaseType, reference);
         }
@@ -119,10 +122,90 @@ static class MissingImplementations
         return true;
     }
 
-    static TypeDefinition Resolve(TypeReference reference)
+    static TypeDefinition? Resolve(TypeReference? reference)
     {
-        try { return reference.Resolve(); }
+        if (reference == null) return null;
+        if (reference is TypeDefinition direct) return direct;
+        while (reference is TypeSpecification spec)
+            reference = spec.ElementType;
+        if (reference is TypeDefinition unwrapped) return unwrapped;
+        if (reference is GenericParameter) return null;
+        try
+        {
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            return ResolveWithCycleGuard(reference, visited);
+        }
         catch (AssemblyResolutionException) { return null; }
+        catch (FileNotFoundException) { return null; }
+    }
+
+    static TypeDefinition? ResolveWithCycleGuard(TypeReference reference, HashSet<string> visited)
+    {
+        if (reference.IsNested)
+        {
+            var declaring = ResolveWithCycleGuard(reference.DeclaringType, visited);
+            if (declaring == null) return null;
+            foreach (var nested in declaring.NestedTypes)
+                if (nested.Name == reference.Name) return nested;
+            return null;
+        }
+        var module = reference.Module;
+        if (module == null) return null;
+        var scope = reference.Scope;
+        if (scope == null) return null;
+
+        var fullName = string.IsNullOrEmpty(reference.Namespace)
+            ? reference.Name
+            : reference.Namespace + "." + reference.Name;
+
+        while (true)
+        {
+            ModuleDefinition? targetModule;
+            string scopeKey;
+            switch (scope)
+            {
+                case ModuleDefinition mod:
+                    targetModule = mod;
+                    scopeKey = mod.Assembly?.Name.Name ?? mod.Name;
+                    break;
+                case AssemblyNameReference asmRef:
+                    scopeKey = asmRef.Name;
+                    var asm = module.AssemblyResolver.Resolve(asmRef);
+                    if (asm == null) return null;
+                    targetModule = asm.MainModule;
+                    break;
+                case ModuleReference modRef:
+                    scopeKey = modRef.Name;
+                    var modAsm = module.Assembly;
+                    targetModule = modAsm?.Modules.FirstOrDefault(m => m.Name == modRef.Name);
+                    if (targetModule == null) return null;
+                    break;
+                default:
+                    return null;
+            }
+
+            if (!visited.Add($"{scopeKey}!{fullName}"))
+                return null;
+
+            var found = targetModule.GetType(reference.Namespace, reference.Name);
+            if (found != null) return found;
+
+            ExportedType? forwarded = null;
+            if (targetModule.HasExportedTypes)
+            {
+                foreach (var et in targetModule.ExportedTypes)
+                {
+                    if (et.IsForwarder && et.Name == reference.Name && et.Namespace == reference.Namespace)
+                    {
+                        forwarded = et;
+                        break;
+                    }
+                }
+            }
+            if (forwarded == null || forwarded.Scope == null) return null;
+            module = targetModule;
+            scope = forwarded.Scope;
+        }
     }
 
     /// <summary>The non-abstract methods with explicit implementations (default implementations)

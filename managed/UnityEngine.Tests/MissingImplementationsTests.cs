@@ -136,5 +136,88 @@ namespace Later
                 Directory.Delete(dir, recursive: true);
             }
         }
+
+        [Fact]
+        public void CyclicTypeForwardersAndLocalBclShimsDoNotHangRepair()
+        {
+            // Build two synthetic assemblies whose ExportedTypes forward the same type to each
+            // other (ForwardA <-> ForwardB), plus a local BCL shim named
+            // System.ComponentModel.TypeConverter forwarding back to System.
+            var dir = Path.Combine(Path.GetTempPath(), "unbound-missing-cycle-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                static void WriteForwarderAssembly(string path, string asmName, string targetAsmName, string ns, string typeName)
+                {
+                    using var asm = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                        new Mono.Cecil.AssemblyNameDefinition(asmName, new Version(1, 0, 0, 0)),
+                        asmName + ".dll",
+                        Mono.Cecil.ModuleKind.Dll);
+                    var targetRef = new Mono.Cecil.AssemblyNameReference(targetAsmName, new Version(1, 0, 0, 0));
+                    asm.MainModule.AssemblyReferences.Add(targetRef);
+                    var et = new Mono.Cecil.ExportedType(ns, typeName, asm.MainModule, targetRef)
+                    {
+                        Attributes = Mono.Cecil.TypeAttributes.Forwarder | Mono.Cecil.TypeAttributes.Public,
+                    };
+                    asm.MainModule.ExportedTypes.Add(et);
+                    asm.Write(path);
+                }
+
+                var forwardA = Path.Combine(dir, "ForwardA.dll");
+                var forwardB = Path.Combine(dir, "ForwardB.dll");
+                var localBclShim = Path.Combine(dir, "System.ComponentModel.TypeConverter.dll");
+                WriteForwarderAssembly(forwardA, "ForwardA", "ForwardB", "Cyclic", "LoopBase");
+                WriteForwarderAssembly(forwardB, "ForwardB", "ForwardA", "Cyclic", "LoopBase");
+                WriteForwarderAssembly(localBclShim, "System.ComponentModel.TypeConverter", "System", "System.ComponentModel", "TypeConverter");
+
+                // Build a plugin assembly containing one class inheriting from [ForwardA]Cyclic.LoopBase
+                // and another class inheriting from [System]System.ComponentModel.TypeConverter.
+                byte[] pluginBytes;
+                using (var plugin = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                    new Mono.Cecil.AssemblyNameDefinition("CyclicPlugin", new Version(1, 0, 0, 0)),
+                    "CyclicPlugin.dll",
+                    Mono.Cecil.ModuleKind.Dll))
+                {
+                    var mod = plugin.MainModule;
+                    var refA = new Mono.Cecil.AssemblyNameReference("ForwardA", new Version(1, 0, 0, 0));
+                    var refSys = new Mono.Cecil.AssemblyNameReference("System", new Version(4, 0, 0, 0));
+                    mod.AssemblyReferences.Add(refA);
+                    mod.AssemblyReferences.Add(refSys);
+                    var loopBase = new Mono.Cecil.TypeReference("Cyclic", "LoopBase", mod, refA);
+                    var convBase = new Mono.Cecil.TypeReference("System.ComponentModel", "TypeConverter", mod, refSys);
+                    mod.Types.Add(new Mono.Cecil.TypeDefinition("Plugin", "FromCycle",
+                        Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Class, loopBase));
+                    mod.Types.Add(new Mono.Cecil.TypeDefinition("Plugin", "FromBclForward",
+                        Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Class, convBase));
+                    using var ms = new MemoryStream();
+                    plugin.Write(ms);
+                    pluginBytes = ms.ToArray();
+                }
+
+                AccessChecks.SetSearchDirectories(
+                    new[] { dir, System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory() },
+                    new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["ForwardA"] = forwardA,
+                        ["ForwardB"] = forwardB,
+                        ["System.ComponentModel.TypeConverter"] = localBclShim,
+                    });
+
+                // Control 1: GameAssemblyResolver prefers CoreCLR's runtime BCL over local shim.
+                var resolvedBcl = AccessChecks.Resolver.Resolve(
+                    new Mono.Cecil.AssemblyNameReference("System.ComponentModel.TypeConverter", new Version(4, 0, 0, 0)));
+                Assert.NotNull(resolvedBcl.MainModule.GetType("System.ComponentModel", "TypeConverter"));
+
+                // Control 2: MissingImplementations.Repair terminates cleanly on both the cyclic
+                // non-BCL forwarder and the BCL type-forwarded base class.
+                var repaired = MissingImplementations.Repair(pluginBytes);
+                Assert.Same(pluginBytes, repaired);
+            }
+            finally
+            {
+                AccessChecks.SetSearchDirectories(Array.Empty<string>(), new Dictionary<string, string>());
+                Directory.Delete(dir, recursive: true);
+            }
+        }
     }
 }
