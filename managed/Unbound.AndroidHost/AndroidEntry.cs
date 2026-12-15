@@ -1276,13 +1276,10 @@ public static unsafe class AndroidEntry
         if (shaderHeaders != null)
         {
             foreach (var kv in shaderHeaders)
-            {
                 s_ShaderHeaders[kv.Key] = kv.Value;
-                var existing = Shader.Find(kv.Key);
-                if (existing != null)
-                    ApplyShaderHeaderState(existing, kv.Key);
-            }
         }
+        // Register the packed shader importer before any shader lookup or scene load so
+        // AssetDatabaseRuntime.Load resolves `.shader` / `.shadergraph` GUIDs cleanly.
         AssetImporters.EnsureRegistered();
         AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
     }
@@ -1384,16 +1381,7 @@ public static unsafe class AndroidEntry
             BuiltinObjects.ExtraClasses[10770] = shaderClassId;
         }
 
-        // Pre-register built-in shaders so `Shader.Find` succeeds immediately without host RPC.
-        foreach (var pair in BuiltinShaders.ExtraNames)
-        {
-            if (BuiltinObjects.ExtraClasses.TryGetValue(pair.Key, out int cls) && cls == shaderClassId && !string.IsNullOrEmpty(pair.Value))
-                Shader.Register(BuiltinShaders.ByName(pair.Value));
-        }
-        foreach (var pair in BuiltinShaders.DefaultNames)
-        {
-            if (BuiltinObjects.DefaultClasses.TryGetValue(pair.Key, out int cls) && cls == shaderClassId && !string.IsNullOrEmpty(pair.Value))
-                Shader.Register(BuiltinShaders.ByName(pair.Value));
-        }
+        // Built-in shaders resolve lazily on demand via `Shader.FindInternal` -> `BuiltinShaders.ByName`
+        // from `ExtraNames` / `DefaultNames`, avoiding eager startup construction of ~200 unused shaders.
     }
 }

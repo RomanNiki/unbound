@@ -88,7 +88,7 @@ namespace Unbound.Runtime
     }
 
     /// <summary>Engine classes by Unity class id, for the objects serialized data names.</summary>
-    internal static class EngineTypes
+    internal static partial class EngineTypes
     {
         static readonly Dictionary<int, Type> s_ByClassId = new Dictionary<int, Type>();
         static readonly HashSet<int> s_Warned = new HashSet<int>();
@@ -102,6 +102,14 @@ namespace Unbound.Runtime
         internal static void Register(int classId, Type type) => s_ByClassId[classId] = type;
 
         internal static void RegisterClassIdOf(Type type, int classId) => s_ClassIdOf[type] = classId;
+
+        static void RegisterPair(int classId, Type type)
+        {
+            s_ByClassId[classId] = type;
+            s_ClassIdOf.TryAdd(type, classId);
+        }
+
+        static partial void RegisterCoreAssemblyTypes(ref bool handled);
 
         internal static void RegisterAssembly(System.Reflection.Assembly assembly)
         {
@@ -157,7 +165,10 @@ namespace Unbound.Runtime
             s_ClassIdOf[typeof(GameObject)] = GameObjectId;
             s_ClassIdOf[typeof(Transform)] = TransformId;
             s_ClassIdOf[typeof(RectTransform)] = RectTransformId;
-            RegisterAssembly(typeof(Object).Assembly);
+            bool handled = false;
+            RegisterCoreAssemblyTypes(ref handled);
+            if (!handled)
+                RegisterAssembly(typeof(Object).Assembly);
         }
     }
 

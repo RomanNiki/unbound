@@ -159,6 +159,9 @@ mod app_loop {
         plugins_initialized: bool,
         last_frame: Instant,
         frame_count: u64,
+        perf_window_frames: u32,
+        perf_tick_us: u64,
+        perf_present_us: u64,
         view_size: (u32, u32),
     }
 
@@ -174,6 +177,9 @@ mod app_loop {
                 plugins_initialized: false,
                 last_frame: Instant::now(),
                 frame_count: 0,
+                perf_window_frames: 0,
+                perf_tick_us: 0,
+                perf_present_us: 0,
                 view_size: (0, 0),
             }
         }
@@ -377,6 +383,7 @@ mod app_loop {
                     let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
                     self.last_frame = frame_start;
 
+                    let t_tick0 = Instant::now();
                     if let (Some(managed), Some(renderer)) = (&self.managed, &self.renderer) {
                         let (w, h) = renderer.surface_size();
                         if managed.tick(dt, w, h) {
@@ -384,16 +391,35 @@ mod app_loop {
                             return;
                         }
                     }
+                    let tick_us = t_tick0.elapsed().as_micros() as u64;
 
+                    let t_pres0 = Instant::now();
                     if let Some(renderer) = &mut self.renderer {
                         if let Err(err) = renderer.render_frame() {
                             crate::android_log_error(&format!("Unbound: frame error: {err:#}"));
                         } else {
+                            let pres_us = t_pres0.elapsed().as_micros() as u64;
                             self.frame_count += 1;
                             if self.frame_count == 1 {
                                 // Re-anchor frame clock after frame #1 finishes shader/pipeline
                                 // setup so frame #2 does not incur a 250ms FixedUpdate burst.
                                 self.last_frame = Instant::now();
+                            } else {
+                                self.perf_window_frames += 1;
+                                self.perf_tick_us += tick_us;
+                                self.perf_present_us += pres_us;
+                                if self.perf_window_frames >= 300 {
+                                    let n = f64::from(self.perf_window_frames);
+                                    crate::android_log_info(&format!(
+                                        "Unbound: frame_perf n={} tick_avg={:.2}ms present_avg={:.2}ms",
+                                        self.frame_count,
+                                        self.perf_tick_us as f64 / (1000.0 * n),
+                                        self.perf_present_us as f64 / (1000.0 * n),
+                                    ));
+                                    self.perf_window_frames = 0;
+                                    self.perf_tick_us = 0;
+                                    self.perf_present_us = 0;
+                                }
                             }
                             if self.frame_count == 1 || self.frame_count == 30 {
                                 crate::android_log_info(&format!(

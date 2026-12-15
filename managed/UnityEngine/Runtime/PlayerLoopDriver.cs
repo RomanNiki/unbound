@@ -691,11 +691,13 @@ namespace Unbound.Runtime
 
         static void Boot(string firstScene, bool unused)
         {
+            var swBoot = ProjectInfo.IsAndroidPlayer ? System.Diagnostics.Stopwatch.StartNew() : null;
             // Direct Play opens its startup scene and starts it in the same setup.
             s_DeferFirstEndOfFrame = !string.IsNullOrEmpty(firstScene);
             AnimationSystem.BeginPlayMode();
             CustomRenderTextureManager.BeginPlayMode();
             var initialScene = PrepareStartupScene(firstScene);
+            long tPrep = swBoot?.ElapsedMilliseconds ?? 0;
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
             LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
@@ -705,6 +707,7 @@ namespace Unbound.Runtime
             // UnityGUI draws after the overlay canvases.
             GuiDispatch.EnsureRegistered();
             PrepareEditorPipelineTag();
+            long tReg = swBoot?.ElapsedMilliseconds ?? 0;
             if (!ProjectInfo.IsAndroidPlayer)
             {
                 // Play mode runs inside the Editor: its editor code prepares Play mode first.
@@ -727,9 +730,11 @@ namespace Unbound.Runtime
             UnityEngine.Time.PlayStarting();
             if (ProjectInfo.IsAndroidPlayer)
                 PreloadPlayerAssets();
+            long tPreload = swBoot?.ElapsedMilliseconds ?? 0;
             RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
             RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
+            long tInits = swBoot?.ElapsedMilliseconds ?? 0;
             if (EditorSession.PlaysStartSceneAsOpened)
             {
                 // Options that keep the scene: the one Edit mode opened plays, not loaded again;
@@ -762,8 +767,14 @@ namespace Unbound.Runtime
                 }
             }
             else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+            long tScene = swBoot?.ElapsedMilliseconds ?? 0;
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            long tAfter = swBoot?.ElapsedMilliseconds ?? 0;
+            if (swBoot != null)
+            {
+                Debug.Log($"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
+            }
             if (!ProjectInfo.IsAndroidPlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;
         }
