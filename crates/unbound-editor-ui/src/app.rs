@@ -34,6 +34,9 @@ use unbound_app::overlay::{
 };
 use winit::{event::WindowEvent, window::Window};
 
+const SAVE_PREFAB_QUIT_LABEL: &str = "Save Prefab Stage (Quit)";
+const SAVE_SCENES_QUIT_LABEL: &str = "Save All Scenes (Quit)";
+
 struct SecondaryOsWindowState {
     winit_state: egui_winit::State,
     title: String,
@@ -182,7 +185,8 @@ pub struct EditorApp {
     game_viewport_ppp: f32,
     window_wants_kb: HashMap<Option<u64>, bool>,
     main_window_focused: bool,
-    last_gpu_blit_frame: u64,
+    step_counter: u64,
+    last_gpu_blit_step: u64,
 }
 
 /// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
@@ -317,7 +321,8 @@ impl EditorApp {
             game_viewport_ppp: 1.0,
             window_wants_kb: HashMap::new(),
             main_window_focused: true,
-            last_gpu_blit_frame: u64::MAX,
+            step_counter: 0,
+            last_gpu_blit_step: u64::MAX,
         }
     }
 
@@ -338,6 +343,58 @@ impl EditorApp {
         handle: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
     ) {
         self.prewarm_modal.set_handle(handle);
+    }
+
+    pub(crate) fn handle_secondary_window_state_event(
+        &mut self,
+        id: SecondaryWindowId,
+        event: &WindowEvent,
+    ) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.play_ui_cache_dirty = true;
+        }
+        if let WindowEvent::Focused(focused) = event {
+            if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
+                os_win.focused = *focused;
+            }
+            if !*focused {
+                self.rmb_held = false;
+                if self.scene_viewport_window == Some(id.0) {
+                    self.state.scene_viewport_hovered = false;
+                }
+                if self.game_viewport_window == Some(id.0) {
+                    self.state.game_viewport_hovered = false;
+                }
+            }
+        }
+        if matches!(event, WindowEvent::CursorLeft { .. }) {
+            if self.scene_viewport_window == Some(id.0) {
+                self.state.scene_viewport_hovered = false;
+            }
+            if self.game_viewport_window == Some(id.0) {
+                self.state.game_viewport_hovered = false;
+            }
+        }
+        if let WindowEvent::Resized(size) = event
+            && (size.width == 0 || size.height == 0)
+        {
+            if self.scene_viewport_window == Some(id.0) {
+                self.state.scene_viewport_hovered = false;
+                self.state.scene_viewport_rect = None;
+            }
+            if self.game_viewport_window == Some(id.0) {
+                self.state.game_viewport_hovered = false;
+                self.state.game_viewport_rect = None;
+            }
+        }
+        if let WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Right,
+            ..
+        } = event
+        {
+            self.rmb_held = *state == winit::event::ElementState::Pressed;
+        }
     }
 
     fn effective_pixels_per_point(&self, window: &Window) -> f32 {
@@ -1683,8 +1740,18 @@ impl EditorApp {
                 refresh,
                 error,
             } => {
+                let is_quit_save =
+                    label == SAVE_PREFAB_QUIT_LABEL || label == SAVE_SCENES_QUIT_LABEL;
                 if let Some(msg) = error {
                     self.state.toast(format!("{label}: {msg}"));
+                    if is_quit_save && self.state.pending_quit_save_remaining > 0 {
+                        self.state.pending_quit_save_failed = true;
+                        self.state.pending_quit_save_remaining =
+                            self.state.pending_quit_save_remaining.saturating_sub(1);
+                        if self.state.pending_quit_save_remaining == 0 {
+                            self.state.pending_quit_save_failed = false;
+                        }
+                    }
                 } else {
                     if refresh.hierarchy {
                         self.state.hierarchy_dirty = true;
@@ -1717,6 +1784,16 @@ impl EditorApp {
                         self.state.project_thumbnails.invalidate_path(&sel);
                         self.state.project_sub_assets.remove(&sel);
                         self.state.project_sub_assets_in_flight.remove(&sel);
+                    }
+                    if is_quit_save && self.state.pending_quit_save_remaining > 0 {
+                        self.state.pending_quit_save_remaining =
+                            self.state.pending_quit_save_remaining.saturating_sub(1);
+                        if self.state.pending_quit_save_remaining == 0 {
+                            if !self.state.pending_quit_save_failed {
+                                self.state.quit_requested = true;
+                            }
+                            self.state.pending_quit_save_failed = false;
+                        }
                     }
                 }
             }
@@ -2887,7 +2964,9 @@ impl EditorOverlay for EditorApp {
     }
 
     fn on_main_close_requested(&mut self) -> bool {
-        if self.has_unsaved_changes() {
+        if self.state.pending_quit_save_remaining > 0 {
+            false
+        } else if self.has_unsaved_changes() {
             self.state.pending_quit_confirm = true;
             self.play_ui_cache_dirty = true;
             false
@@ -2902,30 +2981,41 @@ impl EditorOverlay for EditorApp {
     }
 
     fn drain_window_commands(&mut self, out: &mut Vec<SecondaryWindowCommand>) {
-        // 1. Close OS windows that are no longer present in `layout.secondary_windows`.
-        let mut stale_ids: Vec<u64> = self
+        // 1. Close OS windows that are no longer present in `layout.secondary_windows`
+        //    (allocation-free in the common steady-state path when nothing is stale).
+        let has_stale = self
             .secondary_os_windows
             .keys()
-            .copied()
-            .filter(|id| self.layout.secondary_window(*id).is_none())
-            .collect();
-        for &id in &self.pending_secondary_opens {
-            if self.layout.secondary_window(id).is_none() && !stale_ids.contains(&id) {
-                stale_ids.push(id);
+            .any(|id| self.layout.secondary_window(*id).is_none())
+            || self
+                .pending_secondary_opens
+                .iter()
+                .any(|id| self.layout.secondary_window(*id).is_none());
+        if has_stale {
+            let mut stale_ids: Vec<u64> = self
+                .secondary_os_windows
+                .keys()
+                .copied()
+                .filter(|id| self.layout.secondary_window(*id).is_none())
+                .collect();
+            for &id in &self.pending_secondary_opens {
+                if self.layout.secondary_window(id).is_none() && !stale_ids.contains(&id) {
+                    stale_ids.push(id);
+                }
             }
-        }
-        stale_ids.sort_unstable();
-        for id in stale_ids {
-            self.pending_secondary_opens.remove(&id);
-            out.push(SecondaryWindowCommand::Close(SecondaryWindowId(id)));
+            stale_ids.sort_unstable();
+            for id in stale_ids {
+                self.pending_secondary_opens.remove(&id);
+                out.push(SecondaryWindowCommand::Close(SecondaryWindowId(id)));
+            }
         }
 
         // 2. Open newly added secondary windows (clamping saved bounds against connected monitors)
-        //    and sync dynamic window titles when active tabs change.
+        //    and sync dynamic window titles only when the active tab title actually changes.
         for sec in &mut self.layout.secondary_windows {
-            let title = sec.title();
             if let Some(os_win) = self.secondary_os_windows.get_mut(&sec.id) {
-                if os_win.title != title {
+                if !sec.matches_title(&os_win.title) {
+                    let title = sec.title();
                     os_win.title = title.clone();
                     out.push(SecondaryWindowCommand::SetTitle {
                         id: SecondaryWindowId(sec.id),
@@ -2933,6 +3023,7 @@ impl EditorOverlay for EditorApp {
                     });
                 }
             } else if self.pending_secondary_opens.insert(sec.id) {
+                let title = sec.title();
                 let clamped = clamp_bounds_to_monitors(&sec.bounds, &self.monitors);
                 sec.bounds = clamped.clone();
                 let outer_position_px = match (clamped.x, clamped.y) {
@@ -2998,25 +3089,7 @@ impl EditorOverlay for EditorApp {
         window: &Window,
         event: &WindowEvent,
     ) -> bool {
-        if !matches!(event, WindowEvent::RedrawRequested) {
-            self.play_ui_cache_dirty = true;
-        }
-        if let WindowEvent::Focused(focused) = event {
-            if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
-                os_win.focused = *focused;
-            }
-            if !*focused {
-                self.rmb_held = false;
-            }
-        }
-        if let WindowEvent::MouseInput {
-            state,
-            button: winit::event::MouseButton::Right,
-            ..
-        } = event
-        {
-            self.rmb_held = *state == winit::event::ElementState::Pressed;
-        }
+        self.handle_secondary_window_state_event(id, event);
         if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
             let scale = window.scale_factor() as f32;
             if scale.is_finite() && scale > 0.0 {
@@ -3068,12 +3141,74 @@ impl EditorOverlay for EditorApp {
         self.window_wants_kb.remove(&Some(id.0));
         if self.scene_viewport_window == Some(id.0) {
             self.scene_viewport_window = None;
+            self.state.scene_viewport_rect = None;
+            self.state.scene_viewport_hovered = false;
         }
         if self.game_viewport_window == Some(id.0) {
             self.game_viewport_window = None;
+            self.state.game_viewport_rect = None;
+            self.state.game_viewport_hovered = false;
         }
         self.play_ui_cache = None;
         self.play_ui_cache_dirty = true;
+    }
+
+    fn on_secondary_window_open_failed(&mut self, id: SecondaryWindowId, reason: &str) {
+        let _ = self.layout.dock_back_window(id.0);
+        self.on_secondary_window_closed(id);
+        self.state.toast(format!(
+            "Could not open pop-out window ({reason}); docked back to main window"
+        ));
+    }
+
+    fn viewport_contains_point(
+        &self,
+        window: Option<SecondaryWindowId>,
+        pos_px: Option<(f32, f32)>,
+    ) -> bool {
+        let Some((px, py)) = pos_px else {
+            return false;
+        };
+        let target_win = window.map(|id| id.0);
+        let fallback_ppp = {
+            let p = self.ctx.pixels_per_point();
+            if p.is_finite() && p > 0.0 { p } else { 1.0 }
+        };
+        let rect_contains = |rect: egui::Rect, ppp: f32| {
+            let [vx, vy, vw, vh] = compute_viewport_routing_rect(rect, ppp).0;
+            px >= vx && px <= vx + vw && py >= vy && py <= vy + vh
+        };
+        if self.scene_viewport_window == target_win
+            && let Some(rect) = self.state.scene_viewport_rect
+        {
+            let ppp = if target_win.is_some()
+                && self.scene_viewport_ppp.is_finite()
+                && self.scene_viewport_ppp > 0.0
+            {
+                self.scene_viewport_ppp
+            } else {
+                fallback_ppp
+            };
+            if rect_contains(rect, ppp) {
+                return true;
+            }
+        }
+        if self.game_viewport_window == target_win
+            && let Some(rect) = self.state.game_viewport_rect
+        {
+            let ppp = if target_win.is_some()
+                && self.game_viewport_ppp.is_finite()
+                && self.game_viewport_ppp > 0.0
+            {
+                self.game_viewport_ppp
+            } else {
+                fallback_ppp
+            };
+            if rect_contains(rect, ppp) {
+                return true;
+            }
+        }
+        false
     }
 
     fn render_secondary(
@@ -3099,11 +3234,11 @@ impl EditorOverlay for EditorApp {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound editor secondary ui frame"),
             });
-        // If the main window is minimized or skipped this frame, ensure live GPU viewport,
-        // preview, and thumbnail textures are still blitted once for this frame.
-        if self.last_gpu_blit_frame != self.frame_counter {
+        // If the main window is minimized or skipped this step, ensure live GPU viewport,
+        // preview, and thumbnail textures are still blitted once for this step.
+        if self.last_gpu_blit_step != self.step_counter {
             self.update_shared_gpu_targets(ctx, blitter, &mut encoder);
-            self.last_gpu_blit_frame = self.frame_counter;
+            self.last_gpu_blit_step = self.step_counter;
         }
 
         let Some(raw_input) = self
@@ -3139,6 +3274,9 @@ impl EditorOverlay for EditorApp {
     }
 
     fn viewport_routing(&mut self, window: &Window) -> OverlayViewportRouting {
+        // Advance the per-step counter unconditionally so secondary OS windows keep blitting live
+        // GPU viewport targets even when the main Editor window is minimized or occluded.
+        self.step_counter = self.step_counter.wrapping_add(1);
         // Pump shared status & bridge requests BEFORE EditSession::frame() runs so Frame 1 and
         // occluded macOS Metal spaces populate Hierarchy/Project/Inspector without waiting for a
         // visible swapchain present.
@@ -3178,7 +3316,7 @@ impl EditorOverlay for EditorApp {
                 label: Some("unbound editor ui frame"),
             });
         self.update_shared_gpu_targets(ctx, blitter, &mut encoder);
-        self.last_gpu_blit_frame = self.frame_counter;
+        self.last_gpu_blit_step = self.step_counter;
 
         // 2. Run immediate-mode egui pass, or reuse the cached Play Mode tessellation when idle
         //    so uncapped Play Mode avoids ~0.8 ms/frame of redundant egui layout + buffer uploads
@@ -3207,6 +3345,7 @@ impl EditorOverlay for EditorApp {
             || self.state.pending_reset_layout
             || self.state.pending_dock_all_windows
             || self.state.pending_quit_confirm
+            || self.state.pending_quit_save_remaining > 0
             || self.state.quick_search_open
             || self.state.add_component_open
             || self.state.object_picker.is_some()
@@ -4917,21 +5056,29 @@ fn show_quit_unsaved_confirm_modal(
                         )
                         .clicked()
                     {
+                        let mut save_cmds = 0u32;
                         if state.status.prefab_stage_dirty && !state.status.prefab_stage_read_only {
                             bridge.send_command(
                                 NativeGuiCommand::PrefabEditSave,
-                                "Save Prefab Stage",
+                                SAVE_PREFAB_QUIT_LABEL,
                                 RefreshFlags::NONE,
                             );
+                            save_cmds += 1;
                         }
                         if state.scenes.iter().any(|s| s.is_dirty) {
                             bridge.send_command(
                                 NativeGuiCommand::SceneSaveAll,
-                                "Save All Scenes",
+                                SAVE_SCENES_QUIT_LABEL,
                                 RefreshFlags::NONE,
                             );
+                            save_cmds += 1;
                         }
-                        state.quit_requested = true;
+                        if save_cmds == 0 {
+                            state.quit_requested = true;
+                        } else {
+                            state.pending_quit_save_remaining = save_cmds;
+                            state.pending_quit_save_failed = false;
+                        }
                         close_modal = true;
                     }
                 });

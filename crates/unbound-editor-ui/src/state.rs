@@ -1094,6 +1094,8 @@ pub struct EditorState {
     pub pending_reset_layout: bool,
     pub pending_dock_all_windows: bool,
     pub pending_quit_confirm: bool,
+    pub pending_quit_save_remaining: u32,
+    pub pending_quit_save_failed: bool,
     pub reopen_launcher_requested: bool,
     pub quit_requested: bool,
 }
@@ -1399,6 +1401,8 @@ impl EditorState {
             pending_reset_layout: false,
             pending_dock_all_windows: false,
             pending_quit_confirm: false,
+            pending_quit_save_remaining: 0,
+            pending_quit_save_failed: false,
             reopen_launcher_requested: false,
             quit_requested: false,
         }

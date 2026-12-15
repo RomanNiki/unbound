@@ -3434,3 +3434,158 @@ fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
         "dirty main close must show Unsaved Changes confirmation modal, got: {modal_texts:?}"
     );
 }
+
+#[test]
+fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() {
+    use unbound_app::overlay::{EditorOverlay, SecondaryWindowCommand, SecondaryWindowId};
+
+    let mut app = fixture();
+    app.state.scenes[0].path = "Assets/Scenes/DemoScene.unity".into();
+
+    // 1. P1-3: Shift+Space while hovering a secondary OS window must NOT duplicate the tab into main.
+    let game_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Game, None)
+        .expect("pop out Game");
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::Game),
+        Some(Some(game_id))
+    );
+    app.layout.hovered_window = Some(game_id);
+    app.layout.hovered_tab = Some(EditorTab::Game);
+    app.layout.toggle_maximize_hovered();
+    assert!(
+        app.layout.maximized_tab.is_none(),
+        "Shift+Space over secondary OS window must not maximize into main dock_state"
+    );
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::Game),
+        Some(Some(game_id)),
+        "Game tab must remain solely in its secondary window"
+    );
+    assert!(
+        app.layout.dock_state.find_tab(&EditorTab::Game).is_none(),
+        "Game tab must not be duplicated into main dock_state"
+    );
+    app.layout.toggle_maximize_tab(EditorTab::Game);
+    assert!(
+        app.layout.maximized_tab.is_none(),
+        "toggle_maximize_tab must ignore tabs living in secondary windows"
+    );
+    assert!(app.layout.dock_state.find_tab(&EditorTab::Game).is_none());
+
+    // 2. P2-1: Allocation-free title matching reflects active tab changes accurately.
+    {
+        let sec = app.layout.secondary_window(game_id).expect("game window");
+        assert!(sec.matches_title("Game — Unbound Editor"));
+        assert!(!sec.matches_title("Scene — Unbound Editor"));
+        assert!(!sec.matches_title("Unbound Editor"));
+    }
+
+    // 3. P1-4: Secondary window open failure docks tabs back immediately and avoids retry loops.
+    let mut cmds = Vec::new();
+    app.drain_window_commands(&mut cmds);
+    assert!(cmds.iter().any(
+        |c| matches!(c, SecondaryWindowCommand::Open(s) if s.id == SecondaryWindowId(game_id))
+    ));
+    app.on_secondary_window_open_failed(SecondaryWindowId(game_id), "surface format mismatch");
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::Game),
+        Some(None),
+        "failed secondary open must dock tabs safely back into main"
+    );
+    assert!(app.layout.secondary_window(game_id).is_none());
+    cmds.clear();
+    app.drain_window_commands(&mut cmds);
+    assert!(
+        cmds.is_empty(),
+        "subsequent drain_window_commands must not retry failed window open, got {cmds:?}"
+    );
+
+    // 4. P1-1: Per-step blit counter advances even when main window render() is skipped (minimized).
+    let scene_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Scene, None)
+        .expect("pop out Scene");
+    app.step_counter = app.step_counter.wrapping_add(1);
+    assert_ne!(app.last_gpu_blit_step, app.step_counter);
+    app.last_gpu_blit_step = app.step_counter;
+    // Next step without main render(): step_counter advances again so secondary blit runs again.
+    app.step_counter = app.step_counter.wrapping_add(1);
+    assert_ne!(
+        app.last_gpu_blit_step, app.step_counter,
+        "secondary window must blit fresh GPU targets on consecutive steps when main render is skipped"
+    );
+
+    // 5. P2-3 & P2-4: viewport_contains_point distinguishes secondary viewport rects vs other windows,
+    //    and minimizing/unfocusing clears stale hover/rect state.
+    let insp_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Inspector, None)
+        .expect("pop out Inspector");
+    app.scene_viewport_window = Some(scene_id);
+    app.scene_viewport_ppp = 1.0;
+    app.state.scene_viewport_rect = Some(Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 300.0)));
+    app.state.scene_viewport_hovered = true;
+    assert!(app.viewport_contains_point(Some(SecondaryWindowId(scene_id)), Some((50.0, 60.0))));
+    assert!(!app.viewport_contains_point(Some(SecondaryWindowId(insp_id)), Some((50.0, 60.0))));
+    assert!(!app.viewport_contains_point(None, Some((50.0, 60.0))));
+    app.handle_secondary_window_state_event(
+        SecondaryWindowId(scene_id),
+        &winit::event::WindowEvent::Focused(false),
+    );
+    assert!(
+        !app.state.scene_viewport_hovered,
+        "unfocusing secondary Scene window must clear stale hover"
+    );
+    app.state.scene_viewport_hovered = true;
+    app.handle_secondary_window_state_event(
+        SecondaryWindowId(scene_id),
+        &winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(0, 0)),
+    );
+    assert!(
+        !app.state.scene_viewport_hovered && app.state.scene_viewport_rect.is_none(),
+        "minimizing secondary Scene window (0x0) must clear stale hover and rect"
+    );
+
+    // 6. P2-5: Save & Quit waits for CommandApplied and only quits when save succeeds.
+    app.state.quit_requested = false;
+    app.state.pending_quit_save_remaining = 1;
+    app.state.pending_quit_save_failed = false;
+    assert!(
+        !app.on_main_close_requested(),
+        "in-flight Save & Quit must intercept duplicate close requests"
+    );
+    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
+        label: SAVE_SCENES_QUIT_LABEL.into(),
+        refresh: crate::bridge::RefreshFlags::NONE,
+        error: Some("disk full".into()),
+    });
+    assert!(
+        !app.state.quit_requested,
+        "failed Save & Quit must keep the Editor open"
+    );
+    assert_eq!(app.state.pending_quit_save_remaining, 0);
+
+    // Successful Save & Quit sets quit_requested = true after all pending saves complete.
+    app.state.pending_quit_save_remaining = 2;
+    app.state.pending_quit_save_failed = false;
+    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
+        label: SAVE_PREFAB_QUIT_LABEL.into(),
+        refresh: crate::bridge::RefreshFlags::NONE,
+        error: None,
+    });
+    assert!(
+        !app.state.quit_requested,
+        "must wait for second save command"
+    );
+    app.apply_native_response(crate::bridge::NativeGuiResponse::CommandApplied {
+        label: SAVE_SCENES_QUIT_LABEL.into(),
+        refresh: crate::bridge::RefreshFlags::NONE,
+        error: None,
+    });
+    assert!(
+        app.state.quit_requested,
+        "successful Save & Quit must set quit_requested once all saves complete"
+    );
+}

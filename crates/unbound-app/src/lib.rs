@@ -739,9 +739,11 @@ const MOUSE_BUTTONS: [MouseButton; 5] = [
 /// Live native OS secondary Editor window paired with its swapchain surface and input state.
 struct SecondaryWindowHost {
     id: overlay::SecondaryWindowId,
+    // Declare `surface` before `window` so even implicit drop order (e.g. panic unwinds) tears
+    // down the wgpu swapchain surface before its backing winit window.
+    surface: render::SecondaryWindowSurface,
     window: Arc<Window>,
     state: WindowState,
-    surface: render::SecondaryWindowSurface,
     screenshot_saved: bool,
 }
 
@@ -1034,7 +1036,23 @@ impl ApplicationHandler for App {
                     return;
                 };
                 let pressed = state == ElementState::Pressed;
-                if self.active_viewport_window.is_none() || !pressed {
+                let is_active_window = self.active_viewport_window.is_none();
+                let accept_press = pressed
+                    && (is_active_window
+                        || self.overlay.as_ref().is_some_and(|o| {
+                            let pos = self.window_state.cursor_position.map(|p| (p.x, p.y));
+                            o.viewport_contains_point(None, pos)
+                        }));
+                let accept_release = !pressed
+                    && (is_active_window || (self.pressed_mouse_buttons & (1 << bit)) != 0);
+                if accept_press || accept_release {
+                    if accept_press && !is_active_window {
+                        self.active_viewport_window = None;
+                        if let Some(pos) = self.window_state.cursor_position {
+                            self.pending_events
+                                .push(PendingWindowEvent::CursorMoved(pos));
+                        }
+                    }
                     if pressed {
                         if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
                             self.just_pressed_left_mouse = true;
@@ -1158,12 +1176,23 @@ impl App {
         self.window = None;
     }
 
+    fn reset_locked_cursor_driver_state(&mut self, mark_released: bool) {
+        self.driver.pending_locked_warp_jump = None;
+        self.driver.linux_locked_engaged = false;
+        self.driver.linux_locked_anchor = None;
+        self.driver.linux_locked_size = None;
+        self.driver.pending_linux_locked_warp_delta = None;
+        if mark_released {
+            self.driver.cursor_released = true;
+        }
+    }
+
     fn sync_overlay_monitors(&mut self, event_loop: &ActiveEventLoop) {
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
-        self.monitors_scratch.clear();
-        for monitor in event_loop.available_monitors() {
+        let push_monitor = |out: &mut Vec<overlay::MonitorWorkArea>,
+                            monitor: &winit::monitor::MonitorHandle| {
             let pos = monitor.position();
             let size = monitor.size();
             let scale = monitor.scale_factor();
@@ -1172,12 +1201,25 @@ impl App {
             } else {
                 1000
             };
-            self.monitors_scratch.push(overlay::MonitorWorkArea {
+            out.push(overlay::MonitorWorkArea {
                 name: monitor.name(),
                 position_px: (pos.x, pos.y),
                 size_px: (size.width, size.height),
                 scale_factor_millis: scale_millis,
             });
+        };
+        self.monitors_scratch.clear();
+        // Keep the primary monitor at index 0 so layout bounds clamping always falls back to the
+        // OS primary display when a secondary monitor is disconnected.
+        let primary = event_loop.primary_monitor();
+        if let Some(ref primary_mon) = primary {
+            push_monitor(&mut self.monitors_scratch, primary_mon);
+        }
+        for monitor in event_loop.available_monitors() {
+            if primary.as_ref().is_some_and(|p| p == &monitor) {
+                continue;
+            }
+            push_monitor(&mut self.monitors_scratch, &monitor);
         }
         overlay.update_monitors(&self.monitors_scratch);
     }
@@ -1209,32 +1251,31 @@ impl App {
         let Some(presenter) = self.presenter.as_ref() else {
             return;
         };
-        let requested_w = spec.inner_size_px.0.max(200);
-        let requested_h = spec.inner_size_px.1.max(150);
+        let requested_w = spec.inner_size_px.0.max(320);
+        let requested_h = spec.inner_size_px.1.max(240);
         let transparent =
             render::device::backends(unbound_runtime::graphics_device::get()) == wgpu::Backends::GL;
         let mut attrs = Window::default_attributes()
             .with_title(spec.title.as_str())
             .with_inner_size(PhysicalSize::new(requested_w, requested_h))
-            .with_min_inner_size(LogicalSize::new(200.0, 150.0))
+            .with_min_inner_size(LogicalSize::new(320.0, 240.0))
             .with_resizable(true)
             .with_transparent(transparent)
             .with_maximized(spec.maximized);
-        if !spec.maximized
-            && let Some((x, y)) = spec.outer_position_px
-        {
+        if let Some((x, y)) = spec.outer_position_px {
             attrs = attrs.with_position(PhysicalPosition::new(x, y));
         }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
+                let reason = format!("creating OS window failed: {err}");
                 tracing::error!(
                     id = spec.id.0,
                     title = %spec.title,
                     "failed to create secondary Editor OS window: {err}"
                 );
                 if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.on_secondary_window_closed(spec.id);
+                    overlay.on_secondary_window_open_failed(spec.id, &reason);
                 }
                 return;
             }
@@ -1257,13 +1298,14 @@ impl App {
         ) {
             Ok(s) => s,
             Err(err) => {
+                let reason = format!("{err:#}");
                 tracing::error!(
                     id = spec.id.0,
-                    "failed to create wgpu surface for secondary Editor OS window: {err:#}"
+                    "failed to create wgpu surface for secondary Editor OS window: {reason}"
                 );
                 drop(window);
                 if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.on_secondary_window_closed(spec.id);
+                    overlay.on_secondary_window_open_failed(spec.id, &reason);
                 }
                 return;
             }
@@ -1302,7 +1344,8 @@ impl App {
         if self.active_viewport_window == Some(id) {
             self.active_viewport_window = None;
         }
-        if self.cursor_lock_window == Some(id) {
+        let was_cursor_lock_window = self.cursor_lock_window == Some(id);
+        if was_cursor_lock_window {
             self.cursor_lock_window = None;
         }
         if let Some(host) = self.secondary_windows.remove(&winit_id) {
@@ -1312,9 +1355,19 @@ impl App {
                 surface,
                 ..
             } = host;
-            if state.grab_mode != CursorGrabMode::None {
+            let had_grab = state.grab_mode != CursorGrabMode::None;
+            if had_grab {
                 set_grab_mode(&window, &mut state, CursorGrabMode::None);
                 set_cursor_visible(&window, &mut state, true);
+            }
+            if had_grab || was_cursor_lock_window {
+                let mark_released = had_grab
+                    || self
+                        .driver
+                        .cursor
+                        .as_ref()
+                        .is_some_and(|c| c.lock != 0 || !c.visible);
+                self.reset_locked_cursor_driver_state(mark_released);
             }
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.on_secondary_window_closed(id);
@@ -1492,7 +1545,27 @@ impl App {
                     return;
                 };
                 let pressed = state == ElementState::Pressed;
-                if self.active_viewport_window == Some(sec_id) || !pressed {
+                let is_active_window = self.active_viewport_window == Some(sec_id);
+                let sec_cursor_pos = self
+                    .secondary_windows
+                    .get(&window_id)
+                    .and_then(|h| h.state.cursor_position);
+                let accept_press = pressed
+                    && (is_active_window
+                        || self.overlay.as_ref().is_some_and(|o| {
+                            let pos = sec_cursor_pos.map(|p| (p.x, p.y));
+                            o.viewport_contains_point(Some(sec_id), pos)
+                        }));
+                let accept_release = !pressed
+                    && (is_active_window || (self.pressed_mouse_buttons & (1 << bit)) != 0);
+                if accept_press || accept_release {
+                    if accept_press && !is_active_window {
+                        self.active_viewport_window = Some(sec_id);
+                        if let Some(pos) = sec_cursor_pos {
+                            self.pending_events
+                                .push(PendingWindowEvent::CursorMoved(pos));
+                        }
+                    }
                     if pressed {
                         if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
                             self.just_pressed_left_mouse = true;
@@ -2000,6 +2073,23 @@ impl App {
         }
         self.pending_events = window_events;
 
+        // Resolve the active pointer/lock OS window (preferring a currently locked window, else
+        // the window hosting the active viewport) so macOS pointer queries, X11 locked-cursor
+        // recentering, and locked raw-motion suppression target popped-out Game/Scene windows.
+        let active_pointer_winit = self
+            .cursor_lock_window
+            .or(self.active_viewport_window)
+            .and_then(|id| self.secondary_id_to_winit.get(&id).copied())
+            .filter(|wid| self.secondary_windows.contains_key(wid));
+        let (active_pointer_win, active_pointer_state): (Arc<Window>, &WindowState) =
+            if let Some(wid) = active_pointer_winit {
+                let host = self.secondary_windows.get(&wid).expect("checked above");
+                (host.window.clone(), &host.state)
+            } else {
+                (window.clone(), &self.window_state)
+            };
+        let active_pointer_window = host_pointer::PointerWindow::of(&active_pointer_win);
+
         // On measured macOS families (6000.0), query AppKit directly every frame so the pointer
         // tracks in-window, outside-window, post-warp (CGWarpMouseCursorPosition does not emit
         // NSEvents), and locked-cursor warps accurately (matches the macOS Unity 6000.0.71f1
@@ -2007,21 +2097,22 @@ impl App {
         // Elsewhere, winit supplies the pointer while it is over the window, measured Linux X11
         // also accepts unclamped `CursorMoved` events delivered during X11 drags outside the
         // window, and AppKit supplies the unlocked pointer outside the window on unmeasured macOS.
-        let linux_x11_measured =
-            cfg!(target_os = "linux") && self.driver.linux_warp_measured && pointer_window.is_x11();
-        let cursor_locked = self.window_state.grab_mode == CursorGrabMode::Locked;
+        let linux_x11_measured = cfg!(target_os = "linux")
+            && self.driver.linux_warp_measured
+            && active_pointer_window.is_x11();
+        let cursor_locked = active_pointer_state.grab_mode == CursorGrabMode::Locked;
         let host_position = if self.driver.mac_warp_measured {
-            host_pointer::position(pointer_window)
+            host_pointer::position(active_pointer_window)
         } else {
             None
         };
         let (resolved_mouse, pointer_known) = resolve_pointer_position(
             host_position,
-            self.window_state.physical_cursor_position(),
+            active_pointer_state.physical_cursor_position(),
             last_cursor_moved,
             linux_x11_measured,
             cursor_locked,
-            || host_pointer::position(pointer_window),
+            || host_pointer::position(active_pointer_window),
         );
         if let Some(pos) = resolved_mouse {
             self.driver.mouse = pos;
@@ -2084,8 +2175,8 @@ impl App {
         let linux_x11_locked_active = linux_x11_measured && cursor_locked;
         if linux_x11_locked_active {
             let size = (
-                self.window_state.physical_width(),
-                self.window_state.physical_height(),
+                active_pointer_state.physical_width(),
+                active_pointer_state.physical_height(),
             );
             let (cx, cy) = host_pointer::x11_locked_center(size.0, size.1);
             let center = Vec2::new(cx as f32, cy as f32);
@@ -2095,7 +2186,9 @@ impl App {
                     .linux_locked_size
                     .is_some_and(|prev| prev != size);
             if resized_while_locked {
-                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                if let Some((ax, ay)) =
+                    host_pointer::x11_recenter(active_pointer_window, size.0, size.1)
+                {
                     self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                 }
                 self.driver.linux_locked_size = Some(size);
@@ -2108,7 +2201,7 @@ impl App {
                 // re-centering (matches the Linux X11 Unity 6000.0.71f1 Editor,
                 // `tests/projects/inputplatform` `linux_warp.py`).
                 let cursor_pos = last_cursor_moved.map(|fallback| {
-                    self.window_state
+                    active_pointer_state
                         .physical_cursor_position()
                         .unwrap_or(fallback)
                 });
@@ -2118,7 +2211,7 @@ impl App {
                     self.driver.linux_locked_engaged = true;
                     self.driver.linux_locked_size = Some(size);
                     if let Some((ax, ay)) =
-                        host_pointer::x11_recenter(pointer_window, size.0, size.1)
+                        host_pointer::x11_recenter(active_pointer_window, size.0, size.1)
                     {
                         self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                     }
@@ -2179,7 +2272,11 @@ impl App {
                 && let Some(&winit_id) = self.secondary_id_to_winit.get(&sec_id)
                 && let Some(host) = self.secondary_windows.get(&winit_id)
             {
-                host.state.cursor_position.unwrap_or(self.driver.mouse)
+                if active_pointer_winit == Some(winit_id) {
+                    self.driver.mouse
+                } else {
+                    host.state.cursor_position.unwrap_or(self.driver.mouse)
+                }
             } else {
                 self.driver.mouse
             };
@@ -2311,6 +2408,7 @@ impl App {
             .active_viewport_window
             .filter(|id| self.secondary_id_to_winit.contains_key(id));
         if self.cursor_lock_window != desired_cursor_target {
+            let mut released_grab = false;
             if let Some(prev_sec_id) = self.cursor_lock_window
                 && let Some(&prev_wid) = self.secondary_id_to_winit.get(&prev_sec_id)
                 && let Some(prev_host) = self.secondary_windows.get_mut(&prev_wid)
@@ -2322,11 +2420,16 @@ impl App {
                     CursorGrabMode::None,
                 );
                 set_cursor_visible(&prev_host.window, &mut prev_host.state, true);
+                released_grab = true;
             } else if self.cursor_lock_window.is_none()
                 && self.window_state.grab_mode != CursorGrabMode::None
             {
                 set_grab_mode(&window, &mut self.window_state, CursorGrabMode::None);
                 set_cursor_visible(&window, &mut self.window_state, true);
+                released_grab = true;
+            }
+            if released_grab {
+                self.reset_locked_cursor_driver_state(true);
             }
             self.cursor_lock_window = desired_cursor_target;
         }
@@ -2341,6 +2444,9 @@ impl App {
                 (window.clone(), &mut self.window_state)
             };
         let cursor_pointer_window = host_pointer::PointerWindow::of(&cursor_window);
+        let cursor_linux_x11_measured = cfg!(target_os = "linux")
+            && self.driver.linux_warp_measured
+            && cursor_pointer_window.is_x11();
 
         if let Some(mut cursor) = unbound_runtime::cursor::changed(&mut self.driver.cursor_seen) {
             let warp = cursor.warp.take();
@@ -2354,7 +2460,7 @@ impl App {
                     &cursor,
                     cursor_window_state,
                     self.driver.mac_warp_measured,
-                    linux_x11_measured,
+                    cursor_linux_x11_measured,
                     &mut self.driver.cursor_images,
                 );
                 self.driver.cursor_released = false;
@@ -2430,7 +2536,7 @@ impl App {
                         );
                     }
                 }
-            } else if linux_x11_measured && locked && !was_locked {
+            } else if cursor_linux_x11_measured && locked && !was_locked {
                 let size = (
                     cursor_window_state.physical_width(),
                     cursor_window_state.physical_height(),
@@ -2464,16 +2570,18 @@ impl App {
                 let mode = grab_mode(
                     cursor.lock,
                     self.driver.mac_warp_measured,
-                    linux_x11_measured,
+                    cursor_linux_x11_measured,
                 );
                 set_grab_mode(&cursor_window, cursor_window_state, mode);
                 set_cursor_visible(
                     &cursor_window,
                     cursor_window_state,
-                    cursor_visible(cursor, linux_x11_measured),
+                    cursor_visible(cursor, cursor_linux_x11_measured),
                 );
                 self.driver.cursor_released = false;
-                if linux_x11_measured && cursor_window_state.grab_mode == CursorGrabMode::Locked {
+                if cursor_linux_x11_measured
+                    && cursor_window_state.grab_mode == CursorGrabMode::Locked
+                {
                     let size = (
                         cursor_window_state.physical_width(),
                         cursor_window_state.physical_height(),

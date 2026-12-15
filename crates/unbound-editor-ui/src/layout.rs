@@ -44,32 +44,36 @@ pub enum EditorTab {
 }
 
 impl EditorTab {
-    pub fn title(&self) -> String {
+    pub fn title_str(&self) -> &str {
         match self {
-            Self::Hierarchy => "Hierarchy".into(),
-            Self::Scene => "Scene".into(),
-            Self::Game => "Game".into(),
-            Self::Inspector => "Inspector".into(),
-            Self::Project => "Project".into(),
-            Self::Console => "Console".into(),
-            Self::Search => "Search".into(),
-            Self::Lighting => "Lighting".into(),
-            Self::LightExplorer => "Light Explorer".into(),
-            Self::FrameDebugger => "Frame Debugger".into(),
-            Self::Animation => "Animation".into(),
-            Self::Animator => "Animator".into(),
-            Self::AnimatorParameter => "Animator Parameter".into(),
-            Self::AudioMixer => "Audio Mixer".into(),
-            Self::Navigation => "Navigation".into(),
-            Self::Profiler => "Profiler".into(),
-            Self::ProjectSettings => "Project Settings".into(),
-            Self::BuildSettings => "Build Profiles".into(),
-            Self::Progress => "Progress".into(),
-            Self::PackageManager => "Package Manager".into(),
-            Self::SceneValidator => "Scene Validator".into(),
-            Self::ThemePreferences => "Theme Preferences".into(),
-            Self::CustomWindow { title, .. } => title.clone(),
+            Self::Hierarchy => "Hierarchy",
+            Self::Scene => "Scene",
+            Self::Game => "Game",
+            Self::Inspector => "Inspector",
+            Self::Project => "Project",
+            Self::Console => "Console",
+            Self::Search => "Search",
+            Self::Lighting => "Lighting",
+            Self::LightExplorer => "Light Explorer",
+            Self::FrameDebugger => "Frame Debugger",
+            Self::Animation => "Animation",
+            Self::Animator => "Animator",
+            Self::AnimatorParameter => "Animator Parameter",
+            Self::AudioMixer => "Audio Mixer",
+            Self::Navigation => "Navigation",
+            Self::Profiler => "Profiler",
+            Self::ProjectSettings => "Project Settings",
+            Self::BuildSettings => "Build Profiles",
+            Self::Progress => "Progress",
+            Self::PackageManager => "Package Manager",
+            Self::SceneValidator => "Scene Validator",
+            Self::ThemePreferences => "Theme Preferences",
+            Self::CustomWindow { title, .. } => title.as_str(),
         }
+    }
+
+    pub fn title(&self) -> String {
+        self.title_str().to_owned()
     }
 
     /// Returns `true` for closable utility and custom C# `EditorWindow` tabs that close cleanly
@@ -270,27 +274,40 @@ impl SecondaryWindowLayout {
         self.dock_state.iter_all_tabs().next().is_none()
     }
 
-    pub fn title(&self) -> String {
-        let active_title = self
-            .dock_state
+    pub fn active_tab_title_str(&self) -> Option<&str> {
+        self.dock_state
             .focused_leaf()
             .and_then(|path| {
                 self.dock_state[path]
                     .get_leaf()
-                    .and_then(|leaf| leaf.tabs.get(leaf.active.0).map(EditorTab::title))
+                    .and_then(|leaf| leaf.tabs.get(leaf.active.0).map(EditorTab::title_str))
             })
             .or_else(|| {
                 self.dock_state
                     .iter_leaves()
-                    .find_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).map(EditorTab::title))
+                    .find_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).map(EditorTab::title_str))
             })
             .or_else(|| {
                 self.dock_state
                     .iter_all_tabs()
                     .next()
-                    .map(|(_, tab)| tab.title())
-            });
-        match active_title {
+                    .map(|(_, tab)| tab.title_str())
+            })
+    }
+
+    /// Allocation-free check whether `current_title` already matches this window's computed title.
+    pub fn matches_title(&self, current_title: &str) -> bool {
+        const SUFFIX: &str = " — Unbound Editor";
+        match self.active_tab_title_str() {
+            Some(name) => current_title
+                .strip_suffix(SUFFIX)
+                .is_some_and(|prefix| prefix == name),
+            None => current_title == "Unbound Editor",
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self.active_tab_title_str() {
             Some(name) => format!("{name} — Unbound Editor"),
             None => "Unbound Editor".into(),
         }
@@ -928,10 +945,15 @@ impl EditorDockLayout {
         }
     }
 
-    /// Maximizes a specific tab (or restores if already maximized).
+    /// Maximizes a specific tab in the main window (or restores if already maximized).
+    /// Tabs living in a popped-out secondary OS window are ignored to preserve single-instance
+    /// tab uniqueness.
     pub fn toggle_maximize_tab(&mut self, tab: EditorTab) {
         if self.maximized_tab.is_some() {
             self.restore_from_maximize();
+            return;
+        }
+        if matches!(self.find_tab_window(&tab), Some(Some(_))) {
             return;
         }
         let prev = std::mem::replace(&mut self.dock_state, DockState::new(vec![tab.clone()]));
@@ -939,21 +961,39 @@ impl EditorDockLayout {
         self.maximized_tab = Some(tab);
     }
 
-    /// Toggles `Shift+Space` maximization for the currently hovered (or focused) tab.
+    /// Toggles `Shift+Space` maximization for the currently hovered (or focused) main-window tab.
+    /// Does nothing when hovering a popped-out secondary OS window so tabs are never duplicated
+    /// into the main window.
     pub fn toggle_maximize_hovered(&mut self) {
         if self.maximized_tab.is_some() {
             self.restore_from_maximize();
             return;
         }
+        if self.hovered_window.is_some() {
+            return;
+        }
         let target = self
             .hovered_tab
-            .clone()
+            .as_ref()
+            .filter(|t| self.find_tab_window(t) == Some(None))
+            .cloned()
             .or_else(|| {
                 self.dock_state
                     .find_active_focused()
                     .map(|(_, t)| t.clone())
             })
-            .unwrap_or(EditorTab::Scene);
+            .or_else(|| {
+                (self.find_tab_window(&EditorTab::Scene) == Some(None)).then_some(EditorTab::Scene)
+            })
+            .or_else(|| {
+                self.dock_state
+                    .iter_all_tabs()
+                    .next()
+                    .map(|(_, t)| t.clone())
+            });
+        let Some(target) = target else {
+            return;
+        };
         let prev = std::mem::replace(&mut self.dock_state, DockState::new(vec![target.clone()]));
         self.saved_before_maximize = Some(prev);
         self.maximized_tab = Some(target);

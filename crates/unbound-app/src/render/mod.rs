@@ -530,16 +530,21 @@ impl Presenter {
             .create_surface(window)
             .context("creating secondary wgpu window surface")?;
         let caps = surface.get_capabilities(&self.adapter);
-        // Prefer a surface format whose overlay view format matches the main presenter so all
-        // OS windows share the exact same `egui_wgpu::Renderer` pipeline and GPU texture table.
+        // Require a surface format whose overlay view format matches the main presenter so all
+        // OS windows share the exact same `egui_wgpu::Renderer` pipeline without format mismatches.
         let downlevel = self.adapter.get_downlevel_capabilities().flags;
         let format = caps
             .formats
             .iter()
             .copied()
             .find(|&f| surface_views(f, downlevel).1 == self.overlay_format)
-            .map(Ok)
-            .unwrap_or_else(|| select_surface_format(&caps.formats))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "secondary window surface has no format compatible with main overlay format {:?} (available: {:?})",
+                    self.overlay_format,
+                    caps.formats
+                )
+            })?;
         let (view_format, overlay_format) = surface_views(format, downlevel);
         let view_formats = [view_format, overlay_format]
             .into_iter()

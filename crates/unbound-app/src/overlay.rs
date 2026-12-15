@@ -263,6 +263,23 @@ pub trait EditorOverlay: 'static {
     /// Called after a secondary OS window and its surface have been destroyed by the host.
     fn on_secondary_window_closed(&mut self, _id: SecondaryWindowId) {}
 
+    /// Called when creating a requested secondary OS window or its swapchain surface fails.
+    /// Implementations should recover or dock back any tabs assigned to `id` so the host does
+    /// not retry opening the window in a loop.
+    fn on_secondary_window_open_failed(&mut self, id: SecondaryWindowId, _reason: &str) {
+        self.on_secondary_window_closed(id);
+    }
+
+    /// Returns whether `window` (`None` = main Editor window, `Some(id)` = secondary OS window)
+    /// currently hosts an interactive engine viewport covering `pos_px` (physical window pixels).
+    fn viewport_contains_point(
+        &self,
+        _window: Option<SecondaryWindowId>,
+        _pos_px: Option<(f32, f32)>,
+    ) -> bool {
+        false
+    }
+
     /// Records and submits the GPU UI pass targeting a secondary OS window's `ctx.target_view`.
     fn render_secondary(
         &mut self,
