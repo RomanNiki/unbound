@@ -1,5 +1,19 @@
 # Default state of implemented API types
 
+The Scriptable Build Pipeline and `BuildPlayerProcessor` slice adds 110 rows and 30 inventory entries
+for newly hand-written `UnityEditor.AssetBundleBuild`, `UnityEditor.Build.BuildPlayerContext`
+(`no-public-parameterless-constructor`), `UnityEditor.Build.BuildPlayerProcessor` (`abstract`),
+`UnityEditor.Build.Player.PlayerBuildInterface` (`static`), `UnityEditor.Build.Player.TypeDB`
+(`no-public-parameterless-constructor`), `ScriptCompilationSettings`, `ScriptCompilationResult`,
+and the 23 `UnityEditor.Build.Content` data classes and structs (`AssetBundleInfo`, `AssetLoadInfo`,
+`BuildReferenceMap`, `BuildSettings`, `BuildUsageCache`, `BuildUsageTagGlobal`, `BuildUsageTagSet`,
+`ContentBuildProfileEvent`, `ExternalFileReference`, `GameManagerDependencyInfo`,
+`ObjectSerializedInfo`, `PreloadInfo`, `ResourceFile`, `SceneBundleInfo`, `SceneDependencyInfo`,
+`SceneLoadInfo`, `SerializationInfo`, `SerializedLocation`, `WriteCommand`, `WriteManagerParameters`,
+`WriteParameters`, `WriteResult`, `WriteSceneParameters`), appended before the completion row from
+two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier
+row and inventory entry is unchanged.
+
 The `BuildPlayerWindow` handler slice adds 10 rows (9 for `UnityEditor.BuildPlayerWindow+BuildMethodException`
 `class`, including `Message` `""`, and 1 excluded `@factory` `static` row for
 `UnityEditor.BuildPlayerWindow+DefaultBuildMethods`) and 2 inventory entries for those newly

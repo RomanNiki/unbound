@@ -41,7 +41,7 @@ namespace UnityEditor.Build.Player
         internal TypeDB m_TypeDB;
 
         public ReadOnlyCollection<string> assemblies =>
-            Array.AsReadOnly(m_Assemblies ?? Array.Empty<string>());
+            Array.AsReadOnly(m_Assemblies);
 
         public TypeDB typeDB => m_TypeDB;
     }

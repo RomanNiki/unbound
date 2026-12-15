@@ -260,5 +260,54 @@ namespace Unbound.Tests
                 ContentBuildInterface.ClearInspectCache();
             }
         }
+
+        [Fact]
+        public void SbpDataTypes_DefaultState_MatchesUnity6000()
+        {
+            var abi = new AssetBundleInfo();
+            Assert.Null(abi.bundleName);
+            Assert.Null(abi.bundleAssets);
+
+            var ali = new AssetLoadInfo();
+            Assert.Null(ali.address);
+            Assert.Null(ali.includedObjects);
+            Assert.Null(ali.referencedObjects);
+
+            var sbi = new SceneBundleInfo();
+            Assert.Null(sbi.bundleName);
+            Assert.Null(sbi.bundleScenes);
+
+            var sli = new SceneLoadInfo();
+            Assert.Null(sli.address);
+            Assert.Null(sli.internalName);
+
+            var pi = new PreloadInfo();
+            Assert.Null(pi.preloadObjects);
+
+            var wc = new WriteCommand();
+            Assert.Null(wc.fileName);
+            Assert.Null(wc.internalName);
+            Assert.Null(wc.serializeObjects);
+
+            var wr = default(WriteResult);
+            Assert.Throws<ArgumentNullException>(() => wr.serializedObjects);
+            Assert.Throws<ArgumentNullException>(() => wr.resourceFiles);
+            Assert.Throws<ArgumentNullException>(() => wr.includedTypes);
+            Assert.Throws<ArgumentNullException>(() => wr.includedSerializeReferenceFQN);
+            Assert.Throws<ArgumentNullException>(() => wr.externalFileReferences);
+
+            var sdi = default(SceneDependencyInfo);
+            Assert.Throws<ArgumentNullException>(() => sdi.referencedObjects);
+            Assert.Throws<ArgumentNullException>(() => sdi.includedTypes);
+
+            var gdi = default(GameManagerDependencyInfo);
+            Assert.Throws<ArgumentNullException>(() => gdi.managerObjects);
+            Assert.Throws<ArgumentNullException>(() => gdi.referencedObjects);
+            Assert.Throws<ArgumentNullException>(() => gdi.includedTypes);
+
+            var scr = default(ScriptCompilationResult);
+            Assert.Throws<ArgumentNullException>(() => scr.assemblies);
+            Assert.Null(scr.typeDB);
+        }
     }
 }

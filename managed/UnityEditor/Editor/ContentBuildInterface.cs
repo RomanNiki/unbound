@@ -231,13 +231,13 @@ namespace UnityEditor.Build.Content
     [StructLayout(LayoutKind.Sequential)]
     public partial class AssetBundleInfo
     {
-        string m_BundleName = "";
-        List<AssetLoadInfo> m_BundleAssets = new List<AssetLoadInfo>();
+        string m_BundleName;
+        List<AssetLoadInfo> m_BundleAssets;
 
         public AssetBundleInfo() { }
 
         public string bundleName { get => m_BundleName; set => m_BundleName = value; }
-        public List<AssetLoadInfo> bundleAssets { get => m_BundleAssets; set => m_BundleAssets = value ?? new List<AssetLoadInfo>(); }
+        public List<AssetLoadInfo> bundleAssets { get => m_BundleAssets; set => m_BundleAssets = value; }
     }
 
     [Serializable]
@@ -245,37 +245,29 @@ namespace UnityEditor.Build.Content
     public partial class AssetLoadInfo
     {
         internal GUID m_Asset;
-        internal string m_Address = "";
-        internal List<ObjectIdentifier> m_IncludedObjects = new List<ObjectIdentifier>();
-        internal List<ObjectIdentifier> m_ReferencedObjects = new List<ObjectIdentifier>();
+        internal string m_Address;
+        internal List<ObjectIdentifier> m_IncludedObjects;
+        internal List<ObjectIdentifier> m_ReferencedObjects;
 
         public AssetLoadInfo() { }
 
         public GUID asset { get => m_Asset; set => m_Asset = value; }
         public string address { get => m_Address; set => m_Address = value; }
-        public List<ObjectIdentifier> includedObjects
-        {
-            get => m_IncludedObjects ??= new List<ObjectIdentifier>();
-            set => m_IncludedObjects = value ?? new List<ObjectIdentifier>();
-        }
-        public List<ObjectIdentifier> referencedObjects
-        {
-            get => m_ReferencedObjects ??= new List<ObjectIdentifier>();
-            set => m_ReferencedObjects = value ?? new List<ObjectIdentifier>();
-        }
+        public List<ObjectIdentifier> includedObjects { get => m_IncludedObjects; set => m_IncludedObjects = value; }
+        public List<ObjectIdentifier> referencedObjects { get => m_ReferencedObjects; set => m_ReferencedObjects = value; }
     }
 
     [Serializable]
     [StructLayout(LayoutKind.Sequential)]
     public partial class SceneBundleInfo
     {
-        string m_BundleName = "";
-        List<SceneLoadInfo> m_BundleScenes = new List<SceneLoadInfo>();
+        string m_BundleName;
+        List<SceneLoadInfo> m_BundleScenes;
 
         public SceneBundleInfo() { }
 
         public string bundleName { get => m_BundleName; set => m_BundleName = value; }
-        public List<SceneLoadInfo> bundleScenes { get => m_BundleScenes; set => m_BundleScenes = value ?? new List<SceneLoadInfo>(); }
+        public List<SceneLoadInfo> bundleScenes { get => m_BundleScenes; set => m_BundleScenes = value; }
     }
 
     [Serializable]
@@ -283,8 +275,8 @@ namespace UnityEditor.Build.Content
     public partial class SceneLoadInfo
     {
         GUID m_Asset;
-        string m_Address = "";
-        string m_InternalName = "";
+        string m_Address;
+        string m_InternalName;
 
         public SceneLoadInfo() { }
 
@@ -297,15 +289,11 @@ namespace UnityEditor.Build.Content
     [StructLayout(LayoutKind.Sequential)]
     public partial class PreloadInfo
     {
-        internal List<ObjectIdentifier> m_PreloadObjects = new List<ObjectIdentifier>();
+        internal List<ObjectIdentifier> m_PreloadObjects;
 
         public PreloadInfo() { }
 
-        public List<ObjectIdentifier> preloadObjects
-        {
-            get => m_PreloadObjects ??= new List<ObjectIdentifier>();
-            set => m_PreloadObjects = value ?? new List<ObjectIdentifier>();
-        }
+        public List<ObjectIdentifier> preloadObjects { get => m_PreloadObjects; set => m_PreloadObjects = value; }
     }
 
     [Serializable]
@@ -325,19 +313,15 @@ namespace UnityEditor.Build.Content
     [StructLayout(LayoutKind.Sequential)]
     public partial class WriteCommand
     {
-        string m_FileName = "";
-        string m_InternalName = "";
-        List<SerializationInfo> m_SerializeObjects = new List<SerializationInfo>();
+        string m_FileName;
+        string m_InternalName;
+        List<SerializationInfo> m_SerializeObjects;
 
         public WriteCommand() { }
 
         public string fileName { get => m_FileName; set => m_FileName = value; }
         public string internalName { get => m_InternalName; set => m_InternalName = value; }
-        public List<SerializationInfo> serializeObjects
-        {
-            get => m_SerializeObjects ??= new List<SerializationInfo>();
-            set => m_SerializeObjects = value ?? new List<SerializationInfo>();
-        }
+        public List<SerializationInfo> serializeObjects { get => m_SerializeObjects; set => m_SerializeObjects = value; }
     }
 
     [Serializable]
@@ -709,15 +693,15 @@ namespace UnityEditor.Build.Content
         internal ExternalFileReference[] m_ExternalFileReferences;
 
         public ReadOnlyCollection<ObjectSerializedInfo> serializedObjects =>
-            Array.AsReadOnly(m_SerializedObjects ?? Array.Empty<ObjectSerializedInfo>());
+            Array.AsReadOnly(m_SerializedObjects);
         public ReadOnlyCollection<ResourceFile> resourceFiles =>
-            Array.AsReadOnly(m_ResourceFiles ?? Array.Empty<ResourceFile>());
+            Array.AsReadOnly(m_ResourceFiles);
         public ReadOnlyCollection<Type> includedTypes =>
-            Array.AsReadOnly(m_IncludedTypes ?? Array.Empty<Type>());
+            Array.AsReadOnly(m_IncludedTypes);
         public ReadOnlyCollection<string> includedSerializeReferenceFQN =>
-            Array.AsReadOnly(m_IncludedSerializeReferenceFQN ?? Array.Empty<string>());
+            Array.AsReadOnly(m_IncludedSerializeReferenceFQN);
         public ReadOnlyCollection<ExternalFileReference> externalFileReferences =>
-            Array.AsReadOnly(m_ExternalFileReferences ?? Array.Empty<ExternalFileReference>());
+            Array.AsReadOnly(m_ExternalFileReferences);
     }
 
     public partial struct WriteParameters
@@ -762,9 +746,9 @@ namespace UnityEditor.Build.Content
         [Obsolete("processedScene has been deprecated.")]
         public string processedScene => m_Scene;
         public ReadOnlyCollection<ObjectIdentifier> referencedObjects =>
-            Array.AsReadOnly(m_ReferencedObjects ?? Array.Empty<ObjectIdentifier>());
+            Array.AsReadOnly(m_ReferencedObjects);
         public ReadOnlyCollection<Type> includedTypes =>
-            Array.AsReadOnly(m_IncludedTypes ?? Array.Empty<Type>());
+            Array.AsReadOnly(m_IncludedTypes);
         public BuildUsageTagGlobal globalUsage => m_GlobalUsage;
     }
 
@@ -776,11 +760,11 @@ namespace UnityEditor.Build.Content
         internal Type[] m_IncludedTypes;
 
         public ReadOnlyCollection<ObjectIdentifier> managerObjects =>
-            Array.AsReadOnly(m_ManagerObjects ?? Array.Empty<ObjectIdentifier>());
+            Array.AsReadOnly(m_ManagerObjects);
         public ReadOnlyCollection<ObjectIdentifier> referencedObjects =>
-            Array.AsReadOnly(m_ReferencedObjects ?? Array.Empty<ObjectIdentifier>());
+            Array.AsReadOnly(m_ReferencedObjects);
         public ReadOnlyCollection<Type> includedTypes =>
-            Array.AsReadOnly(m_IncludedTypes ?? Array.Empty<Type>());
+            Array.AsReadOnly(m_IncludedTypes);
     }
 
     public partial struct ContentBuildProfileEvent
@@ -1493,18 +1477,24 @@ namespace UnityEditor.Build.Content
                         var incIndices = new List<long>();
                         var preloadIndices = new List<long>();
                         var preloadSeen = new HashSet<long>();
-                        foreach (var oid in a.includedObjects)
+                        if (a.includedObjects != null)
                         {
-                            if (localIndexMap.TryGetValue(oid, out var idx))
+                            foreach (var oid in a.includedObjects)
                             {
-                                incIndices.Add(idx);
-                                if (preloadSeen.Add(idx)) preloadIndices.Add(idx);
+                                if (localIndexMap.TryGetValue(oid, out var idx))
+                                {
+                                    incIndices.Add(idx);
+                                    if (preloadSeen.Add(idx)) preloadIndices.Add(idx);
+                                }
                             }
                         }
-                        foreach (var oid in a.referencedObjects)
+                        if (a.referencedObjects != null)
                         {
-                            if (localIndexMap.TryGetValue(oid, out var idx) && preloadSeen.Add(idx))
-                                preloadIndices.Add(idx);
+                            foreach (var oid in a.referencedObjects)
+                            {
+                                if (localIndexMap.TryGetValue(oid, out var idx) && preloadSeen.Add(idx))
+                                    preloadIndices.Add(idx);
+                            }
                         }
                         assetsPayload.Add(new
                         {
