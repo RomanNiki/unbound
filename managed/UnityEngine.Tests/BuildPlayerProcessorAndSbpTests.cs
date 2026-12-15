@@ -11,9 +11,13 @@ using Xunit;
 
 namespace Unbound.Tests
 {
+    [Collection("Serial")]
     public class BuildPlayerProcessorAndSbpTests
     {
         static readonly List<string> s_Order = new();
+        static readonly List<bool> s_PrepareIsBuildingObserved = new();
+        static readonly List<UnityEditor.Build.Reporting.BuildResult> s_PrepareRecursiveResults = new();
+        static bool s_AttemptRecursiveBuildInPrepare;
 
         sealed class LateProcessor : BuildPlayerProcessor
         {
@@ -22,7 +26,13 @@ namespace Unbound.Tests
             public override void PrepareForBuild(BuildPlayerContext buildPlayerContext)
             {
                 s_Order.Add("late:10");
+                s_PrepareIsBuildingObserved.Add(BuildPipeline.isBuildingPlayer);
                 Assert.Same(buildPlayerContext, BuildPlayerContext.ActiveInstance);
+                if (s_AttemptRecursiveBuildInPrepare)
+                {
+                    s_PrepareRecursiveResults.Add(
+                        BuildPipeline.BuildPlayer(buildPlayerContext.BuildPlayerOptions).summary.result);
+                }
                 buildPlayerContext.AddAdditionalPathToStreamingAssets("/tmp/late-src", "aa/late");
             }
         }
@@ -34,6 +44,7 @@ namespace Unbound.Tests
             public override void PrepareForBuild(BuildPlayerContext buildPlayerContext)
             {
                 s_Order.Add("early:-2");
+                s_PrepareIsBuildingObserved.Add(BuildPipeline.isBuildingPlayer);
                 Assert.Same(buildPlayerContext, BuildPlayerContext.ActiveInstance);
                 buildPlayerContext.AddAdditionalPathToStreamingAssets("/tmp/early-src", "aa");
             }
@@ -43,6 +54,9 @@ namespace Unbound.Tests
         public void BuildPlayerProcessor_DiscoversOrdersAndCollectsAdditionalStreamingAssets()
         {
             s_Order.Clear();
+            s_PrepareIsBuildingObserved.Clear();
+            s_PrepareRecursiveResults.Clear();
+            s_AttemptRecursiveBuildInPrepare = false;
             var assemblies = new[] { typeof(BuildPlayerProcessorAndSbpTests).Assembly };
 
             var discovered = BuildCallbackPipeline.Discover(assemblies);
@@ -61,12 +75,69 @@ namespace Unbound.Tests
             Assert.Contains(typeof(EarlyProcessor).FullName, invoked);
             Assert.Contains(typeof(LateProcessor).FullName, invoked);
             Assert.True(s_Order.IndexOf("early:-2") < s_Order.IndexOf("late:10"));
+            Assert.All(s_PrepareIsBuildingObserved, v => Assert.False(v));
 
             Assert.Equal(2, additional.Count);
             Assert.Equal("/tmp/early-src", additional[0].SourcePath);
             Assert.Equal("aa", additional[0].TargetRelativePath);
             Assert.Equal("/tmp/late-src", additional[1].SourcePath);
             Assert.Equal("aa/late", additional[1].TargetRelativePath);
+        }
+
+        [Fact]
+        public void BuildPlayerProcessor_SeesIsBuildingPlayerFalseDuringBuildPlayerAndBlocksRecursion()
+        {
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            s_Order.Clear();
+            s_PrepareIsBuildingObserved.Clear();
+            s_PrepareRecursiveResults.Clear();
+            s_AttemptRecursiveBuildInPrepare = true;
+
+            bool isBuildingBeforePrepare = false;
+            bool isBuildingAfterPrepare = false;
+            try
+            {
+                var assemblies = new[] { typeof(BuildPlayerProcessorAndSbpTests).Assembly };
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    isBuildingBeforePrepare = BuildPipeline.isBuildingPlayer;
+                    BuildCallbackPipeline.RunBuildPlayerProcessors(assemblies, opts, out _);
+                    isBuildingAfterPrepare = BuildPipeline.isBuildingPlayer;
+                    return UnityEditor.Build.Reporting.BuildReport.Create(
+                        UnityEditor.Build.Reporting.BuildSummary.Create(
+                            platform: opts.target,
+                            platformGroup: opts.targetGroup,
+                            outputPath: opts.locationPathName ?? string.Empty,
+                            options: opts.options,
+                            result: UnityEditor.Build.Reporting.BuildResult.Succeeded,
+                            totalSize: 0,
+                            totalTime: TimeSpan.FromMilliseconds(1),
+                            startedAt: DateTime.UtcNow),
+                        Array.Empty<UnityEditor.Build.Reporting.BuildFile>());
+                };
+
+                var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                {
+                    target = BuildTarget.Android,
+                    targetGroup = BuildTargetGroup.Android,
+                    locationPathName = "/tmp/TestPrepare.apk",
+                    scenes = new[] { "Assets/Scenes/Main.unity" },
+                });
+
+                Assert.Equal(UnityEditor.Build.Reporting.BuildResult.Succeeded, report.summary.result);
+                Assert.True(isBuildingBeforePrepare);
+                Assert.True(isBuildingAfterPrepare);
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                Assert.Equal(2, s_PrepareIsBuildingObserved.Count);
+                Assert.All(s_PrepareIsBuildingObserved, v => Assert.False(v));
+                Assert.Single(s_PrepareRecursiveResults);
+                Assert.Equal(UnityEditor.Build.Reporting.BuildResult.Failed, s_PrepareRecursiveResults[0]);
+            }
+            finally
+            {
+                s_AttemptRecursiveBuildInPrepare = false;
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
         }
 
         [Fact]
@@ -308,6 +379,114 @@ namespace Unbound.Tests
             var scr = default(ScriptCompilationResult);
             Assert.Throws<ArgumentNullException>(() => scr.assemblies);
             Assert.Null(scr.typeDB);
+        }
+
+        [Fact]
+        public void ContentBuildInterface_OrdersPrefabRootMainFirstAndFiltersBundleContainerToRepresentations()
+        {
+            const string prefabGuid = "6268b6cbe07e0c04989ed591f881df90";
+            const long negativeMonoId = -5031255090199761596L;
+            const long childCameraGoId = 904892045780563412L;
+            const long rootPrefabGoId = 5015444901131381898L;
+
+            var prevOverride = Unbound.Runtime.Native.CallOverride;
+            string capturedWriteReq = null;
+            try
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.Native.CallOverride = (method, req) =>
+                {
+                    if (method == "content-build-inspect-asset")
+                    {
+                        return "{"
+                            + $"\"guid\":\"{prefabGuid}\","
+                            + "\"fileType\":2,"
+                            + "\"objects\":["
+                            + $"{{\"localId\":{childCameraGoId},\"classId\":1,\"isMain\":false,\"isRepresentation\":false}},"
+                            + $"{{\"localId\":{negativeMonoId},\"classId\":114,\"isMain\":false,\"isRepresentation\":false}},"
+                            + $"{{\"localId\":{rootPrefabGoId},\"classId\":1,\"isMain\":true,\"isRepresentation\":true}}"
+                            + "],"
+                            + "\"references\":[]"
+                            + "}";
+                    }
+                    if (method == "content-build-write-serialized")
+                    {
+                        capturedWriteReq = req;
+                        return "{\"serializedObjects\":[],\"resourceFiles\":[]}";
+                    }
+                    return "{}";
+                };
+
+                var guid = new GUID(prefabGuid);
+                var allIds = ContentBuildInterface.GetPlayerObjectIdentifiersInAsset(guid, BuildTarget.Android);
+                Assert.Equal(3, allIds.Length);
+                // Main root GameObject must come first even when child GameObjects and MonoBehaviours have smaller/negative localIds.
+                Assert.Equal(rootPrefabGoId, allIds[0].localIdentifierInFile);
+                Assert.Equal(negativeMonoId, allIds[1].localIdentifierInFile);
+                Assert.Equal(childCameraGoId, allIds[2].localIdentifierInFile);
+
+                var reps = ContentBuildInterface.GetPlayerAssetRepresentations(guid, BuildTarget.Android);
+                Assert.Single(reps);
+                Assert.Equal(rootPrefabGoId, reps[0].localIdentifierInFile);
+
+                var writeCmd = new WriteCommand
+                {
+                    fileName = "CAB-test",
+                    internalName = "CAB-test",
+                    serializeObjects = new List<SerializationInfo>
+                    {
+                        new SerializationInfo { serializationObject = allIds[1], serializationIndex = 10 },
+                        new SerializationInfo { serializationObject = allIds[2], serializationIndex = 20 },
+                        new SerializationInfo { serializationObject = allIds[0], serializationIndex = 30 },
+                    },
+                };
+                var bundleInfo = new AssetBundleInfo
+                {
+                    bundleName = "prefab.bundle",
+                    bundleAssets = new List<AssetLoadInfo>
+                    {
+                        new AssetLoadInfo
+                        {
+                            asset = guid,
+                            address = prefabGuid,
+                            includedObjects = new List<ObjectIdentifier>(allIds),
+                            referencedObjects = new List<ObjectIdentifier>(),
+                        },
+                    },
+                };
+                using var refMap = new BuildReferenceMap();
+                refMap.AddMapping("CAB-test", 10, allIds[1]);
+                refMap.AddMapping("CAB-test", 20, allIds[2]);
+                refMap.AddMapping("CAB-test", 30, allIds[0]);
+                using var usageSet = new BuildUsageTagSet();
+
+                ContentBuildInterface.WriteSerializedFile(
+                    Path.GetTempPath(),
+                    new WriteParameters
+                    {
+                        writeCommand = writeCmd,
+                        settings = new BuildSettings { target = BuildTarget.Android, group = BuildTargetGroup.Android },
+                        globalUsage = default,
+                        usageSet = usageSet,
+                        referenceMap = refMap,
+                        bundleInfo = bundleInfo,
+                    });
+
+                Assert.NotNull(capturedWriteReq);
+                using var doc = System.Text.Json.JsonDocument.Parse(capturedWriteReq);
+                var assetEntry = doc.RootElement.GetProperty("bundleInfo").GetProperty("assets")[0];
+                var inc = assetEntry.GetProperty("includedIndices");
+                var pre = assetEntry.GetProperty("preloadIndices");
+                // m_Container must only register the root GameObject representation (index 30), while m_PreloadTable keeps all 3 objects.
+                Assert.Equal(1, inc.GetArrayLength());
+                Assert.Equal(30L, inc[0].GetInt64());
+                Assert.Equal(3, pre.GetArrayLength());
+            }
+            finally
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.Native.CallOverride = prevOverride;
+            }
         }
     }
 }

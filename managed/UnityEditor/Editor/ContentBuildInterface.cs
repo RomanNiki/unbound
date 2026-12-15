@@ -943,18 +943,50 @@ namespace UnityEditor.Build.Content
 
         public static bool ObjectIsSupportedInBuild(Object targetObject) => targetObject != null;
 
+        internal static ObjectIdentifier[] OrderObjectIdentifiers(
+            string guid,
+            List<(long LocalId, int ClassId, bool IsMain, bool IsRepresentation, string ScriptGuid, long ScriptLocalId)> objects,
+            FileType fileType,
+            string filePath,
+            bool representationsOnly)
+        {
+            if (objects == null || objects.Count == 0)
+                return Array.Empty<ObjectIdentifier>();
+
+            var mains = new List<ObjectIdentifier>(1);
+            var others = new List<ObjectIdentifier>(objects.Count);
+            for (int i = 0; i < objects.Count; i++)
+            {
+                var obj = objects[i];
+                if (representationsOnly && !obj.IsRepresentation && !obj.IsMain)
+                    continue;
+                var id = ObjectIdentifier.Of(guid, obj.LocalId, fileType, filePath ?? "");
+                if (obj.IsMain)
+                    mains.Add(id);
+                else
+                    others.Add(id);
+            }
+
+            if (mains.Count == 0 && others.Count == 0)
+                return new[] { ObjectIdentifier.Of(guid, objects[0].LocalId, fileType, filePath ?? "") };
+
+            mains.Sort();
+            others.Sort();
+            if (mains.Count == 0)
+                return others.ToArray();
+
+            var ordered = new ObjectIdentifier[mains.Count + others.Count];
+            mains.CopyTo(ordered, 0);
+            others.CopyTo(ordered, mains.Count);
+            return ordered;
+        }
+
         public static ObjectIdentifier[] GetPlayerObjectIdentifiersInAsset(GUID asset, BuildTarget target)
         {
             var guid = asset.ToString();
             var inspected = InspectAssetByGuid(guid);
             if (inspected != null && inspected.Objects.Count > 0)
-            {
-                var ids = new ObjectIdentifier[inspected.Objects.Count];
-                for (int i = 0; i < inspected.Objects.Count; i++)
-                    ids[i] = ObjectIdentifier.Of(guid, inspected.Objects[i].LocalId, inspected.FileType);
-                Array.Sort(ids);
-                return ids;
-            }
+                return OrderObjectIdentifiers(guid, inspected.Objects, inspected.FileType, "", representationsOnly: false);
 
             var result = new List<ObjectIdentifier>();
             try
@@ -976,18 +1008,7 @@ namespace UnityEditor.Build.Content
             var guid = asset.ToString();
             var inspected = InspectAssetByGuid(guid);
             if (inspected != null && inspected.Objects.Count > 0)
-            {
-                var reps = new List<ObjectIdentifier>();
-                for (int i = 0; i < inspected.Objects.Count; i++)
-                {
-                    var obj = inspected.Objects[i];
-                    if (obj.IsRepresentation)
-                        reps.Add(ObjectIdentifier.Of(guid, obj.LocalId, inspected.FileType));
-                }
-                if (reps.Count == 0)
-                    reps.Add(ObjectIdentifier.Of(guid, inspected.Objects[0].LocalId, inspected.FileType));
-                return reps.ToArray();
-            }
+                return OrderObjectIdentifiers(guid, inspected.Objects, inspected.FileType, "", representationsOnly: true);
             return GetPlayerObjectIdentifiersInAsset(asset, target);
         }
 
@@ -995,11 +1016,7 @@ namespace UnityEditor.Build.Content
         {
             var inspected = InspectAssetByPath(filePath, isScene: false);
             if (inspected == null || inspected.Objects.Count == 0) return Array.Empty<ObjectIdentifier>();
-            var ids = new ObjectIdentifier[inspected.Objects.Count];
-            for (int i = 0; i < inspected.Objects.Count; i++)
-                ids[i] = ObjectIdentifier.Of(inspected.Guid, inspected.Objects[i].LocalId, FileType.SerializedAssetType, filePath ?? "");
-            Array.Sort(ids);
-            return ids;
+            return OrderObjectIdentifiers(inspected.Guid, inspected.Objects, FileType.SerializedAssetType, filePath ?? "", representationsOnly: false);
         }
 
         public static ObjectIdentifier[] GetPlayerDependenciesForObject(ObjectIdentifier objectID, BuildTarget target, TypeDB typeDB) =>
@@ -1475,19 +1492,40 @@ namespace UnityEditor.Build.Content
                     {
                         if (a == null) continue;
                         var incIndices = new List<long>();
+                        var allIncludedIndices = new List<long>();
+                        var includedSet = new HashSet<ObjectIdentifier>();
                         var preloadIndices = new List<long>();
                         var preloadSeen = new HashSet<long>();
                         if (a.includedObjects != null)
                         {
                             foreach (var oid in a.includedObjects)
                             {
+                                includedSet.Add(oid);
                                 if (localIndexMap.TryGetValue(oid, out var idx))
                                 {
-                                    incIndices.Add(idx);
+                                    allIncludedIndices.Add(idx);
                                     if (preloadSeen.Add(idx)) preloadIndices.Add(idx);
                                 }
                             }
                         }
+                        if (a.asset != default)
+                        {
+                            var assetGuid = a.asset.ToString();
+                            var inspected = InspectAssetByGuid(assetGuid);
+                            if (inspected != null && inspected.Objects.Count > 0)
+                            {
+                                var reps = OrderObjectIdentifiers(assetGuid, inspected.Objects, inspected.FileType, "", representationsOnly: true);
+                                var incSeen = new HashSet<long>();
+                                for (int i = 0; i < reps.Length; i++)
+                                {
+                                    var rep = reps[i];
+                                    if (includedSet.Contains(rep) && localIndexMap.TryGetValue(rep, out var idx) && incSeen.Add(idx))
+                                        incIndices.Add(idx);
+                                }
+                            }
+                        }
+                        if (incIndices.Count == 0)
+                            incIndices.AddRange(allIncludedIndices);
                         if (a.referencedObjects != null)
                         {
                             foreach (var oid in a.referencedObjects)
