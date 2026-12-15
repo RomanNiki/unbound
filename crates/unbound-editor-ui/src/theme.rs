@@ -279,6 +279,75 @@ impl ThemeSpec {
     }
 }
 
+/// Platform user config directory for Unbound (`~/.config/unbound`, `~/Library/Application Support/unbound`,
+/// or `%APPDATA%\unbound`), matching `ProjectsStore::default_path()`.
+pub fn unbound_config_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("unbound");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("unbound");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("unbound");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".config").join("unbound");
+    }
+    std::env::temp_dir().join("unbound")
+}
+
+/// Atomically writes `contents` to `path` via a same-directory temp file + rename so crashes
+/// or concurrent reads never observe a partially written JSON config file.
+pub fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    std::fs::write(&tmp_path, contents)?;
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // On Windows, `rename` can fail if the target already exists; fall back safely.
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
 /// Resolved runtime color palette for zero-allocation per-frame drawing.
 #[derive(Clone, Debug)]
 pub struct Theme {
