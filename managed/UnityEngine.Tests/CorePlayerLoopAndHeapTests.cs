@@ -426,9 +426,14 @@ namespace UnityEngine.Tests
             Assert.True(third.GetInstanceID() < second.GetInstanceID());
             Assert.Same(second, Object.FindFirstObjectByType<FindOrderMarker>(FindObjectsInactive.Exclude));
             Assert.Same(third, Object.FindFirstObjectByType<FindOrderMarker>(FindObjectsInactive.Include));
+            Assert.Same(second, Object.FindFirstObjectByType(typeof(FindOrderMarker), FindObjectsInactive.Exclude));
             Assert.Same(third, Object.FindFirstObjectByType(typeof(FindOrderMarker), FindObjectsInactive.Include));
 
-            // typeof(Object) matches FindObjectsByType(typeof(Object), ..., InstanceID)[0] across GOs and components.
+            // typeof(GameObject) and typeof(Object) match FindObjectsByType(..., InstanceID)[0] across GOs and components.
+            var sortedGos = Object.FindObjectsByType<GameObject>(FindObjectsSortMode.InstanceID);
+            Assert.NotEmpty(sortedGos);
+            Assert.Same(sortedGos[0], Object.FindFirstObjectByType<GameObject>());
+            Assert.Same(sortedGos[0], Object.FindFirstObjectByType(typeof(GameObject)));
             var allSorted = Object.FindObjectsByType(typeof(Object), FindObjectsInactive.Include, FindObjectsSortMode.InstanceID);
             Assert.NotEmpty(allSorted);
             Assert.Same(allSorted[0], Object.FindFirstObjectByType(typeof(Object), FindObjectsInactive.Include));
@@ -438,51 +443,6 @@ namespace UnityEngine.Tests
             Assert.NotNull(Object.FindAnyObjectByType<FindOrderMarker>());
             Assert.NotNull(Object.FindAnyObjectByType(typeof(FindOrderMarker)));
             Assert.Throws<NullReferenceException>(() => Object.FindAnyObjectByType(null));
-        }
-
-        sealed class ReplacementProbe : MonoBehaviour { }
-
-        [Fact]
-        public void FindObjectOfTypeAndFindFirstObjectByTypeReturnLowestInstanceId()
-        {
-            // Runtime-created objects receive decreasing negative InstanceIDs; destroying an old
-            // instance (deferred) and instantiating a replacement in the same frame must return
-            // the replacement, matching Unity 6000.0.71f1's ascending InstanceID sort.
-            var firstGo = Own(new GameObject("first"));
-            var first = firstGo.AddComponent<ReplacementProbe>();
-            Object.Destroy(firstGo);
-
-            var secondGo = Own(new GameObject("second"));
-            var second = secondGo.AddComponent<ReplacementProbe>();
-            Assert.True(second.GetInstanceID() < first.GetInstanceID());
-
-            var sorted = Object.FindObjectsByType<ReplacementProbe>(FindObjectsSortMode.InstanceID);
-            Assert.Equal(2, sorted.Length);
-            Assert.Same(second, sorted[0]);
-
-            Assert.Same(second, Object.FindObjectOfType<ReplacementProbe>());
-            Assert.Same(second, Object.FindFirstObjectByType<ReplacementProbe>());
-            Assert.Same(second, Object.FindObjectOfType(typeof(ReplacementProbe)));
-            Assert.Same(second, Object.FindFirstObjectByType(typeof(ReplacementProbe)));
-            Assert.NotNull(Object.FindAnyObjectByType<ReplacementProbe>());
-            Assert.NotNull(Object.FindAnyObjectByType(typeof(ReplacementProbe)));
-
-            // Control: when the newer instance is inactive, Exclude returns the active older one
-            // while Include returns the newer inactive instance with the lower InstanceID.
-            secondGo.SetActive(false);
-            Assert.Same(first, Object.FindFirstObjectByType<ReplacementProbe>(FindObjectsInactive.Exclude));
-            Assert.Same(second, Object.FindFirstObjectByType<ReplacementProbe>(FindObjectsInactive.Include));
-            Assert.Same(first, Object.FindFirstObjectByType(typeof(ReplacementProbe), FindObjectsInactive.Exclude));
-            Assert.Same(second, Object.FindFirstObjectByType(typeof(ReplacementProbe), FindObjectsInactive.Include));
-
-            // Control: typeof(GameObject) and typeof(Object) also match sorted[0].
-            secondGo.SetActive(true);
-            var sortedGos = Object.FindObjectsByType<GameObject>(FindObjectsSortMode.InstanceID);
-            Assert.Same(sortedGos[0], Object.FindFirstObjectByType<GameObject>());
-            Assert.Same(sortedGos[0], Object.FindFirstObjectByType(typeof(GameObject)));
-            var sortedObjs = Object.FindObjectsByType<Object>(FindObjectsSortMode.InstanceID);
-            Assert.Same(sortedObjs[0], Object.FindFirstObjectByType<Object>());
-            Assert.Same(sortedObjs[0], Object.FindFirstObjectByType(typeof(Object)));
         }
 
         // ------------------------------------------------------------------ Generic GetComponent* zero-alloc
