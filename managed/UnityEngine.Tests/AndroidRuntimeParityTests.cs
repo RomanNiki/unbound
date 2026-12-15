@@ -498,6 +498,10 @@ public static class HashShimProbe
             int rpcCalls = 0;
             try
             {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(Debug.isDebugBuild);
+
                 ProjectInfo.IsAndroidPlayer = true;
                 ProjectInfo.IsIosPlayer = false;
                 Application.logMessageReceived += onLog;
@@ -604,6 +608,10 @@ public static class HashShimProbe
             var prevGetAttrs = ConsoleLogPath.s_GetAttributes;
             try
             {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(Debug.isDebugBuild);
+
                 ProjectInfo.IsAndroidPlayer = true;
                 ProjectInfo.IsIosPlayer = false;
 
@@ -611,6 +619,18 @@ public static class HashShimProbe
                 Assert.Equal(RuntimePlatform.Android, Application.platform);
                 Assert.False(Application.isEditor);
                 Assert.True(Application.isMobilePlatform);
+                Assert.False(Debug.isDebugBuild);
+
+                var prevDebugOverride = Debug.s_IsDebugBuildOverride;
+                try
+                {
+                    Debug.s_IsDebugBuildOverride = true;
+                    Assert.True(Debug.isDebugBuild);
+                }
+                finally
+                {
+                    Debug.s_IsDebugBuildOverride = prevDebugOverride;
+                }
 
                 var assemblies = Unbound.MonoAppDomain.GetAssemblies(AppDomain.CurrentDomain);
                 var facade = assemblies.FirstOrDefault(a => string.Equals(a.GetName().Name, "UnityEngine", StringComparison.Ordinal));

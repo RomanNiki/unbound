@@ -180,8 +180,16 @@ namespace UnityEngine
 
         public static bool developerConsoleEnabled { get; set; }
         public static bool developerConsoleVisible { get; set; }
-        [Unbound.EditorFaithful("always true in the Editor")]
-        public static bool isDebugBuild { get { MainThreadCheck.Check("get_isDebugBuild"); return true; } }
+        internal static bool? s_IsDebugBuildOverride;
+        [Unbound.EditorFaithful("always true in the Editor; false in release standalone players")]
+        public static bool isDebugBuild
+        {
+            get
+            {
+                MainThreadCheck.Check("get_isDebugBuild");
+                return s_IsDebugBuildOverride ?? !ProjectInfo.IsStandalonePlayer;
+            }
+        }
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Debug.logger is obsolete. Please use Debug.unityLogger instead (UnityUpgradable) -> unityLogger")] public static ILogger logger => s_Logger;
 
         [Conditional("UNITY_ASSERTIONS")]
