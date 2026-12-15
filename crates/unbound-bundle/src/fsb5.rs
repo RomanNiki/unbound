@@ -189,6 +189,63 @@ pub fn decode(bytes: &[u8], index: usize) -> Result<Decoded> {
     })
 }
 
+/// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 PCM16 bank,
+/// readable by [`parse`] and [`decode`] (and Unity's `AudioClip` bundle `.resource` loader).
+pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
+    let channels = channels.max(1);
+    let frames = samples.len() / channels;
+    let rate_idx = RATES.iter().position(|&r| r == rate);
+    let ch_idx = match channels {
+        1 => Some(0u64),
+        2 => Some(1u64),
+        6 => Some(2u64),
+        8 => Some(3u64),
+        _ => None,
+    };
+
+    let mut chunks = Vec::new();
+    let mut chunk_list: Vec<(u32, Vec<u8>)> = Vec::new();
+    if ch_idx.is_none() {
+        chunk_list.push((1, vec![channels.min(255) as u8]));
+    }
+    if rate_idx.is_none() {
+        chunk_list.push((2, rate.to_le_bytes().to_vec()));
+    }
+    for (idx, (tag, body)) in chunk_list.iter().enumerate() {
+        let has_next = u32::from(idx + 1 < chunk_list.len());
+        let header = (tag << 25) | (((body.len() as u32) & 0xFF_FFFF) << 1) | has_next;
+        chunks.extend_from_slice(&header.to_le_bytes());
+        chunks.extend_from_slice(body);
+    }
+
+    let more = u64::from(!chunk_list.is_empty());
+    let r_bits = rate_idx.unwrap_or(8) as u64; // fallback 44100 overridden by chunk 2
+    let c_bits = ch_idx.unwrap_or(0);
+    let mode: u64 = more | ((r_bits & 0xF) << 1) | ((c_bits & 3) << 5) | ((frames as u64) << 34);
+
+    let mut sample_headers = Vec::with_capacity(8 + chunks.len());
+    sample_headers.extend_from_slice(&mode.to_le_bytes());
+    sample_headers.extend_from_slice(&chunks);
+
+    let data_size = frames * channels * 2;
+    let mut out = Vec::with_capacity(0x3C + sample_headers.len() + data_size);
+    out.extend_from_slice(b"FSB5");
+    out.extend_from_slice(&1u32.to_le_bytes()); // version 1 (0x3C header)
+    out.extend_from_slice(&1u32.to_le_bytes()); // sound count
+    out.extend_from_slice(&(sample_headers.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // names size
+    out.extend_from_slice(&(data_size as u32).to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes()); // Codec::Pcm16
+    out.resize(0x3C, 0); // zero remaining v1 header bytes (flags/hash)
+    out.extend_from_slice(&sample_headers);
+    for &s in &samples[..frames * channels] {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
 const IMA_STEPS: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
     73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
@@ -506,5 +563,34 @@ mod tests {
         let h = headers(2, 44100, 0.7).unwrap();
         assert_eq!(crc32fast::hash(&h.setup), 0xa4f666fc);
         assert_eq!(&h.ident[1..7], b"vorbis");
+    }
+
+    #[test]
+    fn encode_pcm16_round_trips_mono_stereo_and_edge_cases() {
+        let stereo_in: Vec<f32> = (0..256)
+            .map(|i| ((i as f32 * 0.13).sin()).clamp(-1.0, 1.0))
+            .collect();
+        let encoded = encode_pcm16(2, 44_100, &stereo_in);
+        let decoded = decode(&encoded, 0).expect("decode stereo pcm16");
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.rate, 44_100);
+        assert_eq!(decoded.samples.len(), stereo_in.len());
+        for (i, (&got, &want)) in decoded.samples.iter().zip(stereo_in.iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1.0 / 16_384.0,
+                "stereo sample {i}: got {got}, want {want}"
+            );
+        }
+
+        // Custom frequency (non-standard rate triggers frequency chunk) + out-of-range clamping.
+        let mono_in = vec![-2.0, -1.0, 0.0, 0.5, 1.0, 2.0];
+        let encoded_mono = encode_pcm16(1, 24_000, &mono_in);
+        let decoded_mono = decode(&encoded_mono, 0).expect("decode mono custom rate");
+        assert_eq!(decoded_mono.channels, 1);
+        assert_eq!(decoded_mono.rate, 24_000);
+        assert_eq!(decoded_mono.samples.len(), mono_in.len());
+        assert!((decoded_mono.samples[0] - (-1.0)).abs() <= 1e-4);
+        assert!((decoded_mono.samples[2] - 0.0).abs() <= 1e-4);
+        assert!((decoded_mono.samples[5] - (32767.0 / 32768.0)).abs() <= 1e-4);
     }
 }
