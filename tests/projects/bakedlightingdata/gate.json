@@ -1,0 +1,22 @@
+{
+  "commands": [
+    "python3 tests/projects/bakedlightingdata/run.py check"
+  ],
+  "summary": "bakedlightingdata: \\d+/\\d+ records match; 0 fail.*",
+  "engine_paths": [
+    "crates/unbound-assets/src/lighting.rs",
+    "crates/unbound-build/src/asset_discovery.rs",
+    "crates/unbound-build/src/build_ios_assets.rs",
+    "crates/unbound-bundle/src/lighting.rs",
+    "crates/unbound-mobile-runtime/src/lighting.rs",
+    "crates/unbound-runtime/src/lighting.rs",
+    "managed/UnityEngine/Graphics/LightProbes.cs",
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "managed/UnityEngine/Graphics/Lightmapping.cs",
+    "managed/UnityEngine/Graphics/Renderer.cs",
+    "managed/UnityEngine/Runtime/AssetAdapters.cs",
+    "managed/UnityEngine/Runtime/FieldCoverage.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/Terrain/Terrain.cs"
+  ]
+}
