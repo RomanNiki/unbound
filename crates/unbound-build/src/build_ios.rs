@@ -4324,6 +4324,7 @@ pub(crate) fn generate_ios_xcode_project(
             &managed_out_dir,
             &scenes_out_dir,
             &asset_summary.reachable_guids,
+            &asset_summary.serialize_reference_types,
             args.release,
             &args.extra_scripting_defines,
             &mut managed_runtime,
@@ -7521,6 +7522,7 @@ fn compile_ios_scripts(
     out_dir: &Path,
     scenes_out_dir: &Path,
     extra_reachable_guids: &BTreeSet<String>,
+    serialize_reference_types: &BTreeSet<(String, String)>,
     is_release: bool,
     extra_scripting_defines: &[String],
     runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
@@ -8125,6 +8127,7 @@ fn compile_ios_scripts(
         for dynamic_runtime_asm in [
             "Unity.Addressables",
             "Unity.ResourceManager",
+            "Unity.Localization",
             "Zenject",
             "Extenject",
             "VContainer",
@@ -8137,6 +8140,23 @@ fn compile_ios_scripts(
                     result.root_assembly_names.push(asm.clone());
                 }
                 init_asms.insert(asm);
+            }
+        }
+        // Preserve every `[SerializeReference]` type referenced in packed scenes, prefabs, and
+        // `.asset` files (e.g. `PlayerSettings.preloadedAssets`, localization databases, custom
+        // polymorphic configs) and register their defining assemblies with `TypeResolver`.
+        for (sr_asm, sr_full) in serialize_reference_types {
+            if compiled_set.contains(sr_asm.as_str())
+                || staged_plugin_names.contains(sr_asm.as_str())
+            {
+                if !result.root_assembly_names.contains(sr_asm) {
+                    result
+                        .root_types
+                        .entry(sr_asm.clone())
+                        .or_default()
+                        .insert(sr_full.clone());
+                }
+                init_asms.insert(sr_asm.clone());
             }
         }
         for (asm_name, types) in initializer_types {

@@ -117,6 +117,10 @@ pub struct IosAssetPackSummary {
     /// All 32-hex GUIDs referenced transitively by enabled build scenes, `Resources/`, and
     /// `ProjectSettings/` (used to preserve referenced scripts under NativeAOT trimming).
     pub reachable_guids: BTreeSet<String>,
+    /// All `(assembly_name, full_type_name)` entries referenced via Unity `[SerializeReference]`
+    /// `references` (`RefIds` / legacy hex tables) in packed scenes, prefabs, and `.asset` files,
+    /// so NativeAOT preserves polymorphic managed reference types and registers their assemblies.
+    pub serialize_reference_types: BTreeSet<(String, String)>,
 }
 
 /// One entry in `Data/unbound/resources.json`'s `Resources.Load*` lookup table.
@@ -657,6 +661,7 @@ pub fn pack_ios_assets_with_scenes(
             if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
                 && !docs.is_empty()
             {
+                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
                 let bin = unbound_scene::encode_documents(&docs);
                 let out_file = docs_out.join(format!("{guid}.udoc"));
                 fs::write(&out_file, bin)?;
@@ -668,6 +673,7 @@ pub fn pack_ios_assets_with_scenes(
             if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
                 && !docs.is_empty()
             {
+                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
                 let bin = unbound_scene::encode_documents(&docs);
                 let out_file = docs_out.join(format!("{guid}.udoc"));
                 fs::write(&out_file, bin)?;
@@ -784,6 +790,7 @@ pub fn pack_ios_assets_with_scenes(
                         .reachable_guids
                         .insert(eg.to_string().to_ascii_lowercase());
                 }
+                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
                 let bin = unbound_scene::encode_documents(&docs);
                 fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
                 doc_rel = format!("docs/{guid}.udoc");
@@ -833,6 +840,7 @@ pub fn pack_ios_assets_with_scenes(
         if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, src)
             && !docs.is_empty()
         {
+            collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
             let bin = unbound_scene::encode_documents(&docs);
             let rel_doc = format!("scenes/{idx}.udoc");
             fs::write(unbound_data_dir.join(&rel_doc), bin)?;
@@ -1626,6 +1634,67 @@ fn pack_single_model(
     Ok((main_file_id, doc_rel))
 }
 
+/// Extracts `(assembly_name, full_type_name)` entries from Unity `[SerializeReference]`
+/// `references` tables (both Unity 2021.2+ `RefIds` sequences and legacy hex-keyed maps) so
+/// NativeAOT preserves polymorphic managed reference types referenced by scenes, prefabs, and
+/// preloaded/reachable `.asset` files.
+pub fn collect_serialize_reference_types(
+    docs: &[unbound_yaml::Document],
+    out: &mut BTreeSet<(String, String)>,
+) {
+    fn record_entry(entry: &unbound_yaml::Value, out: &mut BTreeSet<(String, String)>) {
+        let Some(ty) = entry.get("type") else {
+            return;
+        };
+        let class = ty
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let ns = ty.get("ns").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let asm = ty.get("asm").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if class.is_empty() || asm.is_empty() {
+            return;
+        }
+        // Strip optional `.dll` suffix or assembly-qualified trailing metadata if present.
+        let asm_clean = asm
+            .split(',')
+            .next()
+            .unwrap_or(asm)
+            .trim()
+            .trim_end_matches(".dll");
+        if asm_clean.is_empty() {
+            return;
+        }
+        // Normalize CLR nested `+` or Unity `/` syntax to ILLinker `/` syntax; strip open
+        // generic arguments if present.
+        let class_norm = class.replace('+', "/");
+        let full = if ns.is_empty() {
+            class_norm
+        } else {
+            format!("{ns}.{class_norm}")
+        };
+        out.insert((asm_clean.to_string(), full));
+    }
+
+    for doc in docs {
+        let Some(refs) = doc.body.get("references") else {
+            continue;
+        };
+        if let Some(ref_ids) = refs.get("RefIds").and_then(|v| v.as_seq()) {
+            for entry in ref_ids {
+                record_entry(entry, out);
+            }
+        } else if let Some(map) = refs.as_map() {
+            for (k, entry) in map.iter() {
+                if k != "version" && k != "RefIds" {
+                    record_entry(entry, out);
+                }
+            }
+        }
+    }
+}
+
 /// Parses a Unity `.mat` YAML file (ClassID 21) into a compact mobile material descriptor.
 pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
     let text = fs::read_to_string(path)?;
@@ -2379,5 +2448,41 @@ Material:
             extract_resources_subpath("Assets/Utils/SoftMask/Shaders/Resources/SoftMask.shader"),
             Some("SoftMask".to_string())
         );
+    }
+
+    #[test]
+    fn collects_serialize_reference_types_from_ref_ids_and_legacy_tables() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: Settings
+  references:
+    version: 2
+    RefIds:
+    - rid: 100
+      type: {class: LocalizedStringDatabase, ns: UnityEngine.Localization.Settings,
+        asm: Unity.Localization}
+      data:
+        m_UseFallback: 1
+    - rid: 101
+      type: {class: Outer+InnerNode, ns: Game.Data, asm: Game.Core}
+      data: {}
+    - rid: 102
+      type: {class: GlobalRef, ns: '', asm: Assembly-CSharp}
+      data: {}
+"#;
+        let docs = unbound_yaml::parse_documents(yaml).unwrap();
+        let mut out = BTreeSet::new();
+        collect_serialize_reference_types(&docs, &mut out);
+        assert!(out.contains(&(
+            "Unity.Localization".to_string(),
+            "UnityEngine.Localization.Settings.LocalizedStringDatabase".to_string(),
+        )));
+        assert!(out.contains(&(
+            "Game.Core".to_string(),
+            "Game.Data.Outer/InnerNode".to_string(),
+        )));
+        assert!(out.contains(&("Assembly-CSharp".to_string(), "GlobalRef".to_string())));
     }
 }

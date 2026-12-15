@@ -355,6 +355,7 @@ namespace Unbound.IosHost
                     Debug.LogWarning($"Unbound iOS: failed preloading asset {guid}:{fileId}: {e.Message}");
                 }
             }
+            PreloadedAssets.Loaded = s_PreloadedObjects.ToArray();
         }
 
         static LoadedFile ImportPackedText(AssetDatabaseRuntime.AssetInfo info)
