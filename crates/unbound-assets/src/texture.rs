@@ -2301,7 +2301,9 @@ impl TextureImporter {
                     "{why} are not produced: such textures keep their pixels uncompressed (their \
                      format reads RGBA32 or RGB24)"
                 ));
-                if self.compress {
+                let skip_mobile_bc7 =
+                    bypass.any() && matches!(self.build_target.as_str(), "Android" | "iOS");
+                if self.compress && !skip_mobile_bc7 {
                     texture.bc7 = compress_bc7(texture);
                 }
             }
@@ -2378,7 +2380,9 @@ impl Importer for TextureImporter {
     //     flag is nonzero.
     // 68: ImportedTexture carries optional deferred mobile block/Crunch format metadata for
     //     desktop rendering bypasses that skip CPU ASTC/ETC2 encode->decode round-trips.
-    const VERSION: u32 = 68;
+    // 69: desktop mobile compression bypass also skips CPU BC7 encoding on unsupported mobile
+    //     storage fallbacks (such as automatic NPOT ETC_RGB4).
+    const VERSION: u32 = 69;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

@@ -3483,6 +3483,59 @@ fn modern_meta_without_default_platform_ignores_legacy_top_level_fields() {
 }
 
 #[test]
+fn desktop_mobile_compression_bypass_skips_bc7_on_unsupported_mobile_fallback() {
+    let measured = unbound_compat::TextureCompressionRules::for_version(
+        unbound_compat::UnityVersion::new(6000, 0, 71),
+    );
+    // 20x12 is multiple-of-4 and non-power-of-two: mipless automatic ETC_RGB4 hits
+    // Storage::Unsupported("automatic ETC_RGB4 textures whose sides are not powers of two").
+    let rgb = png(20, 12, |x, y| [(x * 11) as u8, (y * 19) as u8, 80, 255]);
+    let meta = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 nPOTScale: 0\n\
+         \x20 alphaUsage: 0\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 isReadable: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: DefaultTexturePlatform\n\
+         \x20   maxTextureSize: 2048\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let make = |bypass: MobileCompressionBypass| TextureImporter {
+        build_target: "Android".into(),
+        compress: true,
+        gamma: true,
+        project: ProjectCompression {
+            default_formats: vec![("Android".into(), COMPRESSION_ETC)],
+            encoders: measured,
+            ..ProjectCompression::default()
+        },
+        mobile_compression_bypass: Some(bypass),
+        ..TextureImporter::default()
+    };
+
+    let bypassed = make(MobileCompressionBypass::ALL)
+        .import(Path::new("Assets/ui_banner.png"), &rgb, &meta)
+        .unwrap();
+    assert!(bypassed.approximation.is_some());
+    assert!(bypassed.bc7.is_none());
+    assert_eq!(bypassed.width, 20);
+    assert_eq!(bypassed.height, 12);
+
+    // Control: exact mode (no bypass) still builds BC7 fallback blocks for GPU upload.
+    let exact = make(MobileCompressionBypass::NONE)
+        .import(Path::new("Assets/ui_banner.png"), &rgb, &meta)
+        .unwrap();
+    assert_eq!(exact.approximation, bypassed.approximation);
+    assert!(exact.bc7.is_some());
+}
+
+#[test]
 fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     let measured = unbound_compat::TextureCompressionRules::for_version(
         unbound_compat::UnityVersion::new(6000, 0, 71),

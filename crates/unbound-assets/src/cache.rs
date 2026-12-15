@@ -27,7 +27,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::UNIX_EPOCH,
@@ -81,6 +81,30 @@ pub struct AssetCache {
     /// Settings an asset imports with in this session in place of its `.meta`'s (what the
     /// project's AssetPostprocessors' preprocessors set), by `.meta` path, with their hash.
     settings: Mutex<HashMap<PathBuf, (Arc<Value>, [u8; 32])>>,
+    /// Per-`(kind, key)` singleflight coordination so concurrent prefetch/atlas threads do not
+    /// redundantly import and compress the same uncached asset simultaneously.
+    in_flight: Mutex<HashMap<(String, String), Arc<(Mutex<bool>, Condvar)>>>,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a AssetCache,
+    key: (String, String),
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .cache
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+        drop(map);
+        let (done_lock, cvar) = &*self.state;
+        *done_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
 }
 
 impl AssetCache {
@@ -110,6 +134,7 @@ impl AssetCache {
             dirty: AtomicBool::new(false),
             dirty_updates: AtomicUsize::new(0),
             settings: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -435,6 +460,44 @@ impl AssetCache {
         )
     }
 
+    fn try_read_cached<I: Importer>(
+        &self,
+        importer: &I,
+        path: &Path,
+        hydrate: bool,
+    ) -> Option<I::Output> {
+        let bytes = fs::read(path).ok()?;
+        match decode_entry::<I::Output>(bytes) {
+            Ok(mut output) if importer.is_cache_valid_in(&output, self) => {
+                if hydrate {
+                    match importer.hydrate(&mut output, self) {
+                        Ok(()) => Some(output),
+                        Err(e) => {
+                            tracing::warn!(
+                                "reimporting cache entry {} whose auxiliary blob failed to decode: {e:#}",
+                                path.display()
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    Some(output)
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    "reimporting cache entry {} with missing auxiliary data",
+                    path.display()
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!("discarding cache entry {}: {e:#}", path.display());
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_get_or_import<I: Importer>(
         &self,
@@ -449,27 +512,43 @@ impl AssetCache {
     ) -> Result<(Arc<I::Output>, Outcome)> {
         let path = self.entry_path(I::KIND, &key);
 
-        if let Ok(bytes) = fs::read(&path) {
-            match decode_entry::<I::Output>(bytes) {
-                Ok(mut output) if importer.is_cache_valid_in(&output, self) => {
-                    if hydrate {
-                        match importer.hydrate(&mut output, self) {
-                            Ok(()) => return Ok((Arc::new(output), Outcome::Hit)),
-                            Err(e) => tracing::warn!(
-                                "reimporting cache entry {} whose auxiliary blob failed to decode: {e:#}",
-                                path.display()
-                            ),
-                        }
-                    } else {
-                        return Ok((Arc::new(output), Outcome::Hit));
-                    }
+        if let Some(hit) = self.try_read_cached(importer, &path, hydrate) {
+            return Ok((Arc::new(hit), Outcome::Hit));
+        }
+
+        // Deduplicate concurrent cold imports of the same `(kind, key)` across worker threads
+        // (e.g., overlapping scene texture prefetch and sprite-atlas source packing).
+        let flight_key = (I::KIND.to_string(), key.clone());
+        let _leader_guard = loop {
+            let wait_for = {
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&flight_key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let state = Arc::new((Mutex::new(false), Condvar::new()));
+                    map.insert(flight_key.clone(), Arc::clone(&state));
+                    break InFlightGuard {
+                        cache: self,
+                        key: flight_key,
+                        state,
+                    };
                 }
-                Ok(_) => tracing::warn!(
-                    "reimporting cache entry {} with missing auxiliary data",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!("discarding cache entry {}: {e:#}", path.display()),
+            };
+            if let Some(state) = wait_for {
+                let (done_lock, cvar) = &*state;
+                let mut done = done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(hit) = self.try_read_cached(importer, &path, hydrate) {
+                    return Ok((Arc::new(hit), Outcome::Hit));
+                }
             }
+        };
+
+        // Re-check disk once after acquiring leadership in case a prior leader just published it.
+        if let Some(hit) = self.try_read_cached(importer, &path, hydrate) {
+            return Ok((Arc::new(hit), Outcome::Hit));
         }
 
         // Release raw source bytes and parsed `.meta` YAML before cache encoding/compression so
@@ -1569,6 +1648,110 @@ mod tests {
                 meta.display()
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cold_imports_deduplicate_and_recover_on_error() {
+        struct SlowImporter {
+            calls: AtomicUsize,
+            fail_first: AtomicBool,
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Importer for SlowImporter {
+            type Output = String;
+            const KIND: &'static str = "slow-singleflight";
+            const VERSION: u32 = 1;
+
+            fn import(&self, _source: &Path, bytes: &[u8], _meta: &Value) -> Result<String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (lk, cv) = &*self.entered;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                    let (rlk, rcv) = &*self.release;
+                    let mut go = rlk.lock().unwrap();
+                    while !*go {
+                        go = rcv.wait(go).unwrap();
+                    }
+                    if self.fail_first.load(Ordering::SeqCst) {
+                        bail!("transient import failure");
+                    }
+                }
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+        }
+
+        // 1. Concurrent cold import of the same key imports once and serves the waiter as a Hit.
+        let dir = temp_dir("singleflight-dedup");
+        let src = dir.join("shared.bin");
+        let meta = dir.join("shared.bin.meta");
+        fs::write(&src, b"shared-payload").unwrap();
+        fs::write(&meta, b"guid: 1\n").unwrap();
+        let cache = AssetCache::new(dir.join("cache"));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let importer = SlowImporter {
+            calls: AtomicUsize::new(0),
+            fail_first: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let (o1, o2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| cache.get_or_import_traced(&importer, &src, &meta).unwrap());
+            let (lk, cv) = &*entered;
+            let mut inside = lk.lock().unwrap();
+            while !*inside {
+                inside = cv.wait(inside).unwrap();
+            }
+            let t2 = s.spawn(|| cache.get_or_import_traced(&importer, &src, &meta).unwrap());
+            // Give t2 a moment to queue behind t1 on in_flight, then release t1.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (rlk, rcv) = &*release;
+            *rlk.lock().unwrap() = true;
+            rcv.notify_all();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert_eq!(importer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*o1.0, "shared-payload");
+        assert_eq!(*o2.0, "shared-payload");
+        assert_eq!(o1.1, Outcome::Imported);
+        assert_eq!(o2.1, Outcome::Hit);
+
+        // 2. Control: if the leader errors, the waiter wakes cleanly and imports without deadlock.
+        let src2 = dir.join("fail_first.bin");
+        let meta2 = dir.join("fail_first.bin.meta");
+        fs::write(&src2, b"recovered").unwrap();
+        fs::write(&meta2, b"guid: 2\n").unwrap();
+        let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let release2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let importer2 = SlowImporter {
+            calls: AtomicUsize::new(0),
+            fail_first: AtomicBool::new(true),
+            entered: Arc::clone(&entered2),
+            release: Arc::clone(&release2),
+        };
+        let (r1, r2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| cache.get_or_import_traced(&importer2, &src2, &meta2));
+            let (lk, cv) = &*entered2;
+            let mut inside = lk.lock().unwrap();
+            while !*inside {
+                inside = cv.wait(inside).unwrap();
+            }
+            let t2 = s.spawn(|| cache.get_or_import_traced(&importer2, &src2, &meta2));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (rlk, rcv) = &*release2;
+            *rlk.lock().unwrap() = true;
+            rcv.notify_all();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(r1.is_err());
+        let (val, outcome) = r2.unwrap();
+        assert_eq!(*val, "recovered");
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(importer2.calls.load(Ordering::SeqCst), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
