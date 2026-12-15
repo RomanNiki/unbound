@@ -1022,6 +1022,9 @@ pub struct NormFormatCaps {
     /// WebGPU/GLES3 do not guarantee storage binding on 1- and 2-channel 16-bit float formats.
     pub r16f_storage: bool,
     pub rg16f_storage: bool,
+    /// Bitmask of MSAA sample counts (`1 | 2 | 4 | 8`) supported across color and depth render
+    /// targets on this device (`0` when device capabilities have not been queried yet).
+    pub msaa_sample_mask: u8,
 }
 
 /// The formats of the integer codes, in code order ([`texture_format::integer`]).
@@ -1334,7 +1337,23 @@ impl NormFormatCaps {
         view_formats: false,
         r16f_storage: false,
         rg16f_storage: false,
+        msaa_sample_mask: 0,
     };
+
+    /// Clamps a requested MSAA sample count down to the highest supported power-of-two sample
+    /// count `<= requested` for this device's render-target formats. Devices such as Apple Metal
+    /// iOS GPUs support `[1, 4]` without `2`, so requesting `2` safely falls back to `1` and
+    /// requesting `8` falls back to `4` across both color and depth attachments.
+    pub fn resolve_msaa_samples(&self, requested: u32) -> u32 {
+        let mut samples = requested.clamp(1, 8).next_power_of_two().min(8);
+        if self.msaa_sample_mask == 0 {
+            return samples;
+        }
+        while samples > 1 && (self.msaa_sample_mask & (samples as u8)) == 0 {
+            samples >>= 1;
+        }
+        samples
+    }
 
     /// The device's, from its adapter. The device asks for the adapter's features when it is
     /// made, so it has the 16-bit normalized formats exactly where the adapter does.
@@ -1357,6 +1376,29 @@ impl NormFormatCaps {
             }
         };
         let norm16 = device_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let packed_float_target = {
+            use wgpu::{TextureFormatFeatureFlags as Flags, TextureUsages as U};
+            let f = features(wgpu::TextureFormat::Rg11b10Ufloat);
+            f.allowed_usages
+                .contains(U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST | U::RENDER_ATTACHMENT)
+                && f.flags.contains(Flags::FILTERABLE | Flags::BLENDABLE)
+        };
+        let format_msaa_mask = |format: wgpu::TextureFormat| {
+            let flags = features(format).flags;
+            let mut mask = 1u8;
+            for s in [2u32, 4, 8] {
+                if flags.sample_count_supported(s) {
+                    mask |= s as u8;
+                }
+            }
+            mask
+        };
+        let mut msaa_sample_mask = format_msaa_mask(wgpu::TextureFormat::Rgba8Unorm)
+            & format_msaa_mask(wgpu::TextureFormat::Rgba16Float)
+            & format_msaa_mask(wgpu::TextureFormat::Depth32Float);
+        if packed_float_target {
+            msaa_sample_mask &= format_msaa_mask(wgpu::TextureFormat::Rg11b10Ufloat);
+        }
         Self {
             r16: norm16.then(|| features(wgpu::TextureFormat::R16Unorm)),
             rg16: norm16.then(|| features(wgpu::TextureFormat::Rg16Unorm)),
@@ -1376,13 +1418,7 @@ impl NormFormatCaps {
                 .enumerate()
                 .filter(|(_, f)| storage_read_write(features(**f)))
                 .fold(0, |bits, (i, _)| bits | 1 << i),
-            packed_float_target: {
-                use wgpu::{TextureFormatFeatureFlags as Flags, TextureUsages as U};
-                let f = features(wgpu::TextureFormat::Rg11b10Ufloat);
-                f.allowed_usages
-                    .contains(U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST | U::RENDER_ATTACHMENT)
-                    && f.flags.contains(Flags::FILTERABLE | Flags::BLENDABLE)
-            },
+            packed_float_target,
             alpha_swizzle,
             float32_filterable: device_features.contains(wgpu::Features::FLOAT32_FILTERABLE),
             view_formats: adapter
@@ -1395,6 +1431,7 @@ impl NormFormatCaps {
             rg16f_storage: features(wgpu::TextureFormat::Rg16Float)
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            msaa_sample_mask,
         }
     }
 }
@@ -2259,8 +2296,9 @@ pub fn upload_texture_with_packed(
     // A Texture3D: its layers are depth slices (mips shrink them too).
     let volume = t.dimension == 3;
     let mip_count = gpu_mip_count(width, height, layers, volume, t.mip_count);
+    let caps = norm_format_caps();
     let samples = if render_target && !volume {
-        t.samples.clamp(1, 8).next_power_of_two().min(8)
+        caps.resolve_msaa_samples(t.samples)
     } else {
         1
     };
@@ -2289,7 +2327,7 @@ pub fn upload_texture_with_packed(
         t.format != texture_format::RGB16_SNORM || !t.random_write,
         "three-channel signed targets do not support writable storage"
     );
-    let storage = texture_storage(t, samples, &norm_format_caps());
+    let storage = texture_storage(t, samples, &caps);
     if let Some(fallback) = &storage.fallback {
         report_fallback(t.format, fallback);
     }
@@ -2365,7 +2403,6 @@ pub fn upload_texture_with_packed(
             if t.random_write && !depth_only {
                 usage |= wgpu::TextureUsages::STORAGE_BINDING;
             }
-            let caps = norm_format_caps();
             let allow_srgb_view = color && !depth_only && caps.view_formats;
             let srgb_formats = [srgb_format];
             let view_formats: &[wgpu::TextureFormat] =
@@ -3310,7 +3347,40 @@ mod tests {
             view_formats: true,
             r16f_storage: true,
             rg16f_storage: true,
+            msaa_sample_mask: 1 | 2 | 4 | 8,
         }
+    }
+
+    #[test]
+    fn resolve_msaa_samples_clamps_to_supported_device_counts() {
+        let ios_sim = NormFormatCaps {
+            msaa_sample_mask: 1 | 4,
+            ..NormFormatCaps::NONE
+        };
+        assert_eq!(ios_sim.resolve_msaa_samples(1), 1);
+        assert_eq!(ios_sim.resolve_msaa_samples(2), 1);
+        assert_eq!(ios_sim.resolve_msaa_samples(3), 4);
+        assert_eq!(ios_sim.resolve_msaa_samples(4), 4);
+        assert_eq!(ios_sim.resolve_msaa_samples(8), 4);
+
+        let no_msaa = NormFormatCaps {
+            msaa_sample_mask: 1,
+            ..NormFormatCaps::NONE
+        };
+        assert_eq!(no_msaa.resolve_msaa_samples(2), 1);
+        assert_eq!(no_msaa.resolve_msaa_samples(4), 1);
+        assert_eq!(no_msaa.resolve_msaa_samples(8), 1);
+
+        let up_to_4 = NormFormatCaps {
+            msaa_sample_mask: 1 | 2 | 4,
+            ..NormFormatCaps::NONE
+        };
+        assert_eq!(up_to_4.resolve_msaa_samples(2), 2);
+        assert_eq!(up_to_4.resolve_msaa_samples(4), 4);
+        assert_eq!(up_to_4.resolve_msaa_samples(8), 4);
+
+        assert_eq!(NormFormatCaps::NONE.resolve_msaa_samples(2), 2);
+        assert_eq!(NormFormatCaps::NONE.resolve_msaa_samples(8), 8);
     }
 
     /// A screen camera's stand-in is stored blue first as the screen is; other storages, and
