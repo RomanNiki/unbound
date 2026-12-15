@@ -3589,3 +3589,518 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
         "successful Save & Quit must set quit_requested once all saves complete"
     );
 }
+
+#[test]
+fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
+    use crate::state::{
+        AudioMixerStateData, BakedLightmapEntry, LightExplorerData, LightExplorerEmissiveRow,
+        LightExplorerLightProbeRow, LightExplorerLightRow, LightExplorerProbeRow,
+        LightingStateData, LiveAudioMixerAsset, LiveAudioMixerGroup, LiveAudioMixerSnapshot,
+        LiveAudioSourceRow, NavMeshAreaEntry, NavMeshStateData, OcclusionStateData,
+        OcclusionVolumeRow, PHYSICS_DEBUG_DYNAMIC, PHYSICS_DEBUG_STATIC, PhysicsDebugStatsData,
+        ProfilerSample,
+    };
+    use unbound_runtime::frame_debugger::{
+        self, FrameDebugDrawEvent, FrameDebugPassInfo, FrameDebuggerSnapshot,
+    };
+
+    let mut app = fixture();
+
+    // 1. Default workspace: heavy live telemetry gates are OFF when core windows are closed.
+    app.dispatch_bridge_requests();
+    let _ = stable_frame(&mut app);
+    assert!(
+        !frame_debugger::is_enabled(),
+        "Frame Debugger capture must stay disabled when closed"
+    );
+    assert!(
+        !app.last_profiler_detailed_synced,
+        "Profiler detailed timing must stay off when Profiler is closed"
+    );
+
+    // 2. Quick Search & env-name discovery for the two new built-in core windows.
+    assert_eq!(
+        EditorTab::from_env_name("physicsdebugger"),
+        Some(EditorTab::PhysicsDebugger)
+    );
+    assert_eq!(
+        EditorTab::from_env_name("occlusionculling"),
+        Some(EditorTab::OcclusionCulling)
+    );
+    assert_eq!(EditorTab::PhysicsDebugger.title(), "Physics Debugger");
+    assert_eq!(EditorTab::OcclusionCulling.title(), "Occlusion Culling");
+
+    // 3. Populate live typed data for all 8 built-in core windows via NativeGuiResponse.
+    app.apply_native_response(crate::bridge::NativeGuiResponse::NavMeshState {
+        data: NavMeshStateData {
+            loaded: true,
+            has_data: true,
+            tile_count: 4,
+            polygon_count: 128,
+            vertex_count: 384,
+            triangle_count: 256,
+            source_count: 12,
+            agent_radius: 0.5,
+            agent_height: 2.0,
+            agent_slope: 45.0,
+            agent_climb: 0.4,
+            show_overlay: true,
+            static_only: false,
+            collect_geometry: 0,
+            active_tab: 0,
+            areas: vec![
+                NavMeshAreaEntry {
+                    index: 0,
+                    name: "Walkable".into(),
+                    cost: 1.0,
+                    builtin: true,
+                },
+                NavMeshAreaEntry {
+                    index: 3,
+                    name: "Mud".into(),
+                    cost: 4.0,
+                    builtin: false,
+                },
+            ],
+        },
+    });
+    app.apply_native_response(crate::bridge::NativeGuiResponse::LightingState {
+        data: LightingStateData {
+            loaded: true,
+            active_tab: 0,
+            has_settings_asset: true,
+            baked_gi: true,
+            realtime_gi: false,
+            lightmaps_mode: "CombinedDirectional".into(),
+            lightmap_max_size: 1024,
+            lightmap_resolution: 40.0,
+            max_bounces: 2,
+            ambient_occlusion: true,
+            is_baking: false,
+            lightmap_count: 1,
+            light_probe_count: 16,
+            last_bake_ms: 142.5,
+            lightmaps: vec![BakedLightmapEntry {
+                index: 0,
+                width: 1024,
+                height: 1024,
+                has_color: true,
+                has_dir: true,
+                has_shadow_mask: false,
+            }],
+        },
+    });
+    app.apply_native_response(crate::bridge::NativeGuiResponse::LightExplorerState {
+        data: LightExplorerData {
+            loaded: true,
+            lights: vec![LightExplorerLightRow {
+                go_id: "Directional Light".into(),
+                comp_id: "Light".into(),
+                go_name: "Directional Light".into(),
+                go_path: "Lighting/Directional Light".into(),
+                active: true,
+                enabled: true,
+                layer: 0,
+                is_static: false,
+                light_type: "Directional".into(),
+                light_mode: "Mixed".into(),
+                color: [1.0, 0.95, 0.9, 1.0],
+                intensity: 1.5,
+                range: 10.0,
+                shadows: "Soft".into(),
+            }],
+            reflection_probes: vec![LightExplorerProbeRow {
+                go_id: "Probe1".into(),
+                comp_id: "RP1".into(),
+                go_name: "Hall Probe".into(),
+                go_path: "Lighting/Hall Probe".into(),
+                active: true,
+                enabled: true,
+                mode: "Baked".into(),
+                resolution: 256,
+                intensity: 1.0,
+                box_projection: true,
+            }],
+            light_probes: vec![LightExplorerLightProbeRow {
+                go_id: "LPG1".into(),
+                comp_id: "LP1".into(),
+                go_name: "Room Probes".into(),
+                go_path: "Lighting/Room Probes".into(),
+                active: true,
+                enabled: true,
+                probe_count: 16,
+            }],
+            emissives: vec![LightExplorerEmissiveRow {
+                go_id: "Lamp".into(),
+                comp_id: "MR1".into(),
+                go_name: "Neon Lamp".into(),
+                go_path: "Level A/Neon Lamp".into(),
+                material_name: "LampGlow".into(),
+                emission_color: [0.2, 0.8, 1.0, 1.0],
+            }],
+        },
+    });
+    app.apply_native_response(crate::bridge::NativeGuiResponse::AudioMixerState {
+        data: AudioMixerStateData {
+            loaded: true,
+            master_volume_db: -2.0,
+            master_paused: false,
+            master_peak_left: 0.45,
+            master_peak_right: 0.42,
+            selected_mixer_idx: 0,
+            mixers: vec![LiveAudioMixerAsset {
+                name: "MainMixer".into(),
+                path: "Assets/Audio/MainMixer.mixer".into(),
+                groups: vec![LiveAudioMixerGroup {
+                    name: "SFX".into(),
+                    path: "Master/SFX".into(),
+                    group_id: "sfx-1".into(),
+                    handle: 101,
+                    volume_db: -3.5,
+                    pitch: 1.0,
+                    muted: false,
+                    solo: false,
+                    bypass_effects: false,
+                    peak_left: 0.35,
+                    peak_right: 0.30,
+                }],
+                snapshots: vec![LiveAudioMixerSnapshot {
+                    name: "Default".into(),
+                    active: true,
+                }],
+            }],
+            sources: vec![LiveAudioSourceRow {
+                go_id: "Audio".into(),
+                comp_id: "AudioSource".into(),
+                go_name: "Audio".into(),
+                go_path: "Audio".into(),
+                clip_name: "Theme".into(),
+                enabled: true,
+                volume: 0.8,
+                pitch: 1.0,
+                mute: false,
+                looping: true,
+                is_playing: true,
+                mixer_group: "SFX".into(),
+            }],
+        },
+    });
+    app.apply_native_response(crate::bridge::NativeGuiResponse::PhysicsDebugStats {
+        data: PhysicsDebugStatsData {
+            loaded: true,
+            rigidbodies_3d: 6,
+            awake_3d: 4,
+            sleeping_3d: 1,
+            kinematic_3d: 1,
+            static_colliders_3d: 18,
+            dynamic_colliders_3d: 6,
+            triggers_3d: 2,
+            contacts_3d: 5,
+            rigidbodies_2d: 2,
+            awake_2d: 1,
+            sleeping_2d: 1,
+            kinematic_2d: 0,
+            static_colliders_2d: 3,
+            dynamic_colliders_2d: 2,
+            triggers_2d: 1,
+            overlay_flags: PHYSICS_DEBUG_STATIC | PHYSICS_DEBUG_DYNAMIC,
+            active_tab: 0,
+            matrix_is_2d: false,
+        },
+    });
+    app.apply_native_response(crate::bridge::NativeGuiResponse::OcclusionState {
+        data: OcclusionStateData {
+            loaded: true,
+            active_tab: 1,
+            smallest_occluder: 5.0,
+            smallest_hole: 0.25,
+            backface_threshold: 100.0,
+            occluder_static_count: 14,
+            occludee_static_count: 22,
+            occlusion_area_count: 2,
+            occlusion_portal_count: 1,
+            baked_cell_count: 64,
+            has_baked_data: true,
+            data_size_kb: 48,
+            show_visualization: true,
+            show_camera_volumes: true,
+            show_visibility_lines: false,
+            show_portals: true,
+            object_filter: 0,
+            volumes: vec![OcclusionVolumeRow {
+                go_id: "OccArea1".into(),
+                name: "Main Hall Area".into(),
+                kind: "OcclusionArea".into(),
+                open: true,
+                size: [20.0, 6.0, 20.0],
+            }],
+        },
+    });
+
+    // Seed Profiler ring buffer with realistic per-phase samples.
+    for i in 0..12 {
+        app.state.profiler_history.push_back(ProfilerSample {
+            fps: 115.0,
+            frame_ms: 8.5 + i as f32 * 0.2,
+            ui_ms: 0.4,
+            scripts_ms: 1.8,
+            physics_ms: 1.1,
+            rendering_ms: 3.4,
+            animation_ms: 0.7,
+            audio_ms: 0.3,
+            canvas_ui_ms: 0.6,
+            wait_ms: 0.6,
+            render_thread_ms: 2.2,
+            draw_calls: 24,
+            batches: 18,
+            set_pass_calls: 6,
+            triangles: 14_200,
+            vertices: 28_400,
+            memory_mb: 32.5,
+            native_memory_mb: 120.0,
+            gc_reserved_mb: 64.0,
+            gc_alloc_bytes: 2048,
+        });
+    }
+
+    // Seed Frame Debugger live snapshot & enable it.
+    frame_debugger::publish_snapshot(FrameDebuggerSnapshot {
+        frame_number: 42,
+        is_scene_view: true,
+        target_width: 1280,
+        target_height: 720,
+        total_draws: 2,
+        executed_draws: 2,
+        set_pass_calls: 1,
+        total_triangles: 1024,
+        total_vertices: 2048,
+        passes: vec![FrameDebugPassInfo {
+            pass_index: 0,
+            label: "Scene View Color Pass".into(),
+            is_shadow_pass: false,
+            is_scene_view: true,
+            width: 1280,
+            height: 720,
+            samples: 1,
+            color_format: "Rgba16Float".into(),
+            depth_format: "Depth32Float".into(),
+            first_event: 1,
+            draw_count: 2,
+        }],
+        events: vec![
+            FrameDebugDrawEvent {
+                event_index: 1,
+                pass_index: 0,
+                shader_name: "Standard".into(),
+                pass_name: "FORWARD".into(),
+                light_mode: "ForwardBase".into(),
+                mesh_handle: 11,
+                material_handle: 21,
+                submesh: 0,
+                vertex_count: 1024,
+                index_count: 1536,
+                triangle_count: 512,
+                instances: 1,
+                viewport: [0.0, 0.0, 1280.0, 720.0],
+                topology: 0,
+                cull: 2,
+                zwrite: true,
+                ztest: 4,
+                blend: None,
+                blend_op: [0, 0],
+                color_mask: 0x0F,
+                stencil_enabled: false,
+                stencil_ref: 0,
+                wireframe: false,
+                set_pass_changed: true,
+                is_shadow_pass: false,
+            },
+            FrameDebugDrawEvent {
+                event_index: 2,
+                pass_index: 0,
+                shader_name: "Unlit/Color".into(),
+                pass_name: "BASE".into(),
+                light_mode: "Always".into(),
+                mesh_handle: 12,
+                material_handle: 22,
+                submesh: 0,
+                vertex_count: 1024,
+                index_count: 1536,
+                triangle_count: 512,
+                instances: 1,
+                viewport: [0.0, 0.0, 1280.0, 720.0],
+                topology: 0,
+                cull: 2,
+                zwrite: true,
+                ztest: 4,
+                blend: Some([5, 10, 1, 0]),
+                blend_op: [0, 0],
+                color_mask: 0x0F,
+                stencil_enabled: false,
+                stencil_ref: 0,
+                wireframe: false,
+                set_pass_changed: false,
+                is_shadow_pass: false,
+            },
+        ],
+    });
+
+    // 4. Open and render every one of the 8 built-in core windows (including sub-tabs) and assert live output.
+    app.state.animation_clip_path = "Assets/Gameplay/Walk.anim".into();
+    app.state.animation_clip_raw = json!({
+        "name": "Walk",
+        "length": 1.0,
+        "frameRate": 60.0,
+        "curves": [{
+            "path": "",
+            "property": "localPosition.x",
+            "keys": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 2.0}]
+        }]
+    });
+    app.state.lighting_state.active_tab = 0;
+    let core_tabs = [
+        (EditorTab::Profiler, "CPU Frame Breakdown"),
+        (EditorTab::FrameDebugger, "Scene View Color Pass"),
+        (EditorTab::Navigation, "Agent Radius"),
+        (EditorTab::Lighting, "Global Illumination"),
+        (EditorTab::LightExplorer, "Directional Light"),
+        (EditorTab::Animation, "Dopesheet"),
+        (EditorTab::AudioMixer, "MainMixer"),
+        (EditorTab::PhysicsDebugger, "3D Physics"),
+        (EditorTab::OcclusionCulling, "Smallest Occluder"),
+    ];
+    app.state.frame_debugger_enabled = true;
+    app.state.frame_debugger_step_limit = 1;
+
+    for (tab, expected_substr) in core_tabs {
+        app.layout.focus_or_open(tab.clone());
+        app.dispatch_bridge_requests();
+        let out = stable_frame(&mut app);
+        let texts = collect_shape_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains(expected_substr)),
+            "Core window {tab:?} should render live text containing '{expected_substr}', got sample: {:?}",
+            &texts[..texts.len().min(30)]
+        );
+    }
+
+    // Exercise secondary sub-tabs of Navigation, Lighting, LightExplorer, PhysicsDebugger, OcclusionCulling.
+    for nav_tab in 0..=2u8 {
+        app.state.nav_state.active_tab = nav_tab;
+        app.layout.focus_or_open(EditorTab::Navigation);
+        let _ = stable_frame(&mut app);
+    }
+    for light_tab in 0..=2u8 {
+        app.state.lighting_state.active_tab = light_tab;
+        app.layout.focus_or_open(EditorTab::Lighting);
+        let _ = stable_frame(&mut app);
+    }
+    for le_tab in 0..=3usize {
+        app.ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::NULL.with("light_explorer_filter_tab"), le_tab);
+        });
+        app.layout.focus_or_open(EditorTab::LightExplorer);
+        let _ = stable_frame(&mut app);
+    }
+    app.state.physics_debug.active_tab = 1;
+    app.layout.focus_or_open(EditorTab::PhysicsDebugger);
+    let _ = stable_frame(&mut app);
+    for occ_tab in 0..=2u8 {
+        app.state.occlusion_state.active_tab = occ_tab;
+        app.layout.focus_or_open(EditorTab::OcclusionCulling);
+        let _ = stable_frame(&mut app);
+    }
+
+    // 5. Verify live Frame Debugger step limit & Profiler detailed timing gate when active (including popped out).
+    app.layout.focus_or_open(EditorTab::FrameDebugger);
+    app.dispatch_bridge_requests();
+    assert!(
+        frame_debugger::is_enabled(),
+        "Frame Debugger capture must be enabled while tab is visible and toggle is on"
+    );
+    assert_eq!(frame_debugger::step_limit(), 1);
+
+    let prof_win = app
+        .layout
+        .pop_out_tab(&EditorTab::Profiler, None)
+        .expect("pop out Profiler");
+    app.dispatch_bridge_requests();
+    assert!(
+        app.last_profiler_detailed_synced,
+        "Profiler detailed timing must stay on when Profiler is visible in a popped-out E016 window"
+    );
+    app.layout.dock_back_window(prof_win);
+
+    // 6. Verify E016 multi-window pop-out & dock-back for PhysicsDebugger, OcclusionCulling, and Profiler.
+    let phys_win = app
+        .layout
+        .pop_out_tab(&EditorTab::PhysicsDebugger, None)
+        .expect("pop out PhysicsDebugger");
+    let occ_win = app
+        .layout
+        .pop_out_tab(&EditorTab::OcclusionCulling, None)
+        .expect("pop out OcclusionCulling");
+    assert!(app.layout.is_tab_visible(&EditorTab::PhysicsDebugger));
+    assert!(app.layout.is_tab_visible(&EditorTab::OcclusionCulling));
+    app.layout.dock_back_window(phys_win);
+    app.layout.dock_back_window(occ_win);
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::PhysicsDebugger),
+        Some(None)
+    );
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::OcclusionCulling),
+        Some(None)
+    );
+
+    // 7. Verify closing FrameDebugger, Profiler, and Animation cleanly disables heavy capture & restores animation pose.
+    app.state.animation_preview_active = true;
+    app.state.animation_playing = true;
+    app.state.animation_clip_path = "Assets/Gameplay/Walk.anim".into();
+    while app.bridge.pop_native_command().is_some() {}
+
+    app.layout.close_tab(&EditorTab::FrameDebugger);
+    app.layout.close_tab(&EditorTab::Profiler);
+    app.layout.close_tab(&EditorTab::Animation);
+    app.dispatch_bridge_requests();
+    let _ = stable_frame(&mut app);
+
+    assert!(
+        !frame_debugger::is_enabled(),
+        "Closing Frame Debugger tab must immediately disable GPU capture"
+    );
+    assert_eq!(
+        frame_debugger::step_limit(),
+        0,
+        "Closing Frame Debugger tab must reset step limit to unlimited (0)"
+    );
+    assert!(
+        !app.last_profiler_detailed_synced,
+        "Closing Profiler tab must immediately disable detailed CPU timing"
+    );
+    assert!(
+        !app.state.animation_preview_active && !app.state.animation_playing,
+        "Closing Animation tab must exit live preview mode"
+    );
+    let mut saw_anim_stop = false;
+    let mut saw_profiler_off = false;
+    while let Some(cmd) = app.bridge.pop_native_command() {
+        match cmd.command {
+            NativeGuiCommand::AnimationPreviewSample { active: false, .. } => saw_anim_stop = true,
+            NativeGuiCommand::EditorCameraSet { patch }
+                if patch.profiler_detailed_timing == Some(false) =>
+            {
+                saw_profiler_off = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_anim_stop,
+        "Closing Animation tab while previewing must dispatch AnimationPreviewSample(active=false)"
+    );
+    assert!(
+        saw_profiler_off,
+        "Closing Profiler tab must send profiler_detailed_timing=false over UBC1"
+    );
+}
