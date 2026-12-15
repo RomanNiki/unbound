@@ -689,6 +689,16 @@ pub struct RuntimeStatsData {
     pub rigidbody2d_count: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub cpu_scripts_ms: f32,
+    pub cpu_physics_ms: f32,
+    pub cpu_rendering_ms: f32,
+    pub cpu_animation_ms: f32,
+    pub cpu_audio_ms: f32,
+    pub cpu_ui_ms: f32,
+    pub cpu_wait_ms: f32,
+    pub gc_alloc_bytes_frame: u64,
+    pub native_memory_mb: f64,
+    pub gc_reserved_mb: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -696,10 +706,355 @@ pub struct ProfilerSample {
     pub fps: f32,
     pub frame_ms: f32,
     pub ui_ms: f32,
+    pub scripts_ms: f32,
+    pub physics_ms: f32,
+    pub rendering_ms: f32,
+    pub animation_ms: f32,
+    pub audio_ms: f32,
+    pub canvas_ui_ms: f32,
+    pub wait_ms: f32,
+    pub render_thread_ms: f32,
     pub draw_calls: u32,
+    pub batches: u32,
     pub set_pass_calls: u32,
     pub triangles: u64,
+    pub vertices: u64,
     pub memory_mb: f32,
+    pub native_memory_mb: f32,
+    pub gc_reserved_mb: f32,
+    pub gc_alloc_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavMeshAreaEntry {
+    pub index: i32,
+    pub name: String,
+    pub cost: f32,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavMeshStateData {
+    pub loaded: bool,
+    pub has_data: bool,
+    pub tile_count: u32,
+    pub polygon_count: u32,
+    pub vertex_count: u32,
+    pub triangle_count: u32,
+    pub source_count: u32,
+    pub agent_radius: f32,
+    pub agent_height: f32,
+    pub agent_slope: f32,
+    pub agent_climb: f32,
+    pub show_overlay: bool,
+    pub static_only: bool,
+    /// `0 = RenderMeshes`, `1 = PhysicsColliders`.
+    pub collect_geometry: u8,
+    /// `0 = Bake`, `1 = Object`, `2 = Areas`.
+    pub active_tab: u8,
+    pub areas: Vec<NavMeshAreaEntry>,
+}
+
+impl Default for NavMeshStateData {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            has_data: false,
+            tile_count: 0,
+            polygon_count: 0,
+            vertex_count: 0,
+            triangle_count: 0,
+            source_count: 0,
+            agent_radius: 0.5,
+            agent_height: 2.0,
+            agent_slope: 45.0,
+            agent_climb: 0.4,
+            show_overlay: false,
+            static_only: false,
+            collect_geometry: 0,
+            active_tab: 0,
+            areas: vec![
+                NavMeshAreaEntry {
+                    index: 0,
+                    name: "Walkable".into(),
+                    cost: 1.0,
+                    builtin: true,
+                },
+                NavMeshAreaEntry {
+                    index: 1,
+                    name: "Not Walkable".into(),
+                    cost: 1.0,
+                    builtin: true,
+                },
+                NavMeshAreaEntry {
+                    index: 2,
+                    name: "Jump".into(),
+                    cost: 2.0,
+                    builtin: true,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BakedLightmapEntry {
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub has_color: bool,
+    pub has_dir: bool,
+    pub has_shadow_mask: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightingStateData {
+    pub loaded: bool,
+    /// `0 = Scene`, `1 = Environment`, `2 = Baked Lightmaps`.
+    pub active_tab: u8,
+    pub has_settings_asset: bool,
+    pub baked_gi: bool,
+    pub realtime_gi: bool,
+    pub lightmaps_mode: String,
+    pub lightmap_max_size: i32,
+    pub lightmap_resolution: f32,
+    pub max_bounces: i32,
+    pub ambient_occlusion: bool,
+    pub is_baking: bool,
+    pub lightmap_count: u32,
+    pub light_probe_count: u32,
+    pub last_bake_ms: f64,
+    pub lightmaps: Vec<BakedLightmapEntry>,
+}
+
+impl Default for LightingStateData {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            active_tab: 1,
+            has_settings_asset: false,
+            baked_gi: true,
+            realtime_gi: false,
+            lightmaps_mode: "CombinedDirectional".into(),
+            lightmap_max_size: 1024,
+            lightmap_resolution: 40.0,
+            max_bounces: 2,
+            ambient_occlusion: false,
+            is_baking: false,
+            lightmap_count: 0,
+            light_probe_count: 0,
+            last_bake_ms: 0.0,
+            lightmaps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightExplorerLightRow {
+    pub go_id: String,
+    pub comp_id: String,
+    pub go_name: String,
+    pub go_path: String,
+    pub active: bool,
+    pub enabled: bool,
+    pub layer: i32,
+    pub is_static: bool,
+    pub light_type: String,
+    pub light_mode: String,
+    pub color: [f32; 4],
+    pub intensity: f32,
+    pub range: f32,
+    pub shadows: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightExplorerProbeRow {
+    pub go_id: String,
+    pub comp_id: String,
+    pub go_name: String,
+    pub go_path: String,
+    pub active: bool,
+    pub enabled: bool,
+    pub mode: String,
+    pub resolution: i32,
+    pub intensity: f32,
+    pub box_projection: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightExplorerLightProbeRow {
+    pub go_id: String,
+    pub comp_id: String,
+    pub go_name: String,
+    pub go_path: String,
+    pub active: bool,
+    pub enabled: bool,
+    pub probe_count: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightExplorerEmissiveRow {
+    pub go_id: String,
+    pub comp_id: String,
+    pub go_name: String,
+    pub go_path: String,
+    pub material_name: String,
+    pub emission_color: [f32; 4],
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightExplorerData {
+    pub loaded: bool,
+    pub lights: Vec<LightExplorerLightRow>,
+    pub reflection_probes: Vec<LightExplorerProbeRow>,
+    pub light_probes: Vec<LightExplorerLightProbeRow>,
+    pub emissives: Vec<LightExplorerEmissiveRow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioMixerGroup {
+    pub name: String,
+    pub path: String,
+    pub group_id: String,
+    pub handle: u64,
+    pub volume_db: f32,
+    pub pitch: f32,
+    pub muted: bool,
+    pub solo: bool,
+    pub bypass_effects: bool,
+    pub peak_left: f32,
+    pub peak_right: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioMixerSnapshot {
+    pub name: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioMixerAsset {
+    pub name: String,
+    pub path: String,
+    pub groups: Vec<LiveAudioMixerGroup>,
+    pub snapshots: Vec<LiveAudioMixerSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioSourceRow {
+    pub go_id: String,
+    pub comp_id: String,
+    pub go_name: String,
+    pub go_path: String,
+    pub clip_name: String,
+    pub enabled: bool,
+    pub volume: f32,
+    pub pitch: f32,
+    pub mute: bool,
+    pub looping: bool,
+    pub is_playing: bool,
+    pub mixer_group: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioMixerStateData {
+    pub loaded: bool,
+    pub master_volume_db: f32,
+    pub master_paused: bool,
+    pub master_peak_left: f32,
+    pub master_peak_right: f32,
+    pub selected_mixer_idx: usize,
+    pub mixers: Vec<LiveAudioMixerAsset>,
+    pub sources: Vec<LiveAudioSourceRow>,
+}
+
+/// Bitflags for Scene View Physics Debugger wireframe overlay (matches `EditModeView.PhysicsDebugFlags`).
+pub const PHYSICS_DEBUG_STATIC: u32 = 1 << 0;
+pub const PHYSICS_DEBUG_DYNAMIC: u32 = 1 << 1;
+pub const PHYSICS_DEBUG_KINEMATIC: u32 = 1 << 2;
+pub const PHYSICS_DEBUG_TRIGGERS: u32 = 1 << 3;
+pub const PHYSICS_DEBUG_SLEEPING: u32 = 1 << 4;
+pub const PHYSICS_DEBUG_2D: u32 = 1 << 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicsDebugStatsData {
+    pub loaded: bool,
+    pub rigidbodies_3d: u32,
+    pub awake_3d: u32,
+    pub sleeping_3d: u32,
+    pub kinematic_3d: u32,
+    pub static_colliders_3d: u32,
+    pub dynamic_colliders_3d: u32,
+    pub triggers_3d: u32,
+    pub contacts_3d: u32,
+    pub rigidbodies_2d: u32,
+    pub awake_2d: u32,
+    pub sleeping_2d: u32,
+    pub kinematic_2d: u32,
+    pub static_colliders_2d: u32,
+    pub dynamic_colliders_2d: u32,
+    pub triggers_2d: u32,
+    pub overlay_flags: u32,
+    /// `0 = Info & Visualization`, `1 = Layer Collision Matrix`.
+    pub active_tab: u8,
+    pub matrix_is_2d: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OcclusionVolumeRow {
+    pub go_id: String,
+    pub name: String,
+    pub kind: String,
+    pub open: bool,
+    pub size: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcclusionStateData {
+    pub loaded: bool,
+    /// `0 = Object`, `1 = Bake`, `2 = Visualization`.
+    pub active_tab: u8,
+    pub smallest_occluder: f32,
+    pub smallest_hole: f32,
+    pub backface_threshold: f32,
+    pub occluder_static_count: u32,
+    pub occludee_static_count: u32,
+    pub occlusion_area_count: u32,
+    pub occlusion_portal_count: u32,
+    pub baked_cell_count: u32,
+    pub has_baked_data: bool,
+    pub data_size_kb: u32,
+    pub show_visualization: bool,
+    pub show_camera_volumes: bool,
+    pub show_visibility_lines: bool,
+    pub show_portals: bool,
+    pub object_filter: u8,
+    pub volumes: Vec<OcclusionVolumeRow>,
+}
+
+impl Default for OcclusionStateData {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            active_tab: 1,
+            smallest_occluder: 5.0,
+            smallest_hole: 0.25,
+            backface_threshold: 100.0,
+            occluder_static_count: 0,
+            occludee_static_count: 0,
+            occlusion_area_count: 0,
+            occlusion_portal_count: 0,
+            baked_cell_count: 0,
+            has_baked_data: false,
+            data_size_kb: 0,
+            show_visualization: false,
+            show_camera_volumes: true,
+            show_visibility_lines: false,
+            show_portals: true,
+            object_filter: 0,
+            volumes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1037,10 +1392,16 @@ pub struct EditorState {
     pub(crate) script_search: crate::panels::settings_assets::ScriptSearch,
     pub(crate) settings_page: Option<crate::panels::settings_assets::Page>,
 
-    // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger)
+    // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger, Physics Debugger, Occlusion Culling)
     pub animation_clip_path: String,
     pub animation_clip_raw: Value,
     pub animation_selected_curve: usize,
+    pub animation_mode_curves: bool,
+    pub animation_preview_active: bool,
+    pub animation_playing: bool,
+    pub animation_playhead: f32,
+    pub animation_selected_key: Option<(usize, usize)>,
+    pub animation_last_tick: Instant,
     pub animator_controller_path: String,
     pub animator_controller_raw: Value,
     pub animator_pan: egui::Vec2,
@@ -1049,15 +1410,27 @@ pub struct EditorState {
     pub runtime_stats: RuntimeStatsData,
     pub profiler_history: VecDeque<ProfilerSample>,
     pub profiler_recording: bool,
+    pub profiler_deep_profile: bool,
     pub profiler_selected_idx: Option<usize>,
     pub audio_mixer_groups: Vec<AudioMixerGroup>,
+    pub audio_mixer_state: AudioMixerStateData,
     pub nav_agent_radius: f32,
     pub nav_agent_height: f32,
     pub nav_max_slope: f32,
     pub nav_step_height: f32,
     pub nav_selected_area: usize,
+    pub nav_state: NavMeshStateData,
+    pub lighting_state: LightingStateData,
+    pub light_explorer: LightExplorerData,
     pub frame_debugger_enabled: bool,
+    pub frame_debugger_step_limit: u32,
+    /// `0 = Auto`, `1 = Scene`, `2 = Game`.
+    pub frame_debugger_target_mode: u8,
     pub frame_debugger_selected_pass: usize,
+    pub frame_debugger_selected_event: Option<u32>,
+    pub frame_debugger_snapshot: Option<unbound_runtime::frame_debugger::FrameDebuggerSnapshot>,
+    pub physics_debug: PhysicsDebugStatsData,
+    pub occlusion_state: OcclusionStateData,
 
     // Dynamic [MenuItem] & Custom EditorWindows
     pub dynamic_menus: Vec<DynamicMenuItem>,
@@ -1323,6 +1696,12 @@ impl EditorState {
             animation_clip_path: String::new(),
             animation_clip_raw: Value::Null,
             animation_selected_curve: 0,
+            animation_mode_curves: false,
+            animation_preview_active: false,
+            animation_playing: false,
+            animation_playhead: 0.0,
+            animation_selected_key: None,
+            animation_last_tick: now,
             animator_controller_path: String::new(),
             animator_controller_raw: Value::Null,
             animator_pan: egui::Vec2::ZERO,
@@ -1331,6 +1710,7 @@ impl EditorState {
             runtime_stats: RuntimeStatsData::default(),
             profiler_history: VecDeque::with_capacity(240),
             profiler_recording: true,
+            profiler_deep_profile: true,
             profiler_selected_idx: None,
             audio_mixer_groups: vec![
                 AudioMixerGroup {
@@ -1362,13 +1742,23 @@ impl EditorState {
                     pitch: 1.0,
                 },
             ],
+            audio_mixer_state: AudioMixerStateData::default(),
             nav_agent_radius: 0.5,
             nav_agent_height: 2.0,
             nav_max_slope: 45.0,
             nav_step_height: 0.4,
             nav_selected_area: 0,
+            nav_state: NavMeshStateData::default(),
+            lighting_state: LightingStateData::default(),
+            light_explorer: LightExplorerData::default(),
             frame_debugger_enabled: false,
+            frame_debugger_step_limit: 0,
+            frame_debugger_target_mode: 0,
             frame_debugger_selected_pass: 0,
+            frame_debugger_selected_event: None,
+            frame_debugger_snapshot: None,
+            physics_debug: PhysicsDebugStatsData::default(),
+            occlusion_state: OcclusionStateData::default(),
             dynamic_menus: Vec::new(),
             dynamic_menus_by_root: Arc::new(BTreeMap::new()),
             dynamic_menus_dirty: true,

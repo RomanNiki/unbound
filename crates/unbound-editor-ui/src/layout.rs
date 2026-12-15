@@ -23,6 +23,7 @@ pub enum EditorTab {
     Lighting,
     LightExplorer,
     FrameDebugger,
+    OcclusionCulling,
     // Animation
     Animation,
     Animator,
@@ -32,6 +33,7 @@ pub enum EditorTab {
     Navigation,
     // Analysis
     Profiler,
+    PhysicsDebugger,
     // Project / Build / Packages / Validation / Preferences
     ProjectSettings,
     BuildSettings,
@@ -56,12 +58,14 @@ impl EditorTab {
             Self::Lighting => "Lighting",
             Self::LightExplorer => "Light Explorer",
             Self::FrameDebugger => "Frame Debugger",
+            Self::OcclusionCulling => "Occlusion Culling",
             Self::Animation => "Animation",
             Self::Animator => "Animator",
             Self::AnimatorParameter => "Animator Parameter",
             Self::AudioMixer => "Audio Mixer",
             Self::Navigation => "Navigation",
             Self::Profiler => "Profiler",
+            Self::PhysicsDebugger => "Physics Debugger",
             Self::ProjectSettings => "Project Settings",
             Self::BuildSettings => "Build Profiles",
             Self::Progress => "Progress",
@@ -104,12 +108,14 @@ impl EditorTab {
             "lighting" => Some(Self::Lighting),
             "lightexplorer" | "light_explorer" => Some(Self::LightExplorer),
             "framedebugger" | "frame_debugger" => Some(Self::FrameDebugger),
+            "occlusionculling" | "occlusion_culling" => Some(Self::OcclusionCulling),
             "animation" => Some(Self::Animation),
             "animator" => Some(Self::Animator),
             "animatorparameter" | "animator_parameter" => Some(Self::AnimatorParameter),
             "audiomixer" | "audio_mixer" => Some(Self::AudioMixer),
             "navigation" => Some(Self::Navigation),
             "profiler" => Some(Self::Profiler),
+            "physicsdebugger" | "physics_debugger" => Some(Self::PhysicsDebugger),
             "projectsettings" | "project_settings" => Some(Self::ProjectSettings),
             "buildsettings" | "build_settings" | "buildprofiles" => Some(Self::BuildSettings),
             "progress" => Some(Self::Progress),
@@ -600,6 +606,8 @@ impl EditorDockLayout {
                 | EditorTab::ThemePreferences
                 | EditorTab::Search
                 | EditorTab::FrameDebugger
+                | EditorTab::OcclusionCulling
+                | EditorTab::PhysicsDebugger
                 | EditorTab::AudioMixer
                 | EditorTab::LightExplorer
                 | EditorTab::Lighting

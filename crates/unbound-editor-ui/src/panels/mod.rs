@@ -9,6 +9,7 @@ pub mod console;
 pub mod gizmo_overlay;
 pub mod hierarchy;
 pub mod inspector;
+pub mod physics_occlusion_windows;
 pub mod preview_pane;
 pub mod prewarm_modal;
 pub mod project;

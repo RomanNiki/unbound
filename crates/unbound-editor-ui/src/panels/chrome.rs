@@ -729,6 +729,7 @@ pub fn show_menu_bar(
                         for tab in [
                             EditorTab::Lighting,
                             EditorTab::LightExplorer,
+                            EditorTab::OcclusionCulling,
                             EditorTab::FrameDebugger,
                         ] {
                             if ui.button(tab.title()).clicked() {
@@ -762,7 +763,12 @@ pub fn show_menu_bar(
                         }
                     });
                     ui.menu_button("Analysis", |ui| {
-                        for tab in [EditorTab::Profiler, EditorTab::SceneValidator] {
+                        for tab in [
+                            EditorTab::Profiler,
+                            EditorTab::FrameDebugger,
+                            EditorTab::PhysicsDebugger,
+                            EditorTab::SceneValidator,
+                        ] {
                             if ui.button(tab.title()).clicked() {
                                 layout.focus_or_open(tab);
                                 ui.close();

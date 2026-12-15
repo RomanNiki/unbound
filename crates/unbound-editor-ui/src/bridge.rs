@@ -9,9 +9,10 @@
 use crate::{
     imgui_stream::{GuiEvent, GuiStreamSnapshot},
     state::{
-        AssetEntry, ComponentCatalogItem, ComponentPropMeta, DynamicMenuItem, PrefabOverridesData,
-        RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp, SubAssetEntry,
-        TransformData,
+        AssetEntry, AudioMixerStateData, ComponentCatalogItem, ComponentPropMeta, DynamicMenuItem,
+        LightExplorerData, LightingStateData, NavMeshStateData, OcclusionStateData,
+        PhysicsDebugStatsData, PrefabOverridesData, RuntimeStatsData, SceneReferenceMatch,
+        SceneTree, SerializedProp, SubAssetEntry, TransformData,
     },
 };
 use serde_json::Value;
@@ -223,6 +224,12 @@ pub enum NativeGuiRequest {
         path: String,
     },
     SceneValidate,
+    NavMeshState,
+    LightingState,
+    LightExplorerState,
+    AudioMixerState,
+    PhysicsDebugStats,
+    OcclusionState,
 }
 
 /// Strongly typed Editor GUI authoring command dispatched directly by `EditSession` over binary FFI
@@ -587,6 +594,65 @@ pub enum NativeGuiCommand {
         path: String,
         shader_name: String,
     },
+    // Built-in Core Windows (E017)
+    NavMeshBake {
+        agent_radius: f32,
+        agent_height: f32,
+        agent_slope: f32,
+        agent_climb: f32,
+        static_only: bool,
+        collect_geometry: u8,
+    },
+    NavMeshClear,
+    NavMeshSetArea {
+        index: i32,
+        name: String,
+        cost: f32,
+    },
+    LightingSettingsSet {
+        baked_gi: Option<bool>,
+        realtime_gi: Option<bool>,
+        lightmaps_mode: Option<String>,
+        lightmap_max_size: Option<i32>,
+        lightmap_resolution: Option<f32>,
+        max_bounces: Option<i32>,
+        ambient_occlusion: Option<bool>,
+    },
+    LightingBake,
+    LightingClear,
+    AnimationPreviewSample {
+        go_id: String,
+        clip_path: String,
+        time: f32,
+        active: bool,
+    },
+    AudioMixerMasterSet {
+        volume_db: Option<f32>,
+        paused: Option<bool>,
+    },
+    AudioMixerGroupSet {
+        mixer_path: String,
+        mixer_name: String,
+        group_path: String,
+        group_name: String,
+        volume_db: Option<f32>,
+        pitch: Option<f32>,
+        muted: Option<bool>,
+        solo: Option<bool>,
+        bypass_effects: Option<bool>,
+    },
+    AudioMixerSnapshotSet {
+        mixer_path: String,
+        mixer_name: String,
+        snapshot: String,
+        time: f32,
+    },
+    OcclusionBake {
+        smallest_occluder: f32,
+        smallest_hole: f32,
+        backface_threshold: f32,
+    },
+    OcclusionClear,
 }
 
 impl NativeGuiCommand {
@@ -669,6 +735,18 @@ impl NativeGuiCommand {
             Self::SceneVisibilitySet { .. } => "scene_visibility_set",
             Self::ScenePickingSet { .. } => "scene_picking_set",
             Self::GameObjectCopyPaste { .. } => "gameobject_copy_paste",
+            Self::NavMeshBake { .. } => "navmesh_bake",
+            Self::NavMeshClear => "navmesh_clear",
+            Self::NavMeshSetArea { .. } => "navmesh_set_area",
+            Self::LightingSettingsSet { .. } => "lighting_settings_set",
+            Self::LightingBake => "lighting_bake",
+            Self::LightingClear => "lighting_clear",
+            Self::AnimationPreviewSample { .. } => "animation_preview_sample",
+            Self::AudioMixerMasterSet { .. } => "audio_mixer_master_set",
+            Self::AudioMixerGroupSet { .. } => "audio_mixer_group_set",
+            Self::AudioMixerSnapshotSet { .. } => "audio_mixer_snapshot_set",
+            Self::OcclusionBake { .. } => "occlusion_bake",
+            Self::OcclusionClear => "occlusion_clear",
         }
     }
 }
@@ -819,6 +897,24 @@ pub enum NativeGuiResponse {
     },
     SceneValidate {
         report: Value,
+    },
+    NavMeshState {
+        data: NavMeshStateData,
+    },
+    LightingState {
+        data: LightingStateData,
+    },
+    LightExplorerState {
+        data: LightExplorerData,
+    },
+    AudioMixerState {
+        data: AudioMixerStateData,
+    },
+    PhysicsDebugStats {
+        data: PhysicsDebugStatsData,
+    },
+    OcclusionState {
+        data: OcclusionStateData,
     },
     CommandApplied {
         label: String,

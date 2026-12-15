@@ -160,6 +160,11 @@ pub struct EditorApp {
     inspector_in_flight: bool,
     custom_windows_in_flight: bool,
     runtime_stats_in_flight: bool,
+    audio_mixer_in_flight: bool,
+    physics_debug_in_flight: bool,
+    last_audio_mixer_poll: Instant,
+    last_physics_debug_poll: Instant,
+    last_profiler_detailed_synced: bool,
     console_loaded_full: bool,
     pre_frame_dispatched: bool,
     last_scene_window_mode: ActiveViewportKind,
@@ -264,6 +269,16 @@ impl EditorApp {
                 layout.apply_preset(p);
             }
         }
+        if let Ok(open_env) = std::env::var("UNBOUND_EDIT_OPEN_TABS") {
+            for raw_name in open_env.split(',') {
+                if let Some(tab) = EditorTab::from_env_name(raw_name) {
+                    if matches!(tab, EditorTab::FrameDebugger) {
+                        state.frame_debugger_enabled = true;
+                    }
+                    let _ = layout.focus_or_open(tab);
+                }
+            }
+        }
         if let Ok(popout_env) = std::env::var("UNBOUND_EDIT_POPOUT_TABS") {
             for raw_name in popout_env.split(',') {
                 if let Some(tab) = EditorTab::from_env_name(raw_name) {
@@ -296,6 +311,11 @@ impl EditorApp {
             inspector_in_flight: false,
             custom_windows_in_flight: false,
             runtime_stats_in_flight: false,
+            audio_mixer_in_flight: false,
+            physics_debug_in_flight: false,
+            last_audio_mixer_poll: now - Duration::from_secs(5),
+            last_physics_debug_poll: now - Duration::from_secs(5),
+            last_profiler_detailed_synced: false,
             console_loaded_full: false,
             pre_frame_dispatched: false,
             last_scene_window_mode: ActiveViewportKind::Scene,
@@ -1058,12 +1078,92 @@ impl EditorApp {
         }
 
         // Poll runtime stats over fixed-struct binary FFI at 4 Hz ONLY when a consuming panel
-        // is actually visible and active.
-        let want_runtime_stats = (self.state.profiler_recording
-            && self.layout.is_tab_visible(&EditorTab::Profiler))
+        // is actually visible and active (in main OR any popped-out secondary OS window).
+        let profiler_visible = self.layout.is_tab_visible(&EditorTab::Profiler);
+        let frame_debugger_visible = self.layout.is_tab_visible(&EditorTab::FrameDebugger);
+        let audio_mixer_visible = self.layout.is_tab_visible(&EditorTab::AudioMixer);
+        let physics_debugger_visible = self.layout.is_tab_visible(&EditorTab::PhysicsDebugger);
+        let animation_visible = self.layout.is_tab_visible(&EditorTab::Animation);
+
+        let want_profiler_detailed = profiler_visible && self.state.profiler_recording;
+        if want_profiler_detailed != self.last_profiler_detailed_synced {
+            self.last_profiler_detailed_synced = want_profiler_detailed;
+            self.bridge.send_command(
+                NativeGuiCommand::EditorCameraSet {
+                    patch: Box::new(EditorCameraPatch {
+                        profiler_detailed_timing: Some(want_profiler_detailed),
+                        ..Default::default()
+                    }),
+                },
+                "Sync Profiler Timing",
+                RefreshFlags::NONE,
+            );
+        }
+
+        // Frame Debugger zero-overhead gate: enable native renderer capture ONLY while visible & enabled.
+        let fd_active = frame_debugger_visible && self.state.frame_debugger_enabled;
+        unbound_runtime::frame_debugger::set_enabled(fd_active);
+        if fd_active {
+            unbound_runtime::frame_debugger::set_target_mode(self.state.frame_debugger_target_mode);
+            unbound_runtime::frame_debugger::set_step_limit(self.state.frame_debugger_step_limit);
+            let prefer_scene = match self.state.frame_debugger_target_mode {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+            if let Some(snap) = unbound_runtime::frame_debugger::latest_snapshot(prefer_scene) {
+                if self.state.frame_debugger_step_limit > snap.total_draws && snap.total_draws > 0 {
+                    self.state.frame_debugger_step_limit = snap.total_draws;
+                    unbound_runtime::frame_debugger::set_step_limit(snap.total_draws);
+                }
+                self.state.frame_debugger_snapshot = Some(snap);
+            }
+        } else {
+            unbound_runtime::frame_debugger::set_step_limit(0);
+        }
+
+        // Audio Mixer zero-overhead gate: enable native VU peak metering & poll at 10 Hz only while visible.
+        unbound_runtime::state::set_audio_meter_enabled(audio_mixer_visible);
+        if audio_mixer_visible
+            && !self.audio_mixer_in_flight
+            && self.last_audio_mixer_poll.elapsed() >= Duration::from_millis(100)
+        {
+            self.last_audio_mixer_poll = now;
+            self.audio_mixer_in_flight = true;
+            self.bridge
+                .request_native(NativeGuiRequest::AudioMixerState);
+        }
+
+        // Physics Debugger zero-overhead gate: poll 3D/2D live stats at 4 Hz only while visible.
+        if physics_debugger_visible
+            && !self.physics_debug_in_flight
+            && self.last_physics_debug_poll.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_physics_debug_poll = now;
+            self.physics_debug_in_flight = true;
+            self.bridge
+                .request_native(NativeGuiRequest::PhysicsDebugStats);
+        }
+
+        // Cleanly exit live Animation pose preview if the Animation tab is closed.
+        if !animation_visible && self.state.animation_preview_active {
+            self.state.animation_preview_active = false;
+            self.state.animation_playing = false;
+            self.bridge.send_command(
+                NativeGuiCommand::AnimationPreviewSample {
+                    go_id: String::new(),
+                    clip_path: String::new(),
+                    time: 0.0,
+                    active: false,
+                },
+                "Stop Animation Preview",
+                RefreshFlags::NONE,
+            );
+        }
+
+        let want_runtime_stats = (self.state.profiler_recording && profiler_visible)
             || (self.state.game_show_stats && self.layout.is_tab_visible(&EditorTab::Game))
-            || (self.state.frame_debugger_enabled
-                && self.layout.is_tab_visible(&EditorTab::FrameDebugger));
+            || fd_active;
         if want_runtime_stats
             && !self.runtime_stats_in_flight
             && self.last_runtime_stats_poll.elapsed() >= Duration::from_millis(250)
@@ -1547,6 +1647,18 @@ impl EditorApp {
                 } else {
                     stats.triangles
                 };
+                let batches = if native.batches > 0 {
+                    native.batches
+                } else if stats.batches > 0 {
+                    stats.batches
+                } else {
+                    draw_calls
+                };
+                let vertices = if native.vertices > 0 {
+                    native.vertices
+                } else {
+                    stats.vertices
+                };
                 if self.state.profiler_recording {
                     if self.state.profiler_history.len() >= 240 {
                         self.state.profiler_history.pop_front();
@@ -1555,10 +1667,23 @@ impl EditorApp {
                         fps: self.state.fps_smoothed,
                         frame_ms: self.state.frame_ms_smoothed,
                         ui_ms: self.state.ui_ms_smoothed,
+                        scripts_ms: stats.cpu_scripts_ms,
+                        physics_ms: stats.cpu_physics_ms,
+                        rendering_ms: stats.cpu_rendering_ms,
+                        animation_ms: stats.cpu_animation_ms,
+                        audio_ms: stats.cpu_audio_ms,
+                        canvas_ui_ms: stats.cpu_ui_ms,
+                        wait_ms: stats.cpu_wait_ms,
+                        render_thread_ms: native.render_thread_ms,
                         draw_calls,
+                        batches,
                         set_pass_calls,
                         triangles,
+                        vertices,
                         memory_mb: stats.managed_heap_mb as f32,
+                        native_memory_mb: stats.native_memory_mb as f32,
+                        gc_reserved_mb: stats.gc_reserved_mb as f32,
+                        gc_alloc_bytes: stats.gc_alloc_bytes_frame,
                     });
                 }
                 self.state.runtime_stats = stats;
@@ -1734,6 +1859,64 @@ impl EditorApp {
             }
             NativeGuiResponse::SceneValidate { report } => {
                 self.state.validation_report_raw = report;
+            }
+            NativeGuiResponse::NavMeshState { data } => {
+                let active_tab = self.state.nav_state.active_tab;
+                let static_only = self.state.nav_state.static_only;
+                let collect_geometry = self.state.nav_state.collect_geometry;
+                self.state.nav_agent_radius = data.agent_radius;
+                self.state.nav_agent_height = data.agent_height;
+                self.state.nav_max_slope = data.agent_slope;
+                self.state.nav_step_height = data.agent_climb;
+                self.state.nav_state = data;
+                self.state.nav_state.active_tab = active_tab;
+                self.state.nav_state.static_only = static_only;
+                self.state.nav_state.collect_geometry = collect_geometry;
+            }
+            NativeGuiResponse::LightingState { data } => {
+                let active_tab = self.state.lighting_state.active_tab;
+                if data.last_bake_ms > 0.0 {
+                    self.state.status_bg_progress.active = false;
+                    self.state.toast(format!(
+                        "Baked Lighting · {} lightmap(s), {} probes ({:.0} ms)",
+                        data.lightmap_count, data.light_probe_count, data.last_bake_ms
+                    ));
+                }
+                self.state.lighting_state = data;
+                self.state.lighting_state.active_tab = active_tab;
+            }
+            NativeGuiResponse::LightExplorerState { data } => {
+                self.state.light_explorer = data;
+            }
+            NativeGuiResponse::AudioMixerState { data } => {
+                self.audio_mixer_in_flight = false;
+                let sel_idx = self.state.audio_mixer_state.selected_mixer_idx;
+                self.state.audio_mixer_state = data;
+                if !self.state.audio_mixer_state.mixers.is_empty() {
+                    self.state.audio_mixer_state.selected_mixer_idx =
+                        sel_idx.min(self.state.audio_mixer_state.mixers.len() - 1);
+                }
+            }
+            NativeGuiResponse::PhysicsDebugStats { data } => {
+                self.physics_debug_in_flight = false;
+                let active_tab = self.state.physics_debug.active_tab;
+                let matrix_is_2d = self.state.physics_debug.matrix_is_2d;
+                self.state.physics_debug = data;
+                self.state.physics_debug.active_tab = active_tab;
+                self.state.physics_debug.matrix_is_2d = matrix_is_2d;
+            }
+            NativeGuiResponse::OcclusionState { data } => {
+                let active_tab = self.state.occlusion_state.active_tab;
+                let show_cam = self.state.occlusion_state.show_camera_volumes;
+                let show_vis = self.state.occlusion_state.show_visibility_lines;
+                let show_port = self.state.occlusion_state.show_portals;
+                let filter = self.state.occlusion_state.object_filter;
+                self.state.occlusion_state = data;
+                self.state.occlusion_state.active_tab = active_tab;
+                self.state.occlusion_state.show_camera_volumes = show_cam;
+                self.state.occlusion_state.show_visibility_lines = show_vis;
+                self.state.occlusion_state.show_portals = show_port;
+                self.state.occlusion_state.object_filter = filter;
             }
             NativeGuiResponse::CommandApplied {
                 label,
@@ -2666,7 +2849,9 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Animation => I::Animation,
             EditorTab::Animator | EditorTab::AnimatorParameter => I::Animator,
             EditorTab::Profiler => I::Profiler,
+            EditorTab::PhysicsDebugger => I::Gizmo,
             EditorTab::FrameDebugger => I::Layers,
+            EditorTab::OcclusionCulling => I::Layers,
             EditorTab::Navigation => I::Navigation,
             EditorTab::AudioMixer => I::Mixer,
             EditorTab::ProjectSettings | EditorTab::ThemePreferences => I::Settings,
@@ -2804,6 +2989,9 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::FrameDebugger => {
                 panels::unity_windows::show_frame_debugger(ui, self.state, self.bridge)
             }
+            EditorTab::OcclusionCulling => {
+                panels::unity_windows::show_occlusion_culling(ui, self.state, self.bridge)
+            }
             EditorTab::Animation => {
                 panels::unity_windows::show_animation(ui, self.state, self.bridge)
             }
@@ -2821,6 +3009,9 @@ impl TabViewer for EditorTabViewer<'_> {
             }
             EditorTab::Profiler => {
                 panels::unity_windows::show_profiler(ui, self.state, self.bridge)
+            }
+            EditorTab::PhysicsDebugger => {
+                panels::unity_windows::show_physics_debugger(ui, self.state, self.bridge)
             }
             EditorTab::ProjectSettings => {
                 panels::project_settings::show(ui, self.state, self.bridge)
