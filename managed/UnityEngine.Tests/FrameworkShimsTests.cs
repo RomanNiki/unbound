@@ -2288,5 +2288,108 @@ public static class Probe
             }
             finally { fixedAlc.Unload(); }
         }
+
+        [Fact]
+        public void AssemblyLoadFile_ReusesLoadedGameDomainAssembly_AndResolvesDomainDependencies()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-loadfile-test-" + Guid.NewGuid().ToString("N"));
+            string scriptDir = Path.Combine(tempDir, "Library", "ScriptAssemblies");
+            Directory.CreateDirectory(scriptDir);
+            try
+            {
+                string depName = "LoadFileDep_" + Guid.NewGuid().ToString("N");
+                string depPath = Path.Combine(scriptDir, depName + ".dll");
+                byte[] depImage = WideFloatsTests.Emit(WideFloatsTests.Compilation("public class DepBase {}", OptimizationLevel.Release, depName)).Image;
+                File.WriteAllBytes(depPath, depImage);
+
+                string consumerName = "LoadFileConsumer_" + Guid.NewGuid().ToString("N");
+                string consumerPath = Path.Combine(scriptDir, consumerName + ".dll");
+                var consumerComp = WideFloatsTests.Compilation(@"
+using System;
+using System.Reflection;
+
+public class ConsumerChild : DepBase {}
+
+public static class LoadFileProbe
+{
+    public static Assembly ViaLoadFile(string p) => Assembly.LoadFile(p);
+    public static Assembly ViaLoadFrom(string p) => Assembly.LoadFrom(p);
+}
+", OptimizationLevel.Release, consumerName)
+                    .AddReferences(MetadataReference.CreateFromImage(depImage));
+                byte[] consumerImage = WideFloatsTests.Emit(consumerComp).Image;
+                File.WriteAllBytes(consumerPath, consumerImage);
+
+                // Control: player redirect leaves Assembly.LoadFile untouched.
+                Assert.Same(consumerImage, FrameworkShims.RedirectForPlayer(consumerImage));
+
+                // Editor redirect rewrites Assembly.LoadFile and Assembly.LoadFrom.
+                byte[] redirected = FrameworkShims.Redirect(consumerImage);
+                Assert.NotSame(consumerImage, redirected);
+
+                // Load both into a GameDomain collectible context with ShownFile pointing to Library/ScriptAssemblies/.
+                string viewScriptDir = Path.Combine(tempDir, "ProjectView", "Library", "ScriptAssemblies");
+                Directory.CreateDirectory(viewScriptDir);
+                string viewConsumerPath = Path.Combine(viewScriptDir, consumerName + ".dll");
+                File.WriteAllBytes(viewConsumerPath, consumerImage);
+
+                var savedProject = ProjectInfo.ProjectPath;
+                var savedUnbound = ProjectInfo.UnboundDirectoryPath;
+                var savedFilter = Unbound.Runtime.GameDomain.ImageFilter;
+                var savedVersion = Unbound.Runtime.GameDomain.ImageFilterVersion;
+                WeakReference unloaded = null;
+                try
+                {
+                    ProjectInfo.ProjectPath = tempDir;
+                    ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                    Unbound.Runtime.GameDomain.ImageFilter = (img, pdb) => (FrameworkShims.Redirect(img), pdb);
+                    Unbound.Runtime.GameDomain.ImageFilterVersion = "loadfile-test";
+                    var gameAssemblies = new List<Unbound.Runtime.GameAssembly>
+                    {
+                        new() { Name = depName, Dll = depPath, SourcePath = "Assets/Dep.cs", Sources = new[] { "Assets/Dep.cs" } },
+                        new() { Name = consumerName, Dll = consumerPath, SourcePath = "Assets/Consumer.cs", Sources = new[] { "Assets/Consumer.cs" } },
+                    };
+                    Unbound.Runtime.GameDomain.Load(gameAssemblies, facadeDir: null, collectible: true);
+                    var loadedConsumer = Unbound.Runtime.GameDomain.Find(consumerName);
+                    Assert.NotNull(loadedConsumer);
+                    var probeType = loadedConsumer.GetType("LoadFileProbe");
+
+                    // 1) Direct ShownFile path returns the exact loaded game-domain assembly, and GetTypes() succeeds.
+                    var viaDirect = (Assembly)probeType.GetMethod("ViaLoadFile").Invoke(null, new object[] { consumerPath });
+                    Assert.Same(loadedConsumer, viaDirect);
+                    Assert.Contains(viaDirect.GetTypes(), t => t.Name == "ConsumerChild");
+
+                    // 2) ProjectView/Library/ScriptAssemblies/<name>.dll alias also resolves to the loaded assembly.
+                    var viaView = (Assembly)probeType.GetMethod("ViaLoadFile").Invoke(null, new object[] { viewConsumerPath });
+                    Assert.Same(loadedConsumer, viaView);
+                    Assert.Contains(viaView.GetTypes(), t => t.Name == "ConsumerChild");
+
+                    // 3) Assembly.LoadFrom also reuses the loaded game-domain assembly.
+                    var viaLoadFrom = (Assembly)probeType.GetMethod("ViaLoadFrom").Invoke(null, new object[] { consumerPath });
+                    Assert.Same(loadedConsumer, viaLoadFrom);
+
+                    // 4) Controls: argument and missing-file exceptions match .NET contracts.
+                    Assert.Throws<ArgumentNullException>(() => Unbound.AssemblyFiles.LoadFile(null));
+                    Assert.Throws<ArgumentException>(() => Unbound.AssemblyFiles.LoadFile("relative.dll"));
+                    Assert.Throws<FileNotFoundException>(() => Unbound.AssemblyFiles.LoadFile(Path.Combine(scriptDir, "DoesNotExist.dll")));
+                    Assert.Throws<ArgumentNullException>(() => Unbound.AssemblyFiles.LoadFrom(null));
+                    Assert.Throws<ArgumentException>(() => Unbound.AssemblyFiles.LoadFrom(""));
+                    Assert.Throws<FileNotFoundException>(() => Unbound.AssemblyFiles.LoadFrom(Path.Combine(scriptDir, "DoesNotExist.dll")));
+                }
+                finally
+                {
+                    unloaded = Unbound.Runtime.GameDomain.UnloadCurrent();
+                    if (unloaded != null) CollectibleContexts.WaitForCollection(unloaded);
+                    Unbound.Runtime.GameDomain.ImageFilter = savedFilter;
+                    Unbound.Runtime.GameDomain.ImageFilterVersion = savedVersion;
+                    ProjectInfo.ProjectPath = savedProject;
+                    ProjectInfo.UnboundDirectoryPath = savedUnbound;
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

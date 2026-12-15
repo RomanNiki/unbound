@@ -95,6 +95,128 @@ namespace Unbound.Runtime
             return module.FullyQualifiedName;
         }
 
+        /// <summary>Finds an already-loaded game assembly whose shown or backing path matches
+        /// <paramref name="path"/> (including across <c>ProjectView</c> / symlink paths), so
+        /// <see cref="Unbound.AssemblyFiles.LoadFile"/> and <see cref="Unbound.AssemblyFiles.LoadFrom"/>
+        /// reuse the active domain's assembly instead of loading a duplicate into CoreCLR's isolated
+        /// <c>IndividualAssemblyLoadContext</c> (which cannot resolve game-domain dependencies such as
+        /// <c>UnityEngine.UI</c> and cannot be unloaded).</summary>
+        internal static Assembly TryFindLoadedAssemblyByPath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || s_Assemblies.Count == 0) return null;
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { return null; }
+            if (!File.Exists(full)) return null;
+
+            string resolvedFull = TryResolveFinalPath(full);
+            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            for (int i = 0; i < s_Assemblies.Count; i++)
+            {
+                var asm = s_Assemblies[i];
+                if (asm == null) continue;
+                if (PathsMatch(ShownFile(asm), full, resolvedFull, comparison)
+                    || PathsMatch(LoadedFile(asm), full, resolvedFull, comparison))
+                    return asm;
+            }
+
+            // Match `<root>/Library/ScriptAssemblies/<name>.dll` regardless of whether `<root>` is
+            // ProjectInfo.ProjectPath or the ProjectView directory derived from Application.dataPath.
+            var parent = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(parent)
+                && string.Equals(Path.GetFileName(parent), "ScriptAssemblies", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetFileName(Path.GetDirectoryName(parent)), "Library", StringComparison.OrdinalIgnoreCase))
+            {
+                var fileStem = Path.GetFileNameWithoutExtension(full);
+                if (!string.IsNullOrEmpty(fileStem))
+                {
+                    for (int i = 0; i < s_Assemblies.Count; i++)
+                    {
+                        var asm = s_Assemblies[i];
+                        if (asm == null) continue;
+                        var shown = ShownFile(asm);
+                        if (!string.IsNullOrEmpty(shown)
+                            && string.Equals(Path.GetFileNameWithoutExtension(shown), fileStem, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(Path.GetFileName(Path.GetDirectoryName(shown)), "ScriptAssemblies", StringComparison.OrdinalIgnoreCase))
+                            return asm;
+                        if (string.Equals(asm.GetName().Name, fileStem, StringComparison.OrdinalIgnoreCase))
+                            return asm;
+                    }
+                }
+            }
+
+            // Match precompiled plugins accessed via ProjectView/Assets/... vs ProjectPath/Assets/...
+            // where the directory itself is symlinked (File.ResolveLinkTarget only resolves the leaf).
+            var assetsPath = ProjectInfo.AssetsPath;
+            var projectPath = ProjectInfo.ProjectPath;
+            if (!string.IsNullOrEmpty(assetsPath) && !string.IsNullOrEmpty(projectPath))
+            {
+                var projectAssets = Path.GetFullPath(Path.Combine(projectPath, "Assets"));
+                var viewAssets = Path.GetFullPath(assetsPath);
+                if (!string.Equals(projectAssets, viewAssets, comparison))
+                {
+                    string remapped = TryRemapRoot(full, viewAssets, projectAssets, comparison)
+                        ?? TryRemapRoot(full, projectAssets, viewAssets, comparison);
+                    if (remapped != null)
+                    {
+                        string remappedResolved = TryResolveFinalPath(remapped);
+                        for (int i = 0; i < s_Assemblies.Count; i++)
+                        {
+                            var asm = s_Assemblies[i];
+                            if (asm == null) continue;
+                            if (PathsMatch(ShownFile(asm), remapped, remappedResolved, comparison)
+                                || PathsMatch(LoadedFile(asm), remapped, remappedResolved, comparison))
+                                return asm;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        static string TryRemapRoot(string fullPath, string fromRoot, string toRoot, StringComparison comparison)
+        {
+            string prefix = fromRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? fromRoot
+                : fromRoot + Path.DirectorySeparatorChar;
+            if (!fullPath.StartsWith(prefix, comparison)) return null;
+            return Path.Combine(toRoot, fullPath.Substring(prefix.Length));
+        }
+
+        static bool PathsMatch(string candidate, string full, string resolvedFull, StringComparison comparison)
+        {
+            if (string.IsNullOrEmpty(candidate)) return false;
+            string candidateFull;
+            try { candidateFull = Path.GetFullPath(candidate); }
+            catch { return false; }
+            if (string.Equals(candidateFull, full, comparison)) return true;
+            var candidateResolved = TryResolveFinalPath(candidateFull);
+            if (candidateResolved != null && resolvedFull != null
+                && string.Equals(candidateResolved, resolvedFull, comparison))
+                return true;
+            if (candidateResolved != null && string.Equals(candidateResolved, full, comparison))
+                return true;
+            if (resolvedFull != null && string.Equals(candidateFull, resolvedFull, comparison))
+                return true;
+            return false;
+        }
+
+        static string TryResolveFinalPath(string fullPath)
+        {
+            try
+            {
+                var target = File.ResolveLinkTarget(fullPath, returnFinalTarget: true);
+                return target?.FullName;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         /// <summary>Loads an assembly (and its associated Portable PDB, if present) from disk
         /// through closed <see cref="FileStream"/>s so CoreCLR does not retain persistent OS file
         /// descriptors per assembly. On Linux CoreCLR's <c>LoadFromAssemblyPath</c> keeps two FDs

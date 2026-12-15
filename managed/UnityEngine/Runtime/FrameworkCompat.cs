@@ -941,6 +941,35 @@ namespace Unbound
             }
             return name;
         }
+
+        /// <summary>Reuses the active game domain's loaded assembly when <paramref name="path"/>
+        /// refers to an assembly already loaded by <see cref="Unbound.Runtime.GameDomain"/>;
+        /// otherwise delegates to <see cref="Assembly.LoadFile(string)"/>. In Unity's single-domain
+        /// Mono runtime, <c>Assembly.LoadFile</c> on a project assembly resolves references such as
+        /// <c>UnityEngine.UI</c> from the active domain, whereas CoreCLR's isolated
+        /// <c>IndividualAssemblyLoadContext</c> cannot see collectible game-domain assemblies and
+        /// cannot be unloaded across domain reloads.</summary>
+        public static Assembly LoadFile(string path)
+        {
+            if (path is null) throw new ArgumentNullException(nameof(path));
+            if (!System.IO.Path.IsPathRooted(path))
+                throw new ArgumentException("Absolute path information is required.", nameof(path));
+            var existing = Unbound.Runtime.GameDomain.TryFindLoadedAssemblyByPath(path);
+            return existing ?? Assembly.LoadFile(path);
+        }
+
+        /// <summary>Reuses the active game domain's loaded assembly when
+        /// <paramref name="assemblyFile"/> refers to an assembly already loaded by
+        /// <see cref="Unbound.Runtime.GameDomain"/>; otherwise delegates to
+        /// <see cref="Assembly.LoadFrom(string)"/>.</summary>
+        public static Assembly LoadFrom(string assemblyFile)
+        {
+            if (assemblyFile is null) throw new ArgumentNullException(nameof(assemblyFile));
+            if (assemblyFile.Length == 0)
+                throw new ArgumentException("The path is empty.", nameof(assemblyFile));
+            var existing = Unbound.Runtime.GameDomain.TryFindLoadedAssemblyByPath(assemblyFile);
+            return existing ?? Assembly.LoadFrom(assemblyFile);
+        }
     }
 
     /// <summary>

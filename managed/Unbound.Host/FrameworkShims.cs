@@ -120,6 +120,10 @@ static class FrameworkShims
             typeof(Unbound.MonoAssemblyBuilder).GetMethods().Where(m => m.Name == nameof(Unbound.MonoAssemblyBuilder.DefineDynamicAssembly)).ToArray(),
         [("System.Diagnostics.Process", "Start")] =
             typeof(Unbound.MonoProcess).GetMethods().Where(m => m.Name == nameof(Unbound.MonoProcess.Start) && m.GetParameters().Length > 0 && m.GetParameters()[0].ParameterType != typeof(System.Diagnostics.Process)).ToArray(),
+        [("System.Reflection.Assembly", "LoadFile")] =
+            new[] { typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.LoadFile), new[] { typeof(string) })! },
+        [("System.Reflection.Assembly", "LoadFrom")] =
+            new[] { typeof(Unbound.AssemblyFiles).GetMethod(nameof(Unbound.AssemblyFiles.LoadFrom), new[] { typeof(string) })! },
         [("System.Runtime.Serialization.Formatters.Binary.BinaryFormatter", "Deserialize")] =
             typeof(Unbound.MonoBinaryFormatter).GetMethods().Where(m => m.Name == nameof(Unbound.MonoBinaryFormatter.Deserialize)).ToArray(),
         [("System.Runtime.Serialization.IFormatter", "Deserialize")] =
@@ -145,6 +149,8 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_Location"),
         ("System.Reflection.Assembly", "get_CodeBase"),
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
+        ("System.Reflection.Assembly", "LoadFile"),
+        ("System.Reflection.Assembly", "LoadFrom"),
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
         ("System.Diagnostics.Process", "Start"),
