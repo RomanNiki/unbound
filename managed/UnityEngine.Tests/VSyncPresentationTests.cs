@@ -50,5 +50,40 @@ namespace UnityEngine.Tests
             Assert.Equal(1, onCount);
             Assert.True(PlayerLoopDriver.FramePeriod(-1, onCount) > 0);
         }
+
+        [Fact]
+        public void TargetFrameRateNotifiesMobileHookOnChangesWhileDesktopRemainsUncapped()
+        {
+            int previousTarget = Application.targetFrameRate;
+            var previousHook = Application.TargetFrameRateChanged;
+            var observed = new System.Collections.Generic.List<int>();
+            try
+            {
+                Application.TargetFrameRateChanged = null;
+                Application.targetFrameRate = -1;
+                Assert.Equal(-1, Application.targetFrameRate);
+
+                // Desktop FramePeriod with vSyncCount=0 and targetFrameRate=-1 stays uncapped (0).
+                Assert.Equal(0, PlayerLoopDriver.FramePeriod(Application.targetFrameRate, 0));
+
+                Application.TargetFrameRateChanged = fps => observed.Add(fps);
+                // Re-setting the same value must not emit redundant native FFI notifications.
+                Application.targetFrameRate = -1;
+                Assert.Empty(observed);
+
+                Application.targetFrameRate = 60;
+                Application.targetFrameRate = 120;
+                Application.targetFrameRate = 24;
+                Application.targetFrameRate = -1;
+
+                Assert.Equal(new[] { 60, 120, 24, -1 }, observed);
+                Assert.Equal(-1, Application.targetFrameRate);
+            }
+            finally
+            {
+                Application.TargetFrameRateChanged = previousHook;
+                Application.targetFrameRate = previousTarget;
+            }
+        }
     }
 }

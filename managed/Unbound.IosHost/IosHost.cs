@@ -370,6 +370,8 @@ namespace Unbound.IosHost
                 ProjectInfo.TemporaryCachePathOverride = cacheDir;
 
                 s_LastTargetFrameRate = int.MinValue;
+                Application.TargetFrameRateChanged = SyncTargetFrameRate;
+                SyncTargetFrameRate(Application.targetFrameRate);
                 if (metrics != null)
                 {
                     string sysVer = ReadUtf8(metrics->SystemVersionUtf8);
@@ -450,6 +452,7 @@ namespace Unbound.IosHost
                 Lifecycle.BroadcastByObject(m => m.OnApplicationFocus, true);
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterSceneLoad);
+                SyncTargetFrameRate(Application.targetFrameRate);
                 s_Booted = true;
                 LogDirect(LogType.Log, $"Unbound.IosHost: booted (unityVersion={ProjectInfo.UnityVersion}, audio={Native.HasAudio}, world={TransformWorldNative.HasNative}, jobs={Unbound.Runtime.Jobs.JobSystem.HasNative}, isEditor={Application.isEditor}, isPlaying={Application.isPlaying}, editorSession={EditorSession.IsPlaying})");
                 return 0;
@@ -521,12 +524,7 @@ namespace Unbound.IosHost
                 double dt = deltaTime > 0.0 && deltaTime < 1.0 ? deltaTime : (1.0 / 60.0);
                 PlayerLoopDriver.StepStandaloneFrame(dt);
 
-                int targetFps = Application.targetFrameRate;
-                if (targetFps != s_LastTargetFrameRate)
-                {
-                    s_LastTargetFrameRate = targetFps;
-                    unbound_ios_set_target_frame_rate(targetFps);
-                }
+                SyncTargetFrameRate(Application.targetFrameRate);
 
                 return PlayerLoopDriver.QuitRequested ? 1 : 0;
             }
@@ -607,10 +605,20 @@ namespace Unbound.IosHost
         [UnmanagedCallersOnly(EntryPoint = "unbound_ios_managed_shutdown")]
         public static void Shutdown() => ShutdownCore();
 
+        static void SyncTargetFrameRate(int targetFps)
+        {
+            if (targetFps != s_LastTargetFrameRate)
+            {
+                s_LastTargetFrameRate = targetFps;
+                unbound_ios_set_target_frame_rate(targetFps);
+            }
+        }
+
         static void ShutdownCore()
         {
             if (!s_Booted) return;
             s_Booted = false;
+            Application.TargetFrameRateChanged = null;
             try
             {
                 Lifecycle.BroadcastByObject(m => m.OnApplicationQuit, null);

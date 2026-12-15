@@ -315,6 +315,12 @@ pub extern "C" fn unbound_ios_target_frame_rate() -> i32 {
     unbound_mobile_runtime::input::target_frame_rate()
 }
 
+/// Returns the effective iOS pacing target frame rate (`<= 0` resolves to 30 FPS per Unity 6000.0).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_effective_target_frame_rate() -> i32 {
+    unbound_mobile_runtime::input::effective_target_frame_rate()
+}
+
 /// Shuts down managed runtime, plugins, and Metal resources (`applicationWillTerminate`).
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_shutdown() {
@@ -1006,5 +1012,22 @@ mod tests {
         assert!(resources::load_documents("raw:a\\..\\..\\escape.udoc").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ios_target_frame_rate_defaults_to_30_and_updates_dynamically() {
+        unbound_ios_set_target_frame_rate(-1);
+        assert_eq!(unbound_ios_target_frame_rate(), -1);
+        assert_eq!(unbound_ios_effective_target_frame_rate(), 30);
+
+        for explicit in [60, 120, 24] {
+            unbound_ios_set_target_frame_rate(explicit);
+            assert_eq!(unbound_ios_target_frame_rate(), explicit);
+            assert_eq!(unbound_ios_effective_target_frame_rate(), explicit);
+        }
+
+        unbound_ios_set_target_frame_rate(-1);
+        assert_eq!(unbound_ios_target_frame_rate(), -1);
+        assert_eq!(unbound_ios_effective_target_frame_rate(), 30);
     }
 }

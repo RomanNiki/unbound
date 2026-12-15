@@ -14,8 +14,9 @@ pub use unbound_mobile_runtime::bundles::base64_encode;
 pub use unbound_mobile_runtime::input::{
     CutoutRect as AndroidCutoutRect, MAX_ANDROID_CUTOUTS, MobileKeyEvent as AndroidKeyEvent,
     MobileTouchEvent as AndroidTouchEvent, back_button_leaves_app,
-    compute_android_safe_area_and_cutouts, push_key_event as push_android_key_event,
-    push_touch_event as push_android_touch, target_frame_rate,
+    compute_android_safe_area_and_cutouts, effective_target_frame_rate,
+    push_key_event as push_android_key_event, push_touch_event as push_android_touch,
+    target_frame_rate,
 };
 
 /// Matches `Unbound.Runtime.NativeBuffer` layout.
@@ -104,6 +105,11 @@ pub unsafe extern "C" fn unbound_android_poll_touches(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_set_target_frame_rate(fps: i32) {
     unbound_mobile_runtime::input::set_target_frame_rate(fps);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_effective_target_frame_rate() -> i32 {
+    effective_target_frame_rate()
 }
 
 #[unsafe(no_mangle)]
@@ -2466,8 +2472,19 @@ mod tests {
         assert_eq!(out[1].finger_id, 2);
         assert_eq!(out[1].phase, 1);
 
-        unbound_android_set_target_frame_rate(30);
-        assert_eq!(target_frame_rate(), 30);
+        unbound_android_set_target_frame_rate(-1);
+        assert_eq!(target_frame_rate(), -1);
+        assert_eq!(unbound_android_effective_target_frame_rate(), 30);
+
+        for explicit in [60, 120, 24] {
+            unbound_android_set_target_frame_rate(explicit);
+            assert_eq!(target_frame_rate(), explicit);
+            assert_eq!(unbound_android_effective_target_frame_rate(), explicit);
+        }
+
+        unbound_android_set_target_frame_rate(-1);
+        assert_eq!(target_frame_rate(), -1);
+        assert_eq!(unbound_android_effective_target_frame_rate(), 30);
     }
 
     #[test]

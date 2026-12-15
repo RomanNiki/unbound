@@ -403,7 +403,7 @@ mod app_loop {
                             }
                         }
                     }
-                    let target_fps = crate::managed_host::target_frame_rate();
+                    let target_fps = crate::managed_host::effective_target_frame_rate();
                     if target_fps > 0 {
                         let budget =
                             std::time::Duration::from_secs_f64(1.0 / f64::from(target_fps));

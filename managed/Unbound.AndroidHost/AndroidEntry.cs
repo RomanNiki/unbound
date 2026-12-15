@@ -608,6 +608,9 @@ public static unsafe class AndroidEntry
 
             AndroidBridge.EnsureInitialized();
             Handheld.VibrateOverride = () => NativeVibrate();
+            s_LastTargetFrameRate = int.MinValue;
+            Application.TargetFrameRateChanged = SyncTargetFrameRate;
+            SyncTargetFrameRate(Application.targetFrameRate);
             NativeRegisterLifecycleCallback(&OnLifecycle);
 
             // Apply packed ProjectSettings (tags, layers, sorting layers, time, color space, sort mode).
@@ -673,6 +676,7 @@ public static unsafe class AndroidEntry
             GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
             EditorSession.IsPlaying = false;
             PlayerLoopDriver.Boot(cfg.FirstScene);
+            SyncTargetFrameRate(Application.targetFrameRate);
 
             s_Initialized = true;
             LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
@@ -732,12 +736,7 @@ public static unsafe class AndroidEntry
                 PlayerLoopDriver.Tick(&input);
             }
 
-            int targetFps = Application.targetFrameRate;
-            if (targetFps != s_LastTargetFrameRate)
-            {
-                s_LastTargetFrameRate = targetFps;
-                NativeSetTargetFrameRate(targetFps);
-            }
+            SyncTargetFrameRate(Application.targetFrameRate);
             return PlayerLoopDriver.QuitRequested ? 1 : 0;
         }
         catch (Exception e)
@@ -988,10 +987,20 @@ public static unsafe class AndroidEntry
         }
     }
 
+    static void SyncTargetFrameRate(int targetFps)
+    {
+        if (targetFps != s_LastTargetFrameRate)
+        {
+            s_LastTargetFrameRate = targetFps;
+            NativeSetTargetFrameRate(targetFps);
+        }
+    }
+
     [UnmanagedCallersOnly]
     public static void Shutdown()
     {
         if (!s_Initialized) return;
+        Application.TargetFrameRateChanged = null;
         try
         {
             PlayerLoopDriver.Quit();

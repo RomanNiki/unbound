@@ -162,12 +162,34 @@ pub fn poll_key_events(out: &mut [MobileKeyEvent]) -> usize {
     n
 }
 
+/// Default mobile frame rate (FPS) when `Application.targetFrameRate <= 0` (including the
+/// default `-1`), matching Unity 6000.0's documented 30 FPS default on iOS and Android.
+pub const MOBILE_DEFAULT_TARGET_FRAME_RATE: i32 = 30;
+
 pub fn target_frame_rate() -> i32 {
     TARGET_FRAME_RATE.load(Ordering::Relaxed)
 }
 
 pub fn set_target_frame_rate(fps: i32) {
     TARGET_FRAME_RATE.store(fps, Ordering::Relaxed);
+}
+
+/// Resolves the effective mobile pacing target FPS from `Application.targetFrameRate`.
+///
+/// Per Unity 6000.0 Scripting API (`Application.targetFrameRate` on iOS and Android),
+/// `-1` (and any non-positive value) paces at 30 FPS by default; positive values request
+/// that explicit rate (capped to display refresh by the platform).
+pub fn effective_mobile_target_frame_rate(requested_fps: i32) -> i32 {
+    if requested_fps > 0 {
+        requested_fps
+    } else {
+        MOBILE_DEFAULT_TARGET_FRAME_RATE
+    }
+}
+
+/// Returns the current effective mobile pacing target FPS (resolving `<= 0` to `30`).
+pub fn effective_target_frame_rate() -> i32 {
+    effective_mobile_target_frame_rate(target_frame_rate())
 }
 
 pub fn back_button_leaves_app() -> bool {
@@ -732,5 +754,35 @@ mod tests {
         assert_eq!(fallback["workArea"], serde_json::json!([0, 0, 1, 1]));
         assert_eq!(fallback["refreshRate"]["numerator"], 60);
         assert_eq!(fallback["refreshRate"]["denominator"], 1);
+    }
+
+    #[test]
+    fn mobile_target_frame_rate_defaults_to_30_and_supports_overrides_and_reset() {
+        // Pure resolution helper checks: -1 and non-positive values resolve to 30 FPS.
+        assert_eq!(
+            effective_mobile_target_frame_rate(-1),
+            MOBILE_DEFAULT_TARGET_FRAME_RATE
+        );
+        assert_eq!(effective_mobile_target_frame_rate(-1), 30);
+        assert_eq!(effective_mobile_target_frame_rate(0), 30);
+        assert_eq!(effective_mobile_target_frame_rate(-60), 30);
+        assert_eq!(effective_mobile_target_frame_rate(24), 24);
+        assert_eq!(effective_mobile_target_frame_rate(60), 60);
+        assert_eq!(effective_mobile_target_frame_rate(120), 120);
+
+        // Atomic state round-trip: default -1 -> explicit overrides -> reset to -1.
+        set_target_frame_rate(-1);
+        assert_eq!(target_frame_rate(), -1);
+        assert_eq!(effective_target_frame_rate(), 30);
+
+        for explicit in [60, 120, 24] {
+            set_target_frame_rate(explicit);
+            assert_eq!(target_frame_rate(), explicit);
+            assert_eq!(effective_target_frame_rate(), explicit);
+        }
+
+        set_target_frame_rate(-1);
+        assert_eq!(target_frame_rate(), -1);
+        assert_eq!(effective_target_frame_rate(), 30);
     }
 }

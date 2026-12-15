@@ -275,10 +275,19 @@ namespace UnityEngine
                 && (int)value >= (int)ThreadPriority.Normal ? ThreadPriority.Low : value;
         }
         static int s_TargetFrameRate = -1;
+        internal static Action<int> TargetFrameRateChanged;
         public static int targetFrameRate
         {
             get { MainThreadCheck.Check("get_targetFrameRate"); return s_TargetFrameRate; }
-            set { MainThreadCheck.Check("set_targetFrameRate"); s_TargetFrameRate = value; }
+            set
+            {
+                MainThreadCheck.Check("set_targetFrameRate");
+                if (s_TargetFrameRate != value)
+                {
+                    s_TargetFrameRate = value;
+                    TargetFrameRateChanged?.Invoke(value);
+                }
+            }
         }
         public static CancellationToken exitCancellationToken => s_ExitCancellation.Token;
 

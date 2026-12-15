@@ -143,6 +143,7 @@ void unbound_ios_update_display_metrics_from_insets(int32_t width, int32_t heigh
 void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
 void unbound_ios_set_target_frame_rate(int32_t fps);
 int32_t unbound_ios_target_frame_rate(void);
+int32_t unbound_ios_effective_target_frame_rate(void);
 void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
 void unbound_ios_render_submit_commands(const uint8_t* bytes, int64_t length);
 void unbound_ios_render_submit_commands_ex(const uint8_t* bytes, int64_t length, int32_t end_frames, uint32_t flags);

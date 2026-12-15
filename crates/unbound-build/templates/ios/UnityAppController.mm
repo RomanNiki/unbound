@@ -372,6 +372,7 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_vibrate,
     (const void*)&unbound_ios_set_target_frame_rate,
     (const void*)&unbound_ios_target_frame_rate,
+    (const void*)&unbound_ios_effective_target_frame_rate,
 };
 
 static void UnboundConfigureAudioSession(BOOL activate) {
@@ -838,20 +839,22 @@ typedef struct {
     if (self.displayLink == nil) {
         return;
     }
-    int32_t requested = unbound_ios_target_frame_rate();
-    if (requested == self.lastAppliedTargetFps) {
+    int32_t effective = unbound_ios_effective_target_frame_rate();
+    UIScreen* screen = self.window.screen ?: [UIScreen mainScreen];
+    int32_t maxFps = (int32_t)screen.maximumFramesPerSecond;
+    if (maxFps <= 0) {
+        maxFps = 60;
+    }
+    int32_t clamped = MAX(1, MIN(effective, maxFps));
+    if (clamped == self.lastAppliedTargetFps) {
         return;
     }
-    self.lastAppliedTargetFps = requested;
+    self.lastAppliedTargetFps = clamped;
     if (@available(iOS 15.0, *)) {
-        if (requested > 0) {
-            float fps = (float)MIN(requested, 120);
-            self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
-        } else {
-            self.displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
-        }
+        float fps = (float)clamped;
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
     } else {
-        self.displayLink.preferredFramesPerSecond = requested > 0 ? MIN(requested, 120) : 0;
+        self.displayLink.preferredFramesPerSecond = clamped;
     }
 }
 
