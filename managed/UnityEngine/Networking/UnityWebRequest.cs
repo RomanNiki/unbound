@@ -366,6 +366,7 @@ namespace UnityEngine.Networking
             if (m_Disposed) throw new ObjectDisposedException(nameof(UnityWebRequest));
             if (m_Sent) throw new InvalidOperationException("UnityWebRequest has already been sent; cannot begin sending the request again");
             m_Sent = true;
+            if (m_DownloadHandler != null) m_DownloadHandler.m_Owner = this;
             m_Operation = AsyncOperation.Bind(new UnityWebRequestAsyncOperation { webRequest = this }, AsyncOperation.OperationCapabilities.None);
             m_Cancel = new CancellationTokenSource();
             // A handler with the response at hand (a cached AssetBundle) completes the request
@@ -374,7 +375,7 @@ namespace UnityEngine.Networking
             if (m_DownloadHandler != null && !m_DownloadHandler.m_Disposed && m_DownloadHandler.StartRequest())
             {
                 m_ResponseCode = 0;
-                MainThreadContext.Instance.Post(_ => Finish(Result.Success, null), null);
+                Finish(Result.Success, null, deferMainThread: true);
                 return m_Operation;
             }
             if (m_Timeout > 0) m_Cancel.CancelAfter(TimeSpan.FromSeconds(m_Timeout));
@@ -624,9 +625,9 @@ namespace UnityEngine.Networking
         }
 
         /// <summary>Complete handler processing before the operation's completion event.</summary>
-        void Finish(Result result, string error)
+        void Finish(Result result, string error, bool deferMainThread = false)
         {
-            EnqueueMainThread(() =>
+            Action complete = () =>
             {
                 // Abort can arrive after the worker queued success, but before this frame runs it.
                 if (m_Aborted)
@@ -659,7 +660,16 @@ namespace UnityEngine.Networking
                 m_Cancel?.Dispose();
                 m_Cancel = null;
                 m_Operation?.Complete();
-            });
+            };
+            if (deferMainThread)
+            {
+                m_PendingMainThread.Enqueue(complete);
+                MainThreadContext.Instance.Post(_ => DrainMainThread(), null);
+            }
+            else
+            {
+                EnqueueMainThread(complete);
+            }
         }
 
         public void Dispose()

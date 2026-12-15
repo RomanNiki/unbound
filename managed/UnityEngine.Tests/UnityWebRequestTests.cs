@@ -285,5 +285,33 @@ namespace UnityEngine.Tests
             Assert.Equal("a b/c=", UnityWebRequest.UnEscapeURL("a+b%2fc%3d"));
             Assert.Equal(Encoding.UTF8.GetBytes("k=v+w"), UnityWebRequest.SerializeSimpleForm(new Dictionary<string, string> { ["k"] = "v w" }));
         }
+
+        [Fact]
+        public void SpinningOnDownloadHandlerIsDoneOrIsDownloadCompleteDrainsWithoutPlayerLoop()
+        {
+            // Addressables WaitForCompletion spins on the main thread checking
+            // DownloadHandlerAssetBundle.isDownloadComplete without returning to PlayerLoop.
+            using (var req = UnityWebRequest.Get(m_Base + "hello"))
+            {
+                req.SendWebRequest();
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (!req.downloadHandler.isDone && DateTime.UtcNow < deadline)
+                    System.Threading.Thread.Sleep(1);
+                Assert.True(req.downloadHandler.isDone);
+                Assert.True(req.isDone);
+                Assert.Equal("hello Ünity", req.downloadHandler.text);
+            }
+
+            using (var abReq = new UnityWebRequest(m_Base + "hello", UnityWebRequest.kHttpVerbGET, new DownloadHandlerAssetBundle(m_Base + "hello", 0), null))
+            {
+                var abHandler = (DownloadHandlerAssetBundle)abReq.downloadHandler;
+                abReq.SendWebRequest();
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (!abHandler.isDownloadComplete && DateTime.UtcNow < deadline)
+                    System.Threading.Thread.Sleep(1);
+                Assert.True(abHandler.isDownloadComplete);
+                Assert.True(abReq.isDone);
+            }
+        }
     }
 }

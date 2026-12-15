@@ -81,7 +81,15 @@ namespace UnityEngine.Networking
             set => m_AutoLoad = value;
         }
 
-        public bool isDownloadComplete => m_DownloadComplete;
+        public bool isDownloadComplete
+        {
+            get
+            {
+                if (!m_DownloadComplete && m_Owner != null)
+                    _ = m_Owner.isDone;
+                return m_DownloadComplete;
+            }
+        }
 
         public AssetBundle assetBundle
         {

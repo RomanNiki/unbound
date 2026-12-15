@@ -321,7 +321,7 @@ namespace UnityEngine
         {
             add
             {
-                if (isDone) value(this);
+                if (RequireState().IsDone) value(this);
                 else m_completeCallback += value;
             }
             remove => m_completeCallback -= value;

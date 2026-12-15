@@ -13,11 +13,21 @@ namespace UnityEngine.Networking
         internal string m_Error = "";
         internal bool m_Disposed;
         internal string m_ContentType;
+        internal UnityWebRequest m_Owner;
         NativeArray<byte> m_Native;
 
         internal DownloadHandler() { }
 
-        public bool isDone { get { CheckDisposed(); return m_IsDone; } }
+        public bool isDone
+        {
+            get
+            {
+                CheckDisposed();
+                if (!m_IsDone && m_Owner != null)
+                    _ = m_Owner.isDone;
+                return m_IsDone;
+            }
+        }
 
         public string error { get { CheckDisposed(); return ErrorMessage; } }
 
