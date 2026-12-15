@@ -4214,6 +4214,48 @@ mod tests {
     }
 
     #[test]
+    fn stage_additional_android_streaming_assets_writes_only_under_streaming_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_extra_sa_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("aa_src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("catalog.json"), b"{}").unwrap();
+        fs::write(src.join("bundle.bundle"), b"bundle-bytes").unwrap();
+
+        let assets_stage = dir.join("stage/assets");
+        let unbound_assets = assets_stage.join("unbound");
+        let mut packed_assets = Vec::new();
+        let entries = vec![crate::build_callbacks::AdditionalStreamingAsset {
+            source_path: src,
+            target_relative_path: "aa".into(),
+        }];
+        let count = stage_additional_android_streaming_assets(
+            &entries,
+            &unbound_assets,
+            &mut packed_assets,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert!(!assets_stage.join("aa").exists());
+        assert!(
+            unbound_assets
+                .join("assets/Assets/StreamingAssets/aa/catalog.json")
+                .is_file()
+        );
+        assert!(
+            unbound_assets
+                .join("assets/Assets/StreamingAssets/aa/bundle.bundle")
+                .is_file()
+        );
+        assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/catalog.json".into()));
+        assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/bundle.bundle".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn texture_meta_uncompressed_reads_real_unity_platform_settings() {
         let dir =
             std::env::temp_dir().join(format!("unbound_android_tex_meta_{}", std::process::id()));

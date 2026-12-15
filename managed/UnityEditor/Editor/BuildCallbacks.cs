@@ -544,10 +544,13 @@ namespace UnityEditor.Build
             }
             var prev = BuildPlayerContext.ActiveInstance;
             bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
+            bool prevInCall = BuildPipeline.s_InBuildPlayerCall;
             BuildPlayerContext.SetActiveInstance(context);
             // BuildPlayerProcessor.PrepareForBuild runs before the player build flag is set
             // so processors such as AddressablesPlayerBuildProcessor can invoke
-            // ContentPipeline.BuildAssetBundles (which rejects BuildPipeline.isBuildingPlayer == true).
+            // ContentPipeline.BuildAssetBundles (which rejects BuildPipeline.isBuildingPlayer == true),
+            // while still preventing recursive BuildPipeline.BuildPlayer calls.
+            BuildPipeline.s_InBuildPlayerCall = true;
             BuildPipeline.s_IsBuildingPlayer = false;
             try
             {
@@ -558,6 +561,7 @@ namespace UnityEditor.Build
             finally
             {
                 BuildPipeline.s_IsBuildingPlayer = prevBuilding;
+                BuildPipeline.s_InBuildPlayerCall = prevInCall;
                 BuildPlayerContext.SetActiveInstance(prev);
             }
         }
@@ -587,7 +591,7 @@ namespace UnityEditor.Build
                     }
                 }
             }
-            return ExecuteOrdered(entries);
+            return ExecuteOrderedWhileBuildingPlayer(entries);
         }
 
         internal static List<string> RunPostGenerateGradleAndroidProject(IEnumerable<Assembly> assemblies, string gradlePath)
@@ -608,7 +612,7 @@ namespace UnityEditor.Build
                     }
                 }
             }
-            return ExecuteOrdered(entries);
+            return ExecuteOrderedWhileBuildingPlayer(entries);
         }
 
         internal static List<string> RunPostprocessBuild(IEnumerable<Assembly> assemblies, BuildReport report)
@@ -646,7 +650,21 @@ namespace UnityEditor.Build
                     }
                 }
             }
-            return ExecuteOrdered(entries);
+            return ExecuteOrderedWhileBuildingPlayer(entries);
+        }
+
+        static List<string> ExecuteOrderedWhileBuildingPlayer(List<OrderedEntry> entries)
+        {
+            bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
+            BuildPipeline.s_IsBuildingPlayer = true;
+            try
+            {
+                return ExecuteOrdered(entries);
+            }
+            finally
+            {
+                BuildPipeline.s_IsBuildingPlayer = prevBuilding;
+            }
         }
 
         static List<(MethodInfo Method, int Order)> FindPostProcessBuildMethods(Type type)

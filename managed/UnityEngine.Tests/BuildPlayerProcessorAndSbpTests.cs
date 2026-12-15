@@ -488,5 +488,260 @@ namespace Unbound.Tests
                 Unbound.Runtime.Native.CallOverride = prevOverride;
             }
         }
+
+        static readonly List<bool> s_PreprocessIsBuildingObserved = new();
+        static readonly List<bool> s_GradleIsBuildingObserved = new();
+        static readonly List<bool> s_PostprocessIsBuildingObserved = new();
+
+        sealed class BuildingFlagObserver :
+            IPreprocessBuildWithReport,
+            UnityEditor.Android.IPostGenerateGradleAndroidProject,
+            IPostprocessBuildWithReport
+        {
+            public int callbackOrder => 0;
+
+            public void OnPreprocessBuild(UnityEditor.Build.Reporting.BuildReport report) =>
+                s_PreprocessIsBuildingObserved.Add(BuildPipeline.isBuildingPlayer);
+
+            public void OnPostGenerateGradleAndroidProject(string path) =>
+                s_GradleIsBuildingObserved.Add(BuildPipeline.isBuildingPlayer);
+
+            public void OnPostprocessBuild(UnityEditor.Build.Reporting.BuildReport report) =>
+                s_PostprocessIsBuildingObserved.Add(BuildPipeline.isBuildingPlayer);
+        }
+
+        [Fact]
+        public void BuildCallbacks_SetIsBuildingPlayerTrueAndRestoreFalseOutsideBuildPlayer()
+        {
+            s_PreprocessIsBuildingObserved.Clear();
+            s_GradleIsBuildingObserved.Clear();
+            s_PostprocessIsBuildingObserved.Clear();
+            s_PrepareIsBuildingObserved.Clear();
+            s_PrepareRecursiveResults.Clear();
+            s_AttemptRecursiveBuildInPrepare = true;
+
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            try
+            {
+                BuildPipeline.s_NativeBuildPlayer = opts => UnityEditor.Build.Reporting.BuildReport.Create(
+                    UnityEditor.Build.Reporting.BuildSummary.Create(
+                        platform: opts.target,
+                        platformGroup: opts.targetGroup,
+                        outputPath: opts.locationPathName ?? "",
+                        options: opts.options,
+                        result: UnityEditor.Build.Reporting.BuildResult.Succeeded,
+                        totalSize: 0,
+                        totalTime: TimeSpan.Zero,
+                        startedAt: DateTime.UtcNow));
+
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                var assemblies = new[] { typeof(BuildPlayerProcessorAndSbpTests).Assembly };
+                var opts = new BuildPlayerOptions { target = BuildTarget.Android, targetGroup = BuildTargetGroup.Android };
+                var report = UnityEditor.Build.Reporting.BuildReport.Create(
+                    UnityEditor.Build.Reporting.BuildSummary.Create(
+                        platform: BuildTarget.Android,
+                        platformGroup: BuildTargetGroup.Android,
+                        outputPath: "/tmp/out.apk",
+                        options: BuildOptions.None,
+                        result: UnityEditor.Build.Reporting.BuildResult.Succeeded,
+                        totalSize: 0,
+                        totalTime: TimeSpan.Zero,
+                        startedAt: DateTime.UtcNow));
+
+                // Direct RunBuildPlayerProcessors call (outside BuildPipeline.BuildPlayer) still clears isBuildingPlayer
+                // and still blocks recursive BuildPipeline.BuildPlayer.
+                BuildCallbackPipeline.RunBuildPlayerProcessors(assemblies, opts, out _);
+                Assert.All(s_PrepareIsBuildingObserved, v => Assert.False(v));
+                Assert.NotEmpty(s_PrepareRecursiveResults);
+                Assert.All(s_PrepareRecursiveResults, r => Assert.Equal(UnityEditor.Build.Reporting.BuildResult.Failed, r));
+                Assert.False(BuildPipeline.isBuildingPlayer);
+
+                BuildCallbackPipeline.RunPreprocessBuild(assemblies, report);
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                Assert.Single(s_PreprocessIsBuildingObserved);
+                Assert.True(s_PreprocessIsBuildingObserved[0]);
+
+                BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(assemblies, "/tmp/gradle");
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                Assert.Single(s_GradleIsBuildingObserved);
+                Assert.True(s_GradleIsBuildingObserved[0]);
+
+                BuildCallbackPipeline.RunPostprocessBuild(assemblies, report);
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                Assert.Single(s_PostprocessIsBuildingObserved);
+                Assert.True(s_PostprocessIsBuildingObserved[0]);
+            }
+            finally
+            {
+                s_AttemptRecursiveBuildInPrepare = false;
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
+
+        [Fact]
+        public void ContentBuildInterface_MultiRepresentationSerializedFileAndFallbackControls()
+        {
+            var prevOverride = Unbound.Runtime.Native.CallOverride;
+            ContentBuildInterface.ClearInspectCache();
+            try
+            {
+                const string atlasGuid = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+                const string serializedGuid = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+                const string uninspectedGuid = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+                const string serializedPath = "Assets/Prefabs/Window.prefab";
+
+                string capturedWriteReq = null;
+                Unbound.Runtime.Native.CallOverride = (method, req) =>
+                {
+                    if (method == "content-build-inspect-asset")
+                    {
+                        if (req.Contains(atlasGuid, StringComparison.Ordinal))
+                        {
+                            return "{"
+                                + $"\"guid\":\"{atlasGuid}\","
+                                + "\"fileType\":3,"
+                                + "\"objects\":["
+                                + "{\"localId\":-500,\"classId\":213,\"isMain\":false,\"isRepresentation\":true},"
+                                + "{\"localId\":21300002,\"classId\":213,\"isMain\":false,\"isRepresentation\":true},"
+                                + "{\"localId\":2800000,\"classId\":28,\"isMain\":true,\"isRepresentation\":true},"
+                                + "{\"localId\":11400000,\"classId\":114,\"isMain\":false,\"isRepresentation\":false}"
+                                + "],"
+                                + "\"references\":[]"
+                                + "}";
+                        }
+                        if (req.Contains(serializedGuid, StringComparison.Ordinal) || req.Contains(serializedPath, StringComparison.Ordinal))
+                        {
+                            return "{"
+                                + $"\"guid\":\"{serializedGuid}\","
+                                + "\"fileType\":2,"
+                                + "\"objects\":["
+                                + "{\"localId\":100,\"classId\":1,\"isMain\":false,\"isRepresentation\":false},"
+                                + "{\"localId\":900,\"classId\":1,\"isMain\":true,\"isRepresentation\":true}"
+                                + "],"
+                                + "\"references\":[]"
+                                + "}";
+                        }
+                        return "{\"guid\":\"\",\"fileType\":0,\"objects\":[],\"references\":[]}";
+                    }
+                    if (method == "content-build-write-serialized")
+                    {
+                        capturedWriteReq = req;
+                        return "{\"serializedObjects\":[],\"resourceFiles\":[]}";
+                    }
+                    return "{}";
+                };
+
+                // Control 1: Multi-representation asset (Texture2D main + Sprite sub-assets with smaller/negative localIds).
+                var gAtlas = new GUID(atlasGuid);
+                var atlasAll = ContentBuildInterface.GetPlayerObjectIdentifiersInAsset(gAtlas, BuildTarget.Android);
+                var atlasReps = ContentBuildInterface.GetPlayerAssetRepresentations(gAtlas, BuildTarget.Android);
+                Assert.Equal(3, atlasReps.Length);
+                Assert.Equal(2800000L, atlasReps[0].localIdentifierInFile);
+                Assert.Equal(-500L, atlasReps[1].localIdentifierInFile);
+                Assert.Equal(21300002L, atlasReps[2].localIdentifierInFile);
+
+                // Control 2: Serialized file identifiers with non-empty filePath still filter to main representation.
+                var serAll = ContentBuildInterface.GetPlayerObjectIdentifiersInSerializedFile(serializedPath, BuildTarget.Android);
+                Assert.Equal(2, serAll.Length);
+                Assert.Equal(900L, serAll[0].localIdentifierInFile);
+                Assert.Equal(serializedPath, serAll[0].filePath);
+
+                // Control 3: Uninspected asset falls back to allIncludedIndices.
+                var gFallback = new GUID(uninspectedGuid);
+                var fbObj1 = ObjectIdentifier.Of(uninspectedGuid, 111, FileType.SerializedAssetType);
+                var fbObj2 = ObjectIdentifier.Of(uninspectedGuid, 222, FileType.SerializedAssetType);
+
+                var writeCmd = new WriteCommand
+                {
+                    fileName = "CAB-controls",
+                    internalName = "CAB-controls",
+                    serializeObjects = new List<SerializationInfo>
+                    {
+                        new SerializationInfo { serializationObject = atlasAll[0], serializationIndex = 101 }, // main Texture2D
+                        new SerializationInfo { serializationObject = atlasAll[1], serializationIndex = 102 }, // Sprite -500
+                        new SerializationInfo { serializationObject = atlasAll[2], serializationIndex = 103 }, // non-rep MonoBehaviour
+                        new SerializationInfo { serializationObject = atlasAll[3], serializationIndex = 104 }, // Sprite 21300002
+                        new SerializationInfo { serializationObject = serAll[0], serializationIndex = 201 },   // main GO (with filePath)
+                        new SerializationInfo { serializationObject = serAll[1], serializationIndex = 202 },   // child GO (with filePath)
+                        new SerializationInfo { serializationObject = fbObj1, serializationIndex = 301 },
+                        new SerializationInfo { serializationObject = fbObj2, serializationIndex = 302 },
+                    },
+                };
+                var bundleInfo = new AssetBundleInfo
+                {
+                    bundleName = "controls.bundle",
+                    bundleAssets = new List<AssetLoadInfo>
+                    {
+                        new AssetLoadInfo
+                        {
+                            asset = gAtlas,
+                            address = atlasGuid,
+                            includedObjects = new List<ObjectIdentifier>(atlasAll),
+                            referencedObjects = new List<ObjectIdentifier>(),
+                        },
+                        new AssetLoadInfo
+                        {
+                            asset = new GUID(serializedGuid),
+                            address = serializedGuid,
+                            includedObjects = new List<ObjectIdentifier>(serAll),
+                            referencedObjects = new List<ObjectIdentifier>(),
+                        },
+                        new AssetLoadInfo
+                        {
+                            asset = gFallback,
+                            address = uninspectedGuid,
+                            includedObjects = new List<ObjectIdentifier> { fbObj1, fbObj2 },
+                            referencedObjects = new List<ObjectIdentifier>(),
+                        },
+                    },
+                };
+
+                using var refMap = new BuildReferenceMap();
+                foreach (var s in writeCmd.serializeObjects)
+                    refMap.AddMapping("CAB-controls", s.serializationIndex, s.serializationObject);
+                using var usageSet = new BuildUsageTagSet();
+
+                ContentBuildInterface.WriteSerializedFile(
+                    Path.GetTempPath(),
+                    new WriteParameters
+                    {
+                        writeCommand = writeCmd,
+                        settings = new BuildSettings { target = BuildTarget.Android, group = BuildTargetGroup.Android },
+                        globalUsage = default,
+                        usageSet = usageSet,
+                        referenceMap = refMap,
+                        bundleInfo = bundleInfo,
+                    });
+
+                Assert.NotNull(capturedWriteReq);
+                using var doc = System.Text.Json.JsonDocument.Parse(capturedWriteReq);
+                var assets = doc.RootElement.GetProperty("bundleInfo").GetProperty("assets");
+
+                // Asset 0 (multi-rep atlas): main (101) + 2 sprites (102, 104), excluding non-rep (103).
+                var atlasInc = assets[0].GetProperty("includedIndices");
+                Assert.Equal(3, atlasInc.GetArrayLength());
+                Assert.Equal(101L, atlasInc[0].GetInt64());
+                Assert.Equal(102L, atlasInc[1].GetInt64());
+                Assert.Equal(104L, atlasInc[2].GetInt64());
+                Assert.Equal(4, assets[0].GetProperty("preloadIndices").GetArrayLength());
+
+                // Asset 1 (serialized file with non-empty filePath): only main (201), preload keeps both (201, 202).
+                var serInc = assets[1].GetProperty("includedIndices");
+                Assert.Equal(1, serInc.GetArrayLength());
+                Assert.Equal(201L, serInc[0].GetInt64());
+                Assert.Equal(2, assets[1].GetProperty("preloadIndices").GetArrayLength());
+
+                // Asset 2 (uninspected fallback): keeps both included objects (301, 302).
+                var fbInc = assets[2].GetProperty("includedIndices");
+                Assert.Equal(2, fbInc.GetArrayLength());
+                Assert.Equal(301L, fbInc[0].GetInt64());
+                Assert.Equal(302L, fbInc[1].GetInt64());
+            }
+            finally
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.Native.CallOverride = prevOverride;
+            }
+        }
     }
 }

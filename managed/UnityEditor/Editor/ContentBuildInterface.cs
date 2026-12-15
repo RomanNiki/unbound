@@ -1493,17 +1493,23 @@ namespace UnityEditor.Build.Content
                         if (a == null) continue;
                         var incIndices = new List<long>();
                         var allIncludedIndices = new List<long>();
-                        var includedSet = new HashSet<ObjectIdentifier>();
+                        var includedByKey = new Dictionary<(GUID Guid, long LocalId), List<long>>();
                         var preloadIndices = new List<long>();
                         var preloadSeen = new HashSet<long>();
                         if (a.includedObjects != null)
                         {
                             foreach (var oid in a.includedObjects)
                             {
-                                includedSet.Add(oid);
                                 if (localIndexMap.TryGetValue(oid, out var idx))
                                 {
                                     allIncludedIndices.Add(idx);
+                                    var key = (oid.m_GUID, oid.m_LocalIdentifierInFile);
+                                    if (!includedByKey.TryGetValue(key, out var list))
+                                    {
+                                        list = new List<long>(1);
+                                        includedByKey[key] = list;
+                                    }
+                                    list.Add(idx);
                                     if (preloadSeen.Add(idx)) preloadIndices.Add(idx);
                                 }
                             }
@@ -1519,8 +1525,14 @@ namespace UnityEditor.Build.Content
                                 for (int i = 0; i < reps.Length; i++)
                                 {
                                     var rep = reps[i];
-                                    if (includedSet.Contains(rep) && localIndexMap.TryGetValue(rep, out var idx) && incSeen.Add(idx))
-                                        incIndices.Add(idx);
+                                    if (includedByKey.TryGetValue((rep.m_GUID, rep.m_LocalIdentifierInFile), out var matched))
+                                    {
+                                        for (int m = 0; m < matched.Count; m++)
+                                        {
+                                            if (incSeen.Add(matched[m]))
+                                                incIndices.Add(matched[m]);
+                                        }
+                                    }
                                 }
                             }
                         }

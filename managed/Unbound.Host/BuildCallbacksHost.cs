@@ -517,38 +517,19 @@ public static class BuildCallbacksHost
                         TargetRelativePath = rel,
                     });
                 }
-                bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
-                BuildPipeline.s_IsBuildingPlayer = true;
-                List<string> preInvoked;
-                try
-                {
-                    preInvoked = BuildCallbackPipeline.RunPreprocessBuild(loaded, report);
-                }
-                finally
-                {
-                    BuildPipeline.s_IsBuildingPlayer = prevBuilding;
-                }
+                var preInvoked = BuildCallbackPipeline.RunPreprocessBuild(loaded, report);
                 invoked = new List<string>(procInvoked.Count + preInvoked.Count);
                 invoked.AddRange(procInvoked);
                 invoked.AddRange(preInvoked);
             }
             else
             {
-                bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
-                BuildPipeline.s_IsBuildingPlayer = true;
-                try
+                invoked = request.Phase switch
                 {
-                    invoked = request.Phase switch
-                    {
-                        "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
-                        "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
-                        _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
-                    };
-                }
-                finally
-                {
-                    BuildPipeline.s_IsBuildingPlayer = prevBuilding;
-                }
+                    "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
+                    "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
+                    _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
+                };
             }
 
             return new RunBuildCallbacksResponse
