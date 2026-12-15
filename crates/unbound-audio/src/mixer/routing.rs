@@ -202,6 +202,8 @@ impl Mixer {
             suspended: false,
             last_active: self.frames,
             energy: 0.0,
+            peak_left: 0.0,
+            peak_right: 0.0,
         });
         node.update(spec, &self.config, Some(&self.plugins))?;
         self.warn_surround_reverb();
@@ -495,6 +497,16 @@ impl Mixer {
                 for lane in &mut node.lanes {
                     lane.buffer[..n * 2].fill(0.0);
                 }
+            }
+            if self.meter_enabled.load(Ordering::Relaxed) {
+                let mut pk_l = 0.0_f32;
+                let mut pk_r = 0.0_f32;
+                for frame in node.buffer[..n * 2].chunks_exact(2) {
+                    pk_l = pk_l.max(frame[0].abs());
+                    pk_r = pk_r.max(frame[1].abs());
+                }
+                node.peak_left = pk_l.max(node.peak_left * 0.88);
+                node.peak_right = pk_r.max(node.peak_right * 0.88);
             }
             if root == handle {
                 let window = config.buffer_size.max(1) as u64;

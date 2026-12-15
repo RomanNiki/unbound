@@ -294,6 +294,9 @@ pub struct Mixer {
     #[cfg(test)]
     mixed_frames: u64,
     listener_output_wanted: Arc<AtomicBool>,
+    meter_enabled: Arc<AtomicBool>,
+    master_peak_left: f32,
+    master_peak_right: f32,
     mix: Vec<f32>,
     source_buffer: Vec<f32>,
     /// True when any mixer group owns a native AudioMixer DSP plugin; renders full
@@ -398,6 +401,9 @@ impl Mixer {
             #[cfg(test)]
             mixed_frames: 0,
             listener_output_wanted: Arc::new(AtomicBool::new(false)),
+            meter_enabled: Arc::new(AtomicBool::new(false)),
+            master_peak_left: 0.0,
+            master_peak_right: 0.0,
             mix: vec![0.0; BLOCK * 2],
             source_buffer: vec![0.0; BLOCK * 2],
             has_native_mixer_plugin: false,
@@ -634,5 +640,18 @@ impl Mixer {
 
     pub(crate) fn listener_output_wanted_flag(&self) -> Arc<AtomicBool> {
         self.listener_output_wanted.clone()
+    }
+
+    pub(crate) fn meter_enabled_flag(&self) -> Arc<AtomicBool> {
+        self.meter_enabled.clone()
+    }
+
+    /// Reads the latest master & per-group linear peak amplitudes `(master_l, master_r, [(handle, l, r)])`.
+    pub fn read_meter_peaks(&self) -> (f32, f32, Vec<(u64, f32, f32)>) {
+        let mut groups = Vec::with_capacity(self.group_nodes.len());
+        for (&handle, node) in &self.group_nodes {
+            groups.push((handle, node.peak_left, node.peak_right));
+        }
+        (self.master_peak_left, self.master_peak_right, groups)
     }
 }

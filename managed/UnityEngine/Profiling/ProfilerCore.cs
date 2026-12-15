@@ -576,6 +576,66 @@ namespace Unbound.Runtime.Profiling
         static long s_AllocatedInLastFrame;
         static Recorder[] s_EndFrameScratch = Array.Empty<Recorder>();
 
+        // Zero-alloc per-phase CPU timing buckets for the Editor Profiler window.
+        // Inactive (false) whenever the Profiler window is closed so normal frames pay zero Stopwatch cost.
+        internal const byte BucketOther = 0;
+        internal const byte BucketScripts = 1;
+        internal const byte BucketPhysics = 2;
+        internal const byte BucketRendering = 3;
+        internal const byte BucketAnimation = 4;
+        internal const byte BucketAudio = 5;
+        internal const byte BucketUi = 6;
+        internal const byte BucketWait = 7;
+
+        static volatile bool s_DetailedTimingEnabled;
+        static readonly long[] s_CurrentBucketTicks = new long[8];
+        internal static float LastScriptsMs, LastPhysicsMs, LastRenderingMs, LastAnimationMs, LastAudioMs, LastUiMs, LastWaitMs;
+        internal static long LastGcAllocBytes => s_AllocatedInLastFrame;
+        internal static bool DetailedTimingEnabled
+        {
+            get => s_DetailedTimingEnabled;
+            set
+            {
+                s_DetailedTimingEnabled = value;
+                if (!value)
+                {
+                    Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
+                    LastScriptsMs = LastPhysicsMs = LastRenderingMs = LastAnimationMs = LastAudioMs = LastUiMs = LastWaitMs = 0f;
+                }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static void AddBucketTicks(byte bucket, long ticks)
+        {
+            if (ticks > 0 && bucket < 8)
+                s_CurrentBucketTicks[bucket] += ticks;
+        }
+
+        internal static byte ClassifyPlayerLoopNode(Type type)
+        {
+            if (type == null) return BucketOther;
+            string name = type.Name;
+            if (name.Contains("Physics", StringComparison.Ordinal) || name.Contains("Cloth", StringComparison.Ordinal))
+                return BucketPhysics;
+            if (name.Contains("Director", StringComparison.Ordinal) || name.Contains("Animation", StringComparison.Ordinal))
+                return BucketAnimation;
+            if (name.Contains("Audio", StringComparison.Ordinal))
+                return BucketAudio;
+            if (name.Contains("Canvas", StringComparison.Ordinal) || name.Contains("UIElements", StringComparison.Ordinal))
+                return BucketUi;
+            if (name.Contains("Render", StringComparison.Ordinal) || name.Contains("Particle", StringComparison.Ordinal)
+                || name.Contains("VFX", StringComparison.Ordinal) || name.Contains("SkinnedMesh", StringComparison.Ordinal)
+                || name.Contains("Enlighten", StringComparison.Ordinal) || name.Contains("LightProbe", StringComparison.Ordinal))
+                return BucketRendering;
+            if (name.Contains("Script", StringComparison.Ordinal) || name.Contains("Behaviour", StringComparison.Ordinal)
+                || name.Contains("Coroutine", StringComparison.Ordinal))
+                return BucketScripts;
+            if (name.Contains("Wait", StringComparison.Ordinal) || name.Contains("Present", StringComparison.Ordinal))
+                return BucketWait;
+            return BucketOther;
+        }
+
         static void RegisterBuiltinStats()
         {
             lock (s_Lock)
@@ -628,6 +688,18 @@ namespace Unbound.Runtime.Profiling
             long allocated = GC.GetTotalAllocatedBytes();
             s_AllocatedInLastFrame = allocated - s_AllocatedAtFrameStart;
             s_AllocatedAtFrameStart = allocated;
+            if (s_DetailedTimingEnabled)
+            {
+                double ticksToMs = 1000.0 / Stopwatch.Frequency;
+                LastScriptsMs = (float)(s_CurrentBucketTicks[BucketScripts] * ticksToMs);
+                LastPhysicsMs = (float)(s_CurrentBucketTicks[BucketPhysics] * ticksToMs);
+                LastRenderingMs = (float)(s_CurrentBucketTicks[BucketRendering] * ticksToMs);
+                LastAnimationMs = (float)(s_CurrentBucketTicks[BucketAnimation] * ticksToMs);
+                LastAudioMs = (float)(s_CurrentBucketTicks[BucketAudio] * ticksToMs);
+                LastUiMs = (float)(s_CurrentBucketTicks[BucketUi] * ticksToMs);
+                LastWaitMs = (float)(s_CurrentBucketTicks[BucketWait] * ticksToMs);
+                Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
+            }
             var recorders = Interlocked.Exchange(ref s_EndFrameScratch, null) ?? Array.Empty<Recorder>();
             int count = 0;
             try

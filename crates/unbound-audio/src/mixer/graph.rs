@@ -1048,6 +1048,16 @@ impl Mixer {
             zone_on,
             listener_bypass_used,
         );
+        if self.meter_enabled.load(Ordering::Relaxed) {
+            let mut pk_l = 0.0_f32;
+            let mut pk_r = 0.0_f32;
+            for frame in self.mix[..n * 2].chunks_exact(2) {
+                pk_l = pk_l.max(frame[0].abs());
+                pk_r = pk_r.max(frame[1].abs());
+            }
+            self.master_peak_left = pk_l.max(self.master_peak_left * 0.88);
+            self.master_peak_right = pk_r.max(self.master_peak_right * 0.88);
+        }
         self.frames += n as u64;
         deferred
     }

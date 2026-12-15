@@ -147,6 +147,7 @@ namespace Unbound.Runtime
             internal readonly List<Action> Actions;
             internal readonly PlayerLoopSystem.UpdateFunction Delegate;
             internal readonly int FlatIndex;
+            internal readonly byte ProfileBucket;
 
             internal CompiledNode(Type type, List<Action> actions, PlayerLoopSystem.UpdateFunction updateDelegate, int flatIndex)
             {
@@ -154,6 +155,7 @@ namespace Unbound.Runtime
                 Actions = actions;
                 Delegate = updateDelegate;
                 FlatIndex = flatIndex;
+                ProfileBucket = Profiling.ProfilerCore.ClassifyPlayerLoopNode(type);
             }
         }
 
@@ -967,10 +969,23 @@ namespace Unbound.Runtime
             MainThreadContext.Instance.RunPending();
             if (!Application.IsPlayingRuntime)
             {
+                bool timed = Profiling.ProfilerCore.DetailedTimingEnabled;
+                long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 EditorSession.RunQueuedEditModeUpdate();
                 EditorHooks.Current.RunEditorCallbacksNow();
+                if (timed)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketScripts, t1 - t0);
+                    t0 = t1;
+                }
                 if (EditorSession.InteractiveEditMode)
                     EditModeView.RenderFrame();
+                if (timed)
+                {
+                    long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, t2 - t0);
+                }
             }
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
@@ -1149,18 +1164,25 @@ namespace Unbound.Runtime
         static void RunCompiledNodes(in CompiledPhase phase, int planEngineVersion, int planKeyVersion)
         {
             var nodes = phase.Nodes;
+            bool timed = Profiling.ProfilerCore.DetailedTimingEnabled;
             for (int i = 0; i < nodes.Length; i++)
             {
                 ref readonly var node = ref nodes[i];
                 var actions = node.Actions;
                 if (s_EngineVersion != planEngineVersion && node.Type != null)
                     s_Engine.TryGetValue(node.Type, out actions);
+                long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 if (actions != null)
                     RunActions(node.Type, actions);
                 if (node.Delegate != null)
                 {
                     try { node.Delegate(); }
                     catch (Exception e) { Debug.LogException(e); }
+                }
+                if (timed)
+                {
+                    long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                    Profiling.ProfilerCore.AddBucketTicks(node.ProfileBucket, dt);
                 }
                 // A mid-phase registration of a new engine node key may target a later node in this
                 // same phase that was omitted from the compiled active list: finish via the full

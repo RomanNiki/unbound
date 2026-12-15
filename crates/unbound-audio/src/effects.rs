@@ -2184,6 +2184,9 @@ pub struct GroupNode {
     pub suspended: bool,
     pub last_active: u64,
     pub energy: f64,
+    /// Last block linear peak amplitudes (L, R) updated only when Editor VU metering is enabled.
+    pub peak_left: f32,
+    pub peak_right: f32,
 }
 impl GroupNode {
     pub fn update(

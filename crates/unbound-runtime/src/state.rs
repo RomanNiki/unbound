@@ -593,6 +593,20 @@ pub fn state() -> &'static RuntimeState {
     STATE.get().expect("the runtime state is not initialized")
 }
 
+/// Enables or disables zero-alloc per-group and master VU/peak metering in the native audio mixer.
+pub fn set_audio_meter_enabled(enabled: bool) {
+    if let Some(s) = STATE.get() {
+        s.audio.set_meter_enabled(enabled);
+    }
+}
+
+/// Reads the latest master and per-group linear peak amplitudes `(master_l, master_r, [(handle, l, r)])`.
+pub fn read_audio_meter_peaks() -> (f32, f32, Vec<(u64, f32, f32)>) {
+    STATE
+        .get()
+        .map_or_else(|| (0.0, 0.0, Vec::new()), |s| s.audio.read_meter_peaks())
+}
+
 /// Refreshes the native asset database (generating `.meta` files for new assets and rescanning
 /// external disk changes), returning the refreshed asset records.
 pub fn refresh_assets() -> Vec<serde_json::Value> {

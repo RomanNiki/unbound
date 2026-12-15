@@ -810,6 +810,7 @@ pub struct Engine {
     clip_store: Arc<RwLock<ClipStore>>,
     listener_output: SharedRing,
     listener_output_wanted: Arc<AtomicBool>,
+    meter_enabled: Arc<AtomicBool>,
     cmd_queue: Arc<LockFreeQueue<AudioCommand>>,
     retire_queue: Arc<LockFreeQueue<RetiredPayload>>,
     retire_drain_lock: Mutex<()>,
@@ -922,6 +923,7 @@ impl Engine {
         let clip_store = mixer.clip_store();
         let listener_output = mixer.listener_output_ring();
         let listener_output_wanted = mixer.listener_output_wanted_flag();
+        let meter_enabled = mixer.meter_enabled_flag();
         let configuration = AudioConfiguration {
             speaker_mode: settings.speaker_mode,
             dsp_buffer_size: settings.dsp_buffer_size,
@@ -940,6 +942,7 @@ impl Engine {
             clip_store,
             listener_output,
             listener_output_wanted,
+            meter_enabled,
             cmd_queue: Arc::new(LockFreeQueue::new()),
             retire_queue: Arc::new(LockFreeQueue::with_prealloc(32)),
             retire_drain_lock: Mutex::new(()),
@@ -967,6 +970,20 @@ impl Engine {
             .start(configuration, open_device)
             .expect("initial audio configuration has no mixer effects");
         engine
+    }
+
+    /// Enables or disables zero-alloc per-group and master VU/peak metering on the audio thread.
+    pub fn set_meter_enabled(&self, enabled: bool) {
+        self.meter_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Reads the latest master and per-group linear peak amplitudes `(master_l, master_r, groups)`.
+    pub fn read_meter_peaks(&self) -> (f32, f32, Vec<(u64, f32, f32)>) {
+        if !self.meter_enabled.load(Ordering::Acquire) {
+            return (0.0, 0.0, Vec::new());
+        }
+        let guard = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.read_meter_peaks()
     }
 
     pub fn mixer(&self) -> MutexGuard<'_, Mixer> {
