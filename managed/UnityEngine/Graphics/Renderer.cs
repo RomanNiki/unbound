@@ -1092,6 +1092,22 @@ namespace UnityEngine
             if (!anchor.IsNull) probeAnchor = resolver.Resolve(anchor, typeof(Transform)) as Transform;
             var lppv = body.Ref("m_LightProbeVolumeOverride");
             if (!lppv.IsNull) lightProbeProxyVolumeOverride = resolver.Resolve(lppv, typeof(GameObject)) as GameObject;
+            // Inline baked/realtime lightmap bindings present in built scenes (AssetBundle scenes).
+            if (body.Get("m_LightmapIndex") != null)
+            {
+                int idx = body.Int("m_LightmapIndex", 0xFFFF);
+                m_LightmapIndex = idx < 0xFFFE ? idx : idx == 0xFFFE ? idx : -1;
+            }
+            if (body.Get("m_LightmapTilingOffset") != null)
+                m_LightmapScaleOffset = body.Vector4("m_LightmapTilingOffset");
+            if (body.Get("m_LightmapIndexDynamic") != null)
+            {
+                int dyn = body.Int("m_LightmapIndexDynamic", 0xFFFF);
+                m_RealtimeLightmapIndex = dyn >= 0xFFFE ? -1 : dyn;
+                m_RealtimeLightmapFromData = BakedLighting.IsLightmapIndex(m_RealtimeLightmapIndex);
+            }
+            if (body.Get("m_LightmapTilingOffsetDynamic") != null)
+                m_RealtimeLightmapScaleOffset = body.Vector4("m_LightmapTilingOffsetDynamic");
         }
 
         internal void WriteRendererData(UnityYamlWriter.Writer w, bool includeEnabled = true)

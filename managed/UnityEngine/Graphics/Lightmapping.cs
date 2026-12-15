@@ -289,6 +289,51 @@ namespace UnityEngine
                 LightProbes.SceneLoaded(scene, lightingData, probes);
         }
 
+        /// <summary>Reads a built scene's inline <c>LightmapSettings</c> (class 157) when no
+        /// <c>LightingDataAsset</c> is referenced (e.g. a scene loaded from an AssetBundle):
+        /// <c>m_LightmapsMode</c>, <c>m_Lightmaps</c>, and <c>m_LightProbes</c> (class 258),
+        /// offsetting inline renderer/terrain lightmap indices on additive loads.</summary>
+        internal static void ReadBuiltScene(YNode body, LoadedFile file, int scene, bool setMode)
+        {
+            int offset = LightmapSettings.Count;
+            if (setMode && body.Get("m_LightmapsMode") != null)
+                LightmapSettings.lightmapsMode = (LightmapsMode)body.Int("m_LightmapsMode", (int)LightmapSettings.lightmapsMode);
+            var mapsNode = body.Get("m_Lightmaps");
+            if (mapsNode != null && file != null)
+            {
+                var maps = new List<LightmapData>();
+                foreach (var item in mapsNode.Seq())
+                {
+                    var colorRef = item.Ref("m_Lightmap");
+                    var dirRef = item.Ref("m_DirLightmap");
+                    var maskRef = item.Ref("m_ShadowMask");
+                    maps.Add(new LightmapData
+                    {
+                        m_Light = colorRef.IsNull ? null : file.Resolve(colorRef, typeof(Texture2D)) as Texture2D,
+                        m_Dir = dirRef.IsNull ? null : file.Resolve(dirRef, typeof(Texture2D)) as Texture2D,
+                        m_ShadowMask = maskRef.IsNull ? null : file.Resolve(maskRef, typeof(Texture2D)) as Texture2D,
+                    });
+                }
+                if (maps.Count > 0)
+                {
+                    LightmapSettings.Append(maps.ToArray());
+                    if (offset > 0)
+                    {
+                        foreach (var obj in file.Objects.Values)
+                        {
+                            if (obj is Renderer renderer && IsLightmapIndex(renderer.lightmapIndex))
+                                renderer.lightmapIndex += offset;
+                            else if (obj is Terrain terrain && IsLightmapIndex(terrain.lightmapIndex))
+                                terrain.lightmapIndex += offset;
+                        }
+                    }
+                }
+            }
+            var probesRef = body.Ref("m_LightProbes");
+            if (!probesRef.IsNull && file != null && file.Resolve(probesRef, typeof(LightProbes)) is LightProbes loadedProbes)
+                LightProbes.SceneLoaded(scene, loadedProbes);
+        }
+
         /// <summary>The lightmap index of a renderer that contributes to global illumination and
         /// receives it from light probes.</summary>
         const int ProbeLitLightmapIndex = 0xFFFE;
@@ -473,13 +518,21 @@ namespace UnityEngine
         }
 
         /// <summary>The scene object an entry is of: by its file id, or (in a prefab instance) by
-        /// the id Unity gives a prefab instance's object, its prefab file id XOR the instance's
-        /// (assumed, not measured).</summary>
+        /// the masked XOR of its prefab object id and instance id, falling back to
+        /// <see cref="LoadedFile.PrefabSourceObjects"/> for stripped or collision-remapped
+        /// prefab instance documents.</summary>
         internal static Object Find(LoadedFile file, JsonElement entry)
         {
             long id = entry.GetProperty("object").GetInt64();
             long prefab = entry.GetProperty("prefab").GetInt64();
-            if (prefab != 0) id = (id ^ prefab) & long.MaxValue;
+            if (prefab != 0)
+            {
+                long xorId = (id ^ prefab) & long.MaxValue;
+                if (file.Objects.TryGetValue(xorId, out var found)) return found;
+                if (file.PrefabSourceObjects != null && file.PrefabSourceObjects.TryGetValue((prefab, id), out found))
+                    return found;
+                return null;
+            }
             return file.Objects.TryGetValue(id, out var obj) ? obj : null;
         }
 

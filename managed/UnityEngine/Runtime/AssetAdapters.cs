@@ -76,6 +76,7 @@ namespace Unbound.Runtime
             Clone<CustomRenderTexture>(a => a.CloneObject());
             Read<LightingSettings>((a, b, r) => a.ReadSerialized(b, r));
             Clone<LightingSettings>(a => a.CloneObject());
+            Read<LightProbes>((a, b, r) => a.ReadSerialized(b, r));
             Read<Material>((a, b, r) => a.ReadSerialized(b, r));
             Clone<Material>(a => a.CloneObject());
             Read<Mesh>((a, b, r) => a.ReadSerialized(b, r));
