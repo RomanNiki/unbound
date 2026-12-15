@@ -3763,7 +3763,7 @@ pub(crate) const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// and fresh processes always run first-load postprocessors.
 const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlMeta`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 10;
+const YAML_DOCS_FORMAT_VERSION: u32 = 11;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 pub(crate) const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 

@@ -2488,3 +2488,167 @@ Animator:
         .collect();
     assert_eq!(m_layer0, vec![222222]);
 }
+
+#[test]
+fn prefab_instance_keeps_model_subassets_as_external_references_across_nested_prefabs() {
+    let model_guid = Guid::parse("11111111111111111111111111111111").unwrap();
+    let env_guid = Guid::parse("22222222222222222222222222222222").unwrap();
+
+    // Synthesized model asset with Mesh (43), Material (21), AnimationClip (74), and Avatar (90)
+    // referenced locally without a GUID, plus a GameObject + Transform + MeshFilter + MeshRenderer.
+    let model_prefab = "%YAML 1.1
+--- !u!43 &4300000
+Mesh:
+  m_Name: FloorMesh
+--- !u!21 &2100000
+Material:
+  m_Name: FloorMat
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: Idle
+--- !u!90 &9000000
+Avatar:
+  m_Name: RigAvatar
+--- !u!1 &100000
+GameObject:
+  m_Component:
+  - component: {fileID: 400000}
+  - component: {fileID: 3300000}
+  - component: {fileID: 2300000}
+  m_Name: Floor
+  m_IsActive: 1
+--- !u!4 &400000
+Transform:
+  m_GameObject: {fileID: 100000}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!33 &3300000
+MeshFilter:
+  m_GameObject: {fileID: 100000}
+  m_Mesh: {fileID: 4300000}
+--- !u!23 &2300000
+MeshRenderer:
+  m_GameObject: {fileID: 100000}
+  m_Materials:
+  - {fileID: 2100000}
+  m_DanglingLocal: {fileID: 999999}
+";
+    let env_prefab = "%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: EnvRoot
+  m_IsActive: 1
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1001 &20
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 11}
+    m_Modifications: []
+    m_RemovedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: 11111111111111111111111111111111, type: 3}
+";
+    let scene = "%YAML 1.1
+--- !u!1001 &60
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: 22222222222222222222222222222222, type: 3}
+";
+
+    let fixture = Fixture(
+        [
+            (model_guid, parse_documents(model_prefab).unwrap()),
+            (env_guid, parse_documents(env_prefab).unwrap()),
+        ]
+        .into(),
+    );
+
+    // 1) Outer prefab nesting the model prefab must not duplicate Mesh/Material/Clip/Avatar docs.
+    let env_docs = fixture.prefab(env_guid, &mut Vec::new()).unwrap();
+    assert!(
+        !env_docs
+            .iter()
+            .any(|d| matches!(d.class_id, 43 | 21 | 74 | 90)),
+        "sub-assets must not be cloned into outer prefab"
+    );
+    let env_filter = env_docs.iter().find(|d| d.class_id == 33).unwrap();
+    assert_eq!(
+        env_filter
+            .body
+            .path("m_Mesh.fileID")
+            .and_then(Value::as_i64),
+        Some(4300000)
+    );
+    assert_eq!(
+        env_filter.body.path("m_Mesh.guid").and_then(Value::as_guid),
+        Some(model_guid)
+    );
+    assert_eq!(
+        env_filter.body.path("m_Mesh.type").and_then(Value::as_i64),
+        Some(3)
+    );
+
+    // 2) Scene nesting the outer prefab keeps the exact same model sub-asset GUID references
+    //    without cloning sub-assets into scene-local objects.
+    let scene_docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    assert!(
+        !scene_docs
+            .iter()
+            .any(|d| matches!(d.class_id, 43 | 21 | 74 | 90)),
+        "sub-assets must not be cloned into scene"
+    );
+    let scene_filter = scene_docs.iter().find(|d| d.class_id == 33).unwrap();
+    assert_eq!(
+        scene_filter
+            .body
+            .path("m_Mesh.fileID")
+            .and_then(Value::as_i64),
+        Some(4300000)
+    );
+    assert_eq!(
+        scene_filter
+            .body
+            .path("m_Mesh.guid")
+            .and_then(Value::as_guid),
+        Some(model_guid)
+    );
+    assert_eq!(
+        scene_filter
+            .body
+            .path("m_Mesh.type")
+            .and_then(Value::as_i64),
+        Some(3)
+    );
+
+    let scene_renderer = scene_docs.iter().find(|d| d.class_id == 23).unwrap();
+    let mat_ref = &scene_renderer
+        .body
+        .get("m_Materials")
+        .unwrap()
+        .as_seq()
+        .unwrap()[0];
+    assert_eq!(mat_ref.get("fileID").and_then(Value::as_i64), Some(2100000));
+    assert_eq!(
+        mat_ref.get("guid").and_then(Value::as_guid),
+        Some(model_guid)
+    );
+    assert_eq!(mat_ref.get("type").and_then(Value::as_i64), Some(3));
+
+    // Control: dangling local ref (absent from both id_map and subasset_ids) still clears to 0.
+    assert_eq!(
+        scene_renderer
+            .body
+            .path("m_DanglingLocal.fileID")
+            .and_then(Value::as_i64),
+        Some(0)
+    );
+    assert!(scene_renderer.body.path("m_DanglingLocal.guid").is_none());
+}

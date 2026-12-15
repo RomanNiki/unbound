@@ -123,13 +123,30 @@ pub(crate) fn alloc_instance_id(instance_id: i64, source_id: i64, used: &mut Has
     }
 }
 
+/// Whether a document of a source prefab is an instantiated scene-hierarchy object (`GameObject`
+/// or `Component`, which owns an `m_GameObject` reference) rather than a persistent sub-asset
+/// (`Mesh`, `Material`, `AnimationClip`, `Avatar`, embedded `ScriptableObject`, etc.). Unity
+/// instantiates only `GameObject`s and `Component`s into each `PrefabInstance`; sub-assets stay
+/// owned by the source asset and are referenced by `(fileID, guid, type: 3)`.
+fn is_instance_object(d: &Document) -> bool {
+    d.class_id == 1 || (d.class_id != PREFAB_INSTANCE && file_id(d.body.get("m_GameObject")) != 0)
+}
+
 /// Rewrites references local to the source prefab (no guid, or the source's own guid) to the
-/// ids its objects get in the instance. A reference with the source's guid to an object that is
-/// not one of its documents (`id_map`) stays as it is: an asset of the source's import (a
-/// ScriptedImporter's meshes and materials), loaded from the asset itself. A dangling local
-/// reference (no guid, target absent from `id_map`) clears to 0 so it cannot alias an unrelated
+/// ids its objects get in the instance. A local reference to a sub-asset of the source
+/// (`subasset_ids`) becomes an external reference to the source asset (`guid`, `type: 3`) so
+/// every instance shares the persistent sub-asset instead of cloning it into the scene; a
+/// reference that already carries the source's guid to an object outside `id_map` stays as it is
+/// (a ScriptedImporter's meshes and materials). A dangling local reference (no guid, target
+/// absent from both `id_map` and `subasset_ids`) clears to 0 so it cannot alias an unrelated
 /// document in the outer file.
-fn remap_refs(value: &mut Value, source: Guid, id_map: &HashMap<i64, i64>) {
+fn remap_refs(
+    value: &mut Value,
+    source: Guid,
+    source_guid_str: &str,
+    id_map: &HashMap<i64, i64>,
+    subasset_ids: &HashSet<i64>,
+) {
     match value {
         Value::Map(m) => {
             if m.len() <= 3
@@ -148,17 +165,22 @@ fn remap_refs(value: &mut Value, source: Guid, id_map: &HashMap<i64, i64>) {
                     return;
                 }
                 if guid.is_zero() {
-                    m.insert("fileID", Value::Scalar("0".into()));
+                    if subasset_ids.contains(&file) {
+                        m.insert("guid", Value::Scalar(source_guid_str.to_string()));
+                        m.insert("type", Value::Scalar("3".into()));
+                    } else {
+                        m.insert("fileID", Value::Scalar("0".into()));
+                    }
                     return;
                 }
             }
             for (_, v) in m.0.iter_mut() {
-                remap_refs(v, source, id_map);
+                remap_refs(v, source, source_guid_str, id_map, subasset_ids);
             }
         }
         Value::Seq(items) => {
             for v in items.iter_mut() {
-                remap_refs(v, source, id_map);
+                remap_refs(v, source, source_guid_str, id_map, subasset_ids);
             }
         }
         _ => {}
@@ -249,6 +271,7 @@ pub fn flatten_owned(
     // Built at the first instance whose source does not load.
     let mut index: Option<PlaceholderIndex<'_>> = None;
     let mut id_map: HashMap<i64, i64> = HashMap::new();
+    let mut subasset_ids: HashSet<i64> = HashSet::new();
     for idx in 0..initial_len {
         if out[idx].class_id != PREFAB_INSTANCE {
             continue;
@@ -302,8 +325,13 @@ pub fn flatten_owned(
         };
         let instance_stripped = stripped.get(&p);
         id_map.clear();
+        subasset_ids.clear();
         id_map.reserve(source.len());
         for d in source.iter().filter(|d| d.class_id != PREFAB_INSTANCE) {
+            if !is_instance_object(d) {
+                subasset_ids.insert(d.file_id);
+                continue;
+            }
             let s = d.file_id;
             id_map.entry(s).or_insert_with(|| {
                 instance_stripped
@@ -315,12 +343,18 @@ pub fn flatten_owned(
         let map_id = |s: i64| id_map.get(&s).copied().unwrap_or(0);
         let source_guid_str = source_guid.to_string();
         let instance_str = p.to_string();
-        let mut objects: Vec<Document> = Vec::with_capacity(source.len());
-        for d in source.iter().filter(|d| d.class_id != PREFAB_INSTANCE) {
+        let mut objects: Vec<Document> = Vec::with_capacity(id_map.len());
+        for d in source.iter().filter(|d| is_instance_object(d)) {
             let mut d = d.clone();
             let source_id = d.file_id;
             d.file_id = map_id(source_id);
-            remap_refs(&mut d.body, source_guid, &id_map);
+            remap_refs(
+                &mut d.body,
+                source_guid,
+                &source_guid_str,
+                &id_map,
+                &subasset_ids,
+            );
             link_to_source(&mut d.body, source_id, &source_guid_str, &instance_str);
             objects.push(d);
         }
