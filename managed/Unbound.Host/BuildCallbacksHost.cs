@@ -1379,7 +1379,10 @@ public static class BuildCallbacksHost
                     && allSerializableTypes.Contains((elemAsm, elemFull))
                     && !unityObjectTypes.Contains((elemAsm, elemFull)))
                 {
-                    string rdName = $"System.Collections.Generic.List`1[[{elemFull}, {elemAsm}]]";
+                    // rd.xml uses CLR nested-type syntax (`Outer+Inner`), whereas GetFullTypeName
+                    // uses ILLinker syntax (`Outer/Inner`).
+                    string clrElemFull = elemFull.Replace('/', '+');
+                    string rdName = $"System.Collections.Generic.List`1[[{clrElemFull}, {elemAsm}]]";
                     if (emitted.Add(rdName))
                         output.Add(rdName);
                 }
@@ -1422,7 +1425,7 @@ public static class BuildCallbacksHost
             {
                 var parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
                 if (parent == null || string.IsNullOrEmpty(parent.FullName)) return null;
-                full = parent.FullName + "+" + name;
+                full = parent.FullName + "/" + name;
                 asm = parent.Assembly;
             }
             else

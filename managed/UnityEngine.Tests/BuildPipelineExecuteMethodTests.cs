@@ -975,7 +975,11 @@ namespace UnityEngine.Tests
                         public sealed class MapRow : SamplePlugin.BaseEntity
                         {
                             public List<SubItem> SubItems;
+                            public List<NestedItem> NestedItems;
                             public List<NotSerializable> Ignored;
+
+                            [Serializable]
+                            public sealed class NestedItem { public string Name; }
                         }
                         [Serializable]
                         public sealed class SubItem { public int Id; }
@@ -998,6 +1002,7 @@ namespace UnityEngine.Tests
 
                 Assert.Contains("System.Collections.Generic.List`1[[SamplePlugin.BaseEntity, SamplePlugin.Base]]", resp.BinaryFormatterRdTypes);
                 Assert.Contains("System.Collections.Generic.List`1[[SampleGame.SubItem, SampleGame.BfLoader]]", resp.BinaryFormatterRdTypes);
+                Assert.Contains("System.Collections.Generic.List`1[[SampleGame.MapRow+NestedItem, SampleGame.BfLoader]]", resp.BinaryFormatterRdTypes);
                 Assert.DoesNotContain("System.Collections.Generic.List`1[[SampleGame.NotSerializable, SampleGame.BfLoader]]", resp.BinaryFormatterRdTypes);
             }
             finally
