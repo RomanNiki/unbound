@@ -1008,8 +1008,16 @@ fn surface_options_and_fog_are_not_partial_known_spaces() {
     scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
     scratch.write("Assets/Surface.shader", "Shader \"Tests/SurfaceOptions\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert dualforward\nENDCG } }");
     scratch.write(
-        "Assets/Fog.shader",
-        r#"Shader "Tests/Fog" { SubShader { Fog { Mode Off } Pass { Color (1,1,1,1) } } }"#,
+        "Assets/FogOff.shader",
+        r#"Shader "Tests/FogOff" { SubShader { Fog { Mode Off } Pass { Color (1,1,1,1) } } }"#,
+    );
+    scratch.write(
+        "Assets/FogGlobal.shader",
+        r#"Shader "Tests/FogGlobal" { SubShader { Fog { Mode Global } Pass { Color (1,1,1,1) } } }"#,
+    );
+    scratch.write(
+        "Assets/FogUnrecognized.shader",
+        r#"Shader "Tests/FogUnrecognized" { SubShader { Fog { Mode Bogus } Pass { Color (1,1,1,1) } } }"#,
     );
     let provider = Provider::new(inputs(
         &scratch,
@@ -1019,12 +1027,43 @@ fn surface_options_and_fog_are_not_partial_known_spaces() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
-    for name in ["Tests/SurfaceOptions", "Tests/Fog"] {
+    for name in ["Tests/SurfaceOptions", "Tests/FogUnrecognized"] {
         let answer = ask(&provider, name);
         assert_eq!(answer["keywords_known"], false, "{name}: {answer}");
         assert_eq!(answer["keywords"], json!([]), "{name}");
         assert!(!answer["reason"].as_str().unwrap().is_empty(), "{name}");
     }
+    let fog_off = ask(&provider, "Tests/FogOff");
+    assert_eq!(fog_off["keywords_known"], true, "Tests/FogOff: {fog_off}");
+    let fog_off_names: Vec<&str> = fog_off["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        fog_off_names,
+        [
+            "STEREO_INSTANCING_ON",
+            "UNITY_SINGLE_PASS_STEREO",
+            "STEREO_MULTIVIEW_ON",
+            "STEREO_CUBEMAP_RENDER_ON",
+        ]
+    );
+    let fog_global = ask(&provider, "Tests/FogGlobal");
+    assert_eq!(
+        fog_global["keywords_known"], true,
+        "Tests/FogGlobal: {fog_global}"
+    );
+    let fog_global_names: Vec<&str> = fog_global["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert!(fog_global_names.contains(&"FOG_LINEAR"));
+    assert!(fog_global_names.contains(&"FOG_EXP"));
+    assert!(fog_global_names.contains(&"FOG_EXP2"));
     assert_eq!(
         ask(&provider, "Tests/SurfaceOptions")["subshaders_known"],
         false
