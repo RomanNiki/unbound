@@ -295,6 +295,23 @@ namespace UnityEngine.Tests
                 Assert.Empty(AssetDatabase.GetLabels(default(GUID)));
                 Assert.Empty(AssetDatabase.GetLabels(gUnknown));
 
+                // AssetImporter resolves to its asset path and labels (as used by AssetImporter.GetAtPath + GetLabels/SetLabels).
+                var importer = AssetImporter.FromMeta("Assets/Data/Other/A.txt", guidA, "TextScriptImporter",
+                    new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() }, cloneSettings: false);
+                try
+                {
+                    Assert.Equal("Assets/Data/Other/A.txt", AssetDatabase.GetAssetPath(importer));
+                    Assert.Equal("Assets/Data/Other/A.txt", AssetDatabase.GetAssetPath(importer.GetInstanceID()));
+                    Assert.Equal(new[] { "Alpha", "Beta" }, AssetDatabase.GetLabels(importer));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(importer, true);
+                }
+                // Control: destroyed importer returns empty path and empty labels.
+                Assert.Equal("", AssetDatabase.GetAssetPath(importer));
+                Assert.Empty(AssetDatabase.GetLabels(importer));
+
                 // GUIDToAssetPath_Internal matches GUIDToAssetPath.
                 Assert.Equal("Assets/Data/Other/A.txt", AssetDatabase.GUIDToAssetPath_Internal(gA));
                 Assert.Equal("", AssetDatabase.GUIDToAssetPath_Internal(default));

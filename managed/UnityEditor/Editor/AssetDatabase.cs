@@ -1009,6 +1009,15 @@ namespace UnityEditor
         public static string GetAssetPath(Object assetObject)
         {
             if (assetObject == null) return "";
+            if (assetObject is AssetImporter importer)
+            {
+                if (!string.IsNullOrEmpty(importer.m_Guid))
+                {
+                    var byGuid = GUIDToAssetPath(importer.m_Guid);
+                    if (!string.IsNullOrEmpty(byGuid)) return byGuid;
+                }
+                return importer.m_AssetPath ?? "";
+            }
             if (SettingsAssets.Of(assetObject) is SettingsFile settings) return settings.AssetPath;
             if (assetObject is LightingDataAsset lightingData)
                 return lightingData.ProjectGuid != null ? GUIDToAssetPath(lightingData.ProjectGuid)
