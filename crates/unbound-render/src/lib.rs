@@ -15,6 +15,7 @@
 
 pub mod async_shader_config;
 pub mod commands;
+pub mod frame_debugger;
 pub mod protocol;
 pub mod stats;
 

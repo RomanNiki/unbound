@@ -999,6 +999,63 @@ impl UnityRenderer {
                 self.frame.frame_stats.shadow_passes =
                     self.frame.frame_stats.shadow_passes.saturating_add(1);
             }
+            let frame_debug_active = self.frame.frame_debug_active;
+            let frame_debug_limit = if frame_debug_active {
+                crate::frame_debugger::effective_step_limit_for_frame(
+                    self.frame.frame_is_scene_view,
+                )
+            } else {
+                0
+            };
+            let current_debug_pass_idx = if frame_debug_active {
+                let idx = self.frame.frame_debug_passes.len() as u32;
+                let label = if is_shadow_pass {
+                    format!(
+                        "Shadows.RenderShadowMap ({}x{})",
+                        pass.target.width, pass.target.height
+                    )
+                } else if pass.target.screen_like {
+                    if self.frame.frame_is_scene_view {
+                        format!(
+                            "Scene Camera ({}x{})",
+                            pass.target.width, pass.target.height
+                        )
+                    } else {
+                        format!("Game Camera ({}x{})", pass.target.width, pass.target.height)
+                    }
+                } else {
+                    format!(
+                        "RenderTarget Pass ({}x{})",
+                        pass.target.width, pass.target.height
+                    )
+                };
+                self.frame
+                    .frame_debug_passes
+                    .push(crate::frame_debugger::FrameDebugPassInfo {
+                        pass_index: idx,
+                        label,
+                        is_shadow_pass,
+                        is_scene_view: self.frame.frame_is_scene_view,
+                        width: pass.target.width,
+                        height: pass.target.height,
+                        samples: pass.target.samples,
+                        color_format: pass
+                            .target
+                            .format
+                            .map(|f| format!("{f:?}"))
+                            .unwrap_or_else(|| "None".to_string()),
+                        depth_format: pass
+                            .target
+                            .depth_format
+                            .map(|f| format!("{f:?}"))
+                            .unwrap_or_else(|| "None".to_string()),
+                        first_event: self.frame.frame_debug_draw_cursor + 1,
+                        draw_count: 0,
+                    });
+                Some(idx)
+            } else {
+                None
+            };
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("unbound pass"),
                 color_attachments: colors,
@@ -1118,161 +1175,277 @@ impl UnityRenderer {
                         let Some(uniform_group) = self.shaders.compiled.uniform_group(id) else {
                             continue;
                         };
+                        let prev_set_passes = self.frame.frame_stats.set_pass_calls;
+                        let mut skip_gpu_draw = false;
+                        let debug_event_index = if frame_debug_active {
+                            self.frame.frame_debug_draw_cursor =
+                                self.frame.frame_debug_draw_cursor.saturating_add(1);
+                            let ev = self.frame.frame_debug_draw_cursor;
+                            if frame_debug_limit > 0 && ev > frame_debug_limit {
+                                skip_gpu_draw = true;
+                            }
+                            ev
+                        } else {
+                            0
+                        };
                         let (offsets, count) = program_offsets.dynamic_offsets(d.offset);
-                        match &d.bindings {
-                            DrawBindings::Srp(bundle)
-                                if current_srp_bundle == Some(Arc::as_ptr(bundle)) =>
-                            {
-                                rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                            }
-                            DrawBindings::Srp(bundle) => {
-                                if current_pipeline != Some(&bundle.pipeline) {
-                                    rp.set_pipeline(&bundle.pipeline);
-                                    current_pipeline = Some(&bundle.pipeline);
-                                    self.frame.frame_stats.set_pass_calls =
-                                        self.frame.frame_stats.set_pass_calls.saturating_add(1);
-                                }
-                                rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                                if current_group1 != Some(&bundle.material) {
-                                    rp.set_bind_group(1, &bundle.material, &[]);
-                                    current_group1 = Some(&bundle.material);
-                                }
-                                if let Some(texture) = &bundle.texture
-                                    && current_group2 != Some(texture)
+                        if !skip_gpu_draw {
+                            match &d.bindings {
+                                DrawBindings::Srp(bundle)
+                                    if current_srp_bundle == Some(Arc::as_ptr(bundle)) =>
                                 {
-                                    rp.set_bind_group(2, texture, &[]);
-                                    current_group2 = Some(texture);
+                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
                                 }
-                                if let Some(buffers) = &bundle.buffers
-                                    && current_group3 != Some(buffers)
+                                DrawBindings::Srp(bundle) => {
+                                    if current_pipeline != Some(&bundle.pipeline) {
+                                        rp.set_pipeline(&bundle.pipeline);
+                                        current_pipeline = Some(&bundle.pipeline);
+                                        self.frame.frame_stats.set_pass_calls =
+                                            self.frame.frame_stats.set_pass_calls.saturating_add(1);
+                                    }
+                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                    if current_group1 != Some(&bundle.material) {
+                                        rp.set_bind_group(1, &bundle.material, &[]);
+                                        current_group1 = Some(&bundle.material);
+                                    }
+                                    if let Some(texture) = &bundle.texture
+                                        && current_group2 != Some(texture)
+                                    {
+                                        rp.set_bind_group(2, texture, &[]);
+                                        current_group2 = Some(texture);
+                                    }
+                                    if let Some(buffers) = &bundle.buffers
+                                        && current_group3 != Some(buffers)
+                                    {
+                                        rp.set_bind_group(3, buffers, &[]);
+                                        current_group3 = Some(buffers);
+                                    }
+                                    current_srp_bundle = Some(Arc::as_ptr(bundle));
+                                }
+                                DrawBindings::Owned {
+                                    pipeline,
+                                    material,
+                                    texture,
+                                    buffers,
+                                } => {
+                                    current_srp_bundle = None;
+                                    if current_pipeline != Some(pipeline) {
+                                        rp.set_pipeline(pipeline);
+                                        current_pipeline = Some(pipeline);
+                                        self.frame.frame_stats.set_pass_calls =
+                                            self.frame.frame_stats.set_pass_calls.saturating_add(1);
+                                    }
+                                    rp.set_bind_group(0, uniform_group, &offsets[..count]);
+                                    if current_group1 != Some(material) {
+                                        rp.set_bind_group(1, material, &[]);
+                                        current_group1 = Some(material);
+                                    }
+                                    if let Some(texture) = texture
+                                        && current_group2 != Some(texture)
+                                    {
+                                        rp.set_bind_group(2, texture, &[]);
+                                        current_group2 = Some(texture);
+                                    }
+                                    if let Some(buffers) = buffers
+                                        && current_group3 != Some(buffers)
+                                    {
+                                        rp.set_bind_group(3, buffers, &[]);
+                                        current_group3 = Some(buffers);
+                                    }
+                                }
+                            }
+                            let mask = d.vertex_stream_mask;
+                            if mask != 0 {
+                                let first = u64::from(d.first_bound_vertex);
+                                if mask & resources::VERTEX_STREAM_POS != 0 {
+                                    let off = first * size_of::<resources::PositionVertex>() as u64;
+                                    if current_vb[0] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(0, d.vertex.slice(off..));
+                                        current_vb[0] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_UV0 != 0 {
+                                    let off = d.vertex_sections.uv0_offset
+                                        + first * size_of::<resources::Uv0Vertex>() as u64;
+                                    if current_vb[1] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(1, d.vertex.slice(off..));
+                                        current_vb[1] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_NT != 0 {
+                                    let off = d.vertex_sections.nt_offset
+                                        + first
+                                            * size_of::<resources::NormalTangentVertex>() as u64;
+                                    if current_vb[2] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(2, d.vertex.slice(off..));
+                                        current_vb[2] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_CUV != 0 {
+                                    let off = d.vertex_sections.cuv_offset
+                                        + first * size_of::<resources::ColorUv123Vertex>() as u64;
+                                    if current_vb[3] != Some((&d.vertex, off)) {
+                                        rp.set_vertex_buffer(3, d.vertex.slice(off..));
+                                        current_vb[3] = Some((&d.vertex, off));
+                                    }
+                                }
+                                if mask & resources::VERTEX_STREAM_EXTRA != 0
+                                    && let Some(extra) = &d.extra
                                 {
-                                    rp.set_bind_group(3, buffers, &[]);
-                                    current_group3 = Some(buffers);
+                                    let off = first * size_of::<resources::ExtraVertex>() as u64;
+                                    if current_vb[4] != Some((extra, off)) {
+                                        rp.set_vertex_buffer(4, extra.slice(off..));
+                                        current_vb[4] = Some((extra, off));
+                                    }
                                 }
-                                current_srp_bundle = Some(Arc::as_ptr(bundle));
                             }
-                            DrawBindings::Owned {
-                                pipeline,
-                                material,
-                                texture,
-                                buffers,
-                            } => {
-                                current_srp_bundle = None;
-                                if current_pipeline != Some(pipeline) {
-                                    rp.set_pipeline(pipeline);
-                                    current_pipeline = Some(pipeline);
-                                    self.frame.frame_stats.set_pass_calls =
-                                        self.frame.frame_stats.set_pass_calls.saturating_add(1);
+                            if current_ib != Some((&d.index, d.index_format)) {
+                                rp.set_index_buffer(d.index.slice(..), d.index_format);
+                                current_ib = Some((&d.index, d.index_format));
+                            }
+                            if current_stencil != Some(d.stencil_ref) {
+                                rp.set_stencil_reference(d.stencil_ref);
+                                current_stencil = Some(d.stencil_ref);
+                            }
+                            let s = stored_rect(d.scissor);
+                            if current_scissor != Some(s) {
+                                rp.set_scissor_rect(s[0], s[1], s[2], s[3]);
+                                current_scissor = Some(s);
+                            }
+                            match &d.indirect {
+                                Some((args, offset, true)) => {
+                                    rp.draw_indexed_indirect(args, *offset)
                                 }
-                                rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                                if current_group1 != Some(material) {
-                                    rp.set_bind_group(1, material, &[]);
-                                    current_group1 = Some(material);
-                                }
-                                if let Some(texture) = texture
-                                    && current_group2 != Some(texture)
-                                {
-                                    rp.set_bind_group(2, texture, &[]);
-                                    current_group2 = Some(texture);
-                                }
-                                if let Some(buffers) = buffers
-                                    && current_group3 != Some(buffers)
-                                {
-                                    rp.set_bind_group(3, buffers, &[]);
-                                    current_group3 = Some(buffers);
-                                }
+                                Some((args, offset, false)) => rp.draw_indirect(args, *offset),
+                                None => rp.draw_indexed(
+                                    d.range.clone(),
+                                    d.base_vertex,
+                                    d.first_instance..d.first_instance.saturating_add(d.instances),
+                                ),
                             }
                         }
-                        let mask = d.vertex_stream_mask;
-                        if mask != 0 {
-                            let first = u64::from(d.first_bound_vertex);
-                            if mask & resources::VERTEX_STREAM_POS != 0 {
-                                let off = first * size_of::<resources::PositionVertex>() as u64;
-                                if current_vb[0] != Some((&d.vertex, off)) {
-                                    rp.set_vertex_buffer(0, d.vertex.slice(off..));
-                                    current_vb[0] = Some((&d.vertex, off));
-                                }
-                            }
-                            if mask & resources::VERTEX_STREAM_UV0 != 0 {
-                                let off = d.vertex_sections.uv0_offset
-                                    + first * size_of::<resources::Uv0Vertex>() as u64;
-                                if current_vb[1] != Some((&d.vertex, off)) {
-                                    rp.set_vertex_buffer(1, d.vertex.slice(off..));
-                                    current_vb[1] = Some((&d.vertex, off));
-                                }
-                            }
-                            if mask & resources::VERTEX_STREAM_NT != 0 {
-                                let off = d.vertex_sections.nt_offset
-                                    + first * size_of::<resources::NormalTangentVertex>() as u64;
-                                if current_vb[2] != Some((&d.vertex, off)) {
-                                    rp.set_vertex_buffer(2, d.vertex.slice(off..));
-                                    current_vb[2] = Some((&d.vertex, off));
-                                }
-                            }
-                            if mask & resources::VERTEX_STREAM_CUV != 0 {
-                                let off = d.vertex_sections.cuv_offset
-                                    + first * size_of::<resources::ColorUv123Vertex>() as u64;
-                                if current_vb[3] != Some((&d.vertex, off)) {
-                                    rp.set_vertex_buffer(3, d.vertex.slice(off..));
-                                    current_vb[3] = Some((&d.vertex, off));
-                                }
-                            }
-                            if mask & resources::VERTEX_STREAM_EXTRA != 0
-                                && let Some(extra) = &d.extra
-                            {
-                                let off = first * size_of::<resources::ExtraVertex>() as u64;
-                                if current_vb[4] != Some((extra, off)) {
-                                    rp.set_vertex_buffer(4, extra.slice(off..));
-                                    current_vb[4] = Some((extra, off));
-                                }
-                            }
-                        }
-                        if current_ib != Some((&d.index, d.index_format)) {
-                            rp.set_index_buffer(d.index.slice(..), d.index_format);
-                            current_ib = Some((&d.index, d.index_format));
-                        }
-                        if current_stencil != Some(d.stencil_ref) {
-                            rp.set_stencil_reference(d.stencil_ref);
-                            current_stencil = Some(d.stencil_ref);
-                        }
-                        let s = stored_rect(d.scissor);
-                        if current_scissor != Some(s) {
-                            rp.set_scissor_rect(s[0], s[1], s[2], s[3]);
-                            current_scissor = Some(s);
-                        }
-                        match &d.indirect {
-                            Some((args, offset, true)) => rp.draw_indexed_indirect(args, *offset),
-                            Some((args, offset, false)) => rp.draw_indirect(args, *offset),
-                            None => rp.draw_indexed(
-                                d.range.clone(),
-                                d.base_vertex,
-                                d.first_instance..d.first_instance.saturating_add(d.instances),
-                            ),
-                        }
-                        self.frame.frame_stats.draw_calls =
-                            self.frame.frame_stats.draw_calls.saturating_add(1);
-                        self.frame.frame_stats.batches =
-                            self.frame.frame_stats.batches.saturating_add(1);
                         let instances = u64::from(d.instances.max(1));
                         let idx_count = d.range.len() as u64;
-                        self.frame.frame_stats.triangles = self
-                            .frame
-                            .frame_stats
-                            .triangles
-                            .saturating_add((idx_count / 3).saturating_mul(instances));
+                        let tri_count = (idx_count / 3).saturating_mul(instances);
                         let vtx_count = if d.vertex_sections.vertices > 0 {
                             u64::from(d.vertex_sections.vertices)
                         } else {
                             idx_count
                         };
-                        self.frame.frame_stats.vertices = self
-                            .frame
-                            .frame_stats
-                            .vertices
-                            .saturating_add(vtx_count.saturating_mul(instances));
-                        if is_shadow_pass {
-                            self.frame.frame_stats.shadow_caster_draws =
-                                self.frame.frame_stats.shadow_caster_draws.saturating_add(1);
+                        if !skip_gpu_draw {
+                            self.frame.frame_stats.draw_calls =
+                                self.frame.frame_stats.draw_calls.saturating_add(1);
+                            self.frame.frame_stats.batches =
+                                self.frame.frame_stats.batches.saturating_add(1);
+                            self.frame.frame_stats.triangles =
+                                self.frame.frame_stats.triangles.saturating_add(tri_count);
+                            self.frame.frame_stats.vertices = self
+                                .frame
+                                .frame_stats
+                                .vertices
+                                .saturating_add(vtx_count.saturating_mul(instances));
+                            if is_shadow_pass {
+                                self.frame.frame_stats.shadow_caster_draws =
+                                    self.frame.frame_stats.shadow_caster_draws.saturating_add(1);
+                            }
+                            if frame_debug_active {
+                                self.frame.frame_debug_executed_draws =
+                                    self.frame.frame_debug_executed_draws.saturating_add(1);
+                            }
+                        }
+                        if frame_debug_active && let Some(pidx) = current_debug_pass_idx {
+                            if let Some(pinfo) =
+                                self.frame.frame_debug_passes.get_mut(pidx as usize)
+                            {
+                                pinfo.draw_count = pinfo.draw_count.saturating_add(1);
+                            }
+                            let set_pass_changed =
+                                self.frame.frame_stats.set_pass_calls != prev_set_passes;
+                            let (
+                                shader_name,
+                                pass_name,
+                                light_mode,
+                                mesh_handle,
+                                material_handle,
+                                submesh,
+                                topology,
+                                cull,
+                                zwrite,
+                                ztest,
+                                blend,
+                                blend_op,
+                                color_mask,
+                                stencil_enabled,
+                                stencil_ref,
+                                wireframe,
+                            ) = if let Some(meta) = d.debug_meta.as_deref() {
+                                (
+                                    meta.shader_name.clone(),
+                                    meta.pass_name.clone(),
+                                    meta.light_mode.clone(),
+                                    meta.mesh_handle,
+                                    meta.material_handle,
+                                    meta.submesh,
+                                    meta.topology,
+                                    meta.cull,
+                                    meta.zwrite,
+                                    meta.ztest,
+                                    meta.blend,
+                                    meta.blend_op,
+                                    meta.color_mask,
+                                    meta.stencil_enabled,
+                                    meta.stencil_ref,
+                                    meta.wireframe,
+                                )
+                            } else {
+                                (
+                                    "Unknown Shader".to_string(),
+                                    "Pass 0".to_string(),
+                                    String::new(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    2,
+                                    true,
+                                    4,
+                                    None,
+                                    [0, 0],
+                                    15,
+                                    false,
+                                    d.stencil_ref,
+                                    false,
+                                )
+                            };
+                            self.frame.frame_debug_events.push(
+                                crate::frame_debugger::FrameDebugDrawEvent {
+                                    event_index: debug_event_index,
+                                    pass_index: pidx,
+                                    shader_name,
+                                    pass_name,
+                                    light_mode,
+                                    mesh_handle,
+                                    material_handle,
+                                    submesh,
+                                    vertex_count: vtx_count.min(u64::from(u32::MAX)) as u32,
+                                    index_count: idx_count.min(u64::from(u32::MAX)) as u32,
+                                    triangle_count: tri_count,
+                                    instances: d.instances.max(1),
+                                    viewport: d.viewport,
+                                    topology,
+                                    cull,
+                                    zwrite,
+                                    ztest,
+                                    blend,
+                                    blend_op,
+                                    color_mask,
+                                    stencil_enabled,
+                                    stencil_ref,
+                                    wireframe,
+                                    set_pass_changed,
+                                    is_shadow_pass,
+                                },
+                            );
                         }
                     }
                 }

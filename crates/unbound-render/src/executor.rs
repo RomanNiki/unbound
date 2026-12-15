@@ -300,6 +300,8 @@ struct PlannedDraw {
     window: Option<WindowCopy>,
     /// Whether this draw's program binds a writable storage buffer (false on SRP cache hits).
     writes_buffers: bool,
+    /// Optional Frame Debugger metadata; `None` whenever Frame Debugger is disabled (zero allocs).
+    debug_meta: Option<Box<crate::frame_debugger::FrameDebugDrawMeta>>,
 }
 
 /// What a draw plans, in its passes' order.
@@ -886,6 +888,11 @@ struct FramePresentationAndTelemetry {
     frame_is_scene_view: bool,
     frame_stats: crate::RenderStats,
     frame_started: Instant,
+    frame_debug_active: bool,
+    frame_debug_draw_cursor: u32,
+    frame_debug_executed_draws: u32,
+    frame_debug_passes: Vec<crate::frame_debugger::FrameDebugPassInfo>,
+    frame_debug_events: Vec<crate::frame_debugger::FrameDebugDrawEvent>,
     started: Instant,
     warned: rustc_hash::FxHashSet<WarnKey>,
     /// Whether the instances an instance multiplier adds to mesh instancing were warned of

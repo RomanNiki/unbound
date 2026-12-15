@@ -29,6 +29,7 @@ pub mod presentation;
 pub mod prewarm;
 pub mod realtime_gi;
 pub use unbound_render::commands as render_commands;
+pub use unbound_render::frame_debugger;
 pub use unbound_render::protocol as render_protocol;
 pub mod scene_prefetch;
 pub mod scripted;

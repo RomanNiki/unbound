@@ -102,6 +102,16 @@ impl UnityRenderer {
                         self.frame.frame_is_scene_view = false;
                         self.frame.frame_stats = crate::RenderStats::default();
                         self.frame.frame_started = Instant::now();
+                        self.frame.frame_debug_active = crate::frame_debugger::is_enabled();
+                        self.frame.frame_debug_draw_cursor = 0;
+                        self.frame.frame_debug_executed_draws = 0;
+                        if self.frame.frame_debug_active
+                            || !self.frame.frame_debug_passes.is_empty()
+                            || !self.frame.frame_debug_events.is_empty()
+                        {
+                            self.frame.frame_debug_passes.clear();
+                            self.frame.frame_debug_events.clear();
+                        }
                         self.targets.prev_screen_slot = Some(self.targets.screen_slot);
                         let mut next_slot =
                             (self.targets.screen_slot + 1) % self.targets.screens.len();
@@ -2277,6 +2287,31 @@ impl UnityRenderer {
                 if let Some(game_slot) = self.frame.presented_game.as_ref() {
                     *game_slot.lock().unwrap() = Some(entry.clone());
                 }
+            }
+            if self.frame.frame_debug_active {
+                let mut total_tris = 0u64;
+                let mut total_verts = 0u64;
+                for ev in &self.frame.frame_debug_events {
+                    total_tris = total_tris.saturating_add(ev.triangle_count);
+                    total_verts = total_verts.saturating_add(
+                        u64::from(ev.vertex_count).saturating_mul(u64::from(ev.instances.max(1))),
+                    );
+                }
+                crate::frame_debugger::publish_snapshot(
+                    crate::frame_debugger::FrameDebuggerSnapshot {
+                        frame_number: self.frame.frame_number,
+                        is_scene_view: self.frame.frame_is_scene_view,
+                        target_width: self.targets.screen_size.0,
+                        target_height: self.targets.screen_size.1,
+                        total_draws: self.frame.frame_debug_draw_cursor,
+                        executed_draws: self.frame.frame_debug_executed_draws,
+                        set_pass_calls: self.frame.frame_stats.set_pass_calls,
+                        total_triangles: total_tris,
+                        total_vertices: total_verts,
+                        passes: self.frame.frame_debug_passes.clone(),
+                        events: self.frame.frame_debug_events.clone(),
+                    },
+                );
             }
             *self.frame.presented.lock().unwrap() = Some(entry);
         }

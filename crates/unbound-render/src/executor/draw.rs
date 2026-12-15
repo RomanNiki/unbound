@@ -876,6 +876,7 @@ impl UnityRenderer {
             indirect: None,
             window,
             writes_buffers: false,
+            debug_meta: None,
         })
     }
 
@@ -895,6 +896,9 @@ impl UnityRenderer {
         shape: DrawShape,
         is_indirect_args: bool,
     ) -> SimpleSrpResult {
+        if crate::frame_debugger::is_enabled() {
+            return SimpleSrpResult::Miss;
+        }
         let (tw, th) = (target.width, target.height);
         let (viewport, viewport_scissor) = self.clamped_viewport_and_scissor(tw, th);
         if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
@@ -2547,6 +2551,48 @@ impl UnityRenderer {
                     }
                 }
             }
+            let debug_meta = if crate::frame_debugger::is_enabled() {
+                let mut eff_state = pass.state;
+                let mut eff_stencil_ref = stencil_ref;
+                if let Some(ov) = self.state.state_override.as_ref() {
+                    eff_stencil_ref = apply_override(&mut eff_state, eff_stencil_ref, ov);
+                }
+                let eff_topo = shape.topology.unwrap_or(sub.topology);
+                let topo_u8 = match eff_topo {
+                    resources::Topology::Triangles => 0u8,
+                    resources::Topology::Lines => 1u8,
+                    resources::Topology::LineStrip => 2u8,
+                    resources::Topology::Points => 3u8,
+                };
+                let pass_name = draw_lab
+                    .passes
+                    .get(pass_index)
+                    .map(|p| p.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Pass {pass_index}"));
+                Some(Box::new(crate::frame_debugger::FrameDebugDrawMeta {
+                    shader_name: resolved.shader.clone(),
+                    pass_name,
+                    light_mode: pass.program.light_mode.clone().unwrap_or_default(),
+                    mesh_handle: draw.mesh,
+                    material_handle: draw.material,
+                    submesh: draw.submesh.max(0) as u32,
+                    pass_index: pass_index as i32,
+                    topology: topo_u8,
+                    cull: eff_state.cull,
+                    zwrite: eff_state.zwrite,
+                    ztest: eff_state.ztest,
+                    blend: eff_state.blend,
+                    blend_op: eff_state.blend_op,
+                    color_mask: eff_state.color_mask,
+                    stencil_enabled: eff_state.stencil.is_some(),
+                    stencil_ref: eff_stencil_ref,
+                    wireframe: self.state.wireframe || eff_state.wireframe,
+                }))
+            } else {
+                None
+            };
             planned.push(Planned::Draw(PlannedDraw {
                 bindings: DrawBindings::Owned {
                     pipeline,
@@ -2579,6 +2625,7 @@ impl UnityRenderer {
                 indirect: None,
                 window,
                 writes_buffers,
+                debug_meta,
             }));
         }
         self.batch.pass_indices_scratch = pass_indices;
