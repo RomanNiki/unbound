@@ -12,7 +12,7 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 2;
+const IOS_UTEX_CACHE_VERSION: u32 = 3;
 const IOS_UMESH_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1442,7 +1442,7 @@ fn pack_single_texture(
             ]
         };
         if imported.sprites.is_empty() {
-            let ppu = imported.settings.sprite.pixels_per_unit.max(1.0);
+            let ppu = (imported.settings.sprite.pixels_per_unit * scale_x).max(0.0001);
             let pivot = single_sprite_alignment_pivot(
                 imported.settings.sprite.alignment,
                 imported.settings.sprite.pivot,
@@ -1475,6 +1475,11 @@ fn pack_single_texture(
                 let ry = tr.y.clamp(0.0, height as f32);
                 let rw = tr.width.clamp(0.0, (width as f32 - rx).max(0.0));
                 let rh = tr.height.clamp(0.0, (height as f32 - ry).max(0.0));
+                let ppu = if sp.texture_pixels_per_unit > 0.0 {
+                    sp.texture_pixels_per_unit
+                } else {
+                    (sp.pixels_per_unit * scale_x).max(0.0001)
+                };
                 sprites_out.push((
                     key,
                     PackedIosSpriteMeta {
@@ -1482,7 +1487,7 @@ fn pack_single_texture(
                         texture_guid: guid.to_string(),
                         rect: [rx, ry, rw, rh],
                         pivot: sp.pivot,
-                        pixels_per_unit: imported.settings.sprite.pixels_per_unit.max(1.0),
+                        pixels_per_unit: ppu,
                         border: scale_border(sp.border),
                     },
                 ));
@@ -2519,5 +2524,88 @@ MonoBehaviour:
             "Game.Core".to_string(),
             "Game.Legacy.LegacyEntry".to_string(),
         )));
+    }
+
+    #[test]
+    fn pack_single_texture_scales_sprite_ppu_when_iphone_max_size_downscales() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_sprite_ppu_scale_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out_tex");
+        fs::create_dir_all(&tex_out).unwrap();
+
+        // 64x128 RGBA TGA sprite texture with spritePixelsToUnits=10 (world size 6.4 x 12.8).
+        let tga_path = dir.join("sky.tga");
+        let (w, h) = (64usize, 128usize);
+        let mut tga = vec![0u8; 18 + w * h * 4];
+        tga[2] = 2;
+        tga[12] = (w & 0xff) as u8;
+        tga[13] = ((w >> 8) & 0xff) as u8;
+        tga[14] = (h & 0xff) as u8;
+        tga[15] = ((h >> 8) & 0xff) as u8;
+        tga[16] = 32;
+        tga[17] = 8;
+        for px in tga[18..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[80, 180, 250, 255]);
+        }
+        fs::write(&tga_path, &tga).unwrap();
+
+        let guid = "aabbccddeeff00112233445566778899";
+        let meta_downscaled = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 10\n  platformSettings:\n  - buildTarget: iPhone\n    maxTextureSize: 32\n    overridden: 1\n"
+        );
+        fs::write(dir.join("sky.tga.meta"), &meta_downscaled).unwrap();
+        let meta_val = unbound_yaml::parse_value(&meta_downscaled).unwrap();
+
+        let mut idx = PackedIosAssetIndex::default();
+        let mut sum = IosAssetPackSummary::default();
+        pack_single_texture(
+            &tga_path, guid, &meta_val, &tex_out, None, &mut idx, &mut sum,
+        )
+        .unwrap();
+
+        let tex = idx.textures.get(guid).expect("packed texture");
+        assert_eq!((tex.width, tex.height), (16, 32));
+        let sp = idx
+            .sprites
+            .get(&format!("{guid}:21300000"))
+            .expect("packed sprite");
+        assert_eq!(sp.rect, [0.0, 0.0, 16.0, 32.0]);
+        assert!(
+            (sp.pixels_per_unit - 2.5).abs() < 1e-4,
+            "expected scaled PPU 2.5 to preserve 6.4x12.8 world size, got {}",
+            sp.pixels_per_unit
+        );
+        assert!((sp.rect[2] / sp.pixels_per_unit - 6.4).abs() < 1e-3);
+        assert!((sp.rect[3] / sp.pixels_per_unit - 12.8).abs() < 1e-3);
+
+        // Control: without downscaling, PPU stays 10.0.
+        let meta_full = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 10\n  platformSettings:\n  - buildTarget: iPhone\n    maxTextureSize: 2048\n    overridden: 1\n"
+        );
+        fs::write(dir.join("sky.tga.meta"), &meta_full).unwrap();
+        let meta_full_val = unbound_yaml::parse_value(&meta_full).unwrap();
+        let mut idx_full = PackedIosAssetIndex::default();
+        let mut sum_full = IosAssetPackSummary::default();
+        pack_single_texture(
+            &tga_path,
+            guid,
+            &meta_full_val,
+            &tex_out,
+            None,
+            &mut idx_full,
+            &mut sum_full,
+        )
+        .unwrap();
+        let sp_full = idx_full
+            .sprites
+            .get(&format!("{guid}:21300000"))
+            .expect("packed full sprite");
+        assert_eq!(sp_full.rect, [0.0, 0.0, 64.0, 128.0]);
+        assert!((sp_full.pixels_per_unit - 10.0).abs() < 1e-4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
