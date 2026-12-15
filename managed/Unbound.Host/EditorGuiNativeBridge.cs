@@ -1771,11 +1771,13 @@ public static unsafe partial class EditorGuiNativeBridge
         {
             cmds = new List<GuiStreamCommand>();
             errorMsg = tie.InnerException.Message;
+            Native.Log((int)LogType.Exception, $"CustomInspector {editorTypeName} failed: {tie.InnerException}");
         }
         catch (Exception ex)
         {
             cmds = new List<GuiStreamCommand>();
             errorMsg = ex.Message;
+            Native.Log((int)LogType.Exception, $"CustomInspector {editorTypeName} failed: {ex}");
         }
 
         WriteGuiStreamSnapshot(hasCustomEditor: true, editorTypeName, title: "", errorMsg, cmds, outPtr, outLen);
@@ -1951,11 +1953,13 @@ public static unsafe partial class EditorGuiNativeBridge
         {
             cmds = new List<GuiStreamCommand>();
             errorMsg = tie.InnerException.Message;
+            Native.Log((int)LogType.Exception, $"CustomWindow {typeName} failed: {tie.InnerException}");
         }
         catch (Exception ex)
         {
             cmds = new List<GuiStreamCommand>();
             errorMsg = ex.Message;
+            Native.Log((int)LogType.Exception, $"CustomWindow {typeName} failed: {ex}");
         }
 
         WriteGuiStreamSnapshot(hasCustomEditor: true, typeName, title, errorMsg, cmds, outPtr, outLen);

@@ -1111,11 +1111,9 @@ namespace UnityEngine
             GUIStyle horizontalScrollbar, GUIStyle verticalScrollbar, GUIStyle background)
         {
             GUIUtility.CheckOnGUI();
-            if (EditorGuiStream.IsRecording)
-            {
+            bool recording = EditorGuiStream.IsRecording;
+            if (recording)
                 EditorGuiStream.RecordBeginScrollView();
-                return scrollPosition;
-            }
             int id = GUIUtility.GetControlID(s_ScrollviewHint, FocusType.Passive);
             var state = (ScrollViewState)GUIUtility.GetStateObject(typeof(ScrollViewState), id);
             if (state.apply)
@@ -1166,30 +1164,33 @@ namespace UnityEngine
                     }
                     state.visibleRect = new Rect(0, 0, clip.width, clip.height);
 
-                    if (Current.type == EventType.Repaint && background != GUIStyle.none) background.Draw(position, position.Contains(Current.mousePosition), false, needH && needV, false);
-                    if (needH && horizontalScrollbar != GUIStyle.none)
+                    if (!recording)
                     {
-                        scrollPosition.x = HorizontalScrollbar(new Rect(position.x, position.yMax - horizontalScrollbar.fixedHeight, clip.width, horizontalScrollbar.fixedHeight),
-                            scrollPosition.x, Math.Min(clip.width, viewRect.width), 0f, viewRect.width, horizontalScrollbar);
-                    }
-                    else
-                    {
-                        GUIUtility.GetControlID(s_SliderHint, FocusType.Passive);
-                        GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
-                        GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
-                        scrollPosition.x = horizontalScrollbar != GUIStyle.none ? 0f : Mathf.Clamp(scrollPosition.x, 0f, Math.Max(viewRect.width - position.width, 0f));
-                    }
-                    if (needV && verticalScrollbar != GUIStyle.none)
-                    {
-                        scrollPosition.y = VerticalScrollbar(new Rect(clip.xMax + verticalScrollbar.margin.left, clip.y, verticalScrollbar.fixedWidth, clip.height),
-                            scrollPosition.y, Math.Min(clip.height, viewRect.height), 0f, viewRect.height, verticalScrollbar);
-                    }
-                    else
-                    {
-                        GUIUtility.GetControlID(s_SliderHint, FocusType.Passive);
-                        GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
-                        GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
-                        scrollPosition.y = verticalScrollbar != GUIStyle.none ? 0f : Mathf.Clamp(scrollPosition.y, 0f, Math.Max(viewRect.height - position.height, 0f));
+                        if (Current.type == EventType.Repaint && background != GUIStyle.none) background.Draw(position, position.Contains(Current.mousePosition), false, needH && needV, false);
+                        if (needH && horizontalScrollbar != GUIStyle.none)
+                        {
+                            scrollPosition.x = HorizontalScrollbar(new Rect(position.x, position.yMax - horizontalScrollbar.fixedHeight, clip.width, horizontalScrollbar.fixedHeight),
+                                scrollPosition.x, Math.Min(clip.width, viewRect.width), 0f, viewRect.width, horizontalScrollbar);
+                        }
+                        else
+                        {
+                            GUIUtility.GetControlID(s_SliderHint, FocusType.Passive);
+                            GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
+                            GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
+                            scrollPosition.x = horizontalScrollbar != GUIStyle.none ? 0f : Mathf.Clamp(scrollPosition.x, 0f, Math.Max(viewRect.width - position.width, 0f));
+                        }
+                        if (needV && verticalScrollbar != GUIStyle.none)
+                        {
+                            scrollPosition.y = VerticalScrollbar(new Rect(clip.xMax + verticalScrollbar.margin.left, clip.y, verticalScrollbar.fixedWidth, clip.height),
+                                scrollPosition.y, Math.Min(clip.height, viewRect.height), 0f, viewRect.height, verticalScrollbar);
+                        }
+                        else
+                        {
+                            GUIUtility.GetControlID(s_SliderHint, FocusType.Passive);
+                            GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
+                            GUIUtility.GetControlID(s_RepeatButtonHint, FocusType.Passive);
+                            scrollPosition.y = verticalScrollbar != GUIStyle.none ? 0f : Mathf.Clamp(scrollPosition.y, 0f, Math.Max(viewRect.height - position.height, 0f));
+                        }
                     }
                     break;
                 }
@@ -1205,10 +1206,7 @@ namespace UnityEngine
         {
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
-            {
                 EditorGuiStream.RecordEndScrollView();
-                return;
-            }
             if (s_ScrollViewStates == null || s_ScrollViewStates.Count == 0)
             {
                 Debug.LogError("Unmatched EndScrollView");

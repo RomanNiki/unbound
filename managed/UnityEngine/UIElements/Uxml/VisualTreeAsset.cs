@@ -600,11 +600,26 @@ namespace Unbound.UIElements
             return string.IsNullOrEmpty(ns) ? node.Type : ns + "." + node.Type;
         }
 
+        static Type ResolveLegacyNamespaceType(string full)
+        {
+            if (string.IsNullOrEmpty(full)) return null;
+            const string engineExp = "UnityEngine.Experimental.UIElements.";
+            if (full.StartsWith(engineExp, StringComparison.Ordinal))
+                return FindType("UnityEngine.UIElements." + full.Substring(engineExp.Length));
+            const string editorExp = "UnityEditor.Experimental.UIElements.";
+            if (full.StartsWith(editorExp, StringComparison.Ordinal))
+            {
+                string tail = full.Substring(editorExp.Length);
+                return FindType("UnityEditor.UIElements." + tail) ?? FindType("UnityEngine.UIElements." + tail);
+            }
+            return null;
+        }
+
         internal static Type ResolveType(UxmlNode node)
         {
             string full = FullName(node);
             if (s_Types.TryGetValue(full, out var cached)) return cached;
-            Type found = FindType(full);
+            Type found = FindType(full) ?? ResolveLegacyNamespaceType(full);
             if (found != null && !typeof(VisualElement).IsAssignableFrom(found)) found = null;
             s_Types[full] = found;
             return found;

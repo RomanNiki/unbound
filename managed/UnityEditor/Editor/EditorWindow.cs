@@ -270,6 +270,7 @@ namespace UnityEditor
             };
             root.pseudoStates |= PseudoStates.Root;
             root.style.overflow = Overflow.Hidden;
+            root.styleSheetList = new List<StyleSheet>();
             return root;
         }
 
