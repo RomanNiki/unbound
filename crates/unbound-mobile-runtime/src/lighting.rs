@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 use unbound_bundle::lighting::{
-    lighting_data_to_json, try_read_light_probes_bytes, try_read_lighting_data_bytes,
+    lighting_data_to_json, resolve_external_probes, try_read_lighting_data_bytes,
 };
 
 #[derive(Deserialize)]
@@ -46,30 +46,14 @@ pub fn lighting_data_request(
     else {
         return Ok("null".to_string());
     };
-    let external_probes = if data.probes.is_none()
-        && let Some(ext) = &data.external_probes
-        && let Some(ext_guid) = &ext.guid
-        && let Some(ext_path) = resolve_guid(ext_guid)
-    {
-        let ext_bytes = std::fs::read(&ext_path).with_context(|| {
-            format!(
-                "reading external LightProbes {} of {}",
-                ext.path_id,
-                ext_path.display()
-            )
-        })?;
-        try_read_light_probes_bytes(&ext_bytes, ext.path_id, data.has_realtime_gi).with_context(
-            || {
-                format!(
-                    "decoding external LightProbes {} of {}",
-                    ext.path_id,
-                    ext_path.display()
-                )
-            },
-        )?
-    } else {
-        None
-    };
+    let external_probes = resolve_external_probes(&data, |ext_guid| {
+        let Some(ext_path) = resolve_guid(ext_guid) else {
+            return Ok(None);
+        };
+        std::fs::read(&ext_path)
+            .map(Some)
+            .with_context(|| format!("reading external LightProbes of {}", ext_path.display()))
+    })?;
     Ok(lighting_data_to_json(&data, guid, external_probes.as_ref()).to_string())
 }
 

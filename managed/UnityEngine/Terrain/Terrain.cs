@@ -403,7 +403,7 @@ namespace UnityEngine
             if (body.Get("m_LightmapIndexDynamic") != null)
             {
                 int dyn = body.Int("m_LightmapIndexDynamic", 0xFFFF);
-                m_RealtimeLightmapIndex = dyn >= 0xFFFE ? -1 : dyn;
+                m_RealtimeLightmapIndex = NormalizeLightmapIndex(dyn);
                 m_RealtimeLightmapFromData = BakedLighting.IsLightmapIndex(m_RealtimeLightmapIndex);
             }
             if (body.Get("m_LightmapScaleOffsetDynamic") != null)
