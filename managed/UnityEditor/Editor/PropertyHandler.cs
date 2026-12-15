@@ -565,7 +565,17 @@ namespace UnityEditor
             }
         }
 
-        public void Dispose() { }
+        public void Dispose()
+        {
+            m_PropertyDrawers?.Clear();
+            m_PropertyDrawers = null;
+            m_DecoratorDrawers?.Clear();
+            m_DecoratorDrawers = null;
+            contextMenuItems?.Clear();
+            contextMenuItems = null;
+            tooltip = null;
+            m_NestingLevel = 0;
+        }
     }
 
     internal partial class PropertyHandlerCache : IDisposable
