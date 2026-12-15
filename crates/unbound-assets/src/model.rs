@@ -2771,70 +2771,19 @@ impl<'a> Builder<'a> {
                                     | ((extra[2] as u8) << 2);
                                 take_channels.push((path.clone(), mask));
                             }
-                            let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
-                            let converts_pivots = !self.obj && self.node_converts_pivots(source);
-                            let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
-                            let times = frame_times(time_begin, time_end, fps);
-                            let mut positions = Vec::with_capacity(times.len());
-                            let mut rotations = Vec::with_capacity(times.len());
-                            let mut scales = Vec::with_capacity(times.len());
-                            for time in times {
-                                let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
-                                fallback.apply(source, time, &mut t);
-                                let mut raw_rotation = unity_rotation(t.rotation);
-                                let mut raw_scale =
-                                    [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
-                                if converts_pivots {
-                                    apply_pivot_zero_scale(
-                                        stack_keyed,
-                                        t.scale,
-                                        &mut raw_rotation,
-                                        &mut raw_scale,
-                                    );
-                                }
-                                let frame_time = take_key_time(time, fps);
-                                let position_time = if time == time_end {
-                                    time_end as f32
-                                } else {
-                                    frame_time
-                                };
-                                positions.push(Key {
-                                    time: position_time,
-                                    value: self
-                                        .baked_position(self.position(self.placed(index, &t))),
-                                });
-                                rotations.push(Key {
-                                    time: frame_time,
-                                    value: self.baked_rotation(raw_rotation),
-                                });
-                                scales.push(Key {
-                                    time: frame_time,
-                                    value: self.baked_scale(raw_scale),
-                                });
-                            }
-                            if let Some(first) = rotations.first().map(|key| key.value) {
-                                let signed = take_signs
-                                    .entry((stack.element.element_id, index))
-                                    .or_default()
-                                    .at(
-                                        &stack.anim,
-                                        source,
-                                        time_begin,
-                                        time_begin,
-                                        fps,
-                                        self.baked_axes,
-                                        stack_keyed,
-                                    );
-                                if dot(first, signed) < 0.0 {
-                                    for key in &mut rotations {
-                                        key.value = key.value.map(|v| -v);
-                                    }
-                                }
-                            }
-                            let mut node_curves =
-                                NodeCurves::new(path, positions, rotations, scales);
-                            node_curves.shift(time_begin as f32);
-                            take_curves.push(node_curves);
+                            take_curves.push(self.sample_node_curves(
+                                stack,
+                                index,
+                                path,
+                                pivoted,
+                                [true; 3],
+                                time_begin,
+                                time_begin,
+                                time_end,
+                                fps,
+                                None,
+                                &mut take_signs,
+                            ));
                         }
                         take_curves.sort_by(|a, b| a.path.cmp(&b.path));
                         (take_curves, take_channels)
@@ -2902,88 +2851,19 @@ impl<'a> Builder<'a> {
                             human_transform_channels.push((path.clone(), mask));
                         }
                     }
-                    let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
-                    let converts_pivots = !self.obj && self.node_converts_pivots(source);
-                    let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
-                    // Every frame of the range; a pivoted node's position follows its rotation and
-                    // scale too, so it is evaluated as placed.
-                    let times = frame_times(start, end, fps);
-                    let mut positions =
-                        Vec::with_capacity(if channels[0] { times.len() } else { 0 });
-                    let mut rotations =
-                        Vec::with_capacity(if channels[1] { times.len() } else { 0 });
-                    let mut scales = Vec::with_capacity(if channels[2] { times.len() } else { 0 });
-                    for time in times {
-                        let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
-                        fallback.apply(source, time, &mut t);
-                        let mut raw_rotation = unity_rotation(t.rotation);
-                        let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
-                        if converts_pivots {
-                            apply_pivot_zero_scale(
-                                stack_keyed,
-                                t.scale,
-                                &mut raw_rotation,
-                                &mut raw_scale,
-                            );
-                        }
-                        // On the take's times until the curves are made (see `take_key_time`). One
-                        // rule for every rig type. A Humanoid clip's transform keys feed the
-                        // muscle conversion, whose own sample times follow the same single-precision
-                        // frame arithmetic (tests/projects/humanfirstpose, modelclips HumanReduced).
-                        let frame_time = take_key_time(time, fps);
-                        if channels[0] {
-                            // Positions end exactly at the range's end, rotations and scales on its
-                            // last frame's time (tests/projects/modelaxis Reduced: Drift, positions;
-                            // tests/projects/modelclips ends.HumanTwistLate: frames 1 to 31 of a take
-                            // at 30 a second, whose kept positions end at 0.99999994 and rotations and
-                            // scales at 1.00000012).
-                            let position_time = if time == end { end as f32 } else { frame_time };
-                            positions.push(Key {
-                                time: position_time,
-                                value: self.baked_position(self.position(self.placed(index, &t))),
-                            });
-                        }
-                        if channels[1] {
-                            rotations.push(Key {
-                                time: frame_time,
-                                value: self.baked_rotation(raw_rotation),
-                            });
-                        }
-                        if channels[2] {
-                            scales.push(Key {
-                                time: frame_time,
-                                value: self.baked_scale(raw_scale),
-                            });
-                        }
-                    }
-                    // The first key takes the sign the take's rotations have there and the others
-                    // keep theirs towards it (the track then puts each in the previous one's
-                    // hemisphere).
-                    if let Some(first) = rotations.first().map(|key| key.value) {
-                        let signed = take_signs
-                            .entry((stack.element.element_id, index))
-                            .or_default()
-                            .at(
-                                &stack.anim,
-                                source,
-                                time_begin,
-                                start,
-                                fps,
-                                self.baked_axes,
-                                stack_keyed,
-                            );
-                        if dot(first, signed) < 0.0 {
-                            for key in &mut rotations {
-                                key.value = key.value.map(|v| -v);
-                            }
-                        }
-                    }
-                    let mut node = match &reduction {
-                        None => NodeCurves::new(path, positions, rotations, scales),
-                        Some(reduction) => reduction.node(path, &positions, &rotations, &scales),
-                    };
-                    node.shift(start as f32);
-                    curves.push(node);
+                    curves.push(self.sample_node_curves(
+                        stack,
+                        index,
+                        path,
+                        pivoted,
+                        channels,
+                        time_begin,
+                        start,
+                        end,
+                        fps,
+                        reduction.as_ref(),
+                        &mut take_signs,
+                    ));
                 }
                 curves.sort_by(|a, b| a.path.cmp(&b.path));
             }
@@ -3198,6 +3078,100 @@ impl<'a> Builder<'a> {
             });
         }
         (clips, warnings)
+    }
+
+    /// Samples one node's transform curves over `[start, end]` on `stack`, aligning quaternion
+    /// hemisphere with `take_signs`, applying optional keyframe reduction, and shifting by `start`.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_node_curves(
+        &self,
+        stack: &ufbx::AnimStack,
+        index: u32,
+        path: String,
+        pivoted: bool,
+        channels: [bool; 3],
+        time_begin: f64,
+        start: f64,
+        end: f64,
+        fps: f64,
+        reduction: Option<&Reduction>,
+        take_signs: &mut HashMap<(u32, u32), TakeSigns>,
+    ) -> NodeCurves {
+        let source = self.sources[index as usize];
+        let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
+        let converts_pivots = !self.obj && self.node_converts_pivots(source);
+        let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
+        // Every frame of the range; a pivoted node's position follows its rotation and scale too,
+        // so it is evaluated as placed.
+        let times = frame_times(start, end, fps);
+        let mut positions = Vec::with_capacity(if channels[0] { times.len() } else { 0 });
+        let mut rotations = Vec::with_capacity(if channels[1] { times.len() } else { 0 });
+        let mut scales = Vec::with_capacity(if channels[2] { times.len() } else { 0 });
+        for time in times {
+            let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
+            fallback.apply(source, time, &mut t);
+            let mut raw_rotation = unity_rotation(t.rotation);
+            let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+            if converts_pivots {
+                apply_pivot_zero_scale(stack_keyed, t.scale, &mut raw_rotation, &mut raw_scale);
+            }
+            // On the take's times until the curves are made (see `take_key_time`). One rule for
+            // every rig type. A Humanoid clip's transform keys feed the muscle conversion, whose
+            // own sample times follow the same single-precision frame arithmetic
+            // (tests/projects/humanfirstpose, modelclips HumanReduced).
+            let frame_time = take_key_time(time, fps);
+            if channels[0] {
+                // Positions end exactly at the range's end, rotations and scales on its last
+                // frame's time (tests/projects/modelaxis Reduced: Drift, positions;
+                // tests/projects/modelclips ends.HumanTwistLate: frames 1 to 31 of a take at 30 a
+                // second, whose kept positions end at 0.99999994 and rotations and scales at
+                // 1.00000012).
+                let position_time = if time == end { end as f32 } else { frame_time };
+                positions.push(Key {
+                    time: position_time,
+                    value: self.baked_position(self.position(self.placed(index, &t))),
+                });
+            }
+            if channels[1] {
+                rotations.push(Key {
+                    time: frame_time,
+                    value: self.baked_rotation(raw_rotation),
+                });
+            }
+            if channels[2] {
+                scales.push(Key {
+                    time: frame_time,
+                    value: self.baked_scale(raw_scale),
+                });
+            }
+        }
+        // The first key takes the sign the take's rotations have there and the others keep theirs
+        // towards it (the track then puts each in the previous one's hemisphere).
+        if let Some(first) = rotations.first().map(|key| key.value) {
+            let signed = take_signs
+                .entry((stack.element.element_id, index))
+                .or_default()
+                .at(
+                    &stack.anim,
+                    source,
+                    time_begin,
+                    start,
+                    fps,
+                    self.baked_axes,
+                    stack_keyed,
+                );
+            if dot(first, signed) < 0.0 {
+                for key in &mut rotations {
+                    key.value = key.value.map(|v| -v);
+                }
+            }
+        }
+        let mut node = match reduction {
+            None => NodeCurves::new(path, positions, rotations, scales),
+            Some(reduction) => reduction.node(path, &positions, &rotations, &scales),
+        };
+        node.shift(start as f32);
+        node
     }
 
     /// The MotionT (position) and MotionQ (rotation) curves of a root node: its pose relative to

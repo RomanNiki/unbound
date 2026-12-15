@@ -13,8 +13,6 @@ namespace Unbound.Runtime.Humanoid
         public int Oversampling;
         /// <summary>The human description has a root motion node (motionNodeName).</summary>
         public bool HasRootMotionNode;
-        /// <summary>The clip is a part of its take (firstFrame/lastFrame inside the take).</summary>
-        public bool CroppedFromTake;
         /// <summary>The parts of the humanoid body the clip's body mask turns off, one bit per
         /// AvatarMaskBodyPart: the clip has no curves of them (<see cref="HumanClipImport.Convert"/>).</summary>
         public int PartsOff;
@@ -587,6 +585,7 @@ namespace Unbound.Runtime.Humanoid
         internal static Keyframe[] ClipKeyframes(Keyframe[] src, float start, float stop)
         {
             if (src == null || src.Length == 0) return Array.Empty<Keyframe>();
+            if (!float.IsFinite(start) || !float.IsFinite(stop)) return Array.Empty<Keyframe>();
             if (start > stop) (start, stop) = (stop, start);
             float firstT = src[0].time, lastT = src[src.Length - 1].time;
             if (!float.IsFinite(firstT) || !float.IsFinite(lastT)) return Array.Empty<Keyframe>();

@@ -82,9 +82,13 @@ namespace UnityEngine.Tests
             Assert.Equal(0.2f, beforeStart[0].time, 5);
             Assert.Equal(0.4f, beforeStart[1].time, 5);
 
-            // Disjoint or zero-width range yields empty
+            // Disjoint, zero-width, or non-finite range yields empty
             Assert.Empty(HumanClipImport.ClipKeyframes(src, 0.8f, 1.0f));
             Assert.Empty(HumanClipImport.ClipKeyframes(src, 0.3f, 0.3005f));
+            Assert.Empty(HumanClipImport.ClipKeyframes(src, float.NaN, 0.5f));
+            Assert.Empty(HumanClipImport.ClipKeyframes(src, 0.2f, float.NaN));
+            Assert.Empty(HumanClipImport.ClipKeyframes(src, float.NegativeInfinity, 0.5f));
+            Assert.Empty(HumanClipImport.ClipKeyframes(src, 0.2f, float.PositiveInfinity));
         }
 
         [Fact]

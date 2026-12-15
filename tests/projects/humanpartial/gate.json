@@ -11,6 +11,7 @@
     "managed/UnityEngine/Animation/Human/HumanClip.cs",
     "managed/UnityEngine/Animation/Human/HumanClipImport.cs",
     "managed/UnityEngine/Animation/Human/HumanClipReduction.cs",
+    "managed/UnityEngine/Animation/Playables/AnimationPlayables.cs",
     "tests/projects/uitk/"
   ]
 }
