@@ -39,6 +39,15 @@ impl GuiTextureRef {
     }
 }
 
+/// Triangulated 2D vector mesh emitted by UI Toolkit `Painter2D` / `MeshGenerationContext` / `VectorImage`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuiMesh {
+    pub positions: Vec<[f32; 2]>,
+    pub colors: Vec<[u8; 4]>,
+    pub indices: Vec<u32>,
+}
+
 /// A single recorded widget command emitted by managed `EditorGUI` / `EditorGUILayout` /
 /// `GUI` / `GUILayout` or UI Toolkit `VisualElement` traversal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -82,6 +91,26 @@ pub struct GuiCmd {
     pub thickness: f32,
     #[serde(default)]
     pub points: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub corner_radii: [f32; 4],
+    #[serde(default)]
+    pub font_size: f32,
+    #[serde(default = "default_text_align")]
+    pub text_align: u8,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub wrap: bool,
+    #[serde(default)]
+    pub border_widths: Option<[f32; 4]>,
+    #[serde(default)]
+    pub border_colors: Option<[[f32; 4]; 4]>,
+    #[serde(default)]
+    pub mesh: Option<GuiMesh>,
+}
+
+fn default_text_align() -> u8 {
+    3 // MiddleLeft
 }
 
 fn default_true() -> bool {
@@ -312,7 +341,9 @@ fn render_slice(
                 };
             }
             "canvas_begin" => {
-                render_canvas(ui, theme, id_prefix, cmd, cmds, idx, textures, events);
+                render_canvas(
+                    ui, theme, id_prefix, cmd, cmds, idx, foldouts, textures, events,
+                );
             }
             "vertical_begin" => {
                 ui.vertical(|ui| {
@@ -476,9 +507,11 @@ fn render_canvas(
     begin_cmd: &GuiCmd,
     cmds: &[GuiCmd],
     idx: &mut usize,
+    foldouts: &mut HashMap<String, bool>,
     textures: &HashMap<CustomGuiTextureKey, egui::TextureId>,
     events: &mut Vec<GuiEvent>,
 ) {
+    let is_uitk_root = begin_cmd.id == "__uitk_root__";
     let avail = ui.available_size();
     let avail_w = if avail.x.is_finite() {
         avail.x.clamp(200.0, 4096.0)
@@ -486,7 +519,8 @@ fn render_canvas(
         800.0
     };
     let avail_h = if avail.y.is_finite() {
-        avail.y.clamp(160.0, 520.0)
+        let max_h = if is_uitk_root { 4096.0 } else { 520.0 };
+        avail.y.clamp(120.0, max_h)
     } else {
         320.0
     };
@@ -500,10 +534,21 @@ fn render_canvas(
         .rect
         .map(|r| r[3])
         .filter(|h| h.is_finite() && *h > 16.0)
-        .map(|h| h.clamp(16.0, 2048.0))
+        .map(|h| h.clamp(16.0, 4096.0))
         .unwrap_or(avail_h);
-    let canvas_size = Vec2::new(req_w, req_h);
-    let (canvas_rect, _canvas_resp) = ui.allocate_exact_size(canvas_size, Sense::hover());
+    let canvas_size = if is_uitk_root {
+        Vec2::new(avail_w.max(req_w), avail_h.max(req_h))
+    } else {
+        Vec2::new(req_w, req_h)
+    };
+    let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
+        canvas_size,
+        if is_uitk_root {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
 
     // Subtle canvas surface backdrop.
     let bg = begin_cmd
@@ -511,16 +556,25 @@ fn render_canvas(
         .map(rgba_f32_to_color32)
         .unwrap_or(theme.panel);
     let base_painter = ui.painter().with_clip_rect(canvas_rect);
-    base_painter.rect_filled(canvas_rect, CornerRadius::same(4), bg);
-    base_painter.rect_stroke(
-        canvas_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, theme.border),
-        StrokeKind::Inside,
-    );
+    let outer_radius = if is_uitk_root {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(4)
+    };
+    base_painter.rect_filled(canvas_rect, outer_radius, bg);
+    if !is_uitk_root {
+        base_painter.rect_stroke(
+            canvas_rect,
+            outer_radius,
+            Stroke::new(1.0, theme.border),
+            StrokeKind::Inside,
+        );
+    }
 
     let origin = canvas_rect.min;
     let mut clip_stack: Vec<Rect> = vec![canvas_rect];
+    let mut widget_consumed_pointer = false;
+    let events_before = events.len();
 
     while *idx < cmds.len() {
         let cmd = &cmds[*idx];
@@ -549,13 +603,44 @@ fn render_canvas(
                     clip_stack.pop();
                 }
             }
+            "mesh" => {
+                if let Some(gmesh) = cmd.mesh.as_ref()
+                    && !gmesh.positions.is_empty()
+                    && gmesh.indices.len() >= 3
+                {
+                    let vcount = gmesh.positions.len();
+                    let mut emesh = egui::Mesh::default();
+                    emesh.vertices.reserve(vcount);
+                    for i in 0..vcount {
+                        let p = gmesh.positions[i];
+                        let c = gmesh.colors.get(i).copied().unwrap_or([255, 255, 255, 255]);
+                        emesh.vertices.push(egui::epaint::Vertex {
+                            pos: origin + Vec2::new(p[0], p[1]),
+                            uv: egui::epaint::WHITE_UV,
+                            color: Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+                        });
+                    }
+                    emesh.indices.reserve(gmesh.indices.len());
+                    for tri in gmesh.indices.chunks_exact(3) {
+                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if i0 < vcount && i1 < vcount && i2 < vcount {
+                            emesh.indices.push(tri[0]);
+                            emesh.indices.push(tri[1]);
+                            emesh.indices.push(tri[2]);
+                        }
+                    }
+                    if !emesh.indices.is_empty() {
+                        painter.add(egui::Shape::mesh(emesh));
+                    }
+                }
+            }
             "texture" => {
                 if let (Some(r), Some(tex)) = (cmd.rect, cmd.texture.as_ref()) {
                     let dst = Rect::from_min_size(
                         origin + Vec2::new(r[0], r[1]),
                         Vec2::new(r[2].max(0.0), r[3].max(0.0)),
                     );
-                    if dst.width() > 0.5 && dst.height() > 0.5 {
+                    if dst.width() > 0.5 && dst.height() > 0.5 && dst.intersects(current_clip) {
                         paint_texture_in_rect(&painter, theme, dst, tex, textures);
                     }
                 }
@@ -566,39 +651,36 @@ fn render_canvas(
                         origin + Vec2::new(r[0], r[1]),
                         Vec2::new(r[2].max(0.0), r[3].max(0.0)),
                     );
-                    let fill = cmd
-                        .color
-                        .map(rgba_f32_to_color32)
-                        .unwrap_or(theme.panel_alt);
-                    if fill.a() > 0 {
-                        painter.rect_filled(dst, CornerRadius::same(2), fill);
-                    }
-                    if let Some(sc) = cmd.stroke_color {
-                        let stroke_c = rgba_f32_to_color32(sc);
-                        if stroke_c.a() > 0 && cmd.thickness.is_finite() && cmd.thickness > 0.0 {
-                            painter.rect_stroke(
-                                dst,
-                                CornerRadius::same(2),
-                                Stroke::new(cmd.thickness.clamp(0.5, 6.0), stroke_c),
-                                StrokeKind::Inside,
+                    if dst.width() > 0.0 && dst.height() > 0.0 && dst.intersects(current_clip) {
+                        let radius = corner_radii_to_egui(cmd.corner_radii, is_uitk_root);
+                        if let Some(c) = cmd.color {
+                            let fill = rgba_f32_to_color32(c);
+                            if fill.a() > 0 {
+                                painter.rect_filled(dst, radius, fill);
+                            }
+                        } else if !is_uitk_root {
+                            painter.rect_filled(dst, radius, theme.panel_alt);
+                        }
+                        paint_borders(&painter, dst, radius, cmd);
+                        if !cmd.text.is_empty() {
+                            painter.text(
+                                dst.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &cmd.text,
+                                FontId::proportional(effective_font_size(
+                                    cmd.font_size,
+                                    LABEL_FONT,
+                                )),
+                                theme.text,
                             );
                         }
-                    }
-                    if !cmd.text.is_empty() {
-                        painter.text(
-                            dst.center(),
-                            egui::Align2::CENTER_CENTER,
-                            &cmd.text,
-                            FontId::proportional(LABEL_FONT),
-                            theme.text,
-                        );
                     }
                 }
             }
             "lines" => {
                 let col = cmd.color.map(rgba_f32_to_color32).unwrap_or(Color32::WHITE);
                 let thick = if cmd.thickness.is_finite() {
-                    cmd.thickness.clamp(1.0, 6.0)
+                    cmd.thickness.clamp(0.5, 16.0)
                 } else {
                     1.0
                 };
@@ -613,7 +695,7 @@ fn render_canvas(
                 if cmd.points.len() >= 2 {
                     let col = cmd.color.map(rgba_f32_to_color32).unwrap_or(Color32::WHITE);
                     let thick = if cmd.thickness.is_finite() {
-                        cmd.thickness.clamp(1.0, 6.0)
+                        cmd.thickness.clamp(0.5, 16.0)
                     } else {
                         1.0
                     };
@@ -637,20 +719,44 @@ fn render_canvas(
                     } else {
                         &cmd.text
                     };
-                    if !text.is_empty() {
+                    if !text.is_empty()
+                        && dst.width() > 0.5
+                        && dst.height() > 0.5
+                        && dst.intersects(current_clip)
+                    {
                         let col = cmd.color.map(rgba_f32_to_color32).unwrap_or(if cmd.bold {
                             theme.text
                         } else {
                             theme.text_2
                         });
-                        let clipped = ui.painter().with_clip_rect(dst.intersect(current_clip));
-                        clipped.text(
-                            Pos2::new(dst.min.x + 2.0, dst.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            text,
-                            FontId::proportional(11.0),
-                            col,
-                        );
+                        if col.a() > 0 {
+                            let fsize = effective_font_size(
+                                cmd.font_size,
+                                if is_uitk_root { 12.0 } else { 11.0 },
+                            );
+                            let font = FontId::proportional(fsize);
+                            let clip = dst.intersect(current_clip);
+                            let clipped = ui.painter().with_clip_rect(clip);
+                            if cmd.wrap
+                                || (dst.width() > 36.0
+                                    && dst.height() >= fsize * 2.1
+                                    && text.len() > 16)
+                            {
+                                let galley = ui.fonts_mut(|f| {
+                                    f.layout(
+                                        text.to_string(),
+                                        font,
+                                        col,
+                                        (dst.width() - 4.0).max(16.0),
+                                    )
+                                });
+                                let pos = align_galley_in_rect(dst, galley.size(), cmd.text_align);
+                                clipped.galley(pos, galley, col);
+                            } else {
+                                let (pos, align) = text_anchor_in_rect(dst, cmd.text_align);
+                                clipped.text(pos, align, text, font, col);
+                            }
+                        }
                     }
                 }
             }
@@ -658,7 +764,7 @@ fn render_canvas(
                 if let Some(r) = cmd.rect {
                     let dst = Rect::from_min_size(
                         origin + Vec2::new(r[0], r[1]),
-                        Vec2::new(r[2].max(16.0), r[3].max(16.0)),
+                        Vec2::new(r[2].max(14.0), r[3].max(14.0)),
                     );
                     if dst.intersects(current_clip) {
                         let title = if cmd.text.is_empty() {
@@ -673,25 +779,35 @@ fn render_canvas(
                             Sense::hover()
                         };
                         let resp = ui.interact(dst.intersect(current_clip), id, sense);
+                        let radius = corner_radii_to_egui(cmd.corner_radii, false);
+                        let base_fill = cmd
+                            .color
+                            .map(rgba_f32_to_color32)
+                            .filter(|c| c.a() > 0)
+                            .unwrap_or(theme.panel_alt);
                         let fill = if cmd.enabled && resp.hovered() {
-                            theme.hover
+                            brighten_color32(base_fill, 14)
                         } else {
-                            theme.panel_alt
+                            base_fill
                         };
-                        painter.rect_filled(dst, CornerRadius::same(3), fill);
-                        painter.rect_stroke(
-                            dst,
-                            CornerRadius::same(3),
-                            Stroke::new(1.0, theme.border),
-                            StrokeKind::Inside,
-                        );
+                        painter.rect_filled(dst, radius, fill);
+                        if cmd.border_widths.is_some() || cmd.stroke_color.is_some() {
+                            paint_borders(&painter, dst, radius, cmd);
+                        } else {
+                            painter.rect_stroke(
+                                dst,
+                                radius,
+                                Stroke::new(1.0, theme.border),
+                                StrokeKind::Inside,
+                            );
+                        }
                         if let Some(tex) = cmd.texture.as_ref() {
                             let icon_sz = (dst.height() - 4.0).clamp(10.0, 16.0);
                             let icon_rect = Rect::from_center_size(
                                 if title.is_empty() {
                                     dst.center()
                                 } else {
-                                    Pos2::new(dst.min.x + icon_sz * 0.5 + 4.0, dst.center().y)
+                                    Pos2::new(dst.min.x + icon_sz * 0.5 + 5.0, dst.center().y)
                                 },
                                 Vec2::splat(icon_sz),
                             );
@@ -703,19 +819,23 @@ fn render_canvas(
                             } else {
                                 title.to_string()
                             };
-                            painter.text(
+                            let fsize = effective_font_size(cmd.font_size, 11.5);
+                            let text_col = if cmd.enabled {
+                                theme.text
+                            } else {
+                                theme.text_3
+                            };
+                            let clipped = ui.painter().with_clip_rect(dst.intersect(current_clip));
+                            clipped.text(
                                 dst.center(),
                                 egui::Align2::CENTER_CENTER,
                                 label_str,
-                                FontId::proportional(11.0),
-                                if cmd.enabled {
-                                    theme.text
-                                } else {
-                                    theme.text_3
-                                },
+                                FontId::proportional(fsize),
+                                text_col,
                             );
                         }
                         if cmd.enabled && resp.clicked() {
+                            widget_consumed_pointer = true;
                             events.push(GuiEvent {
                                 control_id: cmd.id.clone(),
                                 kind: "click".into(),
@@ -743,53 +863,129 @@ fn render_canvas(
                             Sense::hover()
                         };
                         let resp = ui.interact(dst.intersect(current_clip), id, sense);
-                        let fill = if cur {
-                            theme.selected
-                        } else if cmd.enabled && resp.hovered() {
-                            theme.hover
-                        } else {
-                            theme.panel_alt
-                        };
-                        painter.rect_filled(dst, CornerRadius::same(3), fill);
-                        painter.rect_stroke(
-                            dst,
-                            CornerRadius::same(3),
-                            Stroke::new(
-                                1.0,
-                                if cur {
-                                    theme.selected_strong
+                        if cmd.kind == "toggle" && !cmd.label.is_empty() && cmd.texture.is_none() {
+                            // Standard UI Toolkit Toggle (label + checkbox)
+                            let label_w = (dst.width() * 0.42).clamp(60.0, 180.0);
+                            let label_rect =
+                                Rect::from_min_size(dst.min, Vec2::new(label_w, dst.height()));
+                            let clipped = ui.painter().with_clip_rect(dst.intersect(current_clip));
+                            clipped.text(
+                                Pos2::new(label_rect.min.x + 2.0, dst.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &cmd.label,
+                                FontId::proportional(effective_font_size(cmd.font_size, 11.5)),
+                                if cmd.enabled {
+                                    theme.text
                                 } else {
-                                    theme.border
+                                    theme.text_3
                                 },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        if let Some(tex) = cmd.texture.as_ref() {
-                            let icon_sz = (dst.height() - 4.0).clamp(10.0, 16.0);
-                            let icon_rect =
-                                Rect::from_center_size(dst.center(), Vec2::splat(icon_sz));
-                            paint_texture_in_rect(&painter, theme, icon_rect, tex, textures);
-                        } else {
-                            let label = if !cmd.text.is_empty() {
-                                &cmd.text
-                            } else if !cmd.label.is_empty() {
-                                &cmd.label
-                            } else if cur {
-                                "v"
+                            );
+                            let box_sz = 14.0f32.min(dst.height() - 2.0).max(10.0);
+                            let box_rect = Rect::from_min_size(
+                                Pos2::new(dst.min.x + label_w + 4.0, dst.center().y - box_sz * 0.5),
+                                Vec2::splat(box_sz),
+                            );
+                            let box_fill = if cur {
+                                theme.selected_strong
                             } else {
-                                ""
+                                theme.input
                             };
-                            if !label.is_empty() {
-                                painter.text(
-                                    dst.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    label,
-                                    FontId::proportional(11.0),
-                                    theme.text,
+                            painter.rect_filled(box_rect, CornerRadius::same(2), box_fill);
+                            painter.rect_stroke(
+                                box_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(
+                                    1.0,
+                                    if cur {
+                                        theme.selected_strong
+                                    } else {
+                                        theme.border
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if cur {
+                                let p0 = Pos2::new(box_rect.min.x + 3.0, box_rect.center().y);
+                                let p1 = Pos2::new(box_rect.center().x - 1.0, box_rect.max.y - 3.0);
+                                let p2 = Pos2::new(box_rect.max.x - 3.0, box_rect.min.y + 3.0);
+                                painter.line_segment([p0, p1], Stroke::new(1.8, Color32::WHITE));
+                                painter.line_segment([p1, p2], Stroke::new(1.8, Color32::WHITE));
+                            }
+                            if !cmd.text.is_empty() {
+                                clipped.text(
+                                    Pos2::new(box_rect.max.x + 6.0, dst.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &cmd.text,
+                                    FontId::proportional(effective_font_size(cmd.font_size, 11.5)),
+                                    if cmd.enabled {
+                                        theme.text_2
+                                    } else {
+                                        theme.text_3
+                                    },
                                 );
+                            }
+                        } else {
+                            let radius = corner_radii_to_egui(cmd.corner_radii, false);
+                            let fill = if cur {
+                                theme.selected
+                            } else if cmd.enabled && resp.hovered() {
+                                theme.hover
+                            } else {
+                                cmd.color
+                                    .map(rgba_f32_to_color32)
+                                    .filter(|c| c.a() > 0)
+                                    .unwrap_or(theme.panel_alt)
+                            };
+                            painter.rect_filled(dst, radius, fill);
+                            painter.rect_stroke(
+                                dst,
+                                radius,
+                                Stroke::new(
+                                    1.0,
+                                    if cur {
+                                        theme.selected_strong
+                                    } else {
+                                        theme.border
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if let Some(tex) = cmd.texture.as_ref() {
+                                let icon_sz = (dst.height() - 4.0).clamp(10.0, 16.0);
+                                let icon_rect =
+                                    Rect::from_center_size(dst.center(), Vec2::splat(icon_sz));
+                                paint_texture_in_rect(&painter, theme, icon_rect, tex, textures);
+                            } else {
+                                let label = if !cmd.text.is_empty() {
+                                    &cmd.text
+                                } else if !cmd.label.is_empty() {
+                                    &cmd.label
+                                } else {
+                                    ""
+                                };
+                                if !label.is_empty() {
+                                    painter.text(
+                                        dst.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        FontId::proportional(effective_font_size(
+                                            cmd.font_size,
+                                            11.0,
+                                        )),
+                                        theme.text,
+                                    );
+                                } else if cur {
+                                    let c = dst.center();
+                                    let p0 = Pos2::new(c.x - 4.0, c.y);
+                                    let p1 = Pos2::new(c.x - 1.0, c.y + 3.0);
+                                    let p2 = Pos2::new(c.x + 4.5, c.y - 3.5);
+                                    painter.line_segment([p0, p1], Stroke::new(1.6, theme.text));
+                                    painter.line_segment([p1, p2], Stroke::new(1.6, theme.text));
+                                }
                             }
                         }
                         if cmd.enabled && resp.clicked() {
+                            widget_consumed_pointer = true;
                             events.push(GuiEvent {
                                 control_id: cmd.id.clone(),
                                 kind: "change".into(),
@@ -802,9 +998,1178 @@ fn render_canvas(
                     }
                 }
             }
+            "foldout" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(20.0), r[3].max(16.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let open = cmd.value.as_bool().unwrap_or(true);
+                        let id = ui.make_persistent_id((id_prefix, "cfold", &cmd.id, *idx));
+                        let resp = ui.interact(
+                            dst.intersect(current_clip),
+                            id,
+                            if cmd.enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        if resp.hovered() && cmd.enabled {
+                            painter.rect_filled(dst, CornerRadius::same(2), theme.hover);
+                        }
+                        let clipped = ui.painter().with_clip_rect(dst.intersect(current_clip));
+                        let chev_col = if cmd.enabled {
+                            theme.text_2
+                        } else {
+                            theme.text_3
+                        };
+                        let cx = dst.min.x + 7.0;
+                        let cy = dst.center().y;
+                        let tri = if open {
+                            vec![
+                                Pos2::new(cx - 3.5, cy - 2.0),
+                                Pos2::new(cx + 3.5, cy - 2.0),
+                                Pos2::new(cx, cy + 3.0),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(cx - 2.0, cy - 3.5),
+                                Pos2::new(cx + 3.0, cy),
+                                Pos2::new(cx - 2.0, cy + 3.5),
+                            ]
+                        };
+                        clipped.add(egui::Shape::convex_polygon(tri, chev_col, Stroke::NONE));
+                        clipped.text(
+                            Pos2::new(dst.min.x + 15.0, dst.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &cmd.label,
+                            FontId::proportional(effective_font_size(cmd.font_size, 12.0)),
+                            if cmd.enabled {
+                                theme.text
+                            } else {
+                                theme.text_3
+                            },
+                        );
+                        if cmd.enabled && resp.clicked() {
+                            widget_consumed_pointer = true;
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "change".into(),
+                                value: Value::Bool(!open),
+                            });
+                        }
+                    }
+                }
+            }
+            "text" | "text_area" | "search_field" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(24.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let mut val = cmd.value.as_str().unwrap_or("").to_string();
+                        let is_search = cmd.kind == "search_field";
+                        let multiline = cmd.kind == "text_area";
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            if is_search { "" } else { &cmd.label },
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        let hint = if is_search {
+                            if cmd.label.is_empty() {
+                                "Search..."
+                            } else {
+                                &cmd.label
+                            }
+                        } else {
+                            ""
+                        };
+                        let edit = if multiline {
+                            egui::TextEdit::multiline(&mut val)
+                                .id_salt((id_prefix, "ctxt", &cmd.id, *idx))
+                                .desired_width(input_rect.width().max(16.0))
+                                .font(FontId::proportional(effective_font_size(
+                                    cmd.font_size,
+                                    FIELD_FONT,
+                                )))
+                        } else {
+                            egui::TextEdit::singleline(&mut val)
+                                .id_salt((id_prefix, "ctxt", &cmd.id, *idx))
+                                .hint_text(hint)
+                                .desired_width(input_rect.width().max(16.0))
+                                .font(FontId::proportional(effective_font_size(
+                                    cmd.font_size,
+                                    FIELD_FONT,
+                                )))
+                        };
+                        let resp = child.add_sized(input_rect.size(), edit);
+                        if resp.hovered() || resp.has_focus() || resp.clicked() {
+                            widget_consumed_pointer = true;
+                        }
+                        if resp.changed() {
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "change".into(),
+                                value: Value::String(val),
+                            });
+                        }
+                    }
+                }
+            }
+            "float" | "double" | "int" | "long" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(28.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        let resp = if cmd.kind == "int" || cmd.kind == "long" {
+                            let mut v = cmd.value.as_i64().unwrap_or(0);
+                            let r = child.add_sized(
+                                input_rect.size(),
+                                egui::DragValue::new(&mut v).speed(1.0),
+                            );
+                            if r.changed() {
+                                events.push(GuiEvent {
+                                    control_id: cmd.id.clone(),
+                                    kind: "change".into(),
+                                    value: json!(v),
+                                });
+                            }
+                            r
+                        } else {
+                            let mut v = cmd.value.as_f64().unwrap_or(0.0);
+                            let r = child.add_sized(
+                                input_rect.size(),
+                                egui::DragValue::new(&mut v).speed(0.05),
+                            );
+                            if r.changed() {
+                                events.push(GuiEvent {
+                                    control_id: cmd.id.clone(),
+                                    kind: "change".into(),
+                                    value: json!(v),
+                                });
+                            }
+                            r
+                        };
+                        if resp.hovered() || resp.has_focus() || resp.clicked() || resp.dragged() {
+                            widget_consumed_pointer = true;
+                        }
+                    }
+                }
+            }
+            "slider" | "int_slider" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(48.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let value_w = 42.0f32.min(input_rect.width() * 0.35);
+                        let track_area = Rect::from_min_max(
+                            input_rect.min,
+                            Pos2::new(
+                                (input_rect.max.x - value_w - 4.0).max(input_rect.min.x + 16.0),
+                                input_rect.max.y,
+                            ),
+                        );
+                        let val_rect = Rect::from_min_max(
+                            Pos2::new(track_area.max.x + 4.0, input_rect.min.y),
+                            input_rect.max,
+                        );
+                        let id = ui.make_persistent_id((id_prefix, "csld", &cmd.id, *idx));
+                        let resp = ui.interact(
+                            track_area.intersect(current_clip),
+                            id,
+                            if cmd.enabled {
+                                Sense::click_and_drag()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        let (mut t, value_text) = if cmd.kind == "int_slider" {
+                            let val = cmd.value.as_i64().unwrap_or(0);
+                            let min = cmd.min.unwrap_or(0.0) as i64;
+                            let max = (cmd.max.unwrap_or(100.0) as i64).max(min.saturating_add(1));
+                            let frac = ((val - min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
+                            (frac, val.to_string())
+                        } else {
+                            let val = cmd.value.as_f64().unwrap_or(0.0) as f32;
+                            let min = cmd.min.unwrap_or(0.0) as f32;
+                            let max = (cmd.max.unwrap_or(1.0) as f32).max(min + 1e-4);
+                            let frac = ((val - min) / (max - min)).clamp(0.0, 1.0);
+                            (frac, format!("{val:.2}"))
+                        };
+                        if cmd.enabled
+                            && (resp.clicked() || resp.dragged())
+                            && let Some(pos) = resp.interact_pointer_pos()
+                            && track_area.width() > 4.0
+                        {
+                            widget_consumed_pointer = true;
+                            t = ((pos.x - track_area.min.x) / track_area.width()).clamp(0.0, 1.0);
+                            if cmd.kind == "int_slider" {
+                                let min = cmd.min.unwrap_or(0.0) as i64;
+                                let max =
+                                    (cmd.max.unwrap_or(100.0) as i64).max(min.saturating_add(1));
+                                let next = min + ((max - min) as f32 * t).round() as i64;
+                                events.push(GuiEvent {
+                                    control_id: cmd.id.clone(),
+                                    kind: "change".into(),
+                                    value: json!(next),
+                                });
+                            } else {
+                                let min = cmd.min.unwrap_or(0.0) as f32;
+                                let max = (cmd.max.unwrap_or(1.0) as f32).max(min + 1e-4);
+                                let next = min + (max - min) * t;
+                                events.push(GuiEvent {
+                                    control_id: cmd.id.clone(),
+                                    kind: "change".into(),
+                                    value: json!(next),
+                                });
+                            }
+                        } else if resp.hovered() {
+                            widget_consumed_pointer = true;
+                        }
+                        let rail_h = 4.0;
+                        let rail = Rect::from_min_size(
+                            Pos2::new(track_area.min.x + 4.0, track_area.center().y - rail_h * 0.5),
+                            Vec2::new((track_area.width() - 8.0).max(4.0), rail_h),
+                        );
+                        painter.rect_filled(rail, CornerRadius::same(2), theme.input);
+                        painter.rect_stroke(
+                            rail,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme.border),
+                            StrokeKind::Inside,
+                        );
+                        let fill_w = rail.width() * t;
+                        if fill_w > 0.5 {
+                            let fill_rail =
+                                Rect::from_min_size(rail.min, Vec2::new(fill_w, rail_h));
+                            painter.rect_filled(
+                                fill_rail,
+                                CornerRadius::same(2),
+                                theme.selected_strong,
+                            );
+                        }
+                        let knob = Pos2::new(rail.min.x + fill_w, rail.center().y);
+                        painter.circle_filled(
+                            knob,
+                            5.0,
+                            if resp.hovered() || resp.dragged() {
+                                theme.text
+                            } else {
+                                theme.text_2
+                            },
+                        );
+                        painter.circle_stroke(knob, 5.0, Stroke::new(1.0, theme.border));
+                        painter.rect_filled(val_rect, CornerRadius::same(2), theme.input);
+                        painter.rect_stroke(
+                            val_rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme.border),
+                            StrokeKind::Inside,
+                        );
+                        painter.text(
+                            val_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            value_text,
+                            FontId::proportional(effective_font_size(cmd.font_size, 11.0)),
+                            if cmd.enabled {
+                                theme.text
+                            } else {
+                                theme.text_3
+                            },
+                        );
+                    }
+                }
+            }
+            "color" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(32.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut rgba = json_to_rgba(&cmd.value);
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        let resp = child.color_edit_button_rgba_unmultiplied(&mut rgba);
+                        if resp.hovered() || resp.clicked() {
+                            widget_consumed_pointer = true;
+                        }
+                        if resp.changed() {
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "change".into(),
+                                value: json!({ "r": rgba[0], "g": rgba[1], "b": rgba[2], "a": rgba[3] }),
+                            });
+                        }
+                    }
+                }
+            }
+            "popup" | "enum_popup" | "mask" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        if cmd.kind == "mask" {
+                            let mut mask = cmd.value.as_i64().unwrap_or(0) as i32;
+                            let summary = if mask == 0 {
+                                "Nothing".to_string()
+                            } else if mask == -1 {
+                                "Everything".to_string()
+                            } else {
+                                let names: Vec<&str> = cmd
+                                    .options
+                                    .iter()
+                                    .enumerate()
+                                    .take(32)
+                                    .filter(|(i, _)| (mask & (1 << i)) != 0)
+                                    .map(|(_, s)| s.as_str())
+                                    .take(3)
+                                    .collect();
+                                if names.is_empty() {
+                                    format!("0x{mask:X}")
+                                } else {
+                                    names.join(", ")
+                                }
+                            };
+                            let cb = widgets::field_combo(
+                                &mut child,
+                                theme,
+                                (id_prefix, "cmask", &cmd.id, *idx),
+                                summary,
+                            )
+                            .width(input_rect.width().max(32.0))
+                            .show_ui(&mut child, |ui| {
+                                for (i, opt) in cmd.options.iter().enumerate() {
+                                    if i >= 32 {
+                                        break;
+                                    }
+                                    let bit = 1i32 << i;
+                                    let mut set = (mask & bit) != 0;
+                                    if ui.checkbox(&mut set, opt).changed() {
+                                        if set {
+                                            mask |= bit;
+                                        } else {
+                                            mask &= !bit;
+                                        }
+                                        events.push(GuiEvent {
+                                            control_id: cmd.id.clone(),
+                                            kind: "change".into(),
+                                            value: json!(mask),
+                                        });
+                                    }
+                                }
+                            });
+                            if cb.response.hovered() || cb.response.clicked() {
+                                widget_consumed_pointer = true;
+                            }
+                        } else {
+                            let raw_sel = cmd.value.as_i64().unwrap_or(0);
+                            let mut selected = raw_sel.max(0) as usize;
+                            let current_text = if raw_sel < 0 && !cmd.text.is_empty() {
+                                cmd.text.as_str()
+                            } else {
+                                cmd.options
+                                    .get(selected)
+                                    .map(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(if cmd.text.is_empty() {
+                                        "<None>"
+                                    } else {
+                                        &cmd.text
+                                    })
+                            };
+                            let cb = widgets::field_combo(
+                                &mut child,
+                                theme,
+                                (id_prefix, "cpop", &cmd.id, *idx),
+                                current_text,
+                            )
+                            .width(input_rect.width().max(32.0))
+                            .show_ui(&mut child, |ui| {
+                                for (i, opt) in cmd.options.iter().enumerate() {
+                                    if ui.selectable_value(&mut selected, i, opt).clicked() {
+                                        events.push(GuiEvent {
+                                            control_id: cmd.id.clone(),
+                                            kind: "change".into(),
+                                            value: json!(i),
+                                        });
+                                    }
+                                }
+                            });
+                            if cb.response.hovered() || cb.response.clicked() {
+                                widget_consumed_pointer = true;
+                            }
+                        }
+                    }
+                }
+            }
+            "object_field" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let display = cmd
+                            .value
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "None ({})",
+                                    if cmd.object_type.is_empty() {
+                                        "Object"
+                                    } else {
+                                        &cmd.object_type
+                                    }
+                                )
+                            });
+                        let is_missing = cmd
+                            .value
+                            .get("missing")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let assigned = cmd
+                            .value
+                            .get("instanceId")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            != 0;
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        let resp = widgets::object_field(
+                            &mut child,
+                            theme,
+                            input_rect.width().max(24.0),
+                            if is_missing { "Missing" } else { &display },
+                            is_missing,
+                            assigned,
+                        );
+                        if resp.hovered() || resp.clicked() {
+                            widget_consumed_pointer = true;
+                        }
+                        if cmd.enabled && resp.clicked() {
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "pick".into(),
+                                value: json!(cmd.object_type),
+                            });
+                        }
+                    }
+                }
+            }
+            "curve" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        painter.rect_filled(input_rect, CornerRadius::same(2), theme.input);
+                        painter.rect_stroke(
+                            input_rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme.border),
+                            StrokeKind::Inside,
+                        );
+                        if cmd.points.len() >= 2 {
+                            let col = cmd
+                                .color
+                                .map(rgba_f32_to_color32)
+                                .unwrap_or(Color32::from_rgb(90, 220, 120));
+                            let pts: Vec<Pos2> = cmd
+                                .points
+                                .iter()
+                                .map(|p| {
+                                    Pos2::new(
+                                        input_rect.min.x
+                                            + p[0].clamp(0.0, 1.0) * input_rect.width(),
+                                        input_rect.max.y
+                                            - p[1].clamp(0.0, 1.0) * input_rect.height(),
+                                    )
+                                })
+                                .collect();
+                            painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+                        }
+                    }
+                }
+            }
+            "gradient" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(36.0), r[3].max(18.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let inner = input_rect.shrink(1.0);
+                        if let Some(stops) = cmd.value.as_array()
+                            && stops.len() >= 2
+                        {
+                            let mut mesh = egui::Mesh::default();
+                            for (si, stop) in stops.iter().enumerate() {
+                                let t = stop
+                                    .get("t")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0)
+                                    .clamp(0.0, 1.0) as f32;
+                                let x = inner.min.x + t * inner.width();
+                                let col = rgba_f32_to_color32(json_to_rgba(stop));
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: Pos2::new(x, inner.min.y),
+                                    uv: egui::epaint::WHITE_UV,
+                                    color: col,
+                                });
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: Pos2::new(x, inner.max.y),
+                                    uv: egui::epaint::WHITE_UV,
+                                    color: col,
+                                });
+                                if si > 0 {
+                                    let b = ((si - 1) * 2) as u32;
+                                    mesh.indices.extend_from_slice(&[
+                                        b,
+                                        b + 2,
+                                        b + 1,
+                                        b + 1,
+                                        b + 2,
+                                        b + 3,
+                                    ]);
+                                }
+                            }
+                            painter.add(egui::Shape::mesh(mesh));
+                        } else {
+                            painter.rect_filled(inner, CornerRadius::same(2), theme.input);
+                        }
+                        painter.rect_stroke(
+                            input_rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0, theme.border),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+            "progress_bar" => {
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(32.0), r[3].max(14.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let frac = cmd.value.as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                        painter.rect_filled(dst, CornerRadius::same(3), theme.input);
+                        if frac > 0.0 {
+                            let fill_rect = Rect::from_min_size(
+                                dst.min,
+                                Vec2::new(dst.width() * frac, dst.height()),
+                            );
+                            let fill_col = cmd
+                                .color
+                                .map(rgba_f32_to_color32)
+                                .unwrap_or(theme.selected_strong);
+                            painter.rect_filled(fill_rect, CornerRadius::same(3), fill_col);
+                        }
+                        painter.rect_stroke(
+                            dst,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, theme.border),
+                            StrokeKind::Inside,
+                        );
+                        if !cmd.text.is_empty() {
+                            painter.text(
+                                dst.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &cmd.text,
+                                FontId::proportional(effective_font_size(cmd.font_size, 11.0)),
+                                theme.text,
+                            );
+                        }
+                    }
+                }
+            }
+            "imgui_substream_begin" => {
+                let end_idx =
+                    find_matching_end(cmds, *idx, "imgui_substream_begin", "imgui_substream_end");
+                if let Some(r) = cmd.rect {
+                    let dst = Rect::from_min_size(
+                        origin + Vec2::new(r[0], r[1]),
+                        Vec2::new(r[2].max(16.0), r[3].max(16.0)),
+                    );
+                    if dst.intersects(current_clip) {
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(dst)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child.set_clip_rect(dst.intersect(current_clip));
+                        let mut sub_idx = *idx;
+                        render_slice(
+                            &mut child,
+                            theme,
+                            id_prefix,
+                            &cmds[..end_idx],
+                            &mut sub_idx,
+                            None,
+                            foldouts,
+                            textures,
+                            events,
+                        );
+                    }
+                }
+                *idx = if end_idx < cmds.len() && cmds[end_idx].kind == "imgui_substream_end" {
+                    end_idx + 1
+                } else {
+                    end_idx
+                };
+            }
             _ => {}
         }
     }
+
+    // Forward real UI Toolkit pointer, wheel, drag, keyboard, and context-menu events into IPanel.
+    if is_uitk_root && events.len() == events_before && !widget_consumed_pointer {
+        collect_uitk_panel_events(ui, &canvas_resp, canvas_rect, origin, events);
+    }
+}
+
+fn corner_radii_to_egui(radii: [f32; 4], zero_default: bool) -> CornerRadius {
+    let any = radii.iter().any(|r| r.is_finite() && *r > 0.25);
+    if !any {
+        return if zero_default {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(2)
+        };
+    }
+    CornerRadius {
+        nw: radii[0].clamp(0.0, 255.0).round() as u8,
+        ne: radii[1].clamp(0.0, 255.0).round() as u8,
+        se: radii[2].clamp(0.0, 255.0).round() as u8,
+        sw: radii[3].clamp(0.0, 255.0).round() as u8,
+    }
+}
+
+fn effective_font_size(fs: f32, fallback: f32) -> f32 {
+    if fs.is_finite() && fs >= 6.0 {
+        fs.clamp(6.0, 72.0)
+    } else {
+        fallback
+    }
+}
+
+fn brighten_color32(c: Color32, delta: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(
+        c.r().saturating_add(delta),
+        c.g().saturating_add(delta),
+        c.b().saturating_add(delta),
+        c.a(),
+    )
+}
+
+fn paint_borders(painter: &egui::Painter, dst: Rect, radius: CornerRadius, cmd: &GuiCmd) {
+    if let (Some(bw), Some(bc)) = (cmd.border_widths, cmd.border_colors) {
+        let uniform_w = (bw[0] - bw[1]).abs() < 0.01
+            && (bw[0] - bw[2]).abs() < 0.01
+            && (bw[0] - bw[3]).abs() < 0.01;
+        let uniform_c = bc[0] == bc[1] && bc[0] == bc[2] && bc[0] == bc[3];
+        if uniform_w && uniform_c {
+            let w = bw[0];
+            let col = rgba_f32_to_color32(bc[0]);
+            if w.is_finite() && w > 0.0 && col.a() > 0 {
+                painter.rect_stroke(
+                    dst,
+                    radius,
+                    Stroke::new(w.clamp(0.5, 12.0), col),
+                    StrokeKind::Inside,
+                );
+            }
+            return;
+        }
+        // Per-side borders: [top, right, bottom, left]
+        let sides = [
+            (
+                bw[0],
+                bc[0],
+                Rect::from_min_size(
+                    dst.min,
+                    Vec2::new(dst.width(), bw[0].clamp(0.0, dst.height())),
+                ),
+            ),
+            (
+                bw[1],
+                bc[1],
+                Rect::from_min_size(
+                    Pos2::new((dst.max.x - bw[1]).max(dst.min.x), dst.min.y),
+                    Vec2::new(bw[1].clamp(0.0, dst.width()), dst.height()),
+                ),
+            ),
+            (
+                bw[2],
+                bc[2],
+                Rect::from_min_size(
+                    Pos2::new(dst.min.x, (dst.max.y - bw[2]).max(dst.min.y)),
+                    Vec2::new(dst.width(), bw[2].clamp(0.0, dst.height())),
+                ),
+            ),
+            (
+                bw[3],
+                bc[3],
+                Rect::from_min_size(
+                    dst.min,
+                    Vec2::new(bw[3].clamp(0.0, dst.width()), dst.height()),
+                ),
+            ),
+        ];
+        for (w, c, rect) in sides {
+            let col = rgba_f32_to_color32(c);
+            if w.is_finite() && w > 0.0 && col.a() > 0 && rect.width() > 0.0 && rect.height() > 0.0
+            {
+                painter.rect_filled(rect, CornerRadius::ZERO, col);
+            }
+        }
+        return;
+    }
+    if let Some(sc) = cmd.stroke_color {
+        let stroke_c = rgba_f32_to_color32(sc);
+        if stroke_c.a() > 0 && cmd.thickness.is_finite() && cmd.thickness > 0.0 {
+            painter.rect_stroke(
+                dst,
+                radius,
+                Stroke::new(cmd.thickness.clamp(0.5, 12.0), stroke_c),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn text_anchor_in_rect(dst: Rect, text_align: u8) -> (Pos2, egui::Align2) {
+    let pad = 2.0f32.min(dst.width() * 0.1);
+    match text_align {
+        0 => (
+            Pos2::new(dst.min.x + pad, dst.min.y + 1.0),
+            egui::Align2::LEFT_TOP,
+        ),
+        1 => (
+            Pos2::new(dst.center().x, dst.min.y + 1.0),
+            egui::Align2::CENTER_TOP,
+        ),
+        2 => (
+            Pos2::new(dst.max.x - pad, dst.min.y + 1.0),
+            egui::Align2::RIGHT_TOP,
+        ),
+        4 => (dst.center(), egui::Align2::CENTER_CENTER),
+        5 => (
+            Pos2::new(dst.max.x - pad, dst.center().y),
+            egui::Align2::RIGHT_CENTER,
+        ),
+        6 => (
+            Pos2::new(dst.min.x + pad, dst.max.y - 1.0),
+            egui::Align2::LEFT_BOTTOM,
+        ),
+        7 => (
+            Pos2::new(dst.center().x, dst.max.y - 1.0),
+            egui::Align2::CENTER_BOTTOM,
+        ),
+        8 => (
+            Pos2::new(dst.max.x - pad, dst.max.y - 1.0),
+            egui::Align2::RIGHT_BOTTOM,
+        ),
+        _ => (
+            Pos2::new(dst.min.x + pad, dst.center().y),
+            egui::Align2::LEFT_CENTER,
+        ),
+    }
+}
+
+fn align_galley_in_rect(dst: Rect, size: Vec2, text_align: u8) -> Pos2 {
+    let pad = 2.0;
+    let x = match text_align % 3 {
+        1 => dst.center().x - size.x * 0.5,
+        2 => dst.max.x - pad - size.x,
+        _ => dst.min.x + pad,
+    };
+    let y = match text_align / 3 {
+        1 => dst.center().y - size.y * 0.5,
+        2 => dst.max.y - 1.0 - size.y,
+        _ => dst.min.y + 1.0,
+    };
+    Pos2::new(x.max(dst.min.x), y.max(dst.min.y))
+}
+
+fn paint_positioned_field_label(
+    painter: &egui::Painter,
+    theme: &Theme,
+    dst: Rect,
+    current_clip: Rect,
+    label: &str,
+    font_size: f32,
+    enabled: bool,
+) -> Rect {
+    if label.is_empty() || dst.width() < 90.0 {
+        return dst;
+    }
+    let label_w = (dst.width() * 0.42).clamp(52.0, 180.0);
+    let label_rect = Rect::from_min_size(dst.min, Vec2::new(label_w - 4.0, dst.height()));
+    let clipped = painter.with_clip_rect(label_rect.intersect(current_clip));
+    clipped.text(
+        Pos2::new(label_rect.min.x + 2.0, dst.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(effective_font_size(font_size, 11.5)),
+        if enabled { theme.text } else { theme.text_3 },
+    );
+    Rect::from_min_max(Pos2::new(dst.min.x + label_w, dst.min.y), dst.max)
+}
+
+fn egui_modifiers_bits(m: egui::Modifiers) -> i32 {
+    let mut bits = 0i32;
+    if m.shift {
+        bits |= 1;
+    }
+    if m.ctrl {
+        bits |= 2;
+    }
+    if m.alt {
+        bits |= 4;
+    }
+    if m.command {
+        bits |= 8;
+    }
+    bits
+}
+
+fn egui_key_to_unity_keycode(key: egui::Key) -> i32 {
+    use egui::Key::*;
+    match key {
+        ArrowDown => 274,
+        ArrowLeft => 276,
+        ArrowRight => 275,
+        ArrowUp => 273,
+        Escape => 27,
+        Tab => 9,
+        Backspace => 8,
+        Enter => 13,
+        Space => 32,
+        Insert => 277,
+        Delete => 127,
+        Home => 278,
+        End => 279,
+        PageUp => 280,
+        PageDown => 281,
+        Num0 => 48,
+        Num1 => 49,
+        Num2 => 50,
+        Num3 => 51,
+        Num4 => 52,
+        Num5 => 53,
+        Num6 => 54,
+        Num7 => 55,
+        Num8 => 56,
+        Num9 => 57,
+        A => 97,
+        B => 98,
+        C => 99,
+        D => 100,
+        E => 101,
+        F => 102,
+        G => 103,
+        H => 104,
+        I => 105,
+        J => 106,
+        K => 107,
+        L => 108,
+        M => 109,
+        N => 110,
+        O => 111,
+        P => 112,
+        Q => 113,
+        R => 114,
+        S => 115,
+        T => 116,
+        U => 117,
+        V => 118,
+        W => 119,
+        X => 120,
+        Y => 121,
+        Z => 122,
+        F1 => 282,
+        F2 => 283,
+        F3 => 284,
+        F4 => 285,
+        F5 => 286,
+        F6 => 287,
+        F7 => 288,
+        F8 => 289,
+        F9 => 290,
+        F10 => 291,
+        F11 => 292,
+        F12 => 293,
+        _ => 0,
+    }
+}
+
+fn collect_uitk_panel_events(
+    ui: &Ui,
+    canvas_resp: &egui::Response,
+    canvas_rect: Rect,
+    origin: Pos2,
+    events: &mut Vec<GuiEvent>,
+) {
+    let hovered = canvas_resp.hovered();
+    let dragging = canvas_resp.dragged();
+    let has_focus = canvas_resp.has_focus();
+    let wants_kb = ui.ctx().egui_wants_keyboard_input();
+
+    ui.input(|inp| {
+        let mods = egui_modifiers_bits(inp.modifiers);
+        for ev in &inp.events {
+            match ev {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    if !canvas_rect.contains(*pos) && !dragging {
+                        continue;
+                    }
+                    let local = *pos - origin;
+                    let btn = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Secondary => 1,
+                        egui::PointerButton::Middle => 2,
+                        _ => 0,
+                    };
+                    let mb = egui_modifiers_bits(*modifiers);
+                    events.push(GuiEvent {
+                        control_id: "__uitk__".into(),
+                        kind: if *pressed {
+                            "pointer_down".into()
+                        } else {
+                            "pointer_up".into()
+                        },
+                        value: json!({
+                            "x": local.x,
+                            "y": local.y,
+                            "button": btn,
+                            "clickCount": 1,
+                            "mods": mb,
+                        }),
+                    });
+                    if !*pressed && btn == 1 && canvas_rect.contains(*pos) {
+                        events.push(GuiEvent {
+                            control_id: "__uitk__".into(),
+                            kind: "context_menu".into(),
+                            value: json!({ "x": local.x, "y": local.y, "mods": mb }),
+                        });
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } if has_focus && !wants_kb => {
+                    let kc = egui_key_to_unity_keycode(*key);
+                    if kc != 0 {
+                        events.push(GuiEvent {
+                            control_id: "__uitk__".into(),
+                            kind: if *pressed {
+                                "key_down".into()
+                            } else {
+                                "key_up".into()
+                            },
+                            value: json!({
+                                "keyCode": kc,
+                                "char": "",
+                                "mods": egui_modifiers_bits(*modifiers),
+                            }),
+                        });
+                    }
+                }
+                egui::Event::Text(txt) if has_focus && !wants_kb && !txt.is_empty() => {
+                    events.push(GuiEvent {
+                        control_id: "__uitk__".into(),
+                        kind: "key_down".into(),
+                        value: json!({
+                            "keyCode": 0,
+                            "char": txt,
+                            "mods": mods,
+                        }),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if dragging
+            && let Some(pos) = inp.pointer.interact_pos()
+            && inp.pointer.delta().length_sq() > 0.25
+        {
+            let local = pos - origin;
+            let delta = inp.pointer.delta();
+            let mut buttons = 0i32;
+            if inp.pointer.primary_down() {
+                buttons |= 1;
+            }
+            if inp.pointer.secondary_down() {
+                buttons |= 2;
+            }
+            if inp.pointer.middle_down() {
+                buttons |= 4;
+            }
+            events.push(GuiEvent {
+                control_id: "__uitk__".into(),
+                kind: "pointer_move".into(),
+                value: json!({
+                    "x": local.x,
+                    "y": local.y,
+                    "dx": delta.x,
+                    "dy": delta.y,
+                    "buttons": buttons,
+                    "mods": mods,
+                }),
+            });
+        }
+
+        if hovered && inp.smooth_scroll_delta.length_sq() > 0.01 {
+            let pos = inp
+                .pointer
+                .hover_pos()
+                .unwrap_or_else(|| canvas_rect.center());
+            let local = pos - origin;
+            events.push(GuiEvent {
+                control_id: "__uitk__".into(),
+                kind: "wheel".into(),
+                value: json!({
+                    "x": local.x,
+                    "y": local.y,
+                    "dx": -inp.smooth_scroll_delta.x,
+                    "dy": -inp.smooth_scroll_delta.y,
+                    "mods": mods,
+                }),
+            });
+        }
+    });
 }
 
 fn paint_texture_in_rect(
@@ -1503,6 +2868,16 @@ mod tests {
         NativeImporterData, NativeImporterPayload, TextureImporterData,
     };
 
+    fn run_test_ui(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        add_contents: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, add_contents);
+        out.textures_delta.clear();
+        out
+    }
+
     #[test]
     fn renders_canvas_toolbar_split_and_search_primitives_without_panicking() {
         let ctx = egui::Context::default();
@@ -1592,7 +2967,7 @@ mod tests {
         ];
 
         let mut events = Vec::new();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             events = render_gui_stream_with_textures(
                 ui,
@@ -1629,7 +3004,7 @@ mod tests {
         // Warm layout and locate "Open Sprite Editor" button center.
         let mut btn_center = None;
         for _ in 0..2 {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
                 ui.set_width(420.0);
                 assert!(show_specialized_asset_inspector(
                     ui,
@@ -1658,7 +3033,7 @@ mod tests {
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = ctx.run_ui(down, |ui| {
+        let _ = run_test_ui(&ctx, down, |ui| {
             ui.set_width(420.0);
             show_specialized_asset_inspector(
                 ui,
@@ -1676,7 +3051,7 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = ctx.run_ui(up, |ui| {
+        let _ = run_test_ui(&ctx, up, |ui| {
             ui.set_width(420.0);
             show_specialized_asset_inspector(
                 ui,
@@ -1698,5 +3073,297 @@ mod tests {
             )),
             "expected NativeGuiCommand::OpenSpriteEditor for HeroSheet.png, got {queued:?}"
         );
+    }
+
+    #[test]
+    fn renders_uitk_root_canvas_with_painter2d_mesh_positioned_controls_and_events() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let mut foldouts = HashMap::new();
+        let textures = HashMap::new();
+
+        let cmds = vec![
+            GuiCmd {
+                id: "__uitk_root__".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 640.0, 420.0]),
+                color: Some([0.12, 0.13, 0.15, 1.0]),
+                value: Value::Bool(true),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "box0".into(),
+                kind: "rect_fill".into(),
+                rect: Some([12.0, 12.0, 200.0, 60.0]),
+                color: Some([0.2, 0.22, 0.26, 1.0]),
+                corner_radii: [6.0, 6.0, 6.0, 6.0],
+                border_widths: Some([1.0, 1.0, 2.0, 1.0]),
+                border_colors: Some([
+                    [0.3, 0.3, 0.3, 1.0],
+                    [0.3, 0.3, 0.3, 1.0],
+                    [0.2, 0.6, 0.9, 1.0],
+                    [0.3, 0.3, 0.3, 1.0],
+                ]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "m0".into(),
+                kind: "mesh".into(),
+                enabled: true,
+                mesh: Some(GuiMesh {
+                    positions: vec![[240.0, 40.0], [340.0, 40.0], [290.0, 120.0]],
+                    colors: vec![
+                        [80, 200, 255, 255],
+                        [80, 200, 255, 255],
+                        [240, 120, 180, 255],
+                    ],
+                    // Include an out-of-bounds triangle to ensure bounds checking never panics.
+                    indices: vec![0, 1, 2, 0, 1, 99],
+                }),
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "btn0".into(),
+                kind: "button".into(),
+                text: "Compile".into(),
+                rect: Some([20.0, 90.0, 100.0, 26.0]),
+                corner_radii: [4.0, 4.0, 4.0, 4.0],
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "fld0".into(),
+                kind: "foldout".into(),
+                label: "Shader Params".into(),
+                rect: Some([20.0, 124.0, 180.0, 22.0]),
+                value: Value::Bool(true),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "sld0".into(),
+                kind: "slider".into(),
+                label: "Roughness".into(),
+                rect: Some([20.0, 152.0, 220.0, 22.0]),
+                value: json!(0.5),
+                min: Some(0.0),
+                max: Some(1.0),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "crv0".into(),
+                kind: "curve".into(),
+                label: "Falloff".into(),
+                rect: Some([20.0, 180.0, 220.0, 22.0]),
+                points: vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]],
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "grd0".into(),
+                kind: "gradient".into(),
+                label: "Ramp".into(),
+                rect: Some([20.0, 208.0, 220.0, 22.0]),
+                value: json!([
+                    { "t": 0.0, "r": 0.1, "g": 0.2, "b": 0.4, "a": 1.0 },
+                    { "t": 1.0, "r": 0.9, "g": 0.95, "b": 1.0, "a": 1.0 }
+                ]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "prg0".into(),
+                kind: "progress_bar".into(),
+                text: "75%".into(),
+                rect: Some([20.0, 236.0, 220.0, 20.0]),
+                value: json!(0.75),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "im0".into(),
+                kind: "imgui_substream_begin".into(),
+                rect: Some([20.0, 264.0, 220.0, 50.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "im_lbl".into(),
+                kind: "label".into(),
+                text: "Nested IMGUI".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "im1".into(),
+                kind: "imgui_substream_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "__uitk_root_end__".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Idle pass produces ZERO events (no idle round-trip churn) and emits mesh triangles.
+        let mut events = Vec::new();
+        let out = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_width(640.0);
+            ui.set_height(420.0);
+            events = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:uitk:1",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+        assert!(
+            events.is_empty(),
+            "idle UITK frame must emit 0 events, got {events:?}"
+        );
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.indices.len() == 3)),
+            "expected Painter2D triangle mesh shape in egui output"
+        );
+
+        // 2. Clicking the empty graph canvas dispatches pointer_down / pointer_up to __uitk__.
+        let click_pos = Pos2::new(400.0, 200.0);
+        let mut down_input = egui::RawInput::default();
+        down_input.events.push(egui::Event::PointerMoved(click_pos));
+        down_input.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_test_ui(&ctx, down_input, |ui| {
+            ui.set_width(640.0);
+            ui.set_height(420.0);
+            events = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:uitk:1",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| e.control_id == "__uitk__" && e.kind == "pointer_down"),
+            "expected __uitk__ pointer_down event, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn popped_out_secondary_window_hosts_uitk_custom_window_and_dispatches_events() {
+        use crate::layout::{EditorDockLayout, EditorTab};
+        let mut layout = EditorDockLayout::new();
+        let tab = EditorTab::CustomWindow {
+            window_id: "win:1:42".into(),
+            title: "UITK Node Graph".into(),
+        };
+        layout.focus_or_open(tab.clone());
+        assert!(layout.is_custom_window_visible("win:1:42"));
+
+        // Pop the UI Toolkit EditorWindow tab out into a native E016 secondary OS window.
+        let sec_id = layout
+            .pop_out_tab(&tab, None)
+            .expect("should pop out UITK CustomWindow into secondary window");
+        assert!(
+            layout.secondary_windows.iter().any(|w| w.id == sec_id),
+            "secondary OS window should be registered"
+        );
+        assert!(
+            layout.is_custom_window_visible("win:1:42"),
+            "popped-out UITK CustomWindow must stay visible for live stream updates"
+        );
+
+        // Render the popped-out UITK stream inside an independent secondary-window egui pass.
+        let ctx = egui::Context::default();
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let mut foldouts = HashMap::new();
+        let textures = HashMap::new();
+        let cmds = vec![
+            GuiCmd {
+                id: "__uitk_root__".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 680.0, 460.0]),
+                value: Value::Bool(true),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "pop_btn".into(),
+                kind: "button".into(),
+                text: "Run".into(),
+                rect: Some([16.0, 16.0, 80.0, 24.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "__uitk_root_end__".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        // Warm layout, then click the button inside the popped-out UITK window.
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_width(680.0);
+            ui.set_height(460.0);
+            let ev = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "win:1:42",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+            assert!(ev.is_empty());
+        });
+        let btn_pos = Pos2::new(56.0, 28.0);
+        for pressed in [true, false] {
+            let mut inp = egui::RawInput::default();
+            inp.events.push(egui::Event::PointerMoved(btn_pos));
+            inp.events.push(egui::Event::PointerButton {
+                pos: btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut got = Vec::new();
+            let _ = run_test_ui(&ctx, inp, |ui| {
+                ui.set_width(680.0);
+                ui.set_height(460.0);
+                got = render_gui_stream_with_textures(
+                    ui,
+                    &theme,
+                    "win:1:42",
+                    &cmds,
+                    &mut foldouts,
+                    &textures,
+                );
+            });
+            if !pressed {
+                assert!(
+                    got.iter()
+                        .any(|e| e.control_id == "pop_btn" && e.kind == "click"),
+                    "clicking inside popped-out UITK window must emit button click event, got {got:?}"
+                );
+            }
+        }
     }
 }

@@ -5194,6 +5194,18 @@ fn convert_native_gui_stream(
                 stroke_color: c.stroke_color,
                 thickness: c.thickness,
                 points: c.points,
+                corner_radii: c.corner_radii,
+                font_size: c.font_size,
+                text_align: c.text_align,
+                italic: c.italic,
+                wrap: c.wrap,
+                border_widths: c.border_widths,
+                border_colors: c.border_colors,
+                mesh: c.mesh.map(|m| unbound_editor_ui::imgui_stream::GuiMesh {
+                    positions: m.positions,
+                    colors: m.colors,
+                    indices: m.indices,
+                }),
             })
             .collect(),
         error: s.error,

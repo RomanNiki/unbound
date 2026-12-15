@@ -3157,45 +3157,63 @@ impl TabViewer for EditorTabViewer<'_> {
                     .find(|w| w.window_id == id_owned)
                     .cloned()
                 {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("custom_win_scroll", &id_owned))
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    if let Some(err) = &entry.stream.error {
-                                        ui.colored_label(self.state.theme.sem_err, err);
-                                    }
-                                    let mut events = imgui_stream::render_gui_stream_with_textures(
-                                        ui,
-                                        &self.state.theme,
-                                        &id_owned,
-                                        &entry.stream.commands,
-                                        &mut self.state.custom_window_foldouts,
-                                        &self.state.custom_gui_texture_ids,
-                                    );
-                                    panels::property_drawers::handle_picker_event(
-                                        &mut events,
-                                        &mut self.state.object_picker,
-                                        self.bridge,
-                                        || crate::state::PickerTarget::Window(id_owned.clone()),
-                                    );
-                                    if !events.is_empty() {
-                                        self.bridge.request_native(
-                                            NativeGuiRequest::CustomWindowEvents {
-                                                instance_id: parse_instance_id_from_handle(
-                                                    &id_owned,
-                                                )
-                                                .unwrap_or(0),
-                                                window_id: id_owned.clone(),
-                                                width: cur_w,
-                                                height: cur_h,
-                                                events,
-                                            },
+                    let is_uitk_root = entry
+                        .stream
+                        .commands
+                        .first()
+                        .is_some_and(|c| c.kind == "canvas_begin" && c.id == "__uitk_root__");
+                    let mut events = if is_uitk_root {
+                        if let Some(err) = &entry.stream.error {
+                            ui.colored_label(self.state.theme.sem_err, err);
+                        }
+                        imgui_stream::render_gui_stream_with_textures(
+                            ui,
+                            &self.state.theme,
+                            &id_owned,
+                            &entry.stream.commands,
+                            &mut self.state.custom_window_foldouts,
+                            &self.state.custom_gui_texture_ids,
+                        )
+                    } else {
+                        let mut out_events = Vec::new();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("custom_win_scroll", &id_owned))
+                            .show(ui, |ui| {
+                                egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(
+                                    ui,
+                                    |ui| {
+                                        if let Some(err) = &entry.stream.error {
+                                            ui.colored_label(self.state.theme.sem_err, err);
+                                        }
+                                        out_events = imgui_stream::render_gui_stream_with_textures(
+                                            ui,
+                                            &self.state.theme,
+                                            &id_owned,
+                                            &entry.stream.commands,
+                                            &mut self.state.custom_window_foldouts,
+                                            &self.state.custom_gui_texture_ids,
                                         );
-                                    }
-                                });
-                        });
+                                    },
+                                );
+                            });
+                        out_events
+                    };
+                    panels::property_drawers::handle_picker_event(
+                        &mut events,
+                        &mut self.state.object_picker,
+                        self.bridge,
+                        || crate::state::PickerTarget::Window(id_owned.clone()),
+                    );
+                    if !events.is_empty() {
+                        self.bridge
+                            .request_native(NativeGuiRequest::CustomWindowEvents {
+                                instance_id: parse_instance_id_from_handle(&id_owned).unwrap_or(0),
+                                window_id: id_owned.clone(),
+                                width: cur_w,
+                                height: cur_h,
+                                events,
+                            });
+                    }
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label("Loading EditorWindow...");

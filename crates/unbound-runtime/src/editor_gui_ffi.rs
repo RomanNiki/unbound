@@ -29,6 +29,7 @@ const MAGIC_ASSETS_V2: u32 = 0x3241_4255; // "UBA2"
 const MAGIC_PROPS_V1: u32 = 0x3150_4255; // "UBP1"
 const MAGIC_PROPS: u32 = 0x3250_4255; // "UBP2"
 const MAGIC_GUI_STREAM: u32 = 0x3147_4255; // "UBG1"
+const MAGIC_GUI_STREAM_V2: u32 = 0x3247_4255; // "UBG2"
 const MAGIC_WINDOWS: u32 = 0x3157_4255; // "UBW1"
 const MAGIC_EVENTS: u32 = 0x5645_4255; // "UBEV"
 const MAGIC_STATUS: u32 = 0x3153_4255; // "UBS1"
@@ -926,6 +927,13 @@ pub struct NativeGuiTextureRef {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeGuiMesh {
+    pub positions: Vec<[f32; 2]>,
+    pub colors: Vec<[u8; 4]>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeGuiCmd {
     pub id: String,
     pub kind: String,
@@ -947,6 +955,14 @@ pub struct NativeGuiCmd {
     pub stroke_color: Option<[f32; 4]>,
     pub thickness: f32,
     pub points: Vec<[f32; 2]>,
+    pub corner_radii: [f32; 4],
+    pub font_size: f32,
+    pub text_align: u8,
+    pub italic: bool,
+    pub wrap: bool,
+    pub border_widths: Option<[f32; 4]>,
+    pub border_colors: Option<[[f32; 4]; 4]>,
+    pub mesh: Option<NativeGuiMesh>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1876,9 +1892,11 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
     }
     let mut r = BinReader::new(bytes);
     let magic = r.read_u32()?;
-    if magic != MAGIC_GUI_STREAM {
-        bail!("invalid GUI stream binary magic: 0x{magic:08x}");
-    }
+    let is_v2 = match magic {
+        MAGIC_GUI_STREAM => false,
+        MAGIC_GUI_STREAM_V2 => true,
+        _ => bail!("invalid GUI stream binary magic: 0x{magic:08x}"),
+    };
     let has_custom_editor = r.read_u8()? != 0;
     let editor_type = r.read_str()?;
     let title = r.read_str()?;
@@ -1893,6 +1911,7 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
         let tooltip = r.read_str()?;
         let value = r.read_value(0)?;
         let opt_flags = r.read_u8()?;
+        let ext_flags = if is_v2 { r.read_u8()? } else { 0 };
         let min = if (opt_flags & 1) != 0 {
             Some(r.read_f64()?)
         } else {
@@ -1956,6 +1975,50 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
         } else {
             Vec::new()
         };
+        let corner_radii = if (ext_flags & 1) != 0 {
+            [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?]
+        } else {
+            [0.0; 4]
+        };
+        let (font_size, text_align, italic, wrap) = if (ext_flags & 2) != 0 {
+            let fs = r.read_f32()?;
+            let align = r.read_u8()?;
+            let tflags = r.read_u8()?;
+            (fs, align, (tflags & 1) != 0, (tflags & 2) != 0)
+        } else {
+            (0.0, 3, false, false)
+        };
+        let mesh = if (ext_flags & 4) != 0 {
+            let vert_count = (r.read_u32()? as usize).min(65536);
+            let mut positions = Vec::with_capacity(vert_count.min(1024));
+            let mut colors = Vec::with_capacity(vert_count.min(1024));
+            for _ in 0..vert_count {
+                positions.push([r.read_f32()?, r.read_f32()?]);
+                colors.push([r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?]);
+            }
+            let idx_count = (r.read_u32()? as usize).min(196608);
+            let mut indices = Vec::with_capacity(idx_count.min(2048));
+            for _ in 0..idx_count {
+                indices.push(r.read_u32()?);
+            }
+            Some(NativeGuiMesh {
+                positions,
+                colors,
+                indices,
+            })
+        } else {
+            None
+        };
+        let (border_widths, border_colors) = if (ext_flags & 8) != 0 {
+            let bw = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let mut bc = [[0.0f32; 4]; 4];
+            for side in &mut bc {
+                *side = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            }
+            (Some(bw), Some(bc))
+        } else {
+            (None, None)
+        };
         commands.push(NativeGuiCmd {
             id,
             kind,
@@ -1977,6 +2040,14 @@ pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
             stroke_color,
             thickness,
             points,
+            corner_radii,
+            font_size,
+            text_align,
+            italic,
+            wrap,
+            border_widths,
+            border_colors,
+            mesh,
         });
     }
     Ok(NativeGuiStreamSnapshot {
@@ -2915,5 +2986,86 @@ mod tests {
         assert_eq!(c.stroke_color, Some([0.5, 0.6, 0.7, 0.8]));
         assert_eq!(c.thickness, 2.5);
         assert_eq!(c.points, vec![[1.0, 2.0], [3.0, 4.0]]);
+    }
+
+    #[test]
+    fn decode_gui_stream_v2_uitk_mesh_radii_typography_and_borders_round_trip() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_GUI_STREAM_V2.to_le_bytes());
+        buf.push(1); // has_custom_editor
+        push_str(&mut buf, "NodeGraphWindow");
+        push_str(&mut buf, "Node Graph");
+        push_str(&mut buf, ""); // error
+        buf.extend_from_slice(&1u32.to_le_bytes()); // 1 command
+
+        push_str(&mut buf, "m0");
+        push_str(&mut buf, "mesh");
+        push_str(&mut buf, "Title");
+        push_str(&mut buf, "Graph Label");
+        push_str(&mut buf, "Tip");
+        buf.push(0); // ValNull
+        let opt_flags: u8 = 4 | 8 | 16; // enabled + bold + rect
+        let ext_flags: u8 = 1 | 2 | 4 | 8; // radii + typo + mesh + borders
+        buf.push(opt_flags);
+        buf.push(ext_flags);
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        buf.extend_from_slice(&0u32.to_le_bytes()); // options
+        for f in [4.0f32, 8.0, 200.0, 100.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        // corner_radii
+        for f in [6.0f32, 6.0, 4.0, 4.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        // typography: font_size, text_align=4 (MiddleCenter), tflags=3 (italic|wrap)
+        buf.extend_from_slice(&13.5f32.to_le_bytes());
+        buf.push(4u8);
+        buf.push(3u8);
+        // mesh: 3 vertices, 3 indices
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for (p, c) in [
+            ([0.0f32, 0.0], [255u8, 0, 0, 255]),
+            ([50.0f32, 0.0], [0u8, 255, 0, 255]),
+            ([25.0f32, 40.0], [0u8, 0, 255, 255]),
+        ] {
+            buf.extend_from_slice(&p[0].to_le_bytes());
+            buf.extend_from_slice(&p[1].to_le_bytes());
+            buf.extend_from_slice(&c);
+        }
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for idx in [0u32, 1, 2] {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+        // per-side borders: widths + 4 RGBA colors
+        for w in [1.0f32, 0.0, 2.0, 0.0] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for col in [
+            [1.0f32, 0.0, 0.0, 1.0],
+            [0.0f32, 0.0, 0.0, 0.0],
+            [0.2f32, 0.6, 0.9, 1.0],
+            [0.0f32, 0.0, 0.0, 0.0],
+        ] {
+            for f in col {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let snap = decode_gui_stream(&buf).expect("decode UBG2");
+        assert_eq!(snap.title, "Node Graph");
+        assert_eq!(snap.commands.len(), 1);
+        let c = &snap.commands[0];
+        assert_eq!(c.corner_radii, [6.0, 6.0, 4.0, 4.0]);
+        assert_eq!(c.font_size, 13.5);
+        assert_eq!(c.text_align, 4);
+        assert!(c.italic && c.wrap && c.bold);
+        let m = c.mesh.as_ref().expect("mesh present");
+        assert_eq!(m.positions, vec![[0.0, 0.0], [50.0, 0.0], [25.0, 40.0]]);
+        assert_eq!(m.colors[1], [0, 255, 0, 255]);
+        assert_eq!(m.indices, vec![0, 1, 2]);
+        assert_eq!(c.border_widths, Some([1.0, 0.0, 2.0, 0.0]));
+        assert_eq!(c.border_colors.unwrap()[2], [0.2, 0.6, 0.9, 1.0]);
     }
 }
