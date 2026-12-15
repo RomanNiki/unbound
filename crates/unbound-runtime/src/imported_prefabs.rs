@@ -216,16 +216,18 @@ pub(crate) struct PostprocessingTestGuard(#[allow(dead_code)] std::sync::MutexGu
 impl Drop for PostprocessingTestGuard {
     fn drop(&mut self) {
         set_postprocessing(false, false);
+        set_source(None);
     }
 }
 
-/// Serializes unit tests that read or mutate process-global postprocessor flags and guarantees
-/// they are reset to `(false, false)` on entry and drop.
+/// Serializes unit tests that read or mutate process-global postprocessor flags and document
+/// source and guarantees they are reset on entry and drop.
 #[cfg(test)]
 pub(crate) fn lock_postprocessing_for_tests() -> PostprocessingTestGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_postprocessing(false, false);
+    set_source(None);
     PostprocessingTestGuard(guard)
 }
 
@@ -427,6 +429,7 @@ mod tests {
 
     #[test]
     fn documents_come_from_the_registered_source() {
+        let _pp_guard = lock_postprocessing_for_tests();
         set_source(None);
         let guid = Guid::parse("9d7c89a9f6418f5886659b04a7e86b6b").unwrap();
         assert!(
@@ -448,7 +451,6 @@ mod tests {
         );
         // A postprocessing failure keeps the expansion (instances still expand); a kind no
         // postprocessor is called on, and a file that is neither a model nor a prefab, get none.
-        let _pp_guard = lock_postprocessing_for_tests();
         let expanded =
             unbound_yaml::parse_documents("%YAML 1.1\n--- !u!1 &5\nGameObject:\n  m_Name: P\n")
                 .unwrap();
