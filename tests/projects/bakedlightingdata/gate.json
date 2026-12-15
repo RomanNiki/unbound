@@ -17,6 +17,7 @@
     "managed/UnityEngine/Runtime/AssetAdapters.cs",
     "managed/UnityEngine/Runtime/FieldCoverage.cs",
     "managed/UnityEngine/Runtime/Loading.cs",
-    "managed/UnityEngine/Terrain/Terrain.cs"
+    "managed/UnityEngine/Terrain/Terrain.cs",
+    "tests/projects/urp/compare.py"
   ]
 }
