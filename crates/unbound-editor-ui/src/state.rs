@@ -18,7 +18,7 @@ use unbound_runtime::editor_gui_ubi1::{
     NativeShaderInfo,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorTool {
     View,
     #[default]
@@ -1362,6 +1362,14 @@ pub struct EditorState {
     pub console_selected_seq: Option<u64>,
     pub(crate) console_display_cache: crate::panels::console::ConsoleDisplayCache,
     pub external_script_editor: Option<String>,
+    pub external_script_editor_args: Option<String>,
+
+    // Editor Preferences & Customizable Shortcuts Manager
+    pub preferences: crate::panels::preferences::EditorPreferences,
+    pub preferences_ui: crate::panels::preferences::PreferencesUiState,
+    pub shortcuts_store: crate::shortcuts::ShortcutProfileStore,
+    pub shortcuts_compiled: Arc<crate::shortcuts::CompiledShortcutMap>,
+    pub shortcuts_ui: crate::panels::preferences::ShortcutsManagerUiState,
 
     // Quick Search (Cmd/Ctrl+K)
     pub(crate) search_cache: Option<crate::panels::search::SearchCache>,
@@ -1664,6 +1672,12 @@ impl EditorState {
             console_selected_seq: None,
             console_display_cache: crate::panels::console::ConsoleDisplayCache::default(),
             external_script_editor: None,
+            external_script_editor_args: None,
+            preferences: crate::panels::preferences::EditorPreferences::default(),
+            preferences_ui: crate::panels::preferences::PreferencesUiState::default(),
+            shortcuts_store: crate::shortcuts::ShortcutProfileStore::default(),
+            shortcuts_compiled: Arc::new(crate::shortcuts::CompiledShortcutMap::default()),
+            shortcuts_ui: crate::panels::preferences::ShortcutsManagerUiState::default(),
             search_cache: None,
             quick_search_open: false,
             quick_search_query: String::new(),
@@ -1801,7 +1815,20 @@ impl EditorState {
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.search_cache = None;
         self.theme = Theme::from_preset(preset);
+        self.theme.sem_play = self.preferences.colors.playmode_color();
+        if self.preferences.colors.custom_prefab_tint {
+            self.theme.sem_prefab = self.preferences.colors.prefab_color();
+        }
         self.theme_dirty = true;
+    }
+
+    pub fn recompile_shortcuts(&mut self) {
+        Arc::make_mut(&mut self.shortcuts_compiled)
+            .rebuild(&self.shortcuts_store, &self.dynamic_menus);
+    }
+
+    pub fn is_capturing_shortcut(&self) -> bool {
+        self.shortcuts_ui.is_capturing()
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {

@@ -5,13 +5,13 @@
 use crate::{
     bridge::{EditorBridge, EditorCameraPatch, NativeGuiCommand, RefreshFlags},
     layout::{EditorDockLayout, EditorTab, LayoutPreset},
-    shortcuts,
+    shortcuts::{CompiledShortcutMap, ShortcutAction},
     state::{AssetEntry, DynamicMenuItem, EditorState, EditorTool},
     theme::ThemePreset,
     widgets::{self, IconKind},
 };
 use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use unbound_mcp::{ConsoleLevel, SessionPhase};
 
 const BUILTIN_MENU_ROOTS: [&str; 7] = [
@@ -33,22 +33,20 @@ pub fn show_menu_bar(
     bridge: &EditorBridge,
 ) {
     let theme = state.theme.clone();
-    let bar_fill = if state.status.is_playing {
-        tint_play(theme.chrome, theme.sem_play, 0.16)
+    let play_tint = state.preferences.colors.playmode_color();
+    let bar_fill = if state.status.is_playing && state.preferences.general.apply_playmode_tint {
+        tint_play(theme.chrome, play_tint, 0.16)
     } else {
         theme.chrome
     };
 
     let ctx = ui.ctx().clone();
-    let shortcuts_id = Id::NULL.with("unbound_help_shortcuts_modal");
     let about_id = Id::NULL.with("unbound_help_about_modal");
-    let mut show_shortcuts = ctx.data_mut(|d| d.get_temp::<bool>(shortcuts_id).unwrap_or(false));
     let mut show_about = ctx.data_mut(|d| d.get_temp::<bool>(about_id).unwrap_or(false));
 
     let dynamic_by_root = state.dynamic_menus_by_root.clone();
-
-    let cmd = shortcuts::cmd_label();
-    let alt = shortcuts::alt_label();
+    let compiled_shortcuts = Arc::clone(&state.shortcuts_compiled);
+    let hint = |action: ShortcutAction| compiled_shortcuts.display_hint(action);
 
     egui::Panel::top("editor_menubar")
         .show_separator_line(false)
@@ -63,7 +61,41 @@ pub fn show_menu_bar(
                 ui.spacing_mut().item_spacing.x = 3.;
                 widgets::icon_widget(ui, 18., IconKind::Brand, theme.sem_prefab);
                 ui.add_space(15.);
-                ui.label(crate::theme::heading("Unbound"));
+                if cfg!(target_os = "macos") {
+                    ui.menu_button(crate::theme::heading("Unbound"), |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.button("About Unbound").clicked() {
+                            show_about = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if menu_item_shortcut(
+                            ui,
+                            "Settings...",
+                            hint(ShortcutAction::OpenPreferences),
+                            true,
+                        ) {
+                            layout.focus_or_open(EditorTab::Preferences);
+                            ui.close();
+                        }
+                        if menu_item_shortcut(
+                            ui,
+                            "Shortcuts...",
+                            hint(ShortcutAction::OpenShortcutsManager),
+                            true,
+                        ) {
+                            layout.focus_or_open(EditorTab::ShortcutsManager);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Quit Unbound").clicked() {
+                            state.quit_requested = true;
+                            ui.close();
+                        }
+                    });
+                } else {
+                    ui.label(crate::theme::heading("Unbound"));
+                }
                 ui.add_space(6.);
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
@@ -71,7 +103,7 @@ pub fn show_menu_bar(
                 // ── File ──────────────────────────────────────────────────────────────────────
                 ui.menu_button("File", |ui| {
                     ui.set_min_width(225.0);
-                    if menu_item_shortcut(ui, "New Scene", &format!("{cmd}+N"), true) {
+                    if menu_item_shortcut(ui, "New Scene", hint(ShortcutAction::NewScene), true) {
                         bridge.send_command(
                             NativeGuiCommand::SceneNew {
                                 setup: "DefaultGameObjects".into(),
@@ -93,7 +125,12 @@ pub fn show_menu_bar(
                         );
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Open Scene...", &format!("{cmd}+O"), true) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Open Scene...",
+                        hint(ShortcutAction::OpenScene),
+                        true,
+                    ) {
                         state.open_scene_modal_open = true;
                         state.open_scene_modal_search.clear();
                         ui.close();
@@ -104,11 +141,12 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
-                    if menu_item_shortcut(ui, "Save", &format!("{cmd}+S"), true) {
+                    if menu_item_shortcut(ui, "Save", hint(ShortcutAction::SaveScene), true) {
                         crate::app::trigger_save_active_stage(state, bridge);
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Save As...", &format!("{cmd}+Shift+S"), true) {
+                    if menu_item_shortcut(ui, "Save As...", hint(ShortcutAction::SaveSceneAs), true)
+                    {
                         state.save_scene_as_modal =
                             Some(crate::app::default_save_scene_path(state));
                         ui.close();
@@ -127,7 +165,13 @@ pub fn show_menu_bar(
                         layout.focus_or_open(EditorTab::BuildSettings);
                         ui.close();
                     }
-                    append_dynamic_subtree(ui, &dynamic_by_root, "File", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "File",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                     ui.separator();
                     if ui.button("Exit").clicked() {
                         state.quit_requested = true;
@@ -138,7 +182,7 @@ pub fn show_menu_bar(
                 // ── Edit ──────────────────────────────────────────────────────────────────────
                 ui.menu_button("Edit", |ui| {
                     ui.set_min_width(220.0);
-                    if menu_item_shortcut(ui, "Undo", &format!("{cmd}+Z"), true) {
+                    if menu_item_shortcut(ui, "Undo", hint(ShortcutAction::Undo), true) {
                         bridge.send_command(
                             NativeGuiCommand::Undo { steps: 1 },
                             "Undo",
@@ -146,7 +190,7 @@ pub fn show_menu_bar(
                         );
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Redo", &format!("{cmd}+Shift+Z"), true) {
+                    if menu_item_shortcut(ui, "Redo", hint(ShortcutAction::Redo), true) {
                         bridge.send_command(
                             NativeGuiCommand::Redo { steps: 1 },
                             "Redo",
@@ -157,7 +201,7 @@ pub fn show_menu_bar(
                     ui.separator();
                     let has_sel =
                         !state.selected_ids.is_empty() || state.active_selection_id.is_some();
-                    if menu_item_shortcut(ui, "Cut", &format!("{cmd}+X"), has_sel) {
+                    if menu_item_shortcut(ui, "Cut", hint(ShortcutAction::CutSelected), has_sel) {
                         let ids = if state.selected_ids.is_empty() {
                             state.active_selection_id.clone().into_iter().collect()
                         } else {
@@ -178,7 +222,7 @@ pub fn show_menu_bar(
                         }
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Copy", &format!("{cmd}+C"), has_sel) {
+                    if menu_item_shortcut(ui, "Copy", hint(ShortcutAction::CopySelected), has_sel) {
                         let ids = if state.selected_ids.is_empty() {
                             state.active_selection_id.clone().into_iter().collect()
                         } else {
@@ -202,7 +246,7 @@ pub fn show_menu_bar(
                     if menu_item_shortcut(
                         ui,
                         "Paste",
-                        &format!("{cmd}+V"),
+                        hint(ShortcutAction::PasteSelected),
                         state.hierarchy_clipboard_count > 0,
                     ) {
                         bridge.send_command(
@@ -217,7 +261,12 @@ pub fn show_menu_bar(
                         );
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Duplicate", &format!("{cmd}+D"), has_sel) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Duplicate",
+                        hint(ShortcutAction::DuplicateSelected),
+                        has_sel,
+                    ) {
                         let ids = if state.selected_ids.is_empty() {
                             state.active_selection_id.clone().into_iter().collect()
                         } else {
@@ -237,15 +286,10 @@ pub fn show_menu_bar(
                         }
                         ui.close();
                     }
-                    let delete_shortcut = if cfg!(target_os = "macos") {
-                        "Cmd+Backspace"
-                    } else {
-                        "Del"
-                    };
                     if menu_item_shortcut(
                         ui,
                         "Delete",
-                        delete_shortcut,
+                        hint(ShortcutAction::DeleteSelected),
                         !state.selected_ids.is_empty(),
                     ) {
                         for id in state.selected_ids.clone() {
@@ -258,11 +302,16 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
-                    if menu_item_shortcut(ui, "Select All", &format!("{cmd}+A"), true) {
+                    if menu_item_shortcut(ui, "Select All", hint(ShortcutAction::SelectAll), true) {
                         crate::app::trigger_select_all_hierarchy(state, bridge);
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Deselect All", "Shift+D", has_sel) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Deselect All",
+                        hint(ShortcutAction::DeselectAll),
+                        has_sel,
+                    ) {
                         crate::app::trigger_deselect_all(state, bridge);
                         ui.close();
                     }
@@ -272,7 +321,7 @@ pub fn show_menu_bar(
                     } else {
                         "Play"
                     };
-                    if menu_item_shortcut(ui, play_label, &format!("{cmd}+P"), true) {
+                    if menu_item_shortcut(ui, play_label, hint(ShortcutAction::TogglePlay), true) {
                         toggle_play(state, bridge);
                         ui.close();
                     }
@@ -284,7 +333,7 @@ pub fn show_menu_bar(
                     if menu_item_shortcut(
                         ui,
                         pause_label,
-                        &format!("{cmd}+Shift+P"),
+                        hint(ShortcutAction::TogglePause),
                         state.status.is_playing,
                     ) {
                         toggle_pause(state, bridge);
@@ -293,7 +342,7 @@ pub fn show_menu_bar(
                     if menu_item_shortcut(
                         ui,
                         "Step",
-                        &format!("{cmd}+Alt+P"),
+                        hint(ShortcutAction::StepFrame),
                         state.status.is_playing,
                     ) {
                         bridge.send_command(
@@ -304,7 +353,12 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
-                    if menu_item_shortcut(ui, "Quick Search...", &format!("{cmd}+K"), true) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Quick Search...",
+                        hint(ShortcutAction::OpenQuickSearch),
+                        true,
+                    ) {
                         state.quick_search_open = true;
                         state.quick_search_selected_idx = 0;
                         ui.close();
@@ -313,8 +367,22 @@ pub fn show_menu_bar(
                         layout.focus_or_open(EditorTab::ProjectSettings);
                         ui.close();
                     }
-                    if ui.button("Theme Preferences...").clicked() {
-                        layout.focus_or_open(EditorTab::ThemePreferences);
+                    if menu_item_shortcut(
+                        ui,
+                        "Preferences...",
+                        hint(ShortcutAction::OpenPreferences),
+                        true,
+                    ) {
+                        layout.focus_or_open(EditorTab::Preferences);
+                        ui.close();
+                    }
+                    if menu_item_shortcut(
+                        ui,
+                        "Shortcuts...",
+                        hint(ShortcutAction::OpenShortcutsManager),
+                        true,
+                    ) {
+                        layout.focus_or_open(EditorTab::ShortcutsManager);
                         ui.close();
                     }
                     ui.menu_button("Theme", |ui| {
@@ -331,7 +399,13 @@ pub fn show_menu_bar(
                             }
                         }
                     });
-                    append_dynamic_subtree(ui, &dynamic_by_root, "Edit", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "Edit",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── Assets ────────────────────────────────────────────────────────────────────
@@ -408,7 +482,8 @@ pub fn show_menu_bar(
                         }
                     });
                     ui.separator();
-                    if menu_item_shortcut(ui, "Refresh", &format!("{cmd}+R"), true) {
+                    if menu_item_shortcut(ui, "Refresh", hint(ShortcutAction::RefreshAssets), true)
+                    {
                         bridge.send_command(
                             NativeGuiCommand::AssetRefresh,
                             "Refresh Assets",
@@ -429,7 +504,13 @@ pub fn show_menu_bar(
                         state.toast("Compiling scripts...");
                         ui.close();
                     }
-                    append_dynamic_subtree(ui, &dynamic_by_root, "Assets", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "Assets",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── GameObject ────────────────────────────────────────────────────────────────
@@ -437,7 +518,12 @@ pub fn show_menu_bar(
                     ui.set_min_width(220.0);
                     let parent_id = state.active_selection_id.clone();
 
-                    if menu_item_shortcut(ui, "Create Empty", &format!("{cmd}+Shift+N"), true) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Create Empty",
+                        hint(ShortcutAction::CreateEmpty),
+                        true,
+                    ) {
                         bridge.send_command(
                             NativeGuiCommand::GameObjectCreate {
                                 name: "GameObject".into(),
@@ -456,8 +542,12 @@ pub fn show_menu_bar(
                         );
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Create Empty Child", &format!("{alt}+Shift+N"), true)
-                    {
+                    if menu_item_shortcut(
+                        ui,
+                        "Create Empty Child",
+                        hint(ShortcutAction::CreateEmptyChild),
+                        true,
+                    ) {
                         bridge.send_command(
                             NativeGuiCommand::GameObjectCreate {
                                 name: "GameObject".into(),
@@ -571,12 +661,21 @@ pub fn show_menu_bar(
 
                     ui.separator();
                     let has_sel = state.active_selection_id.is_some();
-                    if menu_item_shortcut(ui, "Align With View", &format!("{cmd}+Shift+F"), has_sel)
-                    {
+                    if menu_item_shortcut(
+                        ui,
+                        "Align With View",
+                        hint(ShortcutAction::AlignWithView),
+                        has_sel,
+                    ) {
                         crate::app::trigger_align_with_view(state, bridge);
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Move To View", &format!("{cmd}+{alt}+F"), has_sel) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Move To View",
+                        hint(ShortcutAction::MoveToView),
+                        has_sel,
+                    ) {
                         crate::app::trigger_move_to_view(state, bridge);
                         ui.close();
                     }
@@ -607,7 +706,12 @@ pub fn show_menu_bar(
                         }
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Frame Selected", "F", has_sel) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Frame Selected",
+                        hint(ShortcutAction::FrameSelected),
+                        has_sel,
+                    ) {
                         if let Some(id) = state.active_selection_id.clone() {
                             bridge.send_command(
                                 NativeGuiCommand::EditorCameraFocus {
@@ -619,7 +723,13 @@ pub fn show_menu_bar(
                         }
                         ui.close();
                     }
-                    append_dynamic_subtree(ui, &dynamic_by_root, "GameObject", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "GameObject",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── Component ─────────────────────────────────────────────────────────────────
@@ -680,7 +790,13 @@ pub fn show_menu_bar(
                         }
                     });
 
-                    append_dynamic_subtree(ui, &dynamic_by_root, "Component", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "Component",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── Window ────────────────────────────────────────────────────────────────────
@@ -689,17 +805,18 @@ pub fn show_menu_bar(
                     ui.menu_button("General", |ui| {
                         ui.set_min_width(195.0);
                         let general_tabs = [
-                            (EditorTab::Scene, Some(format!("{cmd}+1"))),
-                            (EditorTab::Game, Some(format!("{cmd}+2"))),
-                            (EditorTab::Inspector, Some(format!("{cmd}+3"))),
-                            (EditorTab::Hierarchy, Some(format!("{cmd}+4"))),
-                            (EditorTab::Project, Some(format!("{cmd}+5"))),
-                            (EditorTab::Console, Some(format!("{cmd}+Shift+C"))),
+                            (EditorTab::Scene, Some(ShortcutAction::FocusScene)),
+                            (EditorTab::Game, Some(ShortcutAction::FocusGame)),
+                            (EditorTab::Inspector, Some(ShortcutAction::FocusInspector)),
+                            (EditorTab::Hierarchy, Some(ShortcutAction::FocusHierarchy)),
+                            (EditorTab::Project, Some(ShortcutAction::FocusProject)),
+                            (EditorTab::Console, Some(ShortcutAction::FocusConsole)),
                             (EditorTab::Progress, None),
-                            (EditorTab::Search, Some(format!("{cmd}+K"))),
+                            (EditorTab::Search, Some(ShortcutAction::OpenQuickSearch)),
                         ];
-                        for (tab, sc) in general_tabs {
-                            let clicked = match sc.as_deref() {
+                        for (tab, sc_action) in general_tabs {
+                            let sc = sc_action.map(hint).filter(|s| !s.is_empty());
+                            let clicked = match sc {
                                 Some(s) => menu_item_shortcut(ui, &tab.title(), s, true),
                                 None => ui.button(tab.title()).clicked(),
                             };
@@ -792,15 +909,27 @@ pub fn show_menu_bar(
                         render_layouts_menu_contents(ui, state, layout);
                     });
                     ui.separator();
-                    if menu_item_shortcut(ui, "Next Window", "Ctrl+Tab", true) {
+                    if menu_item_shortcut(ui, "Next Window", hint(ShortcutAction::NextWindow), true)
+                    {
                         layout.cycle_window(false);
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Previous Window", "Ctrl+Shift+Tab", true) {
+                    if menu_item_shortcut(
+                        ui,
+                        "Previous Window",
+                        hint(ShortcutAction::PreviousWindow),
+                        true,
+                    ) {
                         layout.cycle_window(true);
                         ui.close();
                     }
-                    append_dynamic_subtree(ui, &dynamic_by_root, "Window", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "Window",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── Dynamic Top-Level [MenuItem] Roots (Tools & custom roots) ─────────────────
@@ -819,7 +948,7 @@ pub fn show_menu_bar(
                         ui.menu_button(&root, |ui| {
                             ui.set_min_width(190.0);
                             let tree = build_menu_tree(items, &root);
-                            render_menu_tree(ui, &tree, bridge);
+                            render_menu_tree(ui, &tree, bridge, &compiled_shortcuts);
                         });
                     }
                 }
@@ -827,15 +956,21 @@ pub fn show_menu_bar(
                 // ── Help ──────────────────────────────────────────────────────────────────────
                 ui.menu_button("Help", |ui| {
                     ui.set_min_width(180.0);
-                    if ui.button("Keyboard Shortcuts...").clicked() {
-                        show_shortcuts = true;
+                    if ui.button("Shortcuts Manager...").clicked() {
+                        layout.focus_or_open(EditorTab::ShortcutsManager);
                         ui.close();
                     }
                     if ui.button("About Unbound").clicked() {
                         show_about = true;
                         ui.close();
                     }
-                    append_dynamic_subtree(ui, &dynamic_by_root, "Help", bridge);
+                    append_dynamic_subtree(
+                        ui,
+                        &dynamic_by_root,
+                        "Help",
+                        bridge,
+                        &compiled_shortcuts,
+                    );
                 });
 
                 // ── Right side: ONLY the clean active scene name ──────────────────────────────
@@ -850,74 +985,6 @@ pub fn show_menu_bar(
                 });
             });
         });
-
-    // Optional Help modals
-    if show_shortcuts {
-        egui::Window::new("Keyboard Shortcuts")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .open(&mut show_shortcuts)
-            .show(&ctx, |ui| {
-                ui.set_min_width(340.0);
-                let rows = [
-                    ("View / Move / Rotate / Scale", "Q / W / E / R"),
-                    ("Rect / Transform Tool", "T / Y"),
-                    ("Toggle Pivot / Local-Global", "Z / X"),
-                    ("Toggle 2D View / Overlays", "2 / `"),
-                    ("Frame / Lock View to Selected", "F / Shift+F"),
-                    (
-                        "Align With View / Move To View",
-                        &format!("{cmd}+Shift+F / {cmd}+{alt}+F"),
-                    ),
-                    (
-                        "Grid Snap / Size / Push & Reset",
-                        "\\  /  [ ]  /  Shift+[ ]",
-                    ),
-                    ("Visibility / Isolate / Picking", "H / Shift+H / L"),
-                    ("Select All / Deselect All", &format!("{cmd}+A / Shift+D")),
-                    (
-                        "Toggle Active / Empty Child",
-                        &format!("{alt}+Shift+A / {alt}+Shift+N"),
-                    ),
-                    ("Open Prefab / Exit Stage", "P / Esc"),
-                    (
-                        "Save / Save As / New / Open",
-                        &format!("{cmd}+S / +Shift+S / +N / +O"),
-                    ),
-                    ("Refresh Assets", &format!("{cmd}+R")),
-                    (
-                        "Play / Pause / Step",
-                        &format!("{cmd}+P / +Shift+P / +{alt}+P"),
-                    ),
-                    (
-                        "Quick Search / Maximize Panel",
-                        &format!("{cmd}+K / Shift+Space"),
-                    ),
-                    (
-                        "Focus Panels (Scene..Console)",
-                        &format!("{cmd}+1..5 / {cmd}+Shift+C"),
-                    ),
-                    ("Next / Previous Window", "Ctrl+Tab / Ctrl+Shift+Tab"),
-                ];
-                egui::Grid::new("help_shortcuts_grid")
-                    .num_columns(2)
-                    .striped(true)
-                    .spacing([24.0, 5.0])
-                    .show(ui, |ui| {
-                        for (action, keys) in rows {
-                            ui.label(RichText::new(action).size(11.5).color(theme.text));
-                            ui.label(
-                                RichText::new(keys)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(theme.text_2),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
-    }
 
     if show_about {
         egui::Window::new("About Unbound")
@@ -960,14 +1027,13 @@ pub fn show_menu_bar(
     }
 
     ctx.data_mut(|d| {
-        d.insert_temp(shortcuts_id, show_shortcuts);
         d.insert_temp(about_id, show_about);
     });
 }
 
 /// Renders the main Editor Toolbar:
-/// - Left: Segmented Transform tools (`Q`/`W`/`E`/`R`/`T`/`Y`), `Pivot`/`Center` (`Z`), `Local`/`Global` (`X`)
-/// - Center: Play / Pause / Step segmented control with active Play accent tint
+/// - Left: Segmented Transform tools, `Pivot`/`Center`, `Local`/`Global`
+/// - Center: Play / Pause / Step segmented control with live Playmode tint
 /// - Right: Quick Search trigger, Layout preset dropdown, and Theme quick-switcher
 pub fn show_toolbar(
     ui: &mut Ui,
@@ -976,8 +1042,9 @@ pub fn show_toolbar(
     bridge: &EditorBridge,
 ) {
     let theme = state.theme.clone();
-    let bar_fill = if state.status.is_playing {
-        tint_play(theme.panel, theme.sem_play, 0.14)
+    let play_tint = state.preferences.colors.playmode_color();
+    let bar_fill = if state.status.is_playing && state.preferences.general.apply_playmode_tint {
+        tint_play(theme.panel, play_tint, 0.14)
     } else {
         theme.panel
     };
@@ -1112,13 +1179,20 @@ pub fn show_toolbar(
                     );
 
                     // Quick Search trigger button
-                    let cmd = shortcuts::cmd_label();
+                    let search_hint = state
+                        .shortcuts_compiled
+                        .display_hint(ShortcutAction::OpenQuickSearch);
+                    let search_label = if search_hint.is_empty() {
+                        "Search".to_string()
+                    } else {
+                        format!("Search   {search_hint}")
+                    };
                     let search_btn = widgets::toolbar_label(
                         ui,
                         &theme,
                         false,
                         Some(IconKind::Search),
-                        &format!("Search   {cmd} K"),
+                        &search_label,
                         "Open Quick Search",
                     );
                     if search_btn.clicked() {
@@ -1138,7 +1212,15 @@ pub fn show_toolbar(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             toolbar_group(&mut center_ui, |ui| {
-                let cmd = shortcuts::cmd_label();
+                let compiled = Arc::clone(&state.shortcuts_compiled);
+                let play_hint = compiled.display_hint(ShortcutAction::TogglePlay);
+                let pause_hint = compiled.display_hint(ShortcutAction::TogglePause);
+                let step_hint = compiled.display_hint(ShortcutAction::StepFrame);
+                let play_tip = if play_hint.is_empty() {
+                    "Play / Stop".to_string()
+                } else {
+                    format!("Play / Stop ({play_hint})")
+                };
                 if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
@@ -1149,26 +1231,36 @@ pub fn show_toolbar(
                     } else {
                         IconKind::Play
                     },
-                    &format!("Play / Stop ({cmd}+P)"),
+                    &play_tip,
                 )
                 .clicked()
                 {
                     toggle_play(state, bridge);
                 }
 
+                let pause_tip = if pause_hint.is_empty() {
+                    "Pause / Resume".to_string()
+                } else {
+                    format!("Pause / Resume ({pause_hint})")
+                };
                 if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
                     state.status.is_paused,
                     true,
                     IconKind::Pause,
-                    &format!("Pause / Resume ({cmd}+Shift+P)"),
+                    &pause_tip,
                 )
                 .clicked()
                 {
                     toggle_pause(state, bridge);
                 }
 
+                let step_tip = if step_hint.is_empty() {
+                    "Step Frame".to_string()
+                } else {
+                    format!("Step Frame ({step_hint})")
+                };
                 ui.add_enabled_ui(state.status.is_playing, |ui| {
                     if widgets::toolbar_icon_btn(
                         ui,
@@ -1176,7 +1268,7 @@ pub fn show_toolbar(
                         false,
                         false,
                         IconKind::Step,
-                        &format!("Step Frame ({cmd}+Alt+P)"),
+                        &step_tip,
                     )
                     .clicked()
                     {
@@ -1628,6 +1720,7 @@ fn append_dynamic_subtree(
     by_root: &BTreeMap<String, Vec<DynamicMenuItem>>,
     root: &str,
     bridge: &EditorBridge,
+    compiled_shortcuts: &CompiledShortcutMap,
 ) {
     let Some((_, items)) = by_root.iter().find(|(k, _)| k.eq_ignore_ascii_case(root)) else {
         return;
@@ -1640,7 +1733,7 @@ fn append_dynamic_subtree(
         return;
     }
     ui.separator();
-    render_menu_tree(ui, &tree, bridge);
+    render_menu_tree(ui, &tree, bridge, compiled_shortcuts);
 }
 
 fn build_menu_tree(items: &[DynamicMenuItem], root: &str) -> MenuNode {
@@ -1688,7 +1781,12 @@ enum MenuEntry<'a> {
     Leaf(&'a str, &'a DynamicMenuItem, i32),
 }
 
-fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
+fn render_menu_tree(
+    ui: &mut Ui,
+    node: &MenuNode,
+    bridge: &EditorBridge,
+    compiled_shortcuts: &CompiledShortcutMap,
+) {
     let mut entries: Vec<MenuEntry<'_>> =
         Vec::with_capacity(node.submenus.len() + node.leaves.len());
     for (name, sub) in &node.submenus {
@@ -1728,7 +1826,7 @@ fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
         match entry {
             MenuEntry::Submenu(name, sub, _) => {
                 ui.menu_button(name, |ui| {
-                    render_menu_tree(ui, sub, bridge);
+                    render_menu_tree(ui, sub, bridge, compiled_shortcuts);
                 });
             }
             MenuEntry::Leaf(name, item, _) => {
@@ -1737,19 +1835,21 @@ fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
                 } else {
                     item.display_label.as_str()
                 };
+                let sc_display =
+                    compiled_shortcuts.menu_display_hint(&item.path, &item.shortcut_display);
                 let clicked = if item.checked {
                     let checked_label = format!("[x] {clean_name}");
-                    if item.shortcut_display.is_empty() {
+                    if sc_display.is_empty() {
                         ui.add_enabled(item.enabled, egui::Button::new(checked_label))
                             .clicked()
                     } else {
-                        menu_item_shortcut(ui, &checked_label, &item.shortcut_display, item.enabled)
+                        menu_item_shortcut(ui, &checked_label, sc_display, item.enabled)
                     }
-                } else if item.shortcut_display.is_empty() {
+                } else if sc_display.is_empty() {
                     ui.add_enabled(item.enabled, egui::Button::new(clean_name))
                         .clicked()
                 } else {
-                    menu_item_shortcut(ui, clean_name, &item.shortcut_display, item.enabled)
+                    menu_item_shortcut(ui, clean_name, sc_display, item.enabled)
                 };
                 if clicked {
                     bridge.send_command(

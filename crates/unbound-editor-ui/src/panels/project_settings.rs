@@ -208,7 +208,7 @@ pub fn show_theme_preferences(ui: &mut Ui, state: &mut EditorState) {
     // Preset cards: Noir, Slate, Classic, Light
     settings_card(ui, &theme, "Built-in Themes", |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for preset in ThemePreset::ALL {
                 let preview = Theme::from_preset(preset);
                 let active = state.theme.preset == Some(preset);
@@ -221,15 +221,15 @@ pub fn show_theme_preferences(ui: &mut Ui, state: &mut EditorState) {
                     .fill(preview.panel)
                     .stroke(stroke)
                     .corner_radius(theme.corner_radius())
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.set_min_width(136.0);
+                        ui.set_width(106.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(preset.display_name())
-                                        .size(12.5)
+                                        .size(12.0)
                                         .strong()
                                         .color(preview.text),
                                 );
@@ -249,7 +249,7 @@ pub fn show_theme_preferences(ui: &mut Ui, state: &mut EditorState) {
                             });
                             // Mini swatch strip
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 for swatch in [
                                     preview.bg,
                                     preview.chrome,
@@ -260,7 +260,7 @@ pub fn show_theme_preferences(ui: &mut Ui, state: &mut EditorState) {
                                     preview.sem_z,
                                 ] {
                                     let (r, _) =
-                                        ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                        ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                                     ui.painter().rect(
                                         r,
                                         CornerRadius::same(3),

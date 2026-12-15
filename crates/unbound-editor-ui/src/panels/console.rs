@@ -581,11 +581,12 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     }
     if let Some(frame) = open_ide_frame.or(double_click_frame) {
         let project_root = Path::new(&state.status.project_path);
-        match open_in_external_ide(
+        match open_in_external_ide_with_args(
             project_root,
             &frame.path,
             frame.line,
             state.external_script_editor.as_deref(),
+            state.external_script_editor_args.as_deref(),
         ) {
             Ok(editor_name) => {
                 let loc = match frame.line {
@@ -980,6 +981,31 @@ pub fn build_ide_launch_spec(
     editor_prefs_app: Option<&str>,
     env_visual: Option<&str>,
     env_editor: Option<&str>,
+    available_on_path: impl FnMut(&str) -> bool,
+) -> IdeLaunchSpec {
+    build_ide_launch_spec_with_args(
+        abs_path,
+        None,
+        line,
+        editor_prefs_app,
+        None,
+        env_visual,
+        env_editor,
+        available_on_path,
+    )
+}
+
+/// Extended IDE launch builder supporting an optional custom argument template
+/// (`$(File)`, `$(Line)`, `$(Column)`, `$(ProjectPath)`) configured in `Preferences -> External Tools`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ide_launch_spec_with_args(
+    abs_path: &Path,
+    project_root: Option<&Path>,
+    line: Option<u32>,
+    editor_prefs_app: Option<&str>,
+    custom_args_template: Option<&str>,
+    env_visual: Option<&str>,
+    env_editor: Option<&str>,
     mut available_on_path: impl FnMut(&str) -> bool,
 ) -> IdeLaunchSpec {
     let path_str = abs_path.to_string_lossy().into_owned();
@@ -988,9 +1014,17 @@ pub fn build_ide_launch_spec(
     if let Some(raw) = editor_prefs_app.map(str::trim).filter(|s| !s.is_empty())
         && !raw.eq_ignore_ascii_case("internal")
         && !raw.eq_ignore_ascii_case("open by file extension")
-        && let Some(spec) = spec_for_editor_binary(raw, &path_str, line)
     {
-        return spec;
+        if let Some(tmpl) = custom_args_template
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(spec) = spec_for_custom_template(raw, tmpl, &path_str, project_root, line)
+        {
+            return spec;
+        }
+        if let Some(spec) = spec_for_editor_binary(raw, &path_str, line) {
+            return spec;
+        }
     }
 
     // 2. $VISUAL then $EDITOR
@@ -1004,7 +1038,9 @@ pub fn build_ide_launch_spec(
     }
 
     // 3. Auto-detect installed GUI code editors on PATH
-    for candidate in ["code", "cursor", "rider", "rider.sh", "codium", "subl"] {
+    for candidate in [
+        "code", "cursor", "rider", "rider.sh", "zed", "codium", "subl",
+    ] {
         if available_on_path(candidate)
             && let Some(spec) = spec_for_editor_binary(candidate, &path_str, line)
         {
@@ -1107,6 +1143,10 @@ fn spec_for_editor_binary_for_platform(
             args.push("--goto".into());
             args.push(format_path_line(path_str, line));
             "Windsurf".into()
+        }
+        "zed" => {
+            args.push(format_path_line(path_str, line));
+            "Zed".into()
         }
         "rider" | "rider64" | "jetbrains rider" => {
             if let Some(l) = line {
@@ -1262,7 +1302,62 @@ fn default_editor_prefs_paths() -> Vec<PathBuf> {
     out
 }
 
-fn is_executable_on_path(binary: &str) -> bool {
+fn spec_for_custom_template(
+    raw_program: &str,
+    template: &str,
+    path_str: &str,
+    project_root: Option<&Path>,
+    line: Option<u32>,
+) -> Option<IdeLaunchSpec> {
+    if raw_program
+        .chars()
+        .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '|' | '&' | '`' | '$'))
+        || template
+            .chars()
+            .any(|c| matches!(c, '\0' | '\n' | '\r' | ';' | '|' | '&' | '`'))
+    {
+        return None;
+    }
+    let line_str = line.unwrap_or(1).to_string();
+    let project_str = project_root
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut args = Vec::new();
+    for token in template.split_whitespace() {
+        let expanded = token
+            .replace("$(File)", path_str)
+            .replace("$(Line)", &line_str)
+            .replace("$(Column)", "1")
+            .replace("$(ProjectPath)", &project_str);
+        if !expanded.is_empty() {
+            args.push(expanded);
+        }
+    }
+    let display_name = Path::new(raw_program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_program)
+        .to_string();
+    if cfg!(target_os = "macos") && raw_program.to_ascii_lowercase().ends_with(".app") {
+        let mut open_args = Vec::with_capacity(args.len() + 3);
+        open_args.push("-a".into());
+        open_args.push(raw_program.to_string());
+        open_args.push("--args".into());
+        open_args.extend(args);
+        return Some(IdeLaunchSpec {
+            display_name,
+            program: "open".into(),
+            args: open_args,
+        });
+    }
+    Some(IdeLaunchSpec {
+        display_name,
+        program: raw_program.to_string(),
+        args,
+    })
+}
+
+pub(crate) fn is_executable_on_path(binary: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -1291,6 +1386,16 @@ pub fn open_in_external_ide(
     line: Option<u32>,
     editor_override: Option<&str>,
 ) -> Result<String, String> {
+    open_in_external_ide_with_args(project_root, rel_path, line, editor_override, None)
+}
+
+pub fn open_in_external_ide_with_args(
+    project_root: &Path,
+    rel_path: &str,
+    line: Option<u32>,
+    editor_override: Option<&str>,
+    custom_args_template: Option<&str>,
+) -> Result<String, String> {
     let abs_path = if Path::new(rel_path).is_absolute() {
         PathBuf::from(rel_path)
     } else {
@@ -1301,10 +1406,12 @@ pub fn open_in_external_ide(
         .or_else(|| read_editor_prefs_script_editor(&default_editor_prefs_paths()));
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
-    let spec = build_ide_launch_spec(
+    let spec = build_ide_launch_spec_with_args(
         &abs_path,
+        Some(project_root),
         line,
         prefs_editor.as_deref(),
+        custom_args_template,
         visual.as_deref(),
         editor.as_deref(),
         is_executable_on_path,

@@ -242,7 +242,31 @@ impl EditorApp {
         // while sharing this single `egui::Context` and `egui_wgpu::Renderer` (and all GPU textures).
         ctx.set_embed_viewports(false);
         let mut state = EditorState::new(initial_theme);
+        state.preferences = panels::preferences::EditorPreferences::load_default();
+        state.preferences.clone().apply_to_state(&mut state);
+        state.shortcuts_store = shortcuts::ShortcutProfileStore::load_default();
+        state.recompile_shortcuts();
         state.theme.apply_to_egui(&ctx);
+        if let Ok(section_env) = std::env::var("UNBOUND_EDIT_PREFS_SECTION") {
+            let sec = match section_env.trim().to_ascii_lowercase().as_str() {
+                "general" => Some(panels::preferences::PreferencesSection::General),
+                "external" | "external_tools" | "externaltools" => {
+                    Some(panels::preferences::PreferencesSection::ExternalTools)
+                }
+                "colors" => Some(panels::preferences::PreferencesSection::Colors),
+                "scene" | "scene_view" | "sceneview" => {
+                    Some(panels::preferences::PreferencesSection::SceneView)
+                }
+                "cache" | "gi_cache" | "gicache" => {
+                    Some(panels::preferences::PreferencesSection::GiCacheAndAssetPipeline)
+                }
+                "diagnostics" => Some(panels::preferences::PreferencesSection::Diagnostics),
+                _ => None,
+            };
+            if let Some(s) = sec {
+                state.preferences_ui.active_section = s;
+            }
+        }
         if let Ok(initial_asset) = std::env::var("UNBOUND_EDIT_SELECT_ASSET")
             && !initial_asset.is_empty()
         {
@@ -1776,6 +1800,7 @@ impl EditorApp {
                 self.state.dynamic_menus = items;
                 self.state.dynamic_menus_by_root =
                     Arc::new(group_dynamic_menus_by_root(&self.state.dynamic_menus));
+                self.state.recompile_shortcuts();
             }
             NativeGuiResponse::PrefabOverrides { overrides, .. } => {
                 self.state.inspected_prefab_overrides = Some(overrides);
@@ -2526,6 +2551,12 @@ impl EditorApp {
                     self.state.quick_search_open = !self.state.quick_search_open;
                     self.state.quick_search_selected_idx = 0;
                 }
+                ShortcutAction::OpenPreferences => {
+                    self.layout.focus_or_open(EditorTab::Preferences);
+                }
+                ShortcutAction::OpenShortcutsManager => {
+                    self.layout.focus_or_open(EditorTab::ShortcutsManager);
+                }
                 ShortcutAction::ToggleSceneOverlays => {
                     self.state.scene_overlays.visible = !self.state.scene_overlays.visible;
                 }
@@ -2824,7 +2855,7 @@ impl EditorTabViewer<'_> {
             ui.close();
         }
         if ui.button("Preferences…").clicked() {
-            self.state.open_tab(ThemePreferences);
+            self.state.open_tab(Preferences);
             ui.close();
         }
     }
@@ -2870,7 +2901,9 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::OcclusionCulling => I::Layers,
             EditorTab::Navigation => I::Navigation,
             EditorTab::AudioMixer => I::Mixer,
-            EditorTab::ProjectSettings | EditorTab::ThemePreferences => I::Settings,
+            EditorTab::ProjectSettings | EditorTab::Preferences | EditorTab::ShortcutsManager => {
+                I::Settings
+            }
             EditorTab::SceneValidator => I::Check,
             EditorTab::BuildSettings => I::Build,
             EditorTab::Progress => I::Progress,
@@ -3040,8 +3073,11 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::SceneValidator => {
                 panels::build_packages_validator::show_scene_validator(ui, self.state, self.bridge)
             }
-            EditorTab::ThemePreferences => {
-                panels::project_settings::show_theme_preferences(ui, self.state)
+            EditorTab::Preferences => {
+                panels::preferences::show_preferences(ui, self.state, self.bridge)
+            }
+            EditorTab::ShortcutsManager => {
+                panels::preferences::show_shortcuts_manager(ui, self.state)
             }
             EditorTab::CustomWindow { window_id, .. } => {
                 let id_owned = window_id.clone();
@@ -4078,13 +4114,12 @@ impl EditorApp {
                 && (self.state.game_viewport_focused
                     || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
-            if !self.prewarm_modal.should_display() {
-                shortcuts::collect_shortcuts_into(
+            if !self.prewarm_modal.should_display() && !self.state.is_capturing_shortcut() {
+                self.state.shortcuts_compiled.collect_into(
                     &egui_ctx,
                     self.rmb_held,
                     hier_focused,
                     game_owns_input,
-                    &self.state.dynamic_menus,
                     &mut shortcut_actions,
                 );
             }
@@ -4287,13 +4322,12 @@ impl EditorApp {
                 && (self.state.game_viewport_focused
                     || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
-            if !self.prewarm_modal.should_display() {
-                shortcuts::collect_shortcuts_into(
+            if !self.prewarm_modal.should_display() && !self.state.is_capturing_shortcut() {
+                self.state.shortcuts_compiled.collect_into(
                     &egui_ctx,
                     self.rmb_held,
                     hier_focused,
                     game_owns_input,
-                    &self.state.dynamic_menus,
                     &mut shortcut_actions,
                 );
             }

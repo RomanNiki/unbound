@@ -40,9 +40,14 @@ pub enum EditorTab {
     Progress,
     PackageManager,
     SceneValidator,
-    ThemePreferences,
+    #[serde(alias = "ThemePreferences")]
+    Preferences,
+    ShortcutsManager,
     // Dynamic C# EditorWindow subclass tab (keyed by window_id)
-    CustomWindow { window_id: String, title: String },
+    CustomWindow {
+        window_id: String,
+        title: String,
+    },
 }
 
 impl EditorTab {
@@ -71,7 +76,8 @@ impl EditorTab {
             Self::Progress => "Progress",
             Self::PackageManager => "Package Manager",
             Self::SceneValidator => "Scene Validator",
-            Self::ThemePreferences => "Theme Preferences",
+            Self::Preferences => "Preferences",
+            Self::ShortcutsManager => "Shortcuts",
             Self::CustomWindow { title, .. } => title.as_str(),
         }
     }
@@ -121,7 +127,8 @@ impl EditorTab {
             "progress" => Some(Self::Progress),
             "packagemanager" | "package_manager" => Some(Self::PackageManager),
             "scenevalidator" | "scene_validator" => Some(Self::SceneValidator),
-            "themepreferences" | "theme_preferences" => Some(Self::ThemePreferences),
+            "preferences" | "themepreferences" | "theme_preferences" => Some(Self::Preferences),
+            "shortcuts" | "shortcutsmanager" | "shortcuts_manager" => Some(Self::ShortcutsManager),
             _ => None,
         }
     }
@@ -603,7 +610,8 @@ impl EditorDockLayout {
                 | EditorTab::Animation
                 | EditorTab::Profiler
                 | EditorTab::PackageManager
-                | EditorTab::ThemePreferences
+                | EditorTab::Preferences
+                | EditorTab::ShortcutsManager
                 | EditorTab::Search
                 | EditorTab::FrameDebugger
                 | EditorTab::OcclusionCulling

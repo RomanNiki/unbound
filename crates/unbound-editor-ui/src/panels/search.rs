@@ -633,7 +633,8 @@ fn standard_editor_windows() -> Vec<(EditorTab, &'static str, IconKind)> {
         (EditorTab::Progress, "General", IconKind::Progress),
         (EditorTab::PackageManager, "Window", IconKind::Asset),
         (EditorTab::SceneValidator, "Tools", IconKind::Warning),
-        (EditorTab::ThemePreferences, "Edit", IconKind::Settings),
+        (EditorTab::Preferences, "Edit", IconKind::Settings),
+        (EditorTab::ShortcutsManager, "Edit", IconKind::Settings),
     ]
 }
 

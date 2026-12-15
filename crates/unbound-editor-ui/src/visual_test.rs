@@ -36,6 +36,9 @@ fn fixture() -> EditorApp {
     );
     app.layout.apply_preset(LayoutPreset::Default);
     let s = &mut app.state;
+    s.preferences = crate::panels::preferences::EditorPreferences::default();
+    s.shortcuts_store = crate::shortcuts::ShortcutProfileStore::default();
+    s.recompile_shortcuts();
     s.status.phase = unbound_mcp::SessionPhase::Edit;
     s.pivot_mode = PivotMode::Center;
     s.pivot_space = PivotSpace::Global;
@@ -4102,5 +4105,173 @@ fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
     assert!(
         saw_profiler_off,
         "Closing Profiler tab must send profiler_detailed_timing=false over UBC1"
+    );
+}
+
+#[test]
+fn legacy_theme_preferences_tab_deserializes_to_preferences() {
+    let tab: EditorTab = serde_json::from_str("\"ThemePreferences\"").unwrap();
+    assert_eq!(tab, EditorTab::Preferences);
+    assert_eq!(
+        EditorTab::from_env_name("themepreferences"),
+        Some(EditorTab::Preferences)
+    );
+    assert_eq!(
+        EditorTab::from_env_name("preferences"),
+        Some(EditorTab::Preferences)
+    );
+    assert_eq!(
+        EditorTab::from_env_name("shortcuts"),
+        Some(EditorTab::ShortcutsManager)
+    );
+}
+
+#[test]
+fn preferences_window_renders_all_sections_docked_and_popped_out() {
+    use crate::panels::preferences::PreferencesSection;
+
+    let mut app = fixture();
+    app.layout.focus_or_open(EditorTab::Preferences);
+
+    let collect_texts = |output: &egui::FullOutput| -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                texts.push(t.galley.text().to_owned());
+            }
+        }
+        texts
+    };
+
+    for (section, expected_text) in [
+        (PreferencesSection::General, "Auto Refresh"),
+        (PreferencesSection::ExternalTools, "External Script Editor"),
+        (PreferencesSection::Colors, "Playmode tint"),
+        (PreferencesSection::SceneView, "Camera Speed"),
+        (
+            PreferencesSection::GiCacheAndAssetPipeline,
+            "Global Cache Folder",
+        ),
+        (PreferencesSection::Diagnostics, "Log Verbosity"),
+    ] {
+        app.state.preferences_ui.active_section = section;
+        frame(&mut app, 1).textures_delta.clear();
+        let mut out = frame(&mut app, 1);
+        out.textures_delta.clear();
+        let texts = collect_texts(&out);
+        assert!(
+            texts.iter().any(|t| t.contains(expected_text)),
+            "Preferences section {section:?} did not render expected label '{expected_text}'"
+        );
+    }
+
+    // Pop out Preferences into a secondary OS window and verify secondary UI pass renders cleanly.
+    let sec_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Preferences, None)
+        .expect("pop out Preferences");
+    app.state.preferences_ui.active_section = PreferencesSection::Colors;
+    frame(&mut app, 1).textures_delta.clear();
+    app.secondary_ui_frame(sec_id, secondary_input(sec_id, 960., 700., 1))
+        .expect("secondary Preferences frame 1")
+        .textures_delta
+        .clear();
+    let mut sec_out = app
+        .secondary_ui_frame(sec_id, secondary_input(sec_id, 960., 700., 1))
+        .expect("secondary Preferences frame 2");
+    sec_out.textures_delta.clear();
+    let sec_texts = collect_texts(&sec_out);
+    assert!(
+        sec_texts.iter().any(|t| t.contains("Playmode tint")),
+        "Popped-out Preferences window must render active Colors section"
+    );
+}
+
+#[test]
+fn shortcuts_manager_renders_keyboard_map_conflict_badge_rebind_and_popout() {
+    use crate::panels::preferences::PendingRebindCapture;
+    use crate::shortcuts::{ShortcutChord, ShortcutKey};
+
+    let mut app = fixture();
+    app.layout.focus_or_open(EditorTab::ShortcutsManager);
+
+    // Create a custom profile with an intentional conflict on key G (Move + Rotate)
+    app.state.shortcuts_store.create_profile("Verify").unwrap();
+    app.state.shortcuts_store.set_binding(
+        "Tools/Move",
+        Some(ShortcutChord::key(ShortcutKey::G)),
+        Some(ShortcutChord::key(ShortcutKey::W)),
+    );
+    app.state.shortcuts_store.set_binding(
+        "Tools/Rotate",
+        Some(ShortcutChord::key(ShortcutKey::G)),
+        Some(ShortcutChord::key(ShortcutKey::E)),
+    );
+    app.state.recompile_shortcuts();
+    assert_eq!(app.state.shortcuts_compiled.conflict_count(), 2);
+
+    // Enter active rebind capture state for Scale Tool
+    app.state.shortcuts_ui.capturing = Some(PendingRebindCapture {
+        command_id: "Tools/Scale".into(),
+        display_name: "Scale Tool".into(),
+        default_chord: Some(ShortcutChord::key(ShortcutKey::R)),
+    });
+
+    frame(&mut app, 1).textures_delta.clear();
+    let mut out = frame(&mut app, 1);
+    out.textures_delta.clear();
+    let texts: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        texts.iter().any(|t| t.contains("Conflicts (2)")),
+        "Shortcuts Manager must render conflict count badge"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Listening for new shortcut")),
+        "Shortcuts Manager must render live rebind capture banner"
+    );
+    // Verify ANSI keyboard map keycaps rendered
+    for cap in ["Esc", "F1", "F12", "Space", "Enter", "PgUp", "Del"] {
+        assert!(
+            texts.iter().any(|t| t == cap),
+            "Visual keyboard map missing expected keycap '{cap}'"
+        );
+    }
+
+    // Pop out Shortcuts Manager to a secondary OS window and verify it renders cleanly there too.
+    app.state.shortcuts_ui.capturing = None;
+    let sec_id = app
+        .layout
+        .pop_out_tab(&EditorTab::ShortcutsManager, None)
+        .expect("pop out ShortcutsManager");
+    frame(&mut app, 1).textures_delta.clear();
+    app.secondary_ui_frame(sec_id, secondary_input(sec_id, 1040., 720., 1))
+        .expect("secondary ShortcutsManager frame 1")
+        .textures_delta
+        .clear();
+    let mut sec_out = app
+        .secondary_ui_frame(sec_id, secondary_input(sec_id, 1040., 720., 1))
+        .expect("secondary ShortcutsManager frame 2");
+    sec_out.textures_delta.clear();
+    let sec_texts: Vec<String> = sec_out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sec_texts.iter().any(|t| t.contains("Conflicts (2)")),
+        "Popped-out Shortcuts Manager must render conflict badge and keyboard map"
     );
 }
