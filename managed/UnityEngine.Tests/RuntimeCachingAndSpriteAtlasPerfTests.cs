@@ -518,5 +518,70 @@ namespace UnityEngine.Tests
                 AssetDatabaseRuntime.ClearInfoCache();
             }
         }
+
+        sealed class WarningCaptureHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            readonly List<string> m_Warnings;
+
+            public WarningCaptureHandler(ILogHandler inner, List<string> warnings)
+            {
+                m_Inner = inner;
+                m_Warnings = warnings;
+            }
+
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning)
+                    m_Warnings.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(Exception exception, UnityEngine.Object context) =>
+                m_Inner.LogException(exception, context);
+        }
+
+        [Fact]
+        public void LoadFile_DoesNotWarnOnDanglingMissingGuid_StillWarnsOnUnexpectedAssetInfoError()
+        {
+            var prevOverride = Native.CallOverride;
+            var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var warnings = new List<string>();
+            const string missingGuid = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+            const string brokenGuid = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5";
+            AssetDatabaseRuntime.InfoOverride = null;
+            AssetDatabaseRuntime.ClearInfoCache();
+            AssetDatabaseRuntime.Clear();
+            Native.CallOverride = (method, req) =>
+            {
+                if (method != "asset-info") return null;
+                if (req.Contains(missingGuid, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException($"native `asset-info` failed: no asset {missingGuid}");
+                if (req.Contains(brokenGuid, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("native `asset-info` failed: io error");
+                return null;
+            };
+            Debug.unityLogger.logHandler = new WarningCaptureHandler(prevHandler, warnings);
+            try
+            {
+                // Dangling missing GUID resolves silently to null (matches Unity 6000.0.71f1).
+                Assert.Null(AssetDatabaseRuntime.LoadFile(missingGuid));
+                Assert.Empty(warnings);
+
+                // Control: genuine unexpected asset-info failure still logs a warning.
+                Assert.Null(AssetDatabaseRuntime.LoadFile(brokenGuid));
+                var warning = Assert.Single(warnings);
+                Assert.Contains("io error", warning);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                Native.CallOverride = prevOverride;
+                AssetDatabaseRuntime.ClearInfoCache();
+                AssetDatabaseRuntime.Clear();
+            }
+        }
     }
 }

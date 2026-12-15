@@ -1823,6 +1823,10 @@ namespace Unbound.Runtime
             }
         }
 
+        static bool IsMissingAssetInfoError(string error) =>
+            error.StartsWith("native `asset-info` failed: no asset ", StringComparison.Ordinal)
+            || string.Equals(error, "native `asset-info` failed: no asset", StringComparison.Ordinal);
+
         static bool TryInfoByPathCore(string path, out AssetInfo info, out string error)
         {
             SyncInfoCacheOverride();
@@ -2212,7 +2216,8 @@ namespace Unbound.Runtime
                 AssetInfo info;
                 if (!TryInfoCore(guid, out info, out var infoError))
                 {
-                    if (infoError != null) Debug.LogWarning($"Unbound: asset {guid}: {infoError}");
+                    if (infoError != null && !IsMissingAssetInfoError(infoError))
+                        Debug.LogWarning($"Unbound: asset {guid}: {infoError}");
                     s_Files[guid] = null;
                     return null;
                 }
