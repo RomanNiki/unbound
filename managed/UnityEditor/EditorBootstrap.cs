@@ -576,5 +576,6 @@ namespace UnityEditor
         public void RecordGuiEndVertical() => Unbound.Editor.EditorGuiStream.RecordEndVertical();
         public void RecordGuiBeginHorizontal() => Unbound.Editor.EditorGuiStream.RecordBeginHorizontal();
         public void RecordGuiEndHorizontal() => Unbound.Editor.EditorGuiStream.RecordEndHorizontal();
+        public Object LoadEditorFontAsset(string pathName) => UnityEditor.EditorTextSettings.TryLoadEditorSdfFontAsset(pathName);
     }
 }

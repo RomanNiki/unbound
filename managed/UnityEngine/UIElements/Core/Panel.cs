@@ -332,6 +332,8 @@ namespace UnityEngine.UIElements
         /// <summary>An element's style without its inline values (null during a style pass).</summary>
         internal ComputedValues UaRuleValues(VisualElement element) => m_StyleResolver.RuleValues(element, scaledPixelsPerPoint);
 
+        internal void UaUpdateDataBindingForRepaint() => m_UaDataBinding?.Update();
+
         public abstract void UpdateAnimations();
 
         internal void UaUpdateAnimations()
@@ -796,11 +798,6 @@ namespace UnityEngine.UIElements
             uaRepaintVersion = uaVersion;
             ValidateLayout();
         }
-
-        /// <summary>Data bindings update when the panel repaints, before its styles and layout (a
-        /// panel update without a repaint leaves them as they were, as in Unity's Editor:
-        /// tests/projects/uitkcollections binding section).</summary>
-        internal void UaUpdateDataBindingForRepaint() => m_UaDataBinding?.Update();
 
         public override void Render() => PanelRendering.Render(this);
     }

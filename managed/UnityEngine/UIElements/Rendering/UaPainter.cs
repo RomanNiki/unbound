@@ -174,6 +174,141 @@ namespace Unbound.UIElements
             if (s_Warned.Add(message)) Debug.LogWarning("UI Toolkit: " + message);
         }
 
+        static UaPainter s_EditorCapture;
+
+        /// <summary>Captures solid/vector geometry emitted by <paramref name="ve"/>'s
+        /// <see cref="VisualElement.generateVisualContent"/> callback (Painter2D strokes/fills,
+        /// MeshGenerationContext.Allocate/DrawMesh/DrawVectorImage) in panel coordinates into
+        /// <paramref name="positions"/>, <paramref name="colors"/>, and <paramref name="indices"/>.
+        /// Skips TextCore glyph quads and textured quads so native text/texture blits render cleanly.</summary>
+        internal static bool CaptureGenerateVisualContent(
+            VisualElement ve,
+            float opacity,
+            List<Vector2> positions,
+            List<Color32> colors,
+            List<int> indices)
+        {
+            positions.Clear();
+            colors.Clear();
+            indices.Clear();
+            if (ve == null || ve.generateVisualContent == null || opacity <= 0f)
+                return false;
+            var p = s_EditorCapture ??= new UaPainter();
+            p.Clear();
+            p.Atlas = null;
+            p.m_PixelsPerPoint = ve.panel?.scaledPixelsPerPoint ?? 1f;
+            p.m_ViewportHeight = 1024f;
+            p.Opacities.Add(1f);
+            p.TextSettings.Add(default);
+            p.m_Matrix = ve.worldTransform;
+            p.m_Identity = p.m_Matrix.isIdentity;
+            p.m_OpacityId = 0;
+            p.DrawContent(ve);
+            p.CloseBatch();
+            return CopyCapturedSolidGeometry(p, opacity, positions, colors, indices);
+        }
+
+        /// <summary>Captures a <see cref="VectorImage"/> background into solid triangles in panel coordinates.</summary>
+        internal static bool CaptureVectorImageBackground(
+            VisualElement ve,
+            VectorImage image,
+            ScaleMode scaleMode,
+            Color tint,
+            float opacity,
+            List<Vector2> positions,
+            List<Color32> colors,
+            List<int> indices)
+        {
+            positions.Clear();
+            colors.Clear();
+            indices.Clear();
+            if (ve == null || image == null || opacity <= 0f)
+                return false;
+            var rect = ve.rect;
+            if (rect.width <= 0f || rect.height <= 0f)
+                return false;
+            var p = s_EditorCapture ??= new UaPainter();
+            p.Clear();
+            p.Atlas = null;
+            p.m_PixelsPerPoint = ve.panel?.scaledPixelsPerPoint ?? 1f;
+            p.m_ViewportHeight = 1024f;
+            p.Opacities.Add(1f);
+            p.TextSettings.Add(default);
+            p.m_Matrix = ve.worldTransform;
+            p.m_Identity = p.m_Matrix.isIdentity;
+            p.m_OpacityId = 0;
+            p.DrawVectorImage(rect, new Rect(0f, 0f, 1f, 1f), image, scaleMode, tint);
+            p.CloseBatch();
+            return CopyCapturedSolidGeometry(p, opacity, positions, colors, indices);
+        }
+
+        static bool CopyCapturedSolidGeometry(
+            UaPainter p,
+            float opacity,
+            List<Vector2> positions,
+            List<Color32> colors,
+            List<int> indices)
+        {
+            int vCount = p.Positions.Count;
+            int iCount = p.Indices.Count;
+            if (vCount == 0 || iCount < 3) return false;
+            var flagsUv = p.Uvs[3];
+            bool anyTextOrTex = false;
+            for (int i = 0; i < vCount; i++)
+            {
+                if (flagsUv[i].x > 0.0001f)
+                {
+                    anyTextOrTex = true;
+                    break;
+                }
+            }
+            if (!anyTextOrTex)
+            {
+                for (int i = 0; i < vCount; i++)
+                {
+                    var pos = p.Positions[i];
+                    positions.Add(new Vector2(pos.x, pos.y));
+                    var c = p.Colors[i];
+                    if (opacity < 0.999f) c.a = (byte)Mathf.RoundToInt(c.a * opacity);
+                    colors.Add(c);
+                }
+                for (int i = 0; i + 2 < iCount; i += 3)
+                {
+                    indices.Add(p.Indices[i]);
+                    indices.Add(p.Indices[i + 1]);
+                    indices.Add(p.Indices[i + 2]);
+                }
+                return indices.Count >= 3;
+            }
+            // Filter out non-solid (text/texture) triangles while keeping solid Painter2D/VectorImage triangles.
+            var remap = new int[vCount];
+            Array.Fill(remap, -1);
+            for (int i = 0; i + 2 < iCount; i += 3)
+            {
+                int a = p.Indices[i], b = p.Indices[i + 1], cIdx = p.Indices[i + 2];
+                if (a < 0 || b < 0 || cIdx < 0 || a >= vCount || b >= vCount || cIdx >= vCount) continue;
+                if (flagsUv[a].x > 0.0001f || flagsUv[b].x > 0.0001f || flagsUv[cIdx].x > 0.0001f) continue;
+                indices.Add(MapVertex(p, a, opacity, remap, positions, colors));
+                indices.Add(MapVertex(p, b, opacity, remap, positions, colors));
+                indices.Add(MapVertex(p, cIdx, opacity, remap, positions, colors));
+            }
+            return indices.Count >= 3;
+        }
+
+        static int MapVertex(UaPainter p, int src, float opacity, int[] remap, List<Vector2> positions, List<Color32> colors)
+        {
+            int dst = remap[src];
+            if (dst >= 0) return dst;
+            dst = positions.Count;
+            remap[src] = dst;
+            var pos = p.Positions[src];
+            positions.Add(new Vector2(pos.x, pos.y));
+            var c = p.Colors[src];
+            if (opacity < 0.999f) c.a = (byte)Mathf.RoundToInt(c.a * opacity);
+            colors.Add(c);
+            return dst;
+        }
+
         // ------------------------------------------------------------------ the tree
 
         /// <summary>Paints a panel's tree; <paramref name="viewportHeight"/> is the target's height in

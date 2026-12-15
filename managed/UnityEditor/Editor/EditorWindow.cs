@@ -43,6 +43,8 @@ namespace UnityEditor
         Vector2 m_MaxSize = new Vector2(4000, 4000);
         internal GUIContent m_TitleContent = new GUIContent();
         bool m_Shown;
+        bool m_CreateGuiInvoked;
+        bool m_EditorDefaultStyleAttached;
         bool m_ShownAsFocusedInspector;
         bool m_EnableViewDataPersistence = true;
         VisualElement m_UIRootElement;
@@ -469,8 +471,178 @@ namespace UnityEditor
             if (Compat.UitkRuntimeControlsMeasured)
                 m_Panel.contextualMenuManager = new UnityEditor.UIElements.EditorContextualMenuManager();
             m_Panel.visualTree.Add(rootVisualElement);
+            m_CreateGuiInvoked = true;
             Message(this, "CreateGUI");
             if (focus) Focus();
+        }
+
+        static StyleSheet s_DefaultEditorDarkSheet;
+        static StyleSheet s_DefaultEditorLightSheet;
+        static bool s_DefaultEditorDarkLoaded;
+        static bool s_DefaultEditorLightLoaded;
+        static StyleSheet s_FallbackEditorDarkSheet;
+        static StyleSheet s_FallbackEditorLightSheet;
+
+        internal static StyleSheet LoadDefaultEditorStyleSheet(bool dark)
+        {
+            if (dark)
+            {
+                if (!s_DefaultEditorDarkLoaded)
+                {
+                    s_DefaultEditorDarkLoaded = true;
+                    if (Native.IsReady)
+                    {
+                        s_DefaultEditorDarkSheet =
+                            (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark_inter.uss.asset")
+                                ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonDark.uss.asset")) as StyleSheet;
+                        if (s_DefaultEditorDarkSheet != null)
+                            s_DefaultEditorDarkSheet.isDefaultStyleSheet = true;
+                    }
+                }
+                return s_DefaultEditorDarkSheet ??= BuildFallbackEditorStyleSheet(dark: true);
+            }
+            if (!s_DefaultEditorLightLoaded)
+            {
+                s_DefaultEditorLightLoaded = true;
+                if (Native.IsReady)
+                {
+                    s_DefaultEditorLightSheet =
+                        (Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight_inter.uss.asset")
+                            ?? Unbound.UIElements.UiResources.EditorLoad("StyleSheets/Generated/DefaultCommonLight.uss.asset")) as StyleSheet;
+                    if (s_DefaultEditorLightSheet != null)
+                        s_DefaultEditorLightSheet.isDefaultStyleSheet = true;
+                }
+            }
+            return s_DefaultEditorLightSheet ??= BuildFallbackEditorStyleSheet(dark: false);
+        }
+
+        static StyleSheet BuildFallbackEditorStyleSheet(bool dark)
+        {
+            ref var slot = ref (dark ? ref s_FallbackEditorDarkSheet : ref s_FallbackEditorLightSheet);
+            if (slot != null) return slot;
+            string bg = dark ? "#383838" : "#C8C8C8";
+            string bgAlt = dark ? "#2E2E2E" : "#DCDCDC";
+            string bgBtn = dark ? "#585858" : "#E4E4E4";
+            string border = dark ? "#242424" : "#999999";
+            string text = dark ? "#D2D2D2" : "#1E1E1E";
+            string uss =
+                $"VisualElement {{ color: {text}; font-size: 12px; }}\n" +
+                $"Label {{ padding-left: 2px; padding-right: 2px; padding-top: 1px; padding-bottom: 1px; }}\n" +
+                $"Button {{ height: 22px; min-height: 20px; padding-left: 8px; padding-right: 8px; margin: 2px; background-color: {bgBtn}; border-width: 1px; border-color: {border}; border-radius: 3px; -unity-text-align: middle-center; }}\n" +
+                $".unity-base-field {{ flex-direction: row; min-height: 20px; margin-top: 1px; margin-bottom: 1px; margin-left: 3px; margin-right: 3px; align-items: center; }}\n" +
+                $".unity-base-field__label {{ min-width: 110px; padding-right: 4px; -unity-text-align: middle-left; }}\n" +
+                $".unity-base-field__input {{ flex-grow: 1; flex-shrink: 1; min-height: 18px; background-color: {bgAlt}; border-width: 1px; border-color: {border}; border-radius: 3px; }}\n" +
+                $".unity-toolbar {{ flex-direction: row; height: 24px; min-height: 24px; background-color: {bgAlt}; border-bottom-width: 1px; border-bottom-color: {border}; align-items: center; padding-left: 4px; padding-right: 4px; }}\n" +
+                $".unity-toolbar-button {{ height: 20px; padding-left: 8px; padding-right: 8px; background-color: transparent; border-right-width: 1px; border-right-color: {border}; -unity-text-align: middle-center; }}\n" +
+                $".unity-toolbar-toggle {{ height: 20px; padding-left: 6px; padding-right: 6px; }}\n" +
+                $".unity-toolbar-menu {{ height: 20px; padding-left: 6px; padding-right: 6px; }}\n" +
+                $".unity-toolbar-search-field {{ height: 18px; min-width: 120px; flex-grow: 1; max-width: 240px; }}\n" +
+                $".unity-foldout {{ flex-direction: column; margin-top: 2px; margin-bottom: 2px; }}\n" +
+                $".unity-foldout__toggle {{ min-height: 20px; }}\n" +
+                $".unity-foldout__content {{ margin-left: 14px; }}\n" +
+                $".unity-scroll-view {{ flex-grow: 1; flex-shrink: 1; overflow: hidden; }}\n" +
+                $".unity-scroll-view__content-and-vertical-scroll-container {{ flex-grow: 1; flex-shrink: 1; flex-direction: row; overflow: hidden; }}\n" +
+                $".unity-scroll-view__content-viewport {{ flex-grow: 1; flex-shrink: 1; overflow: hidden; }}\n" +
+                $".unity-scroll-view__content-container {{ flex-direction: column; flex-shrink: 0; }}\n" +
+                $".unity-two-pane-split-view {{ flex-grow: 1; flex-shrink: 1; }}\n" +
+                $".unity-two-pane-split-view__content-container {{ flex-grow: 1; flex-shrink: 1; }}\n" +
+                $".unity-two-pane-split-view--horizontal {{ flex-direction: row; }}\n" +
+                $".unity-two-pane-split-view--vertical {{ flex-direction: column; }}\n" +
+                $".unity-two-pane-split-view__dragline-anchor {{ position: absolute; background-color: {border}; }}\n" +
+                $".unity-two-pane-split-view__dragline-anchor--horizontal {{ top: 0px; bottom: 0px; width: 2px; }}\n" +
+                $".unity-two-pane-split-view__dragline-anchor--vertical {{ left: 0px; right: 0px; height: 2px; }}\n" +
+                $".unity-help-box {{ flex-direction: row; padding: 6px; margin: 3px; background-color: {bgAlt}; border-width: 1px; border-color: {border}; border-radius: 3px; }}\n" +
+                $".unity-box {{ background-color: {bg}; border-width: 1px; border-color: {border}; padding: 4px; }}\n";
+            StyleSheet sheet;
+            using (ObjectRegistry.AsAssets())
+            {
+                sheet = ScriptableObject.CreateInstance<StyleSheet>();
+                sheet.name = dark ? "UnboundDefaultEditorDark" : "UnboundDefaultEditorLight";
+                sheet.IsPersistentAsset = true;
+            }
+            new Unbound.UIElements.UssImporter(sheet.name) { validate = false }.Import(sheet, uss);
+            sheet.isDefaultStyleSheet = true;
+            slot = sheet;
+            return sheet;
+        }
+
+        internal static void EnsureDefaultEditorStyleSheet(Panel panel)
+        {
+            if (panel == null) return;
+            var sheet = LoadDefaultEditorStyleSheet(EditorGUIUtility.isProSkin);
+            if (sheet != null && !panel.visualTree.styleSheets.Contains(sheet))
+                panel.visualTree.styleSheets.Add(sheet);
+        }
+
+        /// <summary>Ensures this window's Editor UI Toolkit panel is created, themed with Unity's
+        /// default Editor USS stylesheet, sized to the native host viewport, initialized via
+        /// <c>CreateGUI</c> once, and updated for layout, bindings, timers, and animations.</summary>
+        internal Panel EnsureEditorPanelReady(float width, float height, float pixelsPerPoint = 1f)
+        {
+            if (m_Panel == null || m_Panel.disposed)
+            {
+                m_Panel = new Panel(this, ContextType.Editor, EventDispatcher.CreateDefault());
+                m_Panel.contextualMenuManager = new UnityEditor.UIElements.EditorContextualMenuManager();
+                m_EditorDefaultStyleAttached = false;
+            }
+            if (!m_EditorDefaultStyleAttached)
+            {
+                EnsureDefaultEditorStyleSheet(m_Panel);
+                m_EditorDefaultStyleAttached = true;
+            }
+            var root = rootVisualElement;
+            if (root.parent != m_Panel.visualTree)
+                m_Panel.visualTree.Add(root);
+
+            float ppp = float.IsFinite(pixelsPerPoint) ? Mathf.Clamp(pixelsPerPoint, 1f, 4f) : 1f;
+            m_Panel.pixelsPerPoint = ppp;
+            m_Panel.visualTree.style.width = width;
+            m_Panel.visualTree.style.height = height;
+            root.style.width = width;
+            root.style.height = height;
+            root.style.flexGrow = 1f;
+
+            if (!m_CreateGuiInvoked)
+            {
+                m_CreateGuiInvoked = true;
+                Message(this, "CreateGUI");
+            }
+
+            TickPanel(m_Panel);
+            return m_Panel;
+        }
+
+        internal static void TickPanel(Panel panel)
+        {
+            if (panel == null || panel.disposed) return;
+            panel.uaScheduler.UpdateScheduledEvents();
+            panel.UaProcessPendingBindingRequests();
+            panel.UaUpdateDataBindingForRepaint();
+            panel.ApplyStyles();
+            panel.ValidateLayout();
+            panel.UpdateAnimations();
+        }
+
+        /// <summary>Ticks open EditorWindow Update() callbacks and UI Toolkit schedulers/bindings/animations.
+        /// Zero overhead when no EditorWindow is open.</summary>
+        internal static void TickOpenPanels()
+        {
+            int count = s_Open.Count;
+            if (count == 0) return;
+            for (int i = 0; i < s_Open.Count; i++)
+            {
+                var w = s_Open[i];
+                if (w == null || w.m_Destroyed) continue;
+                Message(w, "Update");
+                var p = w.m_Panel;
+                if (p != null && !p.disposed)
+                {
+                    p.uaScheduler.UpdateScheduledEvents();
+                    p.UaProcessPendingBindingRequests();
+                    p.UaUpdateDataBindingForRepaint();
+                    p.UpdateAnimations();
+                }
+            }
         }
 
         // Opening attaches a panel and publishes the batch focus notifications for that host.
@@ -687,6 +859,7 @@ namespace UnityEditor
             m_UIRootElement?.RemoveFromHierarchy();
             m_Panel?.Dispose();
             m_Panel = null;
+            m_EditorDefaultStyleAttached = false;
             bool wasFocused = s_Focused == this;
             bool wasFocusedInspector = m_ShownAsFocusedInspector;
             m_ShownAsFocusedInspector = false;

@@ -784,6 +784,15 @@ namespace Unbound.UIElements
         internal static Object Load(string pathName, Type type, float dpiScaling)
         {
             if (string.IsNullOrEmpty(pathName)) return null;
+            if (EditorHooks.IsEditorLoaded && pathName.EndsWith(" SDF.asset", StringComparison.OrdinalIgnoreCase))
+            {
+                if (type == typeof(Font)) return null;
+                if (type == null || type == typeof(UnityEngine.TextCore.Text.FontAsset))
+                {
+                    var editorSdf = EditorHooks.Current.LoadEditorFontAsset(pathName);
+                    if (editorSdf != null) return editorSdf;
+                }
+            }
             bool highDpi = dpiScaling > 1f && type == typeof(Texture2D);
             Object obj = null;
             bool isHighDpi = false;
@@ -796,6 +805,21 @@ namespace Unbound.UIElements
                 isHighDpi = obj is Texture2D;
             }
             if (obj == null) obj = EditorLoad(pathName);
+            if (obj == null && EditorHooks.IsEditorLoaded && (type == null || type == typeof(Texture2D)))
+            {
+                string stem = System.IO.Path.GetFileNameWithoutExtension(pathName);
+                if (!string.IsNullOrEmpty(stem))
+                {
+                    if (highDpi)
+                        obj = EditorLoad("icons/processed/" + stem + "@2x.asset")
+                            ?? EditorLoad("icons/" + stem + "@2x.png");
+                    if (obj is Texture2D) isHighDpi = true;
+                    if (obj == null)
+                        obj = EditorLoad("icons/processed/" + stem + ".asset")
+                            ?? EditorLoad("icons/" + pathName)
+                            ?? EditorLoadByName(stem);
+                }
+            }
             if (obj != null && type != null && !type.IsInstanceOfType(obj)) obj = null;
             if (obj == null && Native.IsReady) obj = Resources.Load(pathName, type);
             if (obj == null)

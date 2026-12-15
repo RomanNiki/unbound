@@ -36,6 +36,13 @@ namespace Unbound.Runtime
         internal byte MipLevel;
     }
 
+    internal sealed class GuiStreamMesh
+    {
+        internal Vector2[] Positions;
+        internal Color32[] Colors;
+        internal int[] Indices;
+    }
+
     internal sealed class GuiStreamCommand
     {
         internal string Id;
@@ -58,6 +65,14 @@ namespace Unbound.Runtime
         internal Color? StrokeColor;
         internal float Thickness = 1f;
         internal float[] Points;
+        internal Vector4 CornerRadii;
+        internal float FontSize;
+        internal byte TextAlign = 3; // MiddleLeft
+        internal bool Italic;
+        internal bool Wrap;
+        internal Vector4? BorderWidths;
+        internal Color[] BorderColors;
+        internal GuiStreamMesh Mesh;
 
         internal JsonObject ToJson()
         {
@@ -116,6 +131,7 @@ namespace Unbound.Editor
             internal bool GuiChanged;
             internal bool OwnsGuiSession;
             internal bool HasPositionedCommands;
+            internal bool SkipAutoCanvasWrap;
 
             // Saved ambient IMGUI / EditorGUI state restored when the frame ends.
             internal Event PrevEvent;
@@ -310,7 +326,7 @@ namespace Unbound.Editor
             guiChanged = GUI.changed || frame.GuiChanged;
             var commands = frame.Commands;
             bool flushTextures = frame.PublishedTextureHandles.Count > 0;
-            bool wrapCanvases = frame.OwnsGuiSession && frame.HasPositionedCommands;
+            bool wrapCanvases = frame.OwnsGuiSession && frame.HasPositionedCommands && !frame.SkipAutoCanvasWrap;
 
             try
             {
@@ -366,13 +382,13 @@ namespace Unbound.Editor
 
         // ── Deterministic ID + Event Lookup ──────────────────────────────────────────────────
 
-        static string NextId()
+        internal static string NextId()
         {
             var f = s_Current;
             return $"ctrl_{f.NextControlIndex++}";
         }
 
-        static bool TryConsumeEvent(string id, out GuiStreamEvent ev)
+        internal static bool TryConsumeEvent(string id, out GuiStreamEvent ev)
         {
             var f = s_Current;
             if (f != null && f.Events.TryGetValue(id, out ev))
@@ -384,12 +400,17 @@ namespace Unbound.Editor
             return false;
         }
 
-        static void Emit(GuiStreamCommand cmd)
+        internal static void MarkSkipAutoCanvasWrap()
+        {
+            if (s_Current != null) s_Current.SkipAutoCanvasWrap = true;
+        }
+
+        internal static void Emit(GuiStreamCommand cmd)
         {
             s_Current?.Commands.Add(cmd);
         }
 
-        static void MarkChanged()
+        internal static void MarkChanged()
         {
             GUI.changed = true;
             if (s_Current != null) s_Current.GuiChanged = true;
@@ -528,7 +549,7 @@ namespace Unbound.Editor
 
         // ── Texture Publishing & Positioned Canvas Helpers ──────────────────────────────────
 
-        static GuiStreamTexture PublishTexture(
+        internal static GuiStreamTexture PublishTexture(
             Texture image,
             Rect uvRect,
             Color tint,
@@ -576,7 +597,7 @@ namespace Unbound.Editor
             };
         }
 
-        static GuiStreamTexture PublishIcon(Texture image) =>
+        internal static GuiStreamTexture PublishIcon(Texture image) =>
             image != null ? PublishTexture(image, new Rect(0f, 0f, 1f, 1f), Color.white, channelMask: 6, mipLevel: 0f) : null;
 
         static Rect UnclipRect(Rect local)
@@ -2125,14 +2146,14 @@ namespace Unbound.Editor
 
         // ── JSON Event Value Readers ─────────────────────────────────────────────────────────
 
-        static bool TryReadBool(JsonNode node, out bool result)
+        internal static bool TryReadBool(JsonNode node, out bool result)
         {
             result = false;
             if (node is JsonValue v && v.TryGetValue<bool>(out result)) return true;
             return false;
         }
 
-        static bool TryReadInt(JsonNode node, out int result)
+        internal static bool TryReadInt(JsonNode node, out int result)
         {
             result = 0;
             if (node is JsonValue v)
@@ -2144,7 +2165,7 @@ namespace Unbound.Editor
             return false;
         }
 
-        static bool TryReadLong(JsonNode node, out long result)
+        internal static bool TryReadLong(JsonNode node, out long result)
         {
             result = 0;
             if (node is JsonValue v)
@@ -2156,7 +2177,7 @@ namespace Unbound.Editor
             return false;
         }
 
-        static bool TryReadFloat(JsonNode node, out float result)
+        internal static bool TryReadFloat(JsonNode node, out float result)
         {
             result = 0f;
             if (node is JsonValue v)
@@ -2168,7 +2189,7 @@ namespace Unbound.Editor
             return false;
         }
 
-        static bool TryReadDouble(JsonNode node, out double result)
+        internal static bool TryReadDouble(JsonNode node, out double result)
         {
             result = 0.0;
             if (node is JsonValue v)
@@ -2180,7 +2201,7 @@ namespace Unbound.Editor
             return false;
         }
 
-        static bool TryReadString(JsonNode node, out string result)
+        internal static bool TryReadString(JsonNode node, out string result)
         {
             result = "";
             if (node == null) return true;
@@ -2251,7 +2272,7 @@ namespace Unbound.Editor
             return false;
         }
 
-        static bool TryReadColor(JsonNode node, out Color result)
+        internal static bool TryReadColor(JsonNode node, out Color result)
         {
             result = Color.white;
             if (node is JsonObject obj)

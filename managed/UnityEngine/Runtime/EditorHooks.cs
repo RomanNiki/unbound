@@ -286,6 +286,7 @@ namespace Unbound.Runtime
         void RecordGuiEndVertical();
         void RecordGuiBeginHorizontal();
         void RecordGuiEndHorizontal();
+        Object LoadEditorFontAsset(string pathName);
     }
 
     /// <summary>Global registry for <see cref="IEditorHooks"/> plus hot-path zero-virtual-call flags.</summary>
@@ -598,6 +599,7 @@ namespace Unbound.Runtime
         public void RecordGuiEndVertical() { }
         public void RecordGuiBeginHorizontal() { }
         public void RecordGuiEndHorizontal() { }
+        public Object LoadEditorFontAsset(string pathName) => null;
     }
 
     /// <summary>

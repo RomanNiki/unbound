@@ -32,7 +32,7 @@ public static unsafe partial class EditorGuiNativeBridge
     const uint MagicHierarchy = 0x32484255; // "UBH2"
     const uint MagicAssets = 0x32414255;    // "UBA2"
     const uint MagicProps = 0x32504255;     // "UBP2"
-    const uint MagicGuiStream = 0x31474255; // "UBG1"
+    const uint MagicGuiStream = 0x32474255; // "UBG2"
     const uint MagicWindows = 0x31574255;   // "UBW1"
     const uint MagicEvents = 0x56454255;    // "UBEV"
     const uint MagicStatus = 0x31534255;    // "UBS1"
@@ -1913,17 +1913,6 @@ public static unsafe partial class EditorGuiNativeBridge
         if (MathF.Abs(win.position.width - effectiveW) >= 1f || MathF.Abs(win.position.height - effectiveH) >= 1f)
             win.position = new Rect(win.position.x, win.position.y, effectiveW, effectiveH);
         EditorGuiStream.SetCurrentWindowSize(effectiveW, effectiveH);
-        if (win.rootVisualElement != null)
-        {
-            win.rootVisualElement.style.width = effectiveW;
-            win.rootVisualElement.style.height = effectiveH;
-            if (win.rootVisualElement.elementPanel is Panel vePanel)
-            {
-                vePanel.visualTree.style.width = effectiveW;
-                vePanel.visualTree.style.height = effectiveH;
-                try { vePanel.ValidateLayout(); } catch { }
-            }
-        }
 
         string title = WindowTitle(win);
         string typeName = win.GetType().FullName ?? win.GetType().Name;
@@ -1932,33 +1921,21 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var onGui = ScriptMessages.Find(win.GetType(), "OnGUI", Type.EmptyTypes);
-            bool hasRootVe = win.rootVisualElement != null && win.rootVisualElement.childCount > 0;
-            if (onGui != null && !hasRootVe)
+            var vePanel = win.EnsureEditorPanelReady(effectiveW, effectiveH, pixelsPerPoint: 1f);
+            bool hasRootVe = win.rootVisualElement != null
+                && (win.rootVisualElement.childCount > 0 || win.rootVisualElement.generateVisualContent != null);
+            if (hasRootVe)
             {
-                cmds = EditorGuiStream.Record(
-                    win.GetInstanceID(),
-                    events,
-                    () => onGui.Invoke(win, null),
-                    out _);
-                if (cmds.Count == 0 && win.rootVisualElement != null && win.rootVisualElement.childCount > 0)
-                {
-                    cmds = EditorGuiStream.RecordVisualElement(
-                        win.rootVisualElement,
-                        null,
-                        win.GetInstanceID(),
-                        events,
-                        out _);
-                }
-            }
-            else if (hasRootVe)
-            {
-                cmds = EditorGuiStream.RecordVisualElement(
+                cmds = Unbound.Editor.EditorUitkHost.RecordVisualElementCanvas(
                     win.rootVisualElement!,
+                    vePanel,
+                    effectiveW,
+                    effectiveH,
                     null,
                     win.GetInstanceID(),
                     events,
                     out _);
-                if (cmds.Count == 0 && onGui != null)
+                if (cmds.Count <= 2 && onGui != null)
                 {
                     cmds = EditorGuiStream.Record(
                         win.GetInstanceID(),
@@ -1967,21 +1944,31 @@ public static unsafe partial class EditorGuiNativeBridge
                         out _);
                 }
             }
-            else
+            else if (onGui != null)
             {
-                if (win.rootVisualElement != null && win.rootVisualElement.childCount == 0)
+                cmds = EditorGuiStream.Record(
+                    win.GetInstanceID(),
+                    events,
+                    () => onGui.Invoke(win, null),
+                    out _);
+                if (cmds.Count == 0 && win.rootVisualElement != null
+                    && (win.rootVisualElement.childCount > 0 || win.rootVisualElement.generateVisualContent != null))
                 {
-                    var createGui = ScriptMessages.Find(win.GetType(), "CreateGUI", Type.EmptyTypes);
-                    createGui?.Invoke(win, null);
-                }
-                cmds = win.rootVisualElement != null && win.rootVisualElement.childCount > 0
-                    ? EditorGuiStream.RecordVisualElement(
+                    EditorWindow.TickPanel(vePanel);
+                    cmds = Unbound.Editor.EditorUitkHost.RecordVisualElementCanvas(
                         win.rootVisualElement,
+                        vePanel,
+                        effectiveW,
+                        effectiveH,
                         null,
                         win.GetInstanceID(),
                         events,
-                        out _)
-                    : new List<GuiStreamCommand>();
+                        out _);
+                }
+            }
+            else
+            {
+                cmds = new List<GuiStreamCommand>();
             }
             title = WindowTitle(win);
         }
@@ -2175,6 +2162,17 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (c.Color.HasValue || c.StrokeColor.HasValue) optFlags |= 64;
                 if (c.Points != null && c.Points.Length >= 2) optFlags |= 128;
                 w.Write(optFlags);
+
+                byte extFlags = 0;
+                bool hasRadii = c.CornerRadii.x > 0f || c.CornerRadii.y > 0f || c.CornerRadii.z > 0f || c.CornerRadii.w > 0f;
+                bool hasTypo = c.FontSize > 0f || c.TextAlign != 3 || c.Italic || c.Wrap;
+                bool hasMesh = c.Mesh != null && c.Mesh.Positions != null && c.Mesh.Positions.Length > 0 && c.Mesh.Indices != null && c.Mesh.Indices.Length >= 3;
+                bool hasBorders = c.BorderWidths.HasValue && c.BorderColors != null && c.BorderColors.Length == 4;
+                if (hasRadii) extFlags |= 1;
+                if (hasTypo) extFlags |= 2;
+                if (hasMesh) extFlags |= 4;
+                if (hasBorders) extFlags |= 8;
+                w.Write(extFlags);
                 if (c.Min.HasValue) w.Write(c.Min.Value);
                 if (c.Max.HasValue) w.Write(c.Max.Value);
                 w.Write(c.Indent);
@@ -2231,6 +2229,59 @@ public static unsafe partial class EditorGuiNativeBridge
                     {
                         w.Write(c.Points[p * 2]);
                         w.Write(c.Points[p * 2 + 1]);
+                    }
+                }
+                if (hasRadii)
+                {
+                    w.Write(c.CornerRadii.x);
+                    w.Write(c.CornerRadii.y);
+                    w.Write(c.CornerRadii.z);
+                    w.Write(c.CornerRadii.w);
+                }
+                if (hasTypo)
+                {
+                    w.Write(c.FontSize);
+                    w.Write(c.TextAlign);
+                    byte tFlags = 0;
+                    if (c.Italic) tFlags |= 1;
+                    if (c.Wrap) tFlags |= 2;
+                    w.Write(tFlags);
+                }
+                if (hasMesh)
+                {
+                    var m = c.Mesh!;
+                    int vCount = Math.Min(m.Positions.Length, 65536);
+                    w.Write((uint)vCount);
+                    for (int v = 0; v < vCount; v++)
+                    {
+                        var pos = m.Positions[v];
+                        var col = m.Colors != null && v < m.Colors.Length ? m.Colors[v] : new Color32(255, 255, 255, 255);
+                        w.Write(pos.x);
+                        w.Write(pos.y);
+                        w.Write(col.r);
+                        w.Write(col.g);
+                        w.Write(col.b);
+                        w.Write(col.a);
+                    }
+                    int iCount = Math.Min(m.Indices.Length, 196608);
+                    w.Write((uint)iCount);
+                    for (int idx = 0; idx < iCount; idx++)
+                        w.Write((uint)Math.Max(0, m.Indices[idx]));
+                }
+                if (hasBorders)
+                {
+                    var bw = c.BorderWidths!.Value;
+                    w.Write(bw.x);
+                    w.Write(bw.y);
+                    w.Write(bw.z);
+                    w.Write(bw.w);
+                    for (int side = 0; side < 4; side++)
+                    {
+                        var bc = c.BorderColors![side];
+                        w.Write(bc.r);
+                        w.Write(bc.g);
+                        w.Write(bc.b);
+                        w.Write(bc.a);
                     }
                 }
             }

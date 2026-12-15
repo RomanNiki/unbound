@@ -430,6 +430,7 @@ namespace UnityEditor
             UnityEditor.MPE.ChannelService.EditorUpdate();
             RunTickCallbacks();
             RunUpdateCallbacks();
+            EditorWindow.TickOpenPanels();
             // delayCall runs after update: one registered by an update handler runs in the same
             // update (matches the Unity 6000.0.71f1 Editor, tests/projects/editorhooks frame1).
             RunDelayCallbacks();

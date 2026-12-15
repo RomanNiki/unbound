@@ -150,5 +150,28 @@ namespace UnityEditor
 
         /// <summary>The Editor's UI font, the font of the Editor's GUI skin.</summary>
         internal override Font GetEditorFont() => Unbound.Runtime.EditorGuiSkins.EditorFont;
+
+        /// <summary>Resolves built-in Editor SDF font asset paths (such as
+        /// <c>UIPackageResources/Fonts/Inter/Inter-Regular SDF.asset</c>) using the Editor's
+        /// TrueType font families so UI Toolkit layout measures real Inter/RobotoMono glyph metrics
+        /// without requiring class-114 MonoBehaviour deserialization from editor resources.</summary>
+        internal static FontAsset TryLoadEditorSdfFontAsset(string pathName)
+        {
+            if (string.IsNullOrEmpty(pathName) || !Unbound.Runtime.Native.IsReady) return null;
+            if (pathName.IndexOf("RobotoMono", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                for (int i = 0; i < s_Families.Length; i++)
+                {
+                    if (s_Families[i].Regular != null && s_Families[i].Regular.IndexOf("RobotoMono", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                        return FamilyAsset(s_Families[i]);
+                }
+            }
+            if (pathName.IndexOf("Inter", System.StringComparison.OrdinalIgnoreCase) >= 0
+                || pathName.IndexOf("UIPackageResources/Fonts/", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return defaultTextSettings.defaultFontAsset ?? FamilyAsset(s_InterFamily);
+            }
+            return null;
+        }
     }
 }
