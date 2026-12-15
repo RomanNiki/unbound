@@ -1367,46 +1367,74 @@ public static class BuildCallbacksHost
         HashSet<string> emitted,
         List<string> output)
     {
-        var provider = new BinaryFormatterListTypeProvider(currentAsmName);
+        void TryRecord(string elemAsm, string elemFull)
+        {
+            if (allSerializableTypes.Contains((elemAsm, elemFull))
+                && !unityObjectTypes.Contains((elemAsm, elemFull)))
+            {
+                // rd.xml uses CLR nested-type syntax (`Outer+Inner`), whereas GetFullTypeName
+                // uses ILLinker syntax (`Outer/Inner`).
+                string clrElemFull = elemFull.Replace('/', '+');
+                string rdName = $"System.Collections.Generic.List`1[[{clrElemFull}, {elemAsm}]]";
+                if (emitted.Add(rdName))
+                    output.Add(rdName);
+            }
+        }
+
+        var provider = new BinaryFormatterListTypeProvider(currentAsmName, TryRecord);
         int typeSpecCount = reader.GetTableRowCount(TableIndex.TypeSpec);
         for (int row = 1; row <= typeSpecCount; row++)
         {
             var tsHandle = MetadataTokens.TypeSpecificationHandle(row);
             try
             {
-                var decoded = reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
-                if (decoded is { IsListOfType: true, ElementAssembly: string elemAsm, ElementFullName: string elemFull }
-                    && allSerializableTypes.Contains((elemAsm, elemFull))
-                    && !unityObjectTypes.Contains((elemAsm, elemFull)))
-                {
-                    // rd.xml uses CLR nested-type syntax (`Outer+Inner`), whereas GetFullTypeName
-                    // uses ILLinker syntax (`Outer/Inner`).
-                    string clrElemFull = elemFull.Replace('/', '+');
-                    string rdName = $"System.Collections.Generic.List`1[[{clrElemFull}, {elemAsm}]]";
-                    if (emitted.Add(rdName))
-                        output.Add(rdName);
-                }
+                reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
             }
             catch
             {
                 // Ignore unsupported or malformed TypeSpecifications.
             }
         }
+
+        // Field signatures on [Serializable] types live in the Field blob heap and do not always
+        // produce a TypeSpec row unless referenced by IL instructions (e.g. castclass/newobj).
+#pragma warning disable SYSLIB0050 // Detecting [Serializable] metadata for Unity/BinaryFormatter parity.
+        foreach (var tdHandle in reader.TypeDefinitions)
+        {
+            var td = reader.GetTypeDefinition(tdHandle);
+            if ((td.Attributes & TypeAttributes.Serializable) == 0)
+                continue;
+            foreach (var fieldHandle in td.GetFields())
+            {
+                try
+                {
+                    reader.GetFieldDefinition(fieldHandle).DecodeSignature(provider, null);
+                }
+                catch
+                {
+                    // Ignore unsupported or malformed field signatures.
+                }
+            }
+        }
+#pragma warning restore SYSLIB0050
     }
 
     sealed class BfDecodedType
     {
         public string? Assembly;
         public string? FullName;
-        public bool IsListOfType;
-        public string? ElementAssembly;
-        public string? ElementFullName;
     }
 
     sealed class BinaryFormatterListTypeProvider : ISignatureTypeProvider<BfDecodedType?, object?>
     {
         readonly string _currentAsm;
-        public BinaryFormatterListTypeProvider(string currentAsm) => _currentAsm = currentAsm;
+        readonly Action<string, string> _onListElement;
+
+        public BinaryFormatterListTypeProvider(string currentAsm, Action<string, string> onListElement)
+        {
+            _currentAsm = currentAsm;
+            _onListElement = onListElement;
+        }
 
         public BfDecodedType? GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
         {
@@ -1447,12 +1475,7 @@ public static class BuildCallbacksHost
                 && !string.IsNullOrEmpty(elemAsm)
                 && !string.IsNullOrEmpty(elemFull))
             {
-                return new BfDecodedType
-                {
-                    IsListOfType = true,
-                    ElementAssembly = elemAsm,
-                    ElementFullName = elemFull,
-                };
+                _onListElement(elemAsm, elemFull);
             }
             return null;
         }
