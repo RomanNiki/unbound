@@ -142,8 +142,9 @@ namespace Unbound.Tests
             Assert.Empty(EngineTypes.RegisteredIds.Where(id => !table.ContainsKey(id)));
             // The release's concrete classes without a reader are listed, settings managers are not.
             var unread = ClassCoverage.Report("6000.0.71f1", new ClassCoverage.Found[0]).UnreadInRelease;
-            Assert.Contains(unread, e => e.ClassId == 258);
-            // ShaderVariantCollection, LightingSettings, VisualEffect and VFXRenderer read their data now.
+            Assert.Contains(unread, e => e.ClassId == 158);
+            // LightProbes, ShaderVariantCollection, LightingSettings, VisualEffect and VFXRenderer read their data now.
+            Assert.DoesNotContain(unread, e => e.ClassId == 258);
             Assert.DoesNotContain(unread, e => e.ClassId == 200 || e.ClassId == 850595691);
             Assert.DoesNotContain(unread, e => e.ClassId == 2083052967 || e.ClassId == 73398921);
             // A VisualEffectAsset is what a graph file imports to; a serialized one (a built bundle's) is read too.
