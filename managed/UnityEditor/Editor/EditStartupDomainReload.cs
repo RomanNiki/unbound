@@ -497,8 +497,14 @@ namespace UnityEditor
             || (obj is MonoScript ms && ms.HoldsDomainType(oldContext))
             || (obj is AnimationClip clip && clip.HoldsDomainReference(oldContext));
 
+        /// <summary>Optional callback installed by the host (e.g. <c>EditorGuiNativeBridge</c>)
+        /// to release cached custom <see cref="Editor"/> instances, drawer type tables, and preview
+        /// scenes before <see cref="WaitForUnload"/> runs GC.</summary>
+        internal static Action ClearHostDomainCaches;
+
         internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {
+            ClearHostDomainCaches?.Invoke();
             AssetImporter.EvictDomainImporters(oldContext);
             ResourcesAPI.ResetForDomainReload();
             AsyncReadbacks.ResetForDomainReload();

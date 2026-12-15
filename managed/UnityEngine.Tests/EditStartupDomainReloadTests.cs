@@ -3115,6 +3115,82 @@ public sealed class AlcQueryClosure
             public bool RequestCurrentState(UnityEngine.InputForUI.Event.Type type) => false;
         }
 
+        [Fact]
+        public void ReloadInProcess_Collects_AfterEditorGuiNativeBridgeCachesCustomEditorAndDrawerType()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-alc-gui-bridge-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+
+                string asmName = "AlcGuiBridgeProbe_" + Guid.NewGuid().ToString("N");
+                string dllPath = Path.Combine(tempDir, asmName + ".dll");
+                byte[] bytes = CompileCollectibleAssembly(asmName, @"
+using UnityEngine;
+using UnityEditor;
+
+public class GuiBridgeProbeBehaviour : MonoBehaviour
+{
+    public int counter = 42;
+}
+
+[CustomEditor(typeof(GuiBridgeProbeBehaviour))]
+public class GuiBridgeProbeEditor : Editor
+{
+    public override void OnInspectorGUI()
+    {
+        EditorGUILayout.LabelField(""Probe"", ((GuiBridgeProbeBehaviour)target).counter.ToString());
+    }
+}
+");
+                File.WriteAllBytes(dllPath, bytes);
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/GuiBridgeProbe.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/GuiBridgeProbe.cs" },
+                };
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedEditorGuiBridgeCustomEditor(asmName);
+
+                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true);
+                Assert.True(collected, "Collectible game domain must unload cleanly after EditorGuiNativeBridge caches a custom Editor and drawer type.");
+            }
+            finally
+            {
+                GameDomain.UnloadCurrent();
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedEditorGuiBridgeCustomEditor(string asmName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("GuiBridgeProbeBehaviour", throwOnError: true);
+            var go = new GameObject("GuiBridgeProbeGo");
+            var comp = go.AddComponent(behaviourType);
+            try
+            {
+                byte[] bytes = Unbound.Host.EditorGuiNativeBridge.ReadInspectorCustomGuiBytesForTests(comp.GetInstanceID());
+                Assert.NotEmpty(bytes);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
         sealed class CapturingLogHandler : ILogHandler
         {
             internal readonly List<string> Warnings = new List<string>();

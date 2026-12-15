@@ -269,6 +269,34 @@ public static unsafe partial class EditorGuiNativeBridge
         internal bool CheckedUitk;
     }
 
+    static EditorGuiNativeBridge()
+    {
+        UnityEditor.EditStartupDomainReload.ClearHostDomainCaches = ClearDomainCaches;
+    }
+
+    internal static void ClearDomainCaches()
+    {
+        ClearCustomEditorCache();
+        s_CustomEditorsDomainGen = -1;
+        s_CustomEditorsSessionGen = -1;
+        s_CustomDrawerCache.Clear();
+        s_CustomDrawerCacheDomainGen = -1;
+        DisposeAssetPreviewResources();
+        s_AssetPreviewDomainGen = -1;
+        s_AssetPreviewSessionGen = -1;
+        DisposeAudioPreviewResources();
+        s_AudioPreviewDomainGen = -1;
+        s_AudioPreviewSessionGen = -1;
+        s_AnimPreviewSavedPose.Clear();
+        s_DiscoveredMixers.Clear();
+        s_SceneDragGhost = null;
+        s_SceneDragIgnoreIds.Clear();
+        s_HierarchyTypeNameIdx.Clear();
+        s_HierarchyPrefabCache.Clear();
+        s_HierarchyPrefabPathIdx.Clear();
+        s_Strings.Clear();
+    }
+
     const int MaxCachedEditors = 64;
     static readonly Dictionary<int, CachedInspectorEditor> s_CustomEditors = new();
     static int s_CustomEditorsDomainGen = -1;
