@@ -48,6 +48,8 @@ internal sealed class AndroidBootConfig
     public Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> Builtins { get; set; } = new();
     public List<string> Features { get; set; } = new();
     public bool HasFeatures { get; set; }
+    public Dictionary<string, string> ShaderGuids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> ShaderHeaders { get; set; } = new(StringComparer.Ordinal);
 }
 
 internal sealed class AndroidBuiltinEntry
@@ -166,6 +168,9 @@ public static unsafe class AndroidEntry
     static int s_LastTargetFrameRate = int.MinValue;
     static int s_LastBackButtonLeavesApp = -1;
     static bool s_Initialized;
+    static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
+    static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
 
     // ---- Native callbacks exported by libunbound.so ----
 
@@ -579,10 +584,12 @@ public static unsafe class AndroidEntry
             };
             Native.Initialize(&api);
 
+            var swTotal = System.Diagnostics.Stopwatch.StartNew();
             string json = configJsonPtr != IntPtr.Zero && configJsonLen > 0
                 ? Encoding.UTF8.GetString((byte*)configJsonPtr, configJsonLen)
                 : "{}";
             var cfg = ParseBootConfig(json);
+            long msParse = swTotal.ElapsedMilliseconds;
 
             ProjectInfo.IsAndroidPlayer = true;
             ProjectInfo.UnityVersion = string.IsNullOrEmpty(cfg.UnityVersion) ? Compat.Measured6000_0 : cfg.UnityVersion;
@@ -655,6 +662,8 @@ public static unsafe class AndroidEntry
             SyncDisplayMetrics(initW, initH, force: true);
             SeedDefaultInputAxes();
             SeedBuiltinResources(cfg.Builtins);
+            RegisterPackedShaderImporter(cfg.ShaderGuids, cfg.ShaderHeaders);
+            long msBuiltins = swTotal.ElapsedMilliseconds;
 
             ProjectInfo.BuildScenes.Clear();
             foreach (var s in cfg.BuildScenes)
@@ -688,13 +697,17 @@ public static unsafe class AndroidEntry
             Unbound.MonoTypeNames.FacadeDir = facadeDir;
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
+            long msDomain = swTotal.ElapsedMilliseconds;
 
             GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+            long msPipelines = swTotal.ElapsedMilliseconds;
             EditorSession.IsPlaying = false;
             PlayerLoopDriver.Boot(cfg.FirstScene);
+            long msBoot = swTotal.ElapsedMilliseconds;
             SyncTargetFrameRate(Application.targetFrameRate);
 
             s_Initialized = true;
+            LogInfo($"Unbound.AndroidHost: boot stages parse={msParse}ms builtins={msBuiltins - msParse}ms domain={msDomain - msBuiltins}ms pipelines={msPipelines - msDomain}ms playerLoopBoot={msBoot - msPipelines}ms total={msBoot}ms");
             LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
             return 0;
         }
@@ -1210,7 +1223,90 @@ public static unsafe class AndroidEntry
             foreach (var v in features.EnumerateArray())
                 if (v.ValueKind == JsonValueKind.String) cfg.Features.Add(v.GetString() ?? "");
         }
+        if (root.TryGetProperty("shaderGuids", out var shaderGuids) && shaderGuids.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in shaderGuids.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string sn = prop.Value.GetString() ?? "";
+                    if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(sn))
+                        cfg.ShaderGuids[prop.Name] = sn;
+                }
+            }
+        }
+        if (root.TryGetProperty("shaderHeaders", out var shaderHeaders) && shaderHeaders.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in shaderHeaders.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string hdr = prop.Value.GetString() ?? "";
+                    if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(hdr))
+                        cfg.ShaderHeaders[prop.Name] = hdr;
+                }
+            }
+        }
         return cfg;
+    }
+
+    static void ApplyShaderHeaderState(Shader shader, string name)
+    {
+        if (shader == null || string.IsNullOrEmpty(name)) return;
+        if (s_ShaderHeaders.TryGetValue(name, out var header) && !string.IsNullOrEmpty(header))
+        {
+            int q = ShaderLab.Queue(header);
+            if (q > 0) shader.m_RenderQueue = q;
+            shader.m_PassState = ShaderLab.ParsePassState(header);
+        }
+    }
+
+    static void RegisterPackedShaderImporter(
+        Dictionary<string, string> shaderGuids,
+        Dictionary<string, string> shaderHeaders)
+    {
+        s_ShaderNameByGuid.Clear();
+        s_ShaderHeaders.Clear();
+        s_ProjectShaders.Clear();
+        if (shaderGuids != null)
+        {
+            foreach (var kv in shaderGuids)
+                s_ShaderNameByGuid[kv.Key] = kv.Value;
+        }
+        if (shaderHeaders != null)
+        {
+            foreach (var kv in shaderHeaders)
+            {
+                s_ShaderHeaders[kv.Key] = kv.Value;
+                var existing = Shader.Find(kv.Key);
+                if (existing != null)
+                    ApplyShaderHeaderState(existing, kv.Key);
+            }
+        }
+        AssetImporters.EnsureRegistered();
+        AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+    }
+
+    static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
+    {
+        string shaderName = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
+        if (!string.IsNullOrEmpty(info.Guid)
+            && s_ShaderNameByGuid.TryGetValue(info.Guid, out var mapped)
+            && !string.IsNullOrEmpty(mapped))
+        {
+            shaderName = mapped;
+        }
+        if (!s_ProjectShaders.TryGetValue(shaderName, out var shader) || shader == null)
+        {
+            shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
+            ApplyShaderHeaderState(shader, shaderName);
+            shader.IsPersistentAsset = true;
+            s_ProjectShaders[shaderName] = shader;
+        }
+        var file = new LoadedFile { MainObject = shader };
+        file.Objects[4800000] = shader;
+        file.Objects[-6465566751694194690] = shader;
+        return file;
     }
 
     static void SeedDefaultInputAxes()

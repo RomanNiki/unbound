@@ -405,6 +405,7 @@ pub unsafe extern "C" fn unbound_android_get_display_metrics(
 struct IndexedAsset {
     guid: String,
     unity_path: String,
+    pack_path: String,
     local_file: PathBuf,
     kind: String,
     main_file_id: i64,
@@ -421,6 +422,7 @@ struct DecodedTexture {
 struct ExtractedAssetTable {
     data_dir: PathBuf,
     unity_to_local: HashMap<String, PathBuf>,
+    pack_path_by_local: HashMap<PathBuf, String>,
     by_guid: HashMap<String, IndexedAsset>,
     by_path: HashMap<String, IndexedAsset>,
     resources_by_key: HashMap<String, Vec<IndexedAsset>>,
@@ -428,9 +430,99 @@ struct ExtractedAssetTable {
     /// without retaining raw RGBA8 CPU buffers in native heap after GPU upload.
     texture_dimensions: HashMap<String, (u32, u32)>,
     shaders_by_name: Option<HashMap<String, String>>,
+    shader_headers: HashMap<String, String>,
 }
 
 static EXTRACTED_ASSETS: OnceLock<Mutex<ExtractedAssetTable>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ANDROID_APP_HANDLE: OnceLock<winit::platform::android::activity::AndroidApp> =
+    OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn set_android_app_handle(app: &winit::platform::android::activity::AndroidApp) {
+    let _ = ANDROID_APP_HANDLE.set(app.clone());
+}
+
+/// Reads an asset from disk if already extracted, otherwise directly from APK `assets/unbound/`
+/// in memory without copying it onto `/data`.
+fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec<u8>> {
+    if let Ok(bytes) = std::fs::read(local_file) {
+        return Some(bytes);
+    }
+    #[cfg(target_os = "android")]
+    if !pack_path.is_empty()
+        && let Some(app) = ANDROID_APP_HANDLE.get()
+    {
+        let key = format!("unbound/{pack_path}");
+        return crate::asset_pack::read_android_asset(app, &key);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = pack_path;
+    None
+}
+
+/// Ensures `local_file` exists on disk, lazily extracting `"unbound/{pack_path}"` from the APK on
+/// first access when needed by path-based loaders (`DocumentLoader`, `AssetBundle`, `TextAsset`,
+/// FreeType fonts, audio decoding).
+fn ensure_extracted_asset(pack_path: &str, local_file: &std::path::Path) -> Option<PathBuf> {
+    if local_file.is_file() {
+        return Some(local_file.to_path_buf());
+    }
+    #[cfg(target_os = "android")]
+    if !pack_path.is_empty()
+        && let Some(app) = ANDROID_APP_HANDLE.get()
+    {
+        let key = format!("unbound/{pack_path}");
+        match crate::asset_pack::extract_android_asset_to_file(app, &key, local_file) {
+            Ok(true) => return Some(local_file.to_path_buf()),
+            Ok(false) => {}
+            Err(err) => {
+                crate::android_log_warn(&format!(
+                    "Unbound: lazy extraction of {key} failed: {err:#}"
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = pack_path;
+    None
+}
+
+/// Resolves a local path under `<data_dir>` (e.g. a lazily skipped `.bundle` or scene) and
+/// extracts it from the APK if not yet present on disk.
+fn ensure_extracted_local_path(local_path: &std::path::Path) -> Option<PathBuf> {
+    if local_path.is_file() {
+        return Some(local_path.to_path_buf());
+    }
+    let pack_path = extracted_assets().lock().ok().and_then(|t| {
+        if let Some(p) = t.pack_path_by_local.get(local_path) {
+            return Some(p.clone());
+        }
+        if !t.data_dir.as_os_str().is_empty()
+            && let Ok(rel) = local_path.strip_prefix(&t.data_dir)
+        {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        None
+    })?;
+    ensure_extracted_asset(&pack_path, local_path)
+}
+
+/// Returns whether a manifest asset under `assets/unbound/` should be extracted upfront at cold
+/// launch (`ProjectSettings/*` and small non-`.bundle` `StreamingAssets/*` files that game C#
+/// code or native plugins may read via direct filesystem APIs). All other assets (`.utex`,
+/// `.umesh`, `.unity`, `.prefab`, `.mat`, `.asset`, `.wav`, `.bundle`, etc.) are read directly
+/// from the APK or lazily extracted on first access.
+pub(crate) fn should_extract_asset_upfront(pack_path: &str) -> bool {
+    if pack_path.starts_with("ProjectSettings/") {
+        return true;
+    }
+    if pack_path.starts_with("assets/Assets/StreamingAssets/") {
+        return !pack_path.to_ascii_lowercase().ends_with(".bundle");
+    }
+    false
+}
 
 fn extracted_assets() -> &'static Mutex<ExtractedAssetTable> {
     EXTRACTED_ASSETS.get_or_init(|| Mutex::new(ExtractedAssetTable::default()))
@@ -476,13 +568,22 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
     if let Ok(mut table) = extracted_assets().lock() {
         table.data_dir = data_dir.clone();
         table.unity_to_local.clear();
+        table.pack_path_by_local.clear();
         table.by_guid.clear();
         table.by_path.clear();
         table.resources_by_key.clear();
         table.texture_dimensions.clear();
         table.shaders_by_name = None;
+        table.shader_headers = manifest
+            .shader_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         for scene in &manifest.scenes {
             let local = data_dir.join(&scene.pack_path);
+            table
+                .pack_path_by_local
+                .insert(local.clone(), scene.pack_path.clone());
             table
                 .unity_to_local
                 .insert(scene.unity_path.clone(), local.clone());
@@ -490,28 +591,54 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         }
         for asset in &manifest.assets {
             let local = data_dir.join(asset);
+            table
+                .pack_path_by_local
+                .insert(local.clone(), asset.clone());
             table.unity_to_local.insert(asset.clone(), local.clone());
             if let Some(stripped) = asset.strip_prefix("assets/") {
                 table.unity_to_local.insert(stripped.to_string(), local);
             }
         }
+        let mut preindexed_shaders: HashMap<String, (String, String)> = HashMap::new();
+        let mut has_preindexed_shader_names = false;
         for entry in &manifest.asset_index {
             let local = data_dir.join(&entry.pack_path);
             table
+                .pack_path_by_local
+                .insert(local.clone(), entry.pack_path.clone());
+            table
                 .unity_to_local
                 .insert(entry.unity_path.clone(), local.clone());
-            let main_file_id = if entry.kind == "yaml" {
+            let main_file_id = if entry.main_file_id != 0 {
+                entry.main_file_id
+            } else if entry.kind == "yaml" && local.is_file() {
                 yaml_first_file_id(&local)
             } else if entry.kind == "model"
                 && local.extension().and_then(|e| e.to_str()) == Some("umesh")
+                && local.is_file()
             {
                 unbound_bundle::umesh::read_main_file_id_from_file(&local).unwrap_or(0)
             } else {
                 0
             };
+            if let Some(declared) = entry.shader_name.as_deref()
+                && !declared.is_empty()
+            {
+                has_preindexed_shader_names = true;
+                match preindexed_shaders.get(declared) {
+                    Some((path, _)) if path.as_str() <= entry.unity_path.as_str() => {}
+                    _ => {
+                        preindexed_shaders.insert(
+                            declared.to_string(),
+                            (entry.unity_path.clone(), entry.guid.to_ascii_lowercase()),
+                        );
+                    }
+                }
+            }
             let indexed = IndexedAsset {
                 guid: entry.guid.to_ascii_lowercase(),
                 unity_path: entry.unity_path.clone(),
+                pack_path: entry.pack_path.clone(),
                 local_file: local,
                 kind: entry.kind.clone(),
                 main_file_id,
@@ -529,6 +656,14 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 .by_path
                 .insert(indexed.unity_path.to_ascii_lowercase(), indexed);
         }
+        if has_preindexed_shader_names {
+            table.shaders_by_name = Some(
+                preindexed_shaders
+                    .into_iter()
+                    .map(|(shader_name, (_, guid))| (shader_name, guid))
+                    .collect(),
+            );
+        }
     }
     document_loader().invalidate(None);
 }
@@ -539,12 +674,12 @@ static DOCUMENT_LOADER: OnceLock<
 
 fn locate_android_asset_by_guid(guid: unbound_yaml::Guid) -> Option<PathBuf> {
     let hex = guid.to_string().to_ascii_lowercase();
-    let table = extracted_assets().lock().ok()?;
-    let indexed = table.by_guid.get(&hex)?;
-    indexed
-        .local_file
-        .is_file()
-        .then(|| indexed.local_file.clone())
+    let (pack_path, local_file) = extracted_assets().lock().ok().and_then(|t| {
+        t.by_guid
+            .get(&hex)
+            .map(|e| (e.pack_path.clone(), e.local_file.clone()))
+    })?;
+    ensure_extracted_asset(&pack_path, &local_file)
 }
 
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (after an optional UTF-8 BOM).
@@ -573,9 +708,10 @@ fn find_packed_shader_guid(name: &str) -> Option<String> {
             {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&asset.local_file) else {
+            let Some(bytes) = read_asset_bytes(&asset.pack_path, &asset.local_file) else {
                 continue;
             };
+            let text = String::from_utf8_lossy(&bytes);
             if let Some(declared) = declared_shader_name(&text) {
                 match first.get(declared) {
                     Some((path, _)) if path.as_str() <= asset.unity_path.as_str() => {}
@@ -694,34 +830,45 @@ pub unsafe extern "C" fn unbound_android_resolve_native_library(
 fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
     let trimmed = req_path.strip_prefix("raw:").unwrap_or(req_path);
     let normalized = trimmed.replace('\\', "/");
-    if let Ok(table) = extracted_assets().lock() {
+    let candidate = extracted_assets().lock().ok().and_then(|table| {
         let lower = normalized.to_ascii_lowercase();
-        if let Some(indexed) = table.by_guid.get(&lower)
-            && indexed.local_file.is_file()
-        {
-            return Some(indexed.local_file.clone());
+        if let Some(indexed) = table.by_guid.get(&lower) {
+            return Some((indexed.pack_path.clone(), indexed.local_file.clone()));
         }
-        if let Some(indexed) = table.by_path.get(&lower)
-            && indexed.local_file.is_file()
-        {
-            return Some(indexed.local_file.clone());
+        if let Some(indexed) = table.by_path.get(&lower) {
+            return Some((indexed.pack_path.clone(), indexed.local_file.clone()));
         }
-        if let Some(p) = table.unity_to_local.get(&normalized)
-            && p.is_file()
-        {
-            return Some(p.clone());
+        if let Some(p) = table.unity_to_local.get(&normalized) {
+            let pack = table.pack_path_by_local.get(p).cloned().unwrap_or_default();
+            return Some((pack, p.clone()));
         }
         let direct = table.data_dir.join(&normalized);
-        if direct.is_file() {
-            return Some(direct);
+        if direct.is_file() || table.pack_path_by_local.contains_key(&direct) {
+            let pack = table
+                .pack_path_by_local
+                .get(&direct)
+                .cloned()
+                .unwrap_or_else(|| normalized.clone());
+            return Some((pack, direct));
         }
         let under_assets = table.data_dir.join("assets").join(&normalized);
-        if under_assets.is_file() {
-            return Some(under_assets);
+        if under_assets.is_file() || table.pack_path_by_local.contains_key(&under_assets) {
+            let pack = table
+                .pack_path_by_local
+                .get(&under_assets)
+                .cloned()
+                .unwrap_or_else(|| format!("assets/{normalized}"));
+            return Some((pack, under_assets));
         }
+        None
+    });
+    if let Some((pack_path, local_file)) = candidate
+        && let Some(resolved) = ensure_extracted_asset(&pack_path, &local_file)
+    {
+        return Some(resolved);
     }
     let as_path = PathBuf::from(&normalized);
-    as_path.is_file().then_some(as_path)
+    ensure_extracted_local_path(&as_path)
 }
 
 fn decode_image_bytes_bottom_up(bytes: &[u8]) -> Option<(u32, u32, bool, Vec<u8>)> {
@@ -739,7 +886,7 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         .lock()
         .ok()
         .and_then(|t| t.by_guid.get(guid_lower).cloned())?;
-    let file_bytes = std::fs::read(&indexed.local_file).ok()?;
+    let file_bytes = read_asset_bytes(&indexed.pack_path, &indexed.local_file)?;
     let (w, h, rgba_bottom_up) = if unbound_bundle::utex::is_utex(&file_bytes) {
         let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
         let rgba = unbound_bundle::utex::decode_to_rgba8(
@@ -795,10 +942,12 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
 
 pub(crate) fn resolve_packed_asset_file_by_guid(guid: &str) -> Option<PathBuf> {
     let key = guid.to_ascii_lowercase();
-    extracted_assets()
-        .lock()
-        .ok()
-        .and_then(|t| t.by_guid.get(&key).map(|e| e.local_file.clone()))
+    let (pack_path, local_file) = extracted_assets().lock().ok().and_then(|t| {
+        t.by_guid
+            .get(&key)
+            .map(|e| (e.pack_path.clone(), e.local_file.clone()))
+    })?;
+    ensure_extracted_asset(&pack_path, &local_file)
 }
 
 /// Imports a packed texture asset by GUID (uploading host-compressed `.utex` ETC2/ASTC blocks
@@ -823,7 +972,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     else {
         return 1;
     };
-    let Ok(file_bytes) = std::fs::read(&indexed.local_file) else {
+    let Some(file_bytes) = read_asset_bytes(&indexed.pack_path, &indexed.local_file) else {
         return 1;
     };
 
@@ -1117,6 +1266,12 @@ pub unsafe extern "C" fn unbound_android_call(
                 }
             });
             if let Some(a) = found {
+                // Lazily materialize files that managed importers open directly via `info.File`
+                // (`TextAsset`, `Font`, raw unknown files), without extracting textures, shaders,
+                // audio, or models that native/managed importers resolve without filesystem paths.
+                if matches!(a.kind.as_str(), "text" | "font" | "unknown") {
+                    let _ = ensure_extracted_asset(&a.pack_path, &a.local_file);
+                }
                 let reply = serde_json::json!({
                     "guid": a.guid,
                     "path": a.unity_path,
@@ -1288,12 +1443,12 @@ pub unsafe extern "C" fn unbound_android_call(
         method if method.starts_with("font-") => {
             let resolve_guid = |guid: &str| {
                 let lower = guid.to_ascii_lowercase();
-                let table = extracted_assets().lock().ok()?;
-                let indexed = table.by_guid.get(&lower)?;
-                indexed
-                    .local_file
-                    .is_file()
-                    .then(|| indexed.local_file.clone())
+                let (pack_path, local_file) = extracted_assets().lock().ok().and_then(|t| {
+                    t.by_guid
+                        .get(&lower)
+                        .map(|e| (e.pack_path.clone(), e.local_file.clone()))
+                })?;
+                ensure_extracted_asset(&pack_path, &local_file)
             };
             let resolve_path = |path: &str| resolve_local_document_path(path);
             match crate::fonts::handle_font_call(method, &req_str, resolve_guid, resolve_path) {
@@ -1324,7 +1479,12 @@ pub unsafe extern "C" fn unbound_android_call(
             let local = extracted_assets()
                 .lock()
                 .ok()
-                .and_then(|t| t.by_guid.get(&guid).map(|a| a.local_file.clone()));
+                .and_then(|t| {
+                    t.by_guid
+                        .get(&guid)
+                        .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+                })
+                .and_then(|(pack, local)| ensure_extracted_asset(&pack, &local));
             match local {
                 Some(path) => match unbound_bundle::umesh::read_mesh_json_from_file(&path, index) {
                     Ok(json_bytes) => {
@@ -1352,13 +1512,14 @@ pub unsafe extern "C" fn unbound_android_call(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let local = extracted_assets()
-                .lock()
-                .ok()
-                .and_then(|t| t.by_guid.get(&guid).map(|a| a.local_file.clone()));
-            match local {
-                Some(path) => match std::fs::read(&path)
-                    .map_err(anyhow::Error::from)
+            let entry = extracted_assets().lock().ok().and_then(|t| {
+                t.by_guid
+                    .get(&guid)
+                    .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+            });
+            match entry {
+                Some((pack_path, local_file)) => match read_asset_bytes(&pack_path, &local_file)
+                    .ok_or_else(|| anyhow::anyhow!("asset not readable"))
                     .and_then(|bytes| unbound_bundle::utex::decode(&bytes))
                 {
                     Ok(utex) => {
@@ -1437,11 +1598,36 @@ pub unsafe extern "C" fn unbound_android_call(
             };
             0
         }
+        "ensure-asset" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let exists = req_json
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|p| ensure_extracted_local_path(std::path::Path::new(p)))
+                .is_some();
+            let reply = if exists { "true" } else { "false" };
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.as_bytes().to_vec()) };
+            0
+        }
         "bundle-open" => {
             let data_dir = extracted_assets()
                 .lock()
                 .ok()
                 .and_then(|t| (!t.data_dir.as_os_str().is_empty()).then(|| t.data_dir.clone()));
+            if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&req_str)
+                && let Some(p) = req_json.get("path").and_then(|v| v.as_str())
+                && !p.is_empty()
+            {
+                let candidate = std::path::Path::new(p);
+                if !candidate.is_file() {
+                    if candidate.is_absolute() {
+                        let _ = ensure_extracted_local_path(candidate);
+                    } else if let Some(ref base) = data_dir {
+                        let _ = ensure_extracted_local_path(&base.join(candidate));
+                    }
+                }
+            }
             match crate::bundles::open_request(&req_str, data_dir.as_deref()) {
                 Ok(reply) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
@@ -1514,12 +1700,12 @@ pub unsafe extern "C" fn unbound_android_call(
         "lighting-data" => {
             let resolve = |guid: &str| {
                 let hex = guid.to_ascii_lowercase();
-                let table = extracted_assets().lock().ok()?;
-                let indexed = table.by_guid.get(&hex)?;
-                indexed
-                    .local_file
-                    .is_file()
-                    .then(|| indexed.local_file.clone())
+                let (pack_path, local_file) = extracted_assets().lock().ok().and_then(|t| {
+                    t.by_guid
+                        .get(&hex)
+                        .map(|e| (e.pack_path.clone(), e.local_file.clone()))
+                })?;
+                ensure_extracted_asset(&pack_path, &local_file)
             };
             match unbound_mobile_runtime::lighting::lighting_data_request(&req_str, resolve) {
                 Ok(json) => {
@@ -1671,7 +1857,6 @@ pub(crate) fn compat_features_for_version(unity_version: &str) -> Vec<&'static s
 #[cfg(target_os = "android")]
 mod android_coreclr {
     use super::*;
-    use crate::asset_pack::read_android_asset;
     use anyhow::{Context, Result, bail};
     use libloading::Library;
     use serde::Serialize;
@@ -1793,6 +1978,8 @@ mod android_coreclr {
         transparency_sort_axis: [f32; 3],
         builtins: serde_json::Value,
         features: Vec<&'static str>,
+        shader_guids: std::collections::BTreeMap<String, String>,
+        shader_headers: &'a std::collections::BTreeMap<String, String>,
     }
 
     #[derive(Serialize)]
@@ -2034,6 +2221,8 @@ mod android_coreclr {
     }
 
     fn extract_apk_payload(app: &AndroidApp, manifest: &AndroidPackManifest) -> Result<PathBuf> {
+        let t0 = std::time::Instant::now();
+        super::set_android_app_handle(app);
         let base = app
             .internal_data_path()
             .context("AndroidApp::internal_data_path() returned None")?;
@@ -2042,7 +2231,7 @@ mod android_coreclr {
 
         let stamp_path = data_dir.join(".build_stamp");
         let expected_stamp = format!(
-            "{}:{}:{}:{}",
+            "v2:{}:{}:{}:{}",
             manifest.build_id,
             manifest.managed_assemblies.len(),
             manifest.managed_facades.len(),
@@ -2054,55 +2243,126 @@ mod android_coreclr {
                 .is_some_and(|s| s == expected_stamp);
 
         if !already_extracted {
-            for sub in ["managed", "facades", "game", "scenes"] {
+            for sub in [
+                "managed",
+                "facades",
+                "game",
+                "scenes",
+                "assets",
+                "ProjectSettings",
+            ] {
                 let d = data_dir.join(sub);
                 if d.exists() {
                     let _ = fs::remove_dir_all(&d);
                 }
             }
 
-            let mut files: Vec<&str> = Vec::new();
+            let mut upfront: Vec<&str> = Vec::new();
+            let mut deferred = 0usize;
             for p in &manifest.managed_assemblies {
-                files.push(p.as_str());
+                upfront.push(p.as_str());
             }
             for p in &manifest.managed_facades {
-                files.push(p.as_str());
+                upfront.push(p.as_str());
             }
             for a in &manifest.game_assemblies {
-                files.push(a.pack_path.as_str());
+                upfront.push(a.pack_path.as_str());
             }
-            for s in &manifest.scenes {
-                files.push(s.pack_path.as_str());
-            }
+            // Scenes and non-upfront assets (`.utex`, `.umesh`, `.prefab`, `.mat`, `.asset`,
+            // `.wav`, `.bundle`, etc.) are read directly from APK or lazily extracted on demand.
+            deferred += manifest.scenes.len();
             for a in &manifest.assets {
-                files.push(a.as_str());
+                if super::should_extract_asset_upfront(a) {
+                    upfront.push(a.as_str());
+                } else {
+                    deferred += 1;
+                }
             }
 
-            let mut extracted_count = 0usize;
-            for rel in files {
-                let asset_key = format!("unbound/{rel}");
-                let Some(bytes) = read_android_asset(app, &asset_key) else {
-                    crate::android_log_warn(&format!(
-                        "Unbound: APK asset missing during extraction: {asset_key}"
-                    ));
-                    continue;
-                };
-                let dst = data_dir.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
+            let mut unique_dirs = std::collections::BTreeSet::new();
+            for rel in &upfront {
+                if let Some(parent) = data_dir.join(rel).parent() {
+                    unique_dirs.insert(parent.to_path_buf());
                 }
-                fs::write(&dst, &bytes)?;
-                extracted_count += 1;
             }
+            for dir in unique_dirs {
+                fs::create_dir_all(dir)?;
+            }
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 4);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let extracted_count = std::sync::atomic::AtomicUsize::new(0);
+            let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let app_ref = app;
+                    let data_ref = &data_dir;
+                    let files_ref = &upfront;
+                    let next_ref = &next_idx;
+                    let count_ref = &extracted_count;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        loop {
+                            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= files_ref.len() {
+                                break;
+                            }
+                            let rel = files_ref[i];
+                            let asset_key = format!("unbound/{rel}");
+                            let dst = data_ref.join(rel);
+                            match crate::asset_pack::extract_android_asset_to_file(
+                                app_ref, &asset_key, &dst,
+                            ) {
+                                Ok(true) => {
+                                    count_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                Ok(false) => {
+                                    crate::android_log_warn(&format!(
+                                        "Unbound: APK asset missing during extraction: {asset_key}"
+                                    ));
+                                }
+                                Err(err) => {
+                                    if let Ok(mut slot) = err_ref.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().ok().and_then(|e| e) {
+                return Err(err);
+            }
+            let extracted = extracted_count.load(std::sync::atomic::Ordering::Relaxed);
 
             fs::write(&stamp_path, &expected_stamp)?;
             crate::android_log_info(&format!(
-                "Unbound: extracted {extracted_count} payload files to {}",
+                "Unbound: extracted {extracted} upfront payload files in {}ms (deferred={deferred}, workers={workers}) to {}",
+                t0.elapsed().as_millis(),
+                data_dir.display()
+            ));
+        } else {
+            crate::android_log_info(&format!(
+                "Unbound: reused extracted payload in {}ms at {}",
+                t0.elapsed().as_millis(),
                 data_dir.display()
             ));
         }
 
+        let t_reg = std::time::Instant::now();
         register_extracted_assets(data_dir.clone(), manifest);
+        crate::android_log_info(&format!(
+            "Unbound: registered {} indexed assets in {}ms",
+            manifest.asset_index.len(),
+            t_reg.elapsed().as_millis()
+        ));
         Ok(data_dir)
     }
 
@@ -2271,12 +2531,17 @@ mod android_coreclr {
                     "coreclr_create_delegate(Unbound.AndroidHost.AndroidEntry.RegisterCallbacks) failed: hr=0x{del_hr:08x}"
                 );
             }
+            let t_del = std::time::Instant::now();
             let register_fn: ManagedRegisterCallbacksFn =
                 unsafe { std::mem::transmute(register_ptr) };
             let reg_status = unsafe { register_fn() };
             if reg_status != 0 {
                 bail!("Unbound.AndroidHost.AndroidEntry.RegisterCallbacks returned {reg_status}");
             }
+            crate::android_log_info(&format!(
+                "Unbound: RegisterCallbacks completed in {}ms",
+                t_del.elapsed().as_millis()
+            ));
 
             let callbacks = REGISTERED_CALLBACKS
                 .get()
@@ -2370,9 +2635,30 @@ mod android_coreclr {
                 transparency_sort_axis: manifest.transparency_sort_axis,
                 builtins: builtin_resources_for_version(&manifest.unity_version),
                 features: compat_features_for_version(&manifest.unity_version),
+                shader_guids: manifest
+                    .asset_index
+                    .iter()
+                    .filter_map(|e| {
+                        e.shader_name
+                            .as_ref()
+                            .map(|name| (e.guid.to_ascii_lowercase(), name.clone()))
+                    })
+                    .collect(),
+                shader_headers: &manifest.shader_headers,
             };
+            let t_cfg = std::time::Instant::now();
             let cfg_bytes = serde_json::to_vec(&cfg)?;
+            crate::android_log_info(&format!(
+                "Unbound: BootConfigJson serialized ({} bytes) in {}ms",
+                cfg_bytes.len(),
+                t_cfg.elapsed().as_millis()
+            ));
+            let t_init = std::time::Instant::now();
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
+            crate::android_log_info(&format!(
+                "Unbound: AndroidEntry.Initialize returned status={status} in {}ms",
+                t_init.elapsed().as_millis()
+            ));
             if status != 0 {
                 bail!("Unbound.AndroidHost.AndroidEntry.Initialize returned status {status}");
             }
@@ -2680,6 +2966,7 @@ mod tests {
                 IndexedAsset {
                     guid: guid.into(),
                     unity_path: "Assets/tex.png".into(),
+                    pack_path: "assets/Assets/tex.png.utex".into(),
                     local_file: utex_path.clone(),
                     kind: "texture".into(),
                     main_file_id: 0,
@@ -3047,5 +3334,79 @@ mod tests {
         let f2022 = compat_features_for_version("2022.3.20f1");
         assert!(f2022.contains(&"ImplicitUguiReferences"));
         assert!(!f2022.contains(&"RigidbodyLinearVelocity"));
+    }
+
+    #[test]
+    fn upfront_extraction_policy_defers_assets_and_bundles() {
+        assert!(should_extract_asset_upfront(
+            "ProjectSettings/GraphicsSettings.asset"
+        ));
+        assert!(should_extract_asset_upfront(
+            "assets/Assets/StreamingAssets/aa/settings.json"
+        ));
+        assert!(should_extract_asset_upfront(
+            "assets/Assets/StreamingAssets/aa/catalog.json"
+        ));
+        assert!(should_extract_asset_upfront(
+            "assets/Assets/StreamingAssets/Audio/Init.bnk"
+        ));
+        assert!(!should_extract_asset_upfront(
+            "assets/Assets/StreamingAssets/aa/Android/core.bundle"
+        ));
+        assert!(!should_extract_asset_upfront(
+            "assets/Assets/Textures/Hero.png.utex"
+        ));
+        assert!(!should_extract_asset_upfront(
+            "assets/Assets/Models/Tree.fbx.umesh"
+        ));
+        assert!(!should_extract_asset_upfront(
+            "assets/Assets/Prefabs/Player.prefab"
+        ));
+    }
+
+    #[test]
+    fn register_extracted_assets_uses_precomputed_file_id_and_shader_name_without_disk_io() {
+        use crate::asset_pack::PackedAssetEntry;
+        let missing_dir = std::env::temp_dir().join("unbound_android_nonexistent_test_dir");
+        let manifest = AndroidPackManifest {
+            asset_index: vec![
+                PackedAssetEntry {
+                    guid: "11111111111111111111111111111111".into(),
+                    unity_path: "Assets/Data/Settings.asset".into(),
+                    pack_path: "assets/Assets/Data/Settings.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 11400000,
+                    shader_name: None,
+                    texture: None,
+                },
+                PackedAssetEntry {
+                    guid: "22222222222222222222222222222222".into(),
+                    unity_path: "Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/Bloom.shader".into(),
+                    pack_path: "assets/Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/Bloom.shader".into(),
+                    kind: "shader".into(),
+                    main_file_id: 0,
+                    shader_name: Some("Hidden/Universal Render Pipeline/Bloom".into()),
+                    texture: None,
+                },
+            ],
+            ..AndroidPackManifest::default()
+        };
+        register_extracted_assets(missing_dir, &manifest);
+        let table = extracted_assets().lock().unwrap();
+        assert_eq!(
+            table
+                .by_guid
+                .get("11111111111111111111111111111111")
+                .map(|a| a.main_file_id),
+            Some(11400000)
+        );
+        assert_eq!(
+            table
+                .shaders_by_name
+                .as_ref()
+                .and_then(|m| m.get("Hidden/Universal Render Pipeline/Bloom"))
+                .map(String::as_str),
+            Some("22222222222222222222222222222222")
+        );
     }
 }

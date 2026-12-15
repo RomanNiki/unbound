@@ -949,7 +949,7 @@ pub fn pack_ios_assets_with_scenes(
 /// Strips CG/HLSL/GLSL program bodies from a `.shader` file while preserving ShaderLab
 /// SubShader/Pass commands and `#pragma surface` / `UnpackToVec2` hints for offline
 /// `ShaderLab.ParsePassState` + `ShaderLab.Queue` parsing on iOS.
-fn compact_shaderlab_header(source: &str) -> String {
+pub(crate) fn compact_shaderlab_header(source: &str) -> String {
     let has_packed_uv = source.contains("UnpackToVec2");
     let mut has_surface = false;
     let mut out = String::with_capacity(512);
@@ -1904,7 +1904,7 @@ fn json_int_field(text: &str, key: &str) -> Option<i32> {
     None
 }
 
-fn synthesize_shadergraph_header(name: &str, text: &str) -> String {
+pub(crate) fn synthesize_shadergraph_header(name: &str, text: &str) -> String {
     let is_unlit =
         text.contains("UniversalUnlitSubTarget") && !text.contains("UniversalLitSubTarget");
     let is_transparent = json_int_field(text, "\"m_SurfaceType\"") == Some(1);

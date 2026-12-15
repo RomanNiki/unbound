@@ -1,5 +1,6 @@
 //! Runtime reader for packed project data inside APK `assets/unbound/`.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Manifest written by `unbound build android` to `assets/unbound/manifest.json`.
@@ -63,6 +64,9 @@ pub struct AndroidPackManifest {
     pub transparency_sort_mode: i32,
     #[serde(default = "default_transparency_sort_axis")]
     pub transparency_sort_axis: [f32; 3],
+    /// Compact ShaderLab pass/queue headers keyed by declared shader name (matching iOS `resources.json`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_headers: BTreeMap<String, String>,
 }
 
 fn default_fixed_delta_time() -> f32 {
@@ -92,12 +96,22 @@ pub struct PackedPreloadedAsset {
     pub file_id: i64,
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackedAssetEntry {
     pub guid: String,
     pub unity_path: String,
     pub pack_path: String,
     pub kind: String,
+    /// Precomputed main YAML/model fileID so startup never opens every packed asset to scan headers.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub main_file_id: i64,
+    /// Declared `Shader "<name>"` (or `Shader Graphs/<stem>`) for `"shader"` assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader_name: Option<String>,
     /// Optional pre-parsed `TextureImporter` metadata & sprites for `"texture"` assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<PackedTextureMeta>,
@@ -195,6 +209,7 @@ impl Default for AndroidPackManifest {
             color_space: 0,
             transparency_sort_mode: 0,
             transparency_sort_axis: default_transparency_sort_axis(),
+            shader_headers: BTreeMap::new(),
         }
     }
 }
@@ -221,6 +236,61 @@ pub fn read_android_asset(
     let c_path = CString::new(asset_path).ok()?;
     let mut asset = app.asset_manager().open(&c_path)?;
     asset.buffer().ok().map(|slice| slice.to_vec())
+}
+
+/// Streams a file from APK `assets/` to `dst` via a temporary sibling file and atomic rename,
+/// avoiding large whole-file RAM buffers for multi-megabyte bundles.
+#[cfg(target_os = "android")]
+pub fn extract_android_asset_to_file(
+    app: &winit::platform::android::activity::AndroidApp,
+    asset_path: &str,
+    dst: &Path,
+) -> anyhow::Result<bool> {
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let Ok(c_path) = CString::new(asset_path) else {
+        return Ok(false);
+    };
+    let Some(mut asset) = app.asset_manager().open(&c_path) else {
+        return Ok(false);
+    };
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dst.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("asset"),
+        std::process::id(),
+        seq
+    ));
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&tmp)?);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut asset, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(&mut out, &buf[..n])?;
+        }
+        std::io::Write::flush(&mut out)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        if dst.is_file() {
+            return Ok(true);
+        }
+        return Err(err.into());
+    }
+    Ok(true)
 }
 
 /// Loads `assets/unbound/manifest.json` from the APK, falling back to defaults if absent.

@@ -442,6 +442,21 @@ namespace UnityEngine.Networking
                     try
                     {
                         var localPath = ResolveLocalFilePath(target, m_Url);
+                        if (ProjectInfo.IsAndroidPlayer
+                            && !System.IO.File.Exists(localPath)
+                            && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
+                            && localPath.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
+                        {
+                            try
+                            {
+                                var encoded = System.Text.Json.JsonEncodedText.Encode(localPath);
+                                Native.Call("ensure-asset", $"{{\"path\":\"{encoded}\"}}");
+                            }
+                            catch
+                            {
+                                // Fall through to FileStream so standard 404/IOException handling runs.
+                            }
+                        }
                         file = new System.IO.FileStream(localPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
                             System.IO.FileShare.Read, 4096, useAsync: true);
                     }
