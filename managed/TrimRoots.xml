@@ -48,6 +48,11 @@
     <type fullname="UnityEngine.LightProbeGroup" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Sprite" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Font" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.GUISkin" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.GUIStyle" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.GUIStyleState" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.GUISettings" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RectOffset" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.AudioClip" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Audio.AudioMixer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
