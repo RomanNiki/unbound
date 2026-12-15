@@ -743,5 +743,91 @@ namespace Unbound.Tests
                 Unbound.Runtime.Native.CallOverride = prevOverride;
             }
         }
+
+        [Fact]
+        public void BuildCallbacksHost_Prepare_InstallsImageFilterForDeterministicCatalogMagic()
+        {
+            var prevFilter = Unbound.Runtime.GameDomain.ImageFilter;
+            var prevVersion = Unbound.Runtime.GameDomain.ImageFilterVersion;
+            var prevGenerated = new Dictionary<string, Func<byte[]>>(Unbound.Runtime.GameDomain.GeneratedAssemblies, StringComparer.Ordinal);
+            var prevFacade = Unbound.MonoTypeNames.FacadeDir;
+            var prevProjectPath = ProjectInfo.ProjectPath;
+            var prevProjectRoot = ProjectInfo.ProjectRootPath;
+            var prevAssetsPath = ProjectInfo.AssetsPath;
+            var prevUnboundDir = ProjectInfo.UnboundDirectoryPath;
+            var prevUnityVersion = ProjectInfo.UnityVersion;
+            var prevBatchMode = Application.s_BatchMode;
+            var prevPackedFinder = Resources.PackedFinder;
+            var prevInfoOverride = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
+            var prevDocLoader = Unbound.Runtime.Native.DocumentLoaderOverride;
+            var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
+            var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-cb-filter-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            try
+            {
+                // Compile a small plugin assembly that evaluates string.GetHashCode() the way
+                // Addressables 2.x ContentCatalogData computes its binary header magic.
+                const string src = @"
+public static class BuildCallbackCatalogMagicProbe
+{
+    public static int Magic() => ""ContentCatalogData"".GetHashCode();
+}";
+                var dllPath = Path.Combine(tempDir, "BuildCallbackCatalogMagicProbe.dll");
+                var image = UnityEngine.Tests.WideFloatsTests.Emit(
+                    UnityEngine.Tests.WideFloatsTests.Compilation(src, Microsoft.CodeAnalysis.OptimizationLevel.Release, "BuildCallbackCatalogMagicProbe")).Image;
+                File.WriteAllBytes(dllPath, image);
+
+                // Simulate a fresh `unbound build` process where Game.InstallImageFilter has not run yet.
+                Unbound.Runtime.GameDomain.ImageFilter = null;
+                Unbound.Runtime.GameDomain.ImageFilterVersion = "";
+
+                var setup = new Unbound.Host.BuildCallbacksSetup
+                {
+                    Compilation = new Unbound.Compiler.CompileRequest { ProjectPath = tempDir },
+                    Release = "6000.0.71f1",
+                    FacadeDir = Path.Combine(tempDir, "facades"),
+                    UnboundDir = Path.Combine(tempDir, "Library", "Unbound"),
+                    WorkingDirectory = tempDir,
+                    Platform = "Android",
+                    DeferInitializeOnLoad = true,
+                    ExtraPlugins = new List<string> { dllPath },
+                };
+
+                var resp = Unbound.Host.BuildCallbacksHost.Prepare(setup);
+                Assert.Equal(0, resp.Failed);
+                Assert.NotNull(Unbound.Runtime.GameDomain.ImageFilter);
+
+                var loaded = Assert.Single(Unbound.Runtime.GameDomain.Assemblies(),
+                    a => a.GetName().Name == "BuildCallbackCatalogMagicProbe");
+                var probe = loaded.GetType("BuildCallbackCatalogMagicProbe");
+                Assert.NotNull(probe);
+                int magic = (int)probe!.GetMethod("Magic")!.Invoke(null, null)!;
+                Assert.Equal(0x0de38942, magic);
+                Assert.Equal(Unbound.MonoString.GetHashCode("ContentCatalogData"), magic);
+            }
+            finally
+            {
+                Unbound.Runtime.GameDomain.Load(Array.Empty<Unbound.Runtime.GameAssembly>(), null, collectible: false);
+                Unbound.Runtime.GameDomain.ImageFilter = prevFilter;
+                Unbound.Runtime.GameDomain.ImageFilterVersion = prevVersion;
+                Unbound.Runtime.GameDomain.GeneratedAssemblies.Clear();
+                foreach (var kv in prevGenerated)
+                    Unbound.Runtime.GameDomain.GeneratedAssemblies[kv.Key] = kv.Value;
+                Unbound.MonoTypeNames.FacadeDir = prevFacade;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ProjectRootPath = prevProjectRoot;
+                ProjectInfo.AssetsPath = prevAssetsPath;
+                ProjectInfo.UnboundDirectoryPath = prevUnboundDir;
+                ProjectInfo.UnityVersion = prevUnityVersion;
+                Application.s_BatchMode = prevBatchMode;
+                Resources.PackedFinder = prevPackedFinder;
+                Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                Unbound.Runtime.Native.DocumentLoaderOverride = prevDocLoader;
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
+                EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

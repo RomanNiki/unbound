@@ -301,6 +301,9 @@ public static class BuildCallbacksHost
                     assemblies.Add(new GameAssembly { Name = name, Dll = plugin, SourcePath = plugin, PluginGuid = GuidOf(plugin + ".meta") });
             }
         }
+        if (!string.IsNullOrEmpty(setup.FacadeDir))
+            Unbound.MonoTypeNames.FacadeDir = setup.FacadeDir;
+        Game.InstallImageFilter(setup.FacadeDir ?? "");
         if (GameDomain.ImageFilter != null)
         {
             // Keep CoreCLR's runtime directory as the single BCL source for Cecil resolution so
