@@ -168,8 +168,9 @@ namespace UnityEngine
         public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return IsPlayingRuntime; } }
         [Unbound.EditorFaithful("Unbound plays as the Editor on desktop and as a standalone player on mobile")]
         public static bool isEditor => !ProjectInfo.IsStandalonePlayer;
-        [Unbound.EditorFaithful("Unbound plays as the interactive Editor (-batchmode is not emulated)")]
-        public static bool isBatchMode => false;
+        internal static bool s_BatchMode;
+        [Unbound.EditorFaithful("Unbound plays as the interactive Editor unless running in headless batch/build mode")]
+        public static bool isBatchMode => s_BatchMode;
         [Unbound.EditorFaithful("the desktop Editor; measured: tests/projects/platform")]
         public static bool isMobilePlatform => ProjectInfo.IsStandalonePlayer;
         [Unbound.EditorFaithful("the desktop Editor is no console")]
