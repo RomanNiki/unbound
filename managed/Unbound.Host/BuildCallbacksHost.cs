@@ -1039,9 +1039,10 @@ public static class BuildCallbacksHost
         var typeBaseByKey = new Dictionary<(string Assembly, string FullName), string>(entries.Count);
         foreach (var e in entries)
         {
-            if (e.Concrete && !string.IsNullOrEmpty(e.BaseFull))
+            if (!string.IsNullOrEmpty(e.BaseFull))
                 typeBaseByKey[(e.Assembly, e.FullName)] = e.BaseFull;
         }
+        var playerNonSystemDlls = new List<string>();
         foreach (string dllPath in preservePaths)
         {
             if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
@@ -1197,8 +1198,12 @@ public static class BuildCallbacksHost
                 if ((asmPreserve || (asmAlwaysLink && preservedInAsm == 0)) && rootAsmSet.Add(asmName))
                     response.RootAssemblies.Add(asmName);
 
-                if (!fromPluginDll && !IsSystemOrUnityEngineAssembly(asmName) && ReferencesBinaryFormatter(reader))
-                    bfCandidateDlls.Add(dllPath);
+                if (!fromPluginDll && !IsSystemOrUnityEngineAssembly(asmName))
+                {
+                    playerNonSystemDlls.Add(dllPath);
+                    if (ReferencesBinaryFormatter(reader))
+                        bfCandidateDlls.Add(dllPath);
+                }
 
                 // Scan IL user string literals (`#US` heap) for assembly-qualified type names
                 // (`"Namespace.Type, TargetAssembly"`) that match an actual TypeDefinition in a
@@ -1255,28 +1260,31 @@ public static class BuildCallbacksHost
             }
         }
 
-        // For compiled player assemblies that reference BinaryFormatter, extract closed
-        // `System.Collections.Generic.List<T>` TypeSpecifications where `T` is a `[Serializable]`
-        // non-UnityEngine.Object type so NativeAOT retains reflection metadata for `_items`/`_size`
-        // without rooting open-generic `List<T>` across the entire application.
+        // When any compiled player assembly references BinaryFormatter, extract closed
+        // `System.Collections.Generic.List<T>` roots where `T` is a `[Serializable]`
+        // non-UnityEngine.Object type (TypeSpecs from assemblies referencing BinaryFormatter,
+        // plus [Serializable] field signatures across all compiled player assemblies so
+        // asmdef-split model assemblies are covered too).
         if (bfCandidateDlls.Count > 0)
         {
             var unityObjKeySet = new HashSet<(string, string)>();
             foreach (var ue in unityEntries)
                 unityObjKeySet.Add((ue.Assembly, ue.FullName));
             var bfRdSet = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string bfDllPath in bfCandidateDlls)
+            var bfCandidateSet = new HashSet<string>(bfCandidateDlls, StringComparer.Ordinal);
+            foreach (string playerDllPath in playerNonSystemDlls)
             {
                 try
                 {
-                    using var fs = File.OpenRead(bfDllPath);
+                    using var fs = File.OpenRead(playerDllPath);
                     using var pe = new PEReader(fs);
                     if (!pe.HasMetadata) continue;
                     var reader = pe.GetMetadataReader();
                     string asmName = reader.IsAssembly
                         ? reader.GetString(reader.GetAssemblyDefinition().Name)
-                        : Path.GetFileNameWithoutExtension(bfDllPath);
-                    CollectBinaryFormatterListRdTypes(reader, asmName, allSerializableTypes, unityObjKeySet, bfRdSet, response.BinaryFormatterRdTypes);
+                        : Path.GetFileNameWithoutExtension(playerDllPath);
+                    bool scanTypeSpecs = bfCandidateSet.Contains(playerDllPath);
+                    CollectBinaryFormatterListRdTypes(reader, asmName, scanTypeSpecs, allSerializableTypes, unityObjKeySet, bfRdSet, response.BinaryFormatterRdTypes);
                 }
                 catch
                 {
@@ -1336,10 +1344,11 @@ public static class BuildCallbacksHost
             return false;
 
         string asmPart = asmSpan.ToString();
-        if (definedTypesByAsm.TryGetValue(asmPart, out var entry) && entry.Types.Contains(typePart))
+        string normalizedType = typePart.IndexOf('+') >= 0 ? typePart.Replace('+', '/') : typePart;
+        if (definedTypesByAsm.TryGetValue(asmPart, out var entry) && entry.Types.Contains(normalizedType))
         {
             targetAsm = entry.CanonicalAsm;
-            targetType = typePart;
+            targetType = normalizedType;
             return true;
         }
         return false;
@@ -1362,6 +1371,7 @@ public static class BuildCallbacksHost
     static void CollectBinaryFormatterListRdTypes(
         MetadataReader reader,
         string currentAsmName,
+        bool scanTypeSpecs,
         HashSet<(string Assembly, string FullName)> allSerializableTypes,
         HashSet<(string Assembly, string FullName)> unityObjectTypes,
         HashSet<string> emitted,
@@ -1382,17 +1392,20 @@ public static class BuildCallbacksHost
         }
 
         var provider = new BinaryFormatterListTypeProvider(currentAsmName, TryRecord);
-        int typeSpecCount = reader.GetTableRowCount(TableIndex.TypeSpec);
-        for (int row = 1; row <= typeSpecCount; row++)
+        if (scanTypeSpecs)
         {
-            var tsHandle = MetadataTokens.TypeSpecificationHandle(row);
-            try
+            int typeSpecCount = reader.GetTableRowCount(TableIndex.TypeSpec);
+            for (int row = 1; row <= typeSpecCount; row++)
             {
-                reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
-            }
-            catch
-            {
-                // Ignore unsupported or malformed TypeSpecifications.
+                var tsHandle = MetadataTokens.TypeSpecificationHandle(row);
+                try
+                {
+                    reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
+                }
+                catch
+                {
+                    // Ignore unsupported or malformed TypeSpecifications.
+                }
             }
         }
 

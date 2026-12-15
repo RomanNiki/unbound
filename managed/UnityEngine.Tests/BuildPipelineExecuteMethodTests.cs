@@ -1011,6 +1011,82 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypes_HandlesAbstractMultiLevelSerializableBasesNestedTypeLiteralsAndSplitModels()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-bf-split-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string pluginDll = Path.Combine(tempDir, "SamplePlugin.Hierarchy.dll");
+                EmitAssemblyWithUnityRef(pluginDll, "SamplePlugin.Hierarchy", """
+                    using System;
+                    namespace SamplePlugin
+                    {
+                        [Serializable]
+                        public abstract class GrandBase { public string GrandId; }
+                        [Serializable]
+                        public abstract class MidAbstract : GrandBase { public int MidId; }
+                        [Serializable]
+                        public abstract class ExcludedAbstractException : Exception { }
+                        public sealed class OuterHost
+                        {
+                            public sealed class InnerTarget { }
+                        }
+                    }
+                    """);
+
+                string modelsDll = Path.Combine(tempDir, "SampleGame.Models.dll");
+                EmitAssemblyWithUnityRef(modelsDll, "SampleGame.Models", """
+                    using System;
+                    using System.Collections.Generic;
+                    namespace SampleGame
+                    {
+                        [Serializable]
+                        public sealed class LeafDto : SamplePlugin.MidAbstract
+                        {
+                            public List<SplitSubItem> Items;
+                        }
+                        [Serializable]
+                        public sealed class SplitSubItem { public string Name; }
+                        public static class TypeProbe
+                        {
+                            public static Type Find() => Type.GetType("SamplePlugin.OuterHost+InnerTarget, SamplePlugin.Hierarchy");
+                        }
+                    }
+                    """, extraRefs: new[] { pluginDll });
+
+                string loaderDll = Path.Combine(tempDir, "SampleGame.Loader.dll");
+                EmitAssemblyWithUnityRef(loaderDll, "SampleGame.Loader", """
+                    using System.IO;
+                    using System.Runtime.Serialization.Formatters.Binary;
+                    namespace SampleGame
+                    {
+                        public static class Persistence
+                        {
+                            public static object Read(byte[] bytes) => new BinaryFormatter().Deserialize(new MemoryStream(bytes));
+                        }
+                    }
+                    """, extraRefs: new[] { typeof(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter).Assembly.Location });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { pluginDll },
+                    PreserveScanDllPaths = new List<string> { pluginDll, modelsDll, loaderDll },
+                });
+
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SamplePlugin.Hierarchy" && t.FullName == "SamplePlugin.MidAbstract");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SamplePlugin.Hierarchy" && t.FullName == "SamplePlugin.GrandBase");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "SamplePlugin.ExcludedAbstractException");
+                Assert.Contains(resp.Types, t => t.Assembly == "SamplePlugin.Hierarchy" && t.FullName == "SamplePlugin.OuterHost/InnerTarget");
+                Assert.Contains("System.Collections.Generic.List`1[[SampleGame.SplitSubItem, SampleGame.Models]]", resp.BinaryFormatterRdTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
