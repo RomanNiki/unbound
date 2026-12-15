@@ -4750,13 +4750,29 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                 xcode_dir.display()
             );
             let mut last_output = None;
-            for attempt in 1..=3 {
+            let max_attempts = 5u32;
+            let http1_curl_home =
+                std::env::temp_dir().join(format!("unbound-pod-curl-{}", std::process::id()));
+            let mut created_curl_home = false;
+            for attempt in 1..=max_attempts {
                 let mut pod_cmd = Command::new(pod_bin);
                 pod_cmd
                     .arg("install")
                     .current_dir(xcode_dir)
                     .env("LANG", "en_US.UTF-8")
                     .env("LC_ALL", "en_US.UTF-8");
+                // After an HTTP/2 mid-transfer drop, fall back to HTTP/1.1 via a temporary
+                // `.curlrc` when the caller did not specify a custom `CURL_HOME`.
+                if attempt >= 2 && std::env::var_os("CURL_HOME").is_none() {
+                    if !created_curl_home && fs::create_dir_all(&http1_curl_home).is_ok() {
+                        if fs::write(http1_curl_home.join(".curlrc"), "http1.1\n").is_ok() {
+                            created_curl_home = true;
+                        }
+                    }
+                    if created_curl_home {
+                        pod_cmd.env("CURL_HOME", &http1_curl_home);
+                    }
+                }
                 if let Some(pod_dir) = pod_bin.parent() {
                     let current_path = std::env::var_os("PATH").unwrap_or_default();
                     let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
@@ -4777,15 +4793,18 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                let transient_net =
-                    combined.contains("curl: (18)") || combined.contains("curl: (56)");
+                let transient_net = is_transient_pod_network_error(&combined);
                 last_output = Some(output);
-                if !transient_net || attempt == 3 {
+                if !transient_net || attempt == max_attempts {
                     break;
                 }
                 println!(
-                    "`pod install` hit transient network transfer drop (attempt {attempt}/3); retrying..."
+                    "`pod install` hit transient network transfer drop (attempt {attempt}/{max_attempts}); retrying with HTTP/1.1..."
                 );
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt) * 2));
+            }
+            if created_curl_home {
+                let _ = fs::remove_dir_all(&http1_curl_home);
             }
             let output = last_output.expect("pod install ran at least once");
             if !output.status.success() {
@@ -7425,6 +7444,48 @@ fn collect_referenced_script_guids(project_root: &Path, scenes_out_dir: &Path) -
     guids
 }
 
+/// Returns `true` when `pod install` output indicates a transient CDN / transport drop where
+/// retrying (and falling back to HTTP/1.1) can succeed.
+fn is_transient_pod_network_error(output: &str) -> bool {
+    const TRANSIENT_CURL_CODES: &[&str] = &[
+        "curl: (18)", // partial file / transfer closed mid-stream
+        "curl: (28)", // operation timed out
+        "curl: (35)", // SSL connect error
+        "curl: (52)", // empty reply from server
+        "curl: (56)", // recv failure / connection reset
+        "curl: (92)", // HTTP/2 framing layer error
+    ];
+    TRANSIENT_CURL_CODES
+        .iter()
+        .any(|code| output.contains(code))
+}
+
+/// Returns `true` when a managed precompiled plugin DLL is eligible for staging into an iOS
+/// player build. Always excludes analyzers, non-iOS plugins, and `Editor/` paths; keeps
+/// iOS-compatible plugins under `Tests/` when a compiled player assembly actually referenced
+/// that DLL during compilation (preventing runtime `FileNotFoundException`).
+fn is_eligible_ios_managed_plugin(plugin: &Plugin, graph_plugin_paths: &HashSet<&Path>) -> bool {
+    if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
+        return false;
+    }
+    if plugin
+        .path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+    {
+        return false;
+    }
+    if plugin
+        .path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case("Tests"))
+        && !graph_plugin_paths.contains(plugin.file.as_path())
+    {
+        return false;
+    }
+    !plugin.file_name().is_empty()
+}
+
 fn compile_ios_scripts(
     project: &Project,
     out_dir: &Path,
@@ -7783,26 +7844,28 @@ fn compile_ios_scripts(
     }
 
     // Copy runtime-compatible managed plugin DLLs as NativeAOT `<Reference>`s (trimmed unless
-    // reachable from game code), excluding analyzers, Editor-folder DLLs, and test frameworks.
+    // reachable from game code), excluding analyzers, Editor-folder DLLs, and unreferenced test
+    // frameworks. Any iOS-compatible plugin DLL that a compiled player assembly actually
+    // referenced during compilation (even inside a `Tests/` folder) must be staged so NativeAOT
+    // resolves its runtime assembly references without `FileNotFoundException`.
     // Deduplicate by file name with the same version + release-profile GUID rules used by script
     // compilation so NativeAOT always links the exact copy Roslyn compiled against.
-    let eligible_plugins: Vec<&Plugin> =
-        plugins
-            .iter()
-            .filter(|plugin| {
-                if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
-                    return false;
-                }
-                if plugin.path.split('/').any(|seg| {
-                    seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests")
-                }) {
-                    return false;
-                }
-                let file_name = plugin.file_name();
-                let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
-                !file_name.is_empty() && !is_excluded_asm(simple)
-            })
-            .collect();
+    let graph_plugin_paths: HashSet<&Path> = graph
+        .assemblies
+        .iter()
+        .flat_map(|asm| asm.plugins.iter().map(PathBuf::as_path))
+        .collect();
+    let eligible_plugins: Vec<&Plugin> = plugins
+        .iter()
+        .filter(|plugin| {
+            if !is_eligible_ios_managed_plugin(plugin, &graph_plugin_paths) {
+                return false;
+            }
+            let file_name = plugin.file_name();
+            let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
+            !is_excluded_asm(simple)
+        })
+        .collect();
     let selected_plugins = unbound_project::assemblies::select_staged_plugins(
         eligible_plugins,
         &graph,
@@ -8014,11 +8077,24 @@ fn compile_ios_scripts(
                 init_asms.insert(ui_asm.to_string());
             }
         }
-        // Root Unity.Addressables and Unity.ResourceManager when compiled: ResourceManager
-        // instantiates internal AsyncOperationBase and ResourceProviderBase types (e.g.
-        // GroupOperation) dynamically via Activator.CreateInstance without [Preserve] on each type.
-        for dynamic_runtime_asm in ["Unity.Addressables", "Unity.ResourceManager"] {
-            if compiled_set.contains(dynamic_runtime_asm) {
+        // Root Unity.Addressables, Unity.ResourceManager, and reflection-based DI container
+        // frameworks (Zenject/Extenject, VContainer) when compiled or staged as plugins: these
+        // frameworks instantiate internal installers, managers, and provider types dynamically
+        // via reflection / Activator.CreateInstance without [Preserve] on each concrete type.
+        let staged_plugin_names: BTreeSet<String> = plugin_dll_paths
+            .iter()
+            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        for dynamic_runtime_asm in [
+            "Unity.Addressables",
+            "Unity.ResourceManager",
+            "Zenject",
+            "Extenject",
+            "VContainer",
+        ] {
+            if compiled_set.contains(dynamic_runtime_asm)
+                || staged_plugin_names.contains(dynamic_runtime_asm)
+            {
                 let asm = dynamic_runtime_asm.to_string();
                 if !result.root_assembly_names.contains(&asm) {
                     result.root_assembly_names.push(asm.clone());
@@ -13266,5 +13342,68 @@ ld: unresolved entries not found for architecture arm64
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eligible_ios_managed_plugin_keeps_graph_referenced_tests_dll() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_plugin_filter_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let test_dir = dir.join("Assets/ThirdParty/Tests");
+        let editor_dir = dir.join("Assets/ThirdParty/Editor");
+        fs::create_dir_all(&test_dir).unwrap();
+        fs::create_dir_all(&editor_dir).unwrap();
+        let ref_dll = test_dir.join("SharedDep.dll");
+        let unref_dll = test_dir.join("UnusedTestDep.dll");
+        let editor_dll = editor_dir.join("EditorHelper.dll");
+        fs::write(&ref_dll, b"stub").unwrap();
+        fs::write(&unref_dll, b"stub").unwrap();
+        fs::write(&editor_dll, b"stub").unwrap();
+
+        let any_meta = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000001\nPluginImporter:\n  platformData:\n  - first:\n      Any:\n    second:\n      enabled: 1\n",
+        )
+        .unwrap();
+        let p_ref = unbound_project::plugins::plugin_from_meta(
+            &ref_dll,
+            "Assets/ThirdParty/Tests/SharedDep.dll".to_string(),
+            &any_meta,
+        );
+        let p_unref = unbound_project::plugins::plugin_from_meta(
+            &unref_dll,
+            "Assets/ThirdParty/Tests/UnusedTestDep.dll".to_string(),
+            &any_meta,
+        );
+        let p_editor = unbound_project::plugins::plugin_from_meta(
+            &editor_dll,
+            "Assets/ThirdParty/Editor/EditorHelper.dll".to_string(),
+            &any_meta,
+        );
+
+        let mut graph_plugins: HashSet<&Path> = HashSet::new();
+        graph_plugins.insert(ref_dll.as_path());
+        assert!(is_eligible_ios_managed_plugin(&p_ref, &graph_plugins));
+        assert!(!is_eligible_ios_managed_plugin(&p_unref, &graph_plugins));
+        assert!(!is_eligible_ios_managed_plugin(&p_editor, &graph_plugins));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_transient_pod_network_errors() {
+        assert!(is_transient_pod_network_error(
+            "curl: (18) transfer closed with 21456281 bytes remaining to read"
+        ));
+        assert!(is_transient_pod_network_error(
+            "curl: (56) Recv failure: Connection reset by peer"
+        ));
+        assert!(is_transient_pod_network_error(
+            "curl: (92) HTTP/2 stream 1 was not closed cleanly"
+        ));
+        assert!(!is_transient_pod_network_error(
+            "[!] Unable to find a specification for `NonexistentPod`"
+        ));
     }
 }
