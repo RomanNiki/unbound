@@ -862,8 +862,21 @@ namespace UnityEngine.Tests
             Directory.CreateDirectory(tempDir);
             try
             {
-                string dllPath = Path.Combine(tempDir, "SampleGame.Configs.dll");
-                EmitAssemblyWithUnityRef(dllPath, "SampleGame.Configs", """
+                string pluginDll = Path.Combine(tempDir, "SamplePlugin.Base.dll");
+                EmitAssemblyWithUnityRef(pluginDll, "SamplePlugin.Base", """
+                    using System;
+                    namespace SamplePlugin
+                    {
+                        [Serializable]
+                        public abstract class BaseEntity { public string Id; }
+
+                        [Serializable]
+                        public sealed class UnrelatedPluginDto { public int Unused; }
+                    }
+                    """);
+
+                string playerDll = Path.Combine(tempDir, "SampleGame.Configs.dll");
+                EmitAssemblyWithUnityRef(playerDll, "SampleGame.Configs", """
                     using System;
                     namespace UnityWeld.Binding
                     {
@@ -877,10 +890,7 @@ namespace UnityEngine.Tests
                     namespace SampleGame
                     {
                         [Serializable]
-                        public abstract class BaseEntity { public string Id; }
-
-                        [Serializable]
-                        public sealed class ConcreteConfig : BaseEntity { public int Level; }
+                        public sealed class ConcreteConfig : SamplePlugin.BaseEntity { public int Level; }
 
                         [Serializable]
                         public struct ItemRecord { public float Weight; }
@@ -900,20 +910,24 @@ namespace UnityEngine.Tests
                         [Unrelated.Binding]
                         public sealed class UnrelatedBoundType { }
                     }
-                    """);
+                    """, extraRefs: new[] { pluginDll });
 
                 var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
                 {
-                    DllPaths = new List<string> { dllPath },
-                    PreserveScanDllPaths = new List<string> { dllPath },
+                    DllPaths = new List<string> { pluginDll },
+                    PreserveScanDllPaths = new List<string> { pluginDll, playerDll },
                 });
 
                 var fullTypes = resp.Types
                     .Where(t => t.Assembly == "SampleGame.Configs")
                     .Select(t => t.FullName)
                     .ToList();
-                var serTypes = resp.SerializableTypes
+                var playerSerTypes = resp.SerializableTypes
                     .Where(t => t.Assembly == "SampleGame.Configs")
+                    .Select(t => t.FullName)
+                    .ToList();
+                var pluginSerTypes = resp.SerializableTypes
+                    .Where(t => t.Assembly == "SamplePlugin.Base")
                     .Select(t => t.FullName)
                     .ToList();
 
@@ -921,12 +935,14 @@ namespace UnityEngine.Tests
                 Assert.Contains("SampleGame.SampleAdapter", fullTypes);
                 Assert.DoesNotContain("SampleGame.UnrelatedBoundType", fullTypes);
 
-                Assert.Contains("SampleGame.BaseEntity", serTypes);
-                Assert.Contains("SampleGame.ConcreteConfig", serTypes);
-                Assert.Contains("SampleGame.ItemRecord", serTypes);
-                Assert.DoesNotContain("SampleGame.GenericRecord`1", serTypes);
-                Assert.DoesNotContain("SampleGame.SampleCallback", serTypes);
-                Assert.DoesNotContain("SampleGame.SampleEnum", serTypes);
+                Assert.Contains("SampleGame.ConcreteConfig", playerSerTypes);
+                Assert.Contains("SampleGame.ItemRecord", playerSerTypes);
+                Assert.DoesNotContain("SampleGame.GenericRecord`1", playerSerTypes);
+                Assert.DoesNotContain("SampleGame.SampleCallback", playerSerTypes);
+                Assert.DoesNotContain("SampleGame.SampleEnum", playerSerTypes);
+
+                Assert.Contains("SamplePlugin.BaseEntity", pluginSerTypes);
+                Assert.DoesNotContain("SamplePlugin.UnrelatedPluginDto", pluginSerTypes);
             }
             finally
             {

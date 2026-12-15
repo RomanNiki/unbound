@@ -8,11 +8,13 @@
     <type fullname="System.Object" preserve="nothing" />
   </assembly>
   <assembly fullname="System.Private.CoreLib">
-    <type fullname="System.Collections.Generic.Dictionary`2" preserve="all" />
-    <type fullname="System.Collections.Generic.KeyValuePair`2" preserve="all" />
-    <type fullname="System.Collections.Generic.List`1" preserve="all" />
-    <type fullname="System.Collections.Generic.GenericEqualityComparer`1" preserve="all" />
-    <type fullname="System.Collections.Generic.ObjectEqualityComparer`1" preserve="all" />
+    <type fullname="System.Collections.Generic.Dictionary`2" preserve="fields">
+      <method name=".ctor" />
+      <method name="OnDeserialization" />
+      <method name="GetObjectData" />
+    </type>
+    <type fullname="System.Collections.Generic.KeyValuePair`2" preserve="fields" />
+    <type fullname="System.Collections.Generic.List`1" preserve="fields"><method name=".ctor" /></type>
   </assembly>
   <!-- Keep the UnityEngine type-forwarding facade's Application/RuntimePlatform forwarders
        so plugins reflecting `Assembly("UnityEngine").GetType("UnityEngine.Application")`

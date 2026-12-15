@@ -1009,6 +1009,8 @@ public static class BuildCallbacksHost
         var rootAsmSet = new HashSet<string>(StringComparer.Ordinal);
         var initAsmSet = new HashSet<string>(StringComparer.Ordinal);
         var serializableMatched = new HashSet<(string, string)>();
+        var pluginSerializableByFullName = new Dictionary<string, (string Assembly, string FullName, string? BaseFull)>(StringComparer.Ordinal);
+        var pendingSerializableBases = new Queue<string>();
         var preservedAbstractBases = new HashSet<string>(StringComparer.Ordinal);
         var abstractBaseNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var e in entries)
@@ -1070,6 +1072,7 @@ public static class BuildCallbacksHost
                 }
 
                 int preservedInAsm = 0;
+                bool fromPluginDll = pluginPathSet.Contains(Path.GetFullPath(dllPath));
                 bool scanSerializableInAsm = !IsSystemOrUnityEngineAssembly(asmName);
                 foreach (var handle in reader.TypeDefinitions)
                 {
@@ -1159,19 +1162,30 @@ public static class BuildCallbacksHost
                         && !isInterface
                         && (td.Attributes & TypeAttributes.Serializable) != 0
                         && !fullName.Contains('`')
-                        && !IsExcludedSerializableBase(directBase)
-                        && !matched.Contains((asmName, fullName))
-                        && serializableMatched.Add((asmName, fullName)))
+                        && !IsExcludedSerializableBase(directBase))
                     {
-                        // Preserve fields and constructors on [Serializable] user/plugin classes &
-                        // structs (including abstract bases holding serialized fields) so
-                        // BinaryFormatter, JsonUtility, and reflection-based config serializers
-                        // work under NativeAOT full trimming.
-                        response.SerializableTypes.Add(new ScannedPluginType
+                        if (!fromPluginDll)
                         {
-                            Assembly = asmName,
-                            FullName = fullName,
-                        });
+                            // Preserve fields and constructors on [Serializable] compiled player
+                            // classes & structs (including abstract bases holding serialized fields)
+                            // so BinaryFormatter, JsonUtility, and reflection-based config serializers
+                            // work under NativeAOT full trimming without bloating third-party SDK DLLs.
+                            if (!matched.Contains((asmName, fullName))
+                                && serializableMatched.Add((asmName, fullName)))
+                            {
+                                response.SerializableTypes.Add(new ScannedPluginType
+                                {
+                                    Assembly = asmName,
+                                    FullName = fullName,
+                                });
+                            }
+                            if (!string.IsNullOrEmpty(directBase))
+                                pendingSerializableBases.Enqueue(directBase);
+                        }
+                        else
+                        {
+                            pluginSerializableByFullName.TryAdd(fullName, (asmName, fullName, directBase));
+                        }
                     }
                 }
 
@@ -1205,6 +1219,31 @@ public static class BuildCallbacksHost
             catch
             {
                 // Skip native or non-CLI DLLs cleanly.
+            }
+        }
+
+        // Preserve [Serializable] base classes declared in precompiled plugin DLLs when inherited
+        // by a compiled player [Serializable] type (e.g. a plugin base DTO holding serialized ID
+        // fields), without rooting unrelated third-party SDK plugin types.
+        var visitedSerializableBases = new HashSet<string>(StringComparer.Ordinal);
+        while (pendingSerializableBases.Count > 0)
+        {
+            string baseName = pendingSerializableBases.Dequeue();
+            if (!visitedSerializableBases.Add(baseName))
+                continue;
+            if (pluginSerializableByFullName.TryGetValue(baseName, out var baseInfo))
+            {
+                if (!matched.Contains((baseInfo.Assembly, baseInfo.FullName))
+                    && serializableMatched.Add((baseInfo.Assembly, baseInfo.FullName)))
+                {
+                    response.SerializableTypes.Add(new ScannedPluginType
+                    {
+                        Assembly = baseInfo.Assembly,
+                        FullName = baseInfo.FullName,
+                    });
+                }
+                if (!string.IsNullOrEmpty(baseInfo.BaseFull))
+                    pendingSerializableBases.Enqueue(baseInfo.BaseFull);
             }
         }
 
