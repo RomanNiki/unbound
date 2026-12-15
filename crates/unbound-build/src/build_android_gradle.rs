@@ -2463,6 +2463,7 @@ fn generate_settings_gradle(
     subprojects: &[String],
     repositories: &[String],
 ) -> Result<String> {
+    let mut settings_extra_maven = Vec::new();
     if let Some(tpl) = &cfg.plugins.settings_template_gradle {
         let content = fs::read_to_string(tpl)?;
         // Unity's `settingsTemplate.gradle` wires `:launcher` / `:unityLibrary` and uses
@@ -2471,9 +2472,23 @@ fn generate_settings_gradle(
         if !content.contains(":unityLibrary") && !content.contains("**ARTIFACTORYREPOSITORY**") {
             return Ok(substitute_unity_template_tokens(&content, cfg));
         }
+        // Preserve project-declared custom `maven { ... }` blocks (e.g. authenticated private
+        // repositories with `credentials`/`authentication`/`content`) outside EDM4U's generated
+        // Android Resolver section.
+        settings_extra_maven = extract_settings_template_extra_maven_blocks(&content);
     }
 
     let mut extra_repos = String::new();
+    for block in &settings_extra_maven {
+        for line in block.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            extra_repos.push_str("        ");
+            extra_repos.push_str(line);
+            extra_repos.push('\n');
+        }
+    }
     for repo in repositories {
         extra_repos.push_str(&format!(
             "        maven {{ url \"{}\" }}\n",
@@ -2869,6 +2884,170 @@ fn extract_main_template_extra_dependencies(
         }
     }
     out
+}
+
+/// Counts `{` and `}` characters outside single- or double-quoted Groovy string literals.
+fn count_braces_outside_quotes(code: &str) -> (usize, usize) {
+    let bytes = code.as_bytes();
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'{' {
+            opens += 1;
+        } else if b == b'}' {
+            closes += 1;
+        }
+        i += 1;
+    }
+    (opens, closes)
+}
+
+/// Extracts custom `maven { ... }` blocks declared inside `dependencyResolutionManagement {
+/// repositories { ... } }` of a Unity `settingsTemplate.gradle`, excluding EDM4U's generated
+/// `// Android Resolver Repos Start..End` section and blocks that depend on unexpanded Unity
+/// template macros or `unityProjectPath`.
+fn extract_settings_template_extra_maven_blocks(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut in_resolver_block = false;
+    let mut in_drm = false;
+    let mut drm_depth: usize = 0;
+    let mut in_repos = false;
+    let mut repos_depth: usize = 0;
+    let mut in_maven = false;
+    let mut maven_depth: usize = 0;
+    let mut current_maven: Vec<&str> = Vec::new();
+
+    for raw_line in content.lines() {
+        let trimmed_raw = raw_line.trim();
+        if !in_block_comment && trimmed_raw.contains("Android Resolver Repos Start") {
+            in_resolver_block = true;
+            continue;
+        }
+        if !in_block_comment && trimmed_raw.contains("Android Resolver Repos End") {
+            in_resolver_block = false;
+            continue;
+        }
+
+        let stripped = strip_groovy_comments(raw_line, &mut in_block_comment);
+        let code = stripped.trim();
+        if code.is_empty() {
+            continue;
+        }
+
+        let (opens, closes) = count_braces_outside_quotes(code);
+
+        if !in_drm {
+            if let Some(rest) = code.strip_prefix("dependencyResolutionManagement") {
+                if rest.trim_start().starts_with('{') {
+                    in_drm = true;
+                    drm_depth = opens.saturating_sub(closes);
+                    if drm_depth == 0 {
+                        in_drm = false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !in_repos {
+            if let Some(rest) = code.strip_prefix("repositories") {
+                if rest.trim_start().starts_with('{') {
+                    in_repos = true;
+                    repos_depth = opens.saturating_sub(closes);
+                    if repos_depth == 0 {
+                        in_repos = false;
+                    }
+                }
+            }
+            drm_depth = drm_depth.saturating_add(opens).saturating_sub(closes);
+            if drm_depth == 0 {
+                in_drm = false;
+                in_repos = false;
+            }
+            continue;
+        }
+
+        if in_maven {
+            current_maven.push(raw_line);
+            maven_depth = maven_depth.saturating_add(opens).saturating_sub(closes);
+            if maven_depth == 0 {
+                let block = dedent_block(&current_maven);
+                if !block.contains("unityProjectPath") && !block.contains("**") {
+                    out.push(block);
+                }
+                current_maven.clear();
+                in_maven = false;
+            }
+        } else if !in_resolver_block {
+            if let Some(rest) = code.strip_prefix("maven") {
+                if rest.trim_start().starts_with('{') {
+                    if opens > closes {
+                        in_maven = true;
+                        maven_depth = opens - closes;
+                        current_maven.clear();
+                        current_maven.push(raw_line);
+                    } else if opens == closes && opens > 0 {
+                        let block = trimmed_raw.to_string();
+                        if !block.contains("unityProjectPath") && !block.contains("**") {
+                            out.push(block);
+                        }
+                    }
+                }
+            }
+        }
+
+        repos_depth = repos_depth.saturating_add(opens).saturating_sub(closes);
+        if repos_depth == 0 {
+            in_repos = false;
+            in_maven = false;
+            current_maven.clear();
+        }
+        drm_depth = drm_depth.saturating_add(opens).saturating_sub(closes);
+        if drm_depth == 0 {
+            in_drm = false;
+            in_repos = false;
+            in_maven = false;
+            current_maven.clear();
+        }
+    }
+    out
+}
+
+fn dedent_block(lines: &[&str]) -> String {
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|l| {
+            if l.len() >= min_indent {
+                &l[min_indent..]
+            } else {
+                l.trim_start()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns `true` if Firebase Crashlytics is present in any discovered Android plugin,
@@ -4651,5 +4830,74 @@ dependencies {
         let single_kept = ensure_lib_name_meta(single_explicit, "sensorLandscape");
         assert!(single_kept.contains("android:screenOrientation='portrait'"));
         assert_eq!(single_kept.matches("android:screenOrientation=").count(), 1);
+    }
+
+    #[test]
+    fn settings_template_preserves_custom_authenticated_maven_repos() {
+        let tpl = r#"
+pluginManagement {
+    repositories {
+        **ARTIFACTORYREPOSITORY**
+        gradlePluginPortal()
+        google()
+        mavenCentral()
+        maven {
+            url 'https://plugin-only.example.com/maven'
+        }
+    }
+}
+
+include ':launcher', ':unityLibrary'
+**INCLUDES**
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        **ARTIFACTORYREPOSITORY**
+        google()
+        mavenCentral()
+        maven {
+            url 'https://private.example.com/security/maven'
+            credentials(HttpHeaderCredentials) {
+                name = 'Authorization'
+                value = 'Bearer ' + 'test-token'
+            }
+            authentication {
+                header(HttpHeaderAuthentication)
+            }
+            content {
+                includeGroup "com.example.security"
+            }
+        }
+// Android Resolver Repos Start
+        def unityProjectPath = $/file:///**DIR_UNITYPROJECT**/$.replace("\\", "/")
+        maven {
+            url "https://resolver.example.com/maven"
+        }
+        maven {
+            url (unityProjectPath + "/Assets/GeneratedLocalRepo/Firebase/m2repository")
+        }
+        mavenLocal()
+// Android Resolver Repos End
+        maven { url "https://inline.example.com/repo" }
+        flatDir {
+            dirs "${project(':unityLibrary').projectDir}/libs"
+        }
+    }
+}
+"#;
+        let blocks = extract_settings_template_extra_maven_blocks(tpl);
+        assert_eq!(blocks.len(), 2, "got blocks: {blocks:#?}");
+        assert!(blocks[0].contains("https://private.example.com/security/maven"));
+        assert!(blocks[0].contains("credentials(HttpHeaderCredentials)"));
+        assert!(blocks[0].contains("includeGroup \"com.example.security\""));
+        assert_eq!(
+            blocks[1],
+            "maven { url \"https://inline.example.com/repo\" }"
+        );
+        // Must not copy pluginManagement repos or Android Resolver repos.
+        assert!(!blocks.iter().any(|b| b.contains("plugin-only.example.com")));
+        assert!(!blocks.iter().any(|b| b.contains("resolver.example.com")));
+        assert!(!blocks.iter().any(|b| b.contains("unityProjectPath")));
     }
 }
