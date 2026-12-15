@@ -1666,9 +1666,13 @@ pub fn collect_serialize_reference_types(
         if asm_clean.is_empty() {
             return;
         }
-        // Normalize CLR nested `+` or Unity `/` syntax to ILLinker `/` syntax; strip open
-        // generic arguments if present.
-        let class_norm = class.replace('+', "/");
+        // Normalize CLR nested `+` or Unity `/` syntax to ILLinker `/` syntax and strip closed
+        // generic argument lists (`[...]`) so ILLinker preserves the open generic definition.
+        let class_base = class.split('[').next().unwrap_or(class).trim();
+        if class_base.is_empty() {
+            return;
+        }
+        let class_norm = class_base.replace('+', "/");
         let full = if ns.is_empty() {
             class_norm
         } else {
@@ -2471,6 +2475,9 @@ MonoBehaviour:
     - rid: 102
       type: {class: GlobalRef, ns: '', asm: Assembly-CSharp}
       data: {}
+    - rid: 103
+      type: {class: 'GenericBox`1[System.String]', ns: Game.Data, asm: Game.Core}
+      data: {}
 "#;
         let docs = unbound_yaml::parse_documents(yaml).unwrap();
         let mut out = BTreeSet::new();
@@ -2484,5 +2491,9 @@ MonoBehaviour:
             "Game.Data.Outer/InnerNode".to_string(),
         )));
         assert!(out.contains(&("Assembly-CSharp".to_string(), "GlobalRef".to_string())));
+        assert!(out.contains(&(
+            "Game.Core".to_string(),
+            "Game.Data.GenericBox`1".to_string(),
+        )));
     }
 }
