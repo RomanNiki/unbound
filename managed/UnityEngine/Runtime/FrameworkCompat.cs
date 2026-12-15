@@ -96,7 +96,7 @@ namespace Unbound
             if (d == null) return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
             if (!d.GetType().IsGenericType)
             {
-                NativeCallbackRoots.KeepMarshal(d);
+                d = NativeCallbackRoots.KeepMarshalCanonical(d);
                 return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
             }
             Delegate callable;
@@ -116,7 +116,7 @@ namespace Unbound
             if (d == null) return IntPtr.Zero;
             if (!d.GetType().IsGenericType)
             {
-                NativeCallbackRoots.Keep(d);
+                d = NativeCallbackRoots.KeepCanonical(d);
                 return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
             }
             Delegate callable;

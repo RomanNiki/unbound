@@ -119,12 +119,46 @@ public static class Probe
         public unsafe void ATemporaryNonGenericDelegateStaysCallable()
         {
             var probe = Compiled(redirected: true);
-            var pointer = (IntPtr)Call(probe, "TemporaryPlain");
+            var first = (IntPtr)Call(probe, "TemporaryPlain");
+            // A second distinct delegate instance wrapping the same static method must canonicalize
+            // to the rooted instance so CoreCLR/NativeAOT's reference-keyed thunk cache never
+            // issues a temporary thunk that GC would free on collection.
+            var second = (IntPtr)Call(probe, "TemporaryPlain");
+            Assert.Equal(first, second);
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
-            ((delegate* unmanaged<int, void>)pointer)(5);
+            ((delegate* unmanaged<int, void>)first)(5);
             Assert.Equal(5, probe.GetType("Probe")!.GetField("Seen")!.GetValue(null));
+            ((delegate* unmanaged<int, void>)second)(9);
+            Assert.Equal(9, probe.GetType("Probe")!.GetField("Seen")!.GetValue(null));
+        }
+
+        [Fact]
+        public void NativeCallbackRootsCanonicalizesAndPinsDistinctEqualDelegates()
+        {
+            static void Target(int x) { _ = x; }
+
+            var canonical1 = (Action<int>)Unbound.NativeCallbackRoots.KeepCanonical(new Action<int>(Target));
+            var canonical2 = (Action<int>)Unbound.NativeCallbackRoots.KeepCanonical(new Action<int>(Target));
+            Assert.Same(canonical1, canonical2);
+
+            // Direct void Keep() calls must root every distinct delegate instance even when value-equal.
+            WeakReference CreateAndPinDistinct()
+            {
+                var first = new Action<int>(Target);
+                var second = new Action<int>(Target);
+                Assert.NotSame(first, second);
+                Unbound.NativeCallbackRoots.Keep(first);
+                Unbound.NativeCallbackRoots.Keep(second);
+                return new WeakReference(second);
+            }
+
+            var weakSecond = CreateAndPinDistinct();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.True(weakSecond.IsAlive);
         }
 
         [Fact]

@@ -35,7 +35,7 @@ static class NativeCallbacks
             foreach (var method in type.Methods.ToList())
             {
                 if (!method.IsPInvokeImpl || !method.Parameters.Any(p => IsDelegate(p.ParameterType))) continue;
-                keep ??= module.ImportReference(typeof(Unbound.NativeCallbackRoots).GetMethod(nameof(Unbound.NativeCallbackRoots.Keep))!);
+                keep ??= module.ImportReference(typeof(Unbound.NativeCallbackRoots).GetMethod(nameof(Unbound.NativeCallbackRoots.KeepCanonical))!);
                 toNative ??= module.ImportReference(typeof(Unbound.MonoMarshal).GetMethod(nameof(Unbound.MonoMarshal.ToNative))!);
                 Wrap(type, method, keep, toNative);
                 changed = true;
@@ -58,6 +58,7 @@ static class NativeCallbacks
 
     static bool IsDelegate(Mono.Cecil.TypeReference type)
     {
+        if (type.IsByReference) return false;
         try
         {
             var definition = type.Resolve();
@@ -107,15 +108,17 @@ static class NativeCallbacks
         var il = method.Body.GetILProcessor();
         foreach (var p in method.Parameters)
         {
-            if (!IsDelegate(p.ParameterType) || IsGenericDelegate(p.ParameterType)) continue;
             il.Emit(OpCodes.Ldarg, p);
-            il.Emit(OpCodes.Call, keep);
-        }
-        foreach (var p in method.Parameters)
-        {
-            il.Emit(OpCodes.Ldarg, p);
-            // ToNative roots the delegate it makes the pointer of.
-            if (IsGenericDelegate(p.ParameterType)) il.Emit(OpCodes.Call, toNative);
+            if (IsGenericDelegate(p.ParameterType))
+            {
+                // ToNative roots the delegate it makes the pointer of.
+                il.Emit(OpCodes.Call, toNative);
+            }
+            else if (IsDelegate(p.ParameterType))
+            {
+                il.Emit(OpCodes.Call, keep);
+                il.Emit(OpCodes.Castclass, p.ParameterType);
+            }
         }
         il.Emit(OpCodes.Call, native);
         il.Emit(OpCodes.Ret);

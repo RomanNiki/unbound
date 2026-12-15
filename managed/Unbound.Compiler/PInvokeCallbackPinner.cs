@@ -181,7 +181,7 @@ internal static class PInvokeCallbackPinner
                     $"                    if (s_Wrapped.TryGetValue(key, out var existing)) return ({delTypeFullName})existing;\n" +
                     $"                    {delTypeFullName} wrapped = {bodyCall};\n" +
                     $"                    s_Wrapped[key] = wrapped;\n" +
-                    $"                    s_Pinned.Add(wrapped);\n" +
+                    $"                    s_Pinned[wrapped] = wrapped;\n" +
                     $"                    return wrapped;\n" +
                     $"                }}\n" +
                     $"            }}";
@@ -210,8 +210,16 @@ internal static class PInvokeCallbackPinner
             sb.AppendLine("            public override bool Equals(object obj) => obj is WrapKey other && Equals(other);");
             sb.AppendLine("            public override int GetHashCode() => (_cb != null ? _cb.GetHashCode() : 0) * 397 ^ (_delType != null ? _delType.GetHashCode() : 0);");
             sb.AppendLine("        }");
-            sb.AppendLine("        private static readonly global::System.Collections.Generic.HashSet<global::System.Delegate> s_Pinned =");
-            sb.AppendLine("            new global::System.Collections.Generic.HashSet<global::System.Delegate>();");
+            sb.AppendLine("        private sealed class RefEq : global::System.Collections.Generic.IEqualityComparer<global::System.Delegate>");
+            sb.AppendLine("        {");
+            sb.AppendLine("            internal static readonly RefEq Instance = new RefEq();");
+            sb.AppendLine("            public bool Equals(global::System.Delegate x, global::System.Delegate y) => object.ReferenceEquals(x, y);");
+            sb.AppendLine("            public int GetHashCode(global::System.Delegate obj) => global::System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);");
+            sb.AppendLine("        }");
+            sb.AppendLine("        private static readonly global::System.Collections.Generic.Dictionary<global::System.Delegate, global::System.Delegate> s_Pinned =");
+            sb.AppendLine("            new global::System.Collections.Generic.Dictionary<global::System.Delegate, global::System.Delegate>();");
+            sb.AppendLine("        private static readonly global::System.Collections.Generic.HashSet<global::System.Delegate> s_PinnedByRef =");
+            sb.AppendLine("            new global::System.Collections.Generic.HashSet<global::System.Delegate>(RefEq.Instance);");
             sb.AppendLine("        private static readonly global::System.Collections.Generic.Dictionary<WrapKey, global::System.Delegate> s_Wrapped =");
             sb.AppendLine("            new global::System.Collections.Generic.Dictionary<WrapKey, global::System.Delegate>();");
             sb.AppendLine("        internal static volatile bool Never;");
@@ -222,7 +230,15 @@ internal static class PInvokeCallbackPinner
             sb.AppendLine("            {");
             sb.AppendLine("                lock (s_Pinned)");
             sb.AppendLine("                {");
-            sb.AppendLine("                    s_Pinned.Add(callback);");
+            sb.AppendLine("                    if (s_Pinned.TryGetValue(callback, out var existing))");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        if (existing is T typedExisting) return typedExisting;");
+            sb.AppendLine("                        s_PinnedByRef.Add(callback);");
+            sb.AppendLine("                    }");
+            sb.AppendLine("                    else");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        s_Pinned[callback] = callback;");
+            sb.AppendLine("                    }");
             sb.AppendLine("                }");
             sb.AppendLine("            }");
             sb.AppendLine("            return callback;");

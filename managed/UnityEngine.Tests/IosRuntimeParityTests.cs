@@ -461,6 +461,22 @@ namespace UnityEngine.Tests
                 var loadFacade = sampleType.GetMethod("LoadFacadeType")!;
                 var strType = (Type)loadFacade.Invoke(null, new object[] { "mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089", "System.String" })!;
                 Assert.Equal(typeof(string), strType);
+
+                // 7. __UnboundIos.__Pin.Keep<T> canonicalizes distinct equal delegates to the same
+                //    rooted instance so NativeAOT's reference-keyed reverse-P/Invoke thunk cache
+                //    never allocates an unrooted thunk for repeated method-group P/Invoke calls.
+                var keepOpen = asm.GetType("__UnboundIos.__Pin")!
+                    .GetMethod("Keep", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                var keepAction = keepOpen.MakeGenericMethod(typeof(Action<int>));
+                static void StaticCallback(int v) { _ = v; }
+                var d1 = new Action<int>(StaticCallback);
+                var d2 = new Action<int>(StaticCallback);
+                Assert.NotSame(d1, d2);
+                var k1 = (Action<int>)keepAction.Invoke(null, new object[] { d1 })!;
+                var k2 = (Action<int>)keepAction.Invoke(null, new object[] { d2 })!;
+                Assert.Same(d1, k1);
+                Assert.Same(k1, k2);
+                Assert.NotSame(d2, k2);
             }
             finally
             {

@@ -1430,7 +1430,7 @@ public sealed partial class CompilerService
         builder.Append(batch.RequestOptionsBlock);
         foreach (var argument in spec.ResponseArguments) builder.Append("rsp ").Append(argument).Append('\n');
         builder.Append(request.LanguageVersionMax).Append('\n');
-        if (request.PinPinvokeCallbacks) builder.Append("pin-pinvoke-callbacks=4\n");
+        if (request.PinPinvokeCallbacks) builder.Append("pin-pinvoke-callbacks=5\n");
         foreach (var (path, file) in sources) builder.Append(path).Append('=').Append(file.Hash).Append('\n');
         builder.Append(spec.NetStandard ? batch.NetStandardIdentitiesBlock : batch.BclIdentitiesBlock);
         if (!spec.NoEngineReferences)
