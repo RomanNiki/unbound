@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/humanpartial/run.py gate"
+  ],
+  "summary": "humanpartial: .*",
+  "engine_paths": [
+    "crates/unbound-assets/src/model.rs",
+    "crates/unbound-runtime/src/models.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Animation/AnimationClip.cs",
+    "managed/UnityEngine/Animation/Human/HumanClip.cs",
+    "managed/UnityEngine/Animation/Human/HumanClipImport.cs",
+    "managed/UnityEngine/Animation/Human/HumanClipReduction.cs",
+    "tests/projects/uitk/"
+  ]
+}

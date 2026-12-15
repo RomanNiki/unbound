@@ -151,6 +151,9 @@ namespace UnityEngine
             internal Avatar m_HumanAvatar;
             internal ClipAvatarSpec m_ClipAvatar;
             internal float m_TakeStart;
+            internal bool m_HasHumanClipRange;
+            internal float m_HumanClipStart;
+            internal float m_HumanClipEnd;
             internal bool m_HumanConverted;
             internal Unbound.Runtime.Humanoid.HumanClipMotion m_HumanClipMotion;
             internal int m_HumanClipMotionVersion = -1;
@@ -1631,6 +1634,9 @@ namespace UnityEngine
                 m_BindingsBuilt = m_BindingsBuilt,
                 m_SampleRate = m_SampleRate,
                 m_TakeStart = m_TakeStart,
+                m_HasHumanClipRange = m_HasHumanClipRange,
+                m_HumanClipStart = m_HumanClipStart,
+                m_HumanClipEnd = m_HumanClipEnd,
                 m_HumanKeyReduction = m_HumanKeyReduction,
                 m_HumanTransformPaths = m_HumanTransformPaths,
                 m_HumanTransformChannels = m_HumanTransformChannels,
@@ -2362,6 +2368,12 @@ namespace Unbound.Runtime
             clip.m_HumanKeyReduction = body.Float("m_UnboundHumanKeyReduction", 0f);
             clip.m_HumanPartsOff = body.Int("m_UnboundHumanPartsOff");
             clip.m_TakeStart = body.Float("m_UnboundTakeStart", 0f);
+            if (body.Get("m_UnboundHumanClipStart") != null && body.Get("m_UnboundHumanClipEnd") != null)
+            {
+                clip.m_HasHumanClipRange = true;
+                clip.m_HumanClipStart = body.Float("m_UnboundHumanClipStart", 0f);
+                clip.m_HumanClipEnd = body.Float("m_UnboundHumanClipEnd", 0f);
+            }
             var humanTransforms = body.Get("m_UnboundHumanTransformPaths");
             if (humanTransforms != null && !humanTransforms.IsNull)
             {

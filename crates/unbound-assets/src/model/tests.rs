@@ -4341,3 +4341,55 @@ fn copy_from_other_humanoid_retains_normalized_human_description_for_clips() {
     assert!(empty.avatar.is_none());
     assert!(empty.human_description.is_none());
 }
+
+#[test]
+fn partial_take_humanoid_clips_import_full_take_curves_and_clip_range_without_warning() {
+    let fbx_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/humanpartial/Assets/Resources/PartialOff.fbx");
+    let meta_path = fbx_path.with_extension("fbx.meta");
+    let bytes = std::fs::read(&fbx_path).unwrap();
+    let meta_doc = meta(&std::fs::read_to_string(&meta_path).unwrap());
+    let imported = ModelImporter::default()
+        .import(&fbx_path, &bytes, &meta_doc)
+        .unwrap();
+
+    assert!(
+        !imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("muscle curves are not measured")),
+        "unexpected partial-take warnings: {:?}",
+        imported.warnings
+    );
+
+    let clip = |name: &str| {
+        imported
+            .clips
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing clip {name}"))
+    };
+    let whole = clip("Whole");
+    let mid = clip("Mid");
+    let frac = clip("Frac");
+
+    assert_eq!(whole.human_clip_range, None);
+    let (mid_start, mid_end) = mid.human_clip_range.expect("Mid should carry clip range");
+    assert!((mid_start - 5.0 / 30.0).abs() < 1e-5);
+    assert!((mid_end - 15.0 / 30.0).abs() < 1e-5);
+    let (frac_start, frac_end) = frac
+        .human_clip_range
+        .expect("Frac should carry fractional clip range");
+    assert!((frac_start - 4.5 / 30.0).abs() < 1e-5);
+    assert!((frac_end - 14.5 / 30.0).abs() < 1e-5);
+
+    // Partial-take humanoid clips retain the whole take's transform curves so muscle conversion
+    // matches Unity 6000.0.71f1's full-take conversion followed by clip-range slicing.
+    assert_eq!(mid.curves.len(), whole.curves.len());
+    assert_eq!(mid.take_start, whole.take_start);
+    assert!(
+        (mid.length - 10.0 / 30.0).abs() < 1e-4,
+        "unexpected Mid length: {}",
+        mid.length
+    );
+}

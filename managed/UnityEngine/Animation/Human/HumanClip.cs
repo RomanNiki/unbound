@@ -54,6 +54,9 @@ namespace UnityEngine
         /// <summary>A model clip's start on its take (seconds; 0 for other clips): its curves' key
         /// times are the take's less this.</summary>
         internal float m_TakeStart { get => m_State.m_TakeStart; set => m_State.m_TakeStart = value; }
+        internal bool m_HasHumanClipRange { get => m_State.m_HasHumanClipRange; set => m_State.m_HasHumanClipRange = value; }
+        internal float m_HumanClipStart { get => m_State.m_HumanClipStart; set => m_State.m_HumanClipStart = value; }
+        internal float m_HumanClipEnd { get => m_State.m_HumanClipEnd; set => m_State.m_HumanClipEnd = value; }
         const int AnimatorClassId = CurveBinding.AnimatorClassId;
 
         /// <summary>The index of a curve among the humanoid curves (-1: none): a curve on the
@@ -621,7 +624,7 @@ namespace UnityEngine
             // frame length, rounds past the count, and there is one sample more: 31 frames at 30
             // a second are sampled 33 times (tests/projects/modelclips HumanLong; other lengths in
             // HumanClipSampleRangeTests).
-            var times = HumanClipImport.SampleTimes(start, stop, m_SampleRate, 1, m_TakeStart);
+            HumanClipImport.SampleTimesWithTake(start, stop, m_SampleRate, 1, m_TakeStart, out var times, out var takeTimes);
             var settings = HumanSettings();
             var curvesOut = HumanClipImport.Convert(constant, times, (frame, time, pose) =>
             {
@@ -633,21 +636,57 @@ namespace UnityEngine
                     var v = new F4(c[0]?.Evaluate(time) ?? q.x, c[1]?.Evaluate(time) ?? q.y, c[2]?.Evaluate(time) ?? q.z, c[3]?.Evaluate(time) ?? q.w);
                     pose.X[node].q = HumanClipImport.NormalizeCurveQ(v);
                 }
-            }, settings);
+            }, settings, applyOffset: !m_HasHumanClipRange);
             // A sample after the last key shapes that key's slope (the mean of the slopes on
             // both sides, the far one flat) and gives no key itself.
             int inRange = times.Length;
             while (inRange > 0 && times[inRange - 1] > stop) inRange--;
             curvesOut.Keep(inRange);
-            m_Curves = kept;
+            if (inRange < takeTimes.Length) Array.Resize(ref takeTimes, inRange);
+            if (m_HasHumanClipRange)
+            {
+                var slicedKept = new List<ClipCurve>(kept.Count);
+                foreach (var c in kept)
+                {
+                    if (c.Binding.ClassId == EngineTypes.TransformId && c.Curve != null)
+                    {
+                        var srcKeys = c.Curve.keys;
+                        for (int k = 0; k < srcKeys.Length; k++) srcKeys[k].time += m_TakeStart;
+                        var clipped = HumanClipImport.ClipKeyframes(srcKeys, m_HumanClipStart, m_HumanClipEnd);
+                        if (clipped.Length > 0)
+                            slicedKept.Add(new ClipCurve { Binding = c.Binding, Curve = new AnimationCurve(clipped) });
+                    }
+                    else
+                    {
+                        slicedKept.Add(c);
+                    }
+                }
+                m_Curves = slicedKept;
+            }
+            else
+            {
+                m_Curves = kept;
+            }
             var keptKeys = m_HumanKeyReduction > 0f ? new List<int>() : null;
             for (int i = 0; i < HumanClipImport.CurveCount; i++)
             {
                 var values = curvesOut.Values[i];
                 if (values == null) continue;
                 if (i >= HumanClipImport.TDoFFirst && !HumanClipImport.KeepsTDoFCurve(values)) continue;
-                var keys = HumanClipReduction.Keys(curvesOut.Times, values, curvesOut.Slopes[i], 1f / m_SampleRate,
+                // Reduce on the full take first (matching Unity 6000.0.71f1, tests/projects/humanpartial
+                // PartialReduced/PartialOptimal), then slice to the partial clip's take range and wrap
+                // body muscles into [-pi, pi].
+                var keys = HumanClipReduction.Keys(
+                    m_HasHumanClipRange ? takeTimes : curvesOut.Times,
+                    values, curvesOut.Slopes[i], 1f / m_SampleRate,
                     m_HumanKeyReduction, keptKeys);
+                if (m_HasHumanClipRange)
+                {
+                    keys = HumanClipImport.ClipKeyframes(keys, m_HumanClipStart, m_HumanClipEnd);
+                    if (keys.Length == 0) continue;
+                    if (i >= HumanClipImport.MuscleFirst && i < HumanClipImport.LeftHandFirst)
+                        HumanClipImport.OffsetKeyframes(constant.Human, i - HumanClipImport.MuscleFirst, keys);
+                }
                 m_Curves.Add(new ClipCurve
                 {
                     Binding = new CurveBinding { Path = "", Attribute = HumanClipImport.CurveNames[i], ClassId = AnimatorClassId },

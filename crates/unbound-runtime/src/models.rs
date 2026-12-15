@@ -1388,6 +1388,10 @@ fn clip_document_inner(
             ),
         ),
     ];
+    if let Some((clip_start, clip_end)) = clip.human_clip_range {
+        fields.push(("m_UnboundHumanClipStart", scalar(clip_start)));
+        fields.push(("m_UnboundHumanClipEnd", scalar(clip_end)));
+    }
     if let Some((
         model_guid,
         clip_index,
@@ -2160,6 +2164,7 @@ mod tests {
             human_transforms: None,
             human_transform_channels: Vec::new(),
             human_parts_off: 0,
+            human_clip_range: None,
         };
         let empty_clip = ModelClip {
             name: "IdleEmpty".into(),
@@ -2387,6 +2392,7 @@ mod tests {
             human_transforms: None,
             human_transform_channels: Vec::new(),
             human_parts_off: 0,
+            human_clip_range: None,
         };
         let model = ImportedModel {
             name: "Driver".to_string(),
@@ -2482,6 +2488,7 @@ mod tests {
             human_transforms: None,
             human_transform_channels: Vec::new(),
             human_parts_off: 0,
+            human_clip_range: None,
         };
         let hd = unbound_yaml::parse_value(
             "human:\n- boneName: Hips\n  humanName: Hips\nskeleton:\n- name: Hips\n  position: {x: 0, y: 0.35, z: 0}\nglobalScale: 1\n",

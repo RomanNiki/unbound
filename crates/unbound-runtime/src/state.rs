@@ -3045,7 +3045,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .map(|c| {
                     json!({
                         "name": c.name,
-                        "takeStart": c.take_start,
+                        "takeStart": c.human_clip_range.map_or(c.take_start, |(s, _)| s),
                         "length": c.length,
                         "sampleRate": c.sample_rate,
                     })
@@ -3090,7 +3090,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .map(|c| {
                     json!({
                         "name": c.name,
-                        "takeStart": c.take_start,
+                        "takeStart": c.human_clip_range.map_or(c.take_start, |(s, _)| s),
                         "length": c.length,
                         "sampleRate": c.sample_rate,
                     })

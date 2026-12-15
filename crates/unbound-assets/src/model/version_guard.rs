@@ -40,6 +40,7 @@ const PROJECTS: &[&str] = &[
     "blendshapes",
     "brokenmodel",
     "humanoid",
+    "humanpartial",
     "lightmapuvs",
     "meshreadable",
     "modelanimempty",

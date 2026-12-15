@@ -1,4 +1,5 @@
 using System;
+using UnityEngine;
 
 namespace Unbound.Runtime.Humanoid
 {
@@ -33,8 +34,6 @@ namespace Unbound.Runtime.Humanoid
                 throw new NotSupportedException($"humanoid clip import: oversampling {Oversampling} is not valid");
             if (HasRootMotionNode)
                 throw new NotSupportedException("humanoid clip import with a root motion node (motion curves) is not supported");
-            if (CroppedFromTake)
-                throw new NotSupportedException("humanoid clips that are only a part of their take (firstFrame/lastFrame) are not supported");
         }
     }
 
@@ -274,17 +273,36 @@ namespace Unbound.Runtime.Humanoid
         /// 0.06666668, ..., 0.966666639, 0.99999994) and HumanLong (a take from 0).</summary>
         public static float[] SampleTimes(float start, float stop, float sampleRate, int oversampling, float takeStart = 0f)
         {
+            SampleTimesWithTake(start, stop, sampleRate, oversampling, takeStart, out var local, out _);
+            return local;
+        }
+
+        /// <summary>Like <see cref="SampleTimes"/>, also returning the unshifted times on the take
+        /// (<c>i * dt + (start + takeStart)</c>) before subtracting <paramref name="takeStart"/>.</summary>
+        public static void SampleTimesWithTake(float start, float stop, float sampleRate, int oversampling, float takeStart,
+            out float[] localTimes, out float[] takeTimes)
+        {
             if (!(start <= stop) || !float.IsFinite(start) || !float.IsFinite(stop))
                 throw new ArgumentOutOfRangeException(nameof(stop), "humanoid clip sample range must be finite with start <= stop");
-            if (start == stop) return new[] { start };
+            if (start == stop)
+            {
+                localTimes = new[] { start };
+                takeTimes = new[] { start + takeStart };
+                return;
+            }
             float dt = 1f / sampleRate;
             dt = dt / (float)oversampling;
             float duration = stop - start;
             int count = (int)(MathF.Ceiling(duration / dt) + 1f);
-            var times = new float[count];
+            localTimes = new float[count];
+            takeTimes = new float[count];
             float origin = start + takeStart;
-            for (int i = 0; i < count; i++) times[i] = ((float)i * dt + origin) - takeStart;
-            return times;
+            for (int i = 0; i < count; i++)
+            {
+                float abs = (float)i * dt + origin;
+                takeTimes[i] = abs;
+                localTimes[i] = abs - takeStart;
+            }
         }
 
         /// <summary>A quaternion read from rotation curves as the clip evaluation stores it:
@@ -339,7 +357,7 @@ namespace Unbound.Runtime.Humanoid
         /// and the default pose hold them with.</param>
         /// <param name="settings">The clip's import settings.</param>
         public static HumanClipCurves Convert(AvatarConstant avatar, float[] times, Action<int, float, SkeletonPose> sampleFrame,
-            in HumanClipSettings settings)
+            in HumanClipSettings settings, bool applyOffset = true)
         {
             settings.RequireSupportedImport();
             if (avatar == null || !avatar.IsHuman)
@@ -398,11 +416,14 @@ namespace Unbound.Runtime.Humanoid
                 slopes[c] = Slopes(times, values[c]);
             }
             // The clip taken out of the take: each body muscle curve moves by the whole turns that bring
-            // its smallest angle into [-π, π].
-            for (int c = MuscleFirst; c < LeftHandFirst; c++)
+            // its smallest angle into [-π, π]. Partial-take clips apply this after slicing and reduction.
+            if (applyOffset)
             {
-                MuscleRange(h, c - MuscleFirst, out float min, out float max);
-                Offset(values[c], min, max);
+                for (int c = MuscleFirst; c < LeftHandFirst; c++)
+                {
+                    MuscleRange(h, c - MuscleFirst, out float min, out float max);
+                    Offset(values[c], min, max);
+                }
             }
             DropPartsOff(values, slopes, settings.PartsOff);
             return new HumanClipCurves { Times = times, Values = values, Slopes = slopes };
@@ -536,6 +557,107 @@ namespace Unbound.Runtime.Humanoid
             a = a - RoundF(a / TwoPi) * TwoPi;
             float offset = Project(min, max, a) - v[index];
             for (int i = 0; i < v.Length; i++) v[i] = v[i] + offset;
+        }
+
+        /// <summary>Applies the body-muscle 2π wrap offset to a sliced/reduced keyframe array
+        /// (body muscle index <paramref name="muscle"/> in 0..54).</summary>
+        internal static void OffsetKeyframes(Human h, int muscle, Keyframe[] keys)
+        {
+            if (keys == null || keys.Length == 0) return;
+            MuscleRange(h, muscle, out float min, out float max);
+            int index = -1;
+            float best = 1000000f;
+            for (int i = 0; i < keys.Length; i++)
+            {
+                float abs = MathF.Abs(keys[i].value);
+                if (best > abs) index = i;
+                best = abs < best ? abs : best;
+            }
+            if (index < 0) return;
+            float a = Unproject(min, max, keys[index].value);
+            a = a - RoundF(a / TwoPi) * TwoPi;
+            float offset = Project(min, max, a) - keys[index].value;
+            if (offset == 0f) return;
+            for (int i = 0; i < keys.Length; i++) keys[i].value += offset;
+        }
+
+        /// <summary>Slices a float curve's keyframes to [<paramref name="start"/>, <paramref name="stop"/>]
+        /// in take time, evaluating cubic Hermite boundary keys when the endpoints fall between keys,
+        /// and shifting all key times by <c>-start</c>.</summary>
+        internal static Keyframe[] ClipKeyframes(Keyframe[] src, float start, float stop)
+        {
+            if (src == null || src.Length == 0) return Array.Empty<Keyframe>();
+            if (start > stop) (start, stop) = (stop, start);
+            float firstT = src[0].time, lastT = src[src.Length - 1].time;
+            if (!float.IsFinite(firstT) || !float.IsFinite(lastT)) return Array.Empty<Keyframe>();
+            float t0 = start < firstT ? firstT : (start > lastT ? lastT : start);
+            float t1 = stop < firstT ? firstT : (stop > lastT ? lastT : stop);
+            const float Eps = 0.001f;
+            if (MathF.Abs(t0 - t1) <= Eps) return Array.Empty<Keyframe>();
+
+            int startIdx = NearestKeyIndex(src, t0);
+            int endIdx = NearestKeyIndex(src, t1);
+            float startDiff = MathF.Abs(t0 - src[startIdx].time);
+            float endDiff = MathF.Abs(t1 - src[endIdx].time);
+            if (startIdx > 0 && src[startIdx].time - t0 > Eps) startIdx--;
+            if (endIdx < src.Length - 1 && t1 - src[endIdx].time > Eps) endIdx++;
+            if (endIdx < startIdx) return Array.Empty<Keyframe>();
+
+            int count = endIdx - startIdx + 1;
+            var dest = new Keyframe[count];
+            Array.Copy(src, startIdx, dest, 0, count);
+            Keyframe origFirst = dest[0];
+            Keyframe origLast = dest[count - 1];
+            if (startDiff > Eps && count >= 2)
+                dest[0] = HermiteInbetween(origFirst, dest[1], t0);
+            if (endDiff > Eps && count >= 2)
+                dest[count - 1] = HermiteInbetween(count == 2 ? origFirst : dest[count - 2], origLast, t1);
+            for (int i = 0; i < count; i++)
+                dest[i].time -= start;
+            return dest;
+        }
+
+        static int NearestKeyIndex(Keyframe[] keys, float t)
+        {
+            int low = 0, high = keys.Length;
+            while (low < high)
+            {
+                int mid = (low + high) >> 1;
+                if (keys[mid].time < t) low = mid + 1;
+                else high = mid;
+            }
+            if (low >= keys.Length) return keys.Length - 1;
+            if (low == 0) return 0;
+            return MathF.Abs(keys[low - 1].time - t) > MathF.Abs(keys[low].time - t) ? low : low - 1;
+        }
+
+        static Keyframe HermiteInbetween(in Keyframe lhs, in Keyframe rhs, float t)
+        {
+            Keyframe Make(float time, float val, float slope)
+            {
+                var k = new Keyframe(time, val, slope, slope, 1f / 3f, 1f / 3f);
+                k.weightedMode = WeightedMode.None;
+                return k;
+            }
+            if (lhs.value == rhs.value && lhs.outTangent == 0f && rhs.inTangent == 0f)
+                return Make(t, lhs.value, 0f);
+            float dx = rhs.time - lhs.time;
+            float u = (t - lhs.time) / dx;
+            if (u < -1e-5f) return Make(t, lhs.value, 0f);
+            if (u > 1f + 1e-5f) return Make(t, rhs.value, 0f);
+            if (float.IsInfinity(lhs.outTangent) || float.IsInfinity(rhs.inTangent) || dx <= 1.7453293e-7f)
+                return Make(t, lhs.value, 0f);
+            float u2 = u * u, u3 = u2 * u;
+            float m0 = lhs.outTangent * dx, m1 = rhs.inTangent * dx;
+            float val = (2f * u3 - 3f * u2 + 1f) * lhs.value
+                + (u3 - 2f * u2 + u) * m0
+                + (-2f * u3 + 3f * u2) * rhs.value
+                + (u3 - u2) * m1;
+            float slope = ((6f * u2 - 6f * u) * lhs.value
+                + (3f * u2 - 4f * u + 1f) * m0
+                + (-6f * u2 + 6f * u) * rhs.value
+                + (3f * u2 - 2f * u) * m1) / dx;
+            return Make(t, val, slope);
         }
 
         /// <summary>The keys' slopes (in = out): the mean of the slopes to the neighbours, the slope

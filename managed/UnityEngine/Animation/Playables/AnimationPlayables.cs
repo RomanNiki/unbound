@@ -59,7 +59,14 @@ namespace Unbound.Runtime.Playables
         {
             float length = Clip.length;
             if (length <= 0f) return Clip.StartTime;
-            double local = Loops ? t - Math.Floor(t / length) * length : Math.Clamp(t, 0.0, length);
+            if (!Loops) return Clip.StartTime + Math.Clamp(t, 0.0, length);
+            if (Clip.m_CycleOffset != 0f)
+            {
+                double shifted = t / length + Clip.m_CycleOffset;
+                double frac = shifted - Math.Floor(shifted);
+                return Clip.StartTime + frac * length;
+            }
+            double local = t - Math.Floor(t / length) * length;
             return Clip.StartTime + local;
         }
 

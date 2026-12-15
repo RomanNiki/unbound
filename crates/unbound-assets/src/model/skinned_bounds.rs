@@ -675,6 +675,7 @@ mod tests {
             human_transforms: None,
             human_transform_channels: Vec::new(),
             human_parts_off: 0,
+            human_clip_range: None,
         }
     }
 

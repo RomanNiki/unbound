@@ -1,0 +1,23 @@
+{
+  "Optimal compression (animationCompression: 3) sets m_UseHighQualityCurve: 0 in Unity 6000.0.71f1 and packs curves into 30 fps piecewise-linear DenseClip storage, whereas Unbound evaluates Optimal curves with cubic Hermite splines (identical at integer frames s0/s2/s4, differing by ~0.0025 at half-integer frames s1=2.5 and s3=7.5 plus root-motion carryover into s2/s4)": [
+    "PartialOptimal.Mid.s1.bp.x",
+    "PartialOptimal.Mid.s1.bp.y",
+    "PartialOptimal.Mid.s1.bp.z",
+    "PartialOptimal.Mid.s1.bq.y",
+    "PartialOptimal.Mid.s1.m21",
+    "PartialOptimal.Mid.s1.m39",
+    "PartialOptimal.Mid.s2.bp.x",
+    "PartialOptimal.Mid.s2.bp.z",
+    "PartialOptimal.Mid.s2.bq.y",
+    "PartialOptimal.Mid.s3.bp.x",
+    "PartialOptimal.Mid.s3.bp.y",
+    "PartialOptimal.Mid.s3.bp.z",
+    "PartialOptimal.Mid.s3.bq.y",
+    "PartialOptimal.Mid.s3.m24",
+    "PartialOptimal.Mid.s3.m39",
+    "PartialOptimal.Mid.s3.m48",
+    "PartialOptimal.Mid.s4.bp.x",
+    "PartialOptimal.Mid.s4.bp.z",
+    "PartialOptimal.Mid.s4.bq.y"
+  ]
+}

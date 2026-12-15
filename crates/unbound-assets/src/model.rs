@@ -854,6 +854,13 @@ pub struct ModelClip {
     /// HumanMaskRest, HumanMaskRoot). 0 for other rigs.
     #[serde(default)]
     pub human_parts_off: u16,
+    /// For a partial-take Humanoid clip (`firstFrame`/`lastFrame` differing from the take's full
+    /// span), the clip's `(start, end)` time in seconds on the take (`firstFrame / fps`,
+    /// `lastFrame / fps` in single precision). When `Some`, `curves` carries the whole take's
+    /// transform curves shifted by `take_start` so muscle conversion and keyframe reduction run on
+    /// the full take before slicing to `(start, end)` and offsetting body muscles.
+    #[serde(default)]
+    pub human_clip_range: Option<(f32, f32)>,
 }
 
 /// A clip's transform mask. The Editor removes the curves of transforms the mask leaves out
@@ -1194,7 +1201,8 @@ impl Importer for ModelImporter {
     // 77: remove stale humanoid retargeting warning; expand single-key FBX curves to a 1-frame span and match Unity 6000.0.71f1 0-frame take clip handling.
     // 78: upgrade legacy ModelImporter copyAvatar (serializedVersion <= 26) into avatarSetup, apply Humanoid/None/Legacy avatarSetup consistency, and only add root Animator when avatarSetup == 1 (CreateFromThisModel).
     // 79: retain normalized humanDescription for CopyFromOther (avatarSetup == 2) humanoid animation clips.
-    const VERSION: u32 = 79;
+    // 80: support partial-take humanoid FBX clips via full-take muscle conversion and clip-range slicing.
+    const VERSION: u32 = 80;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -2650,6 +2658,10 @@ impl<'a> Builder<'a> {
         let mut warnings = Vec::new();
         // Per take and node, the signs of its rotations along the take.
         let mut take_signs: HashMap<(u32, u32), TakeSigns> = HashMap::new();
+        // Per take, cached whole-take transform curves and per-node animated channel bitmasks
+        // shared by partial-take humanoid clips cut from the same take.
+        let mut whole_take_human: HashMap<u32, (Vec<NodeCurves>, Vec<(String, u8)>)> =
+            HashMap::new();
         let preview_ranges = takes.iter().map(|take| {
             let name = take.stack.element.name.to_string();
             let mut range = ClipRange::take(&name, take.begin * fps, take.end * fps);
@@ -2703,19 +2715,18 @@ impl<'a> Builder<'a> {
             // A range past the take's end ends with the take (its last key inside the span).
             let start = range.first / fps;
             let end = (range.last.max(range.first) / fps).min(time_end.max(start));
-            // Humanoid clips are converted to muscle curves from these transform curves; that
-            // conversion is measured for whole takes, the body parts the clip's body mask turns
-            // off left out of it, and the transform curves they keep for mask type None, for
-            // masks made from the model that list transforms and for asset masks with every
-            // transform on.
+            let clip_start_f32 = (range.first as f32) / (fps as f32);
+            let clip_end_f32 = (range.last as f32) / (fps as f32);
+            let is_partial_human = human
+                && !range.preview
+                && !empty
+                && ((clip_start_f32 - time_begin as f32).abs() > 1e-4
+                    || (clip_end_f32 - time_end as f32).abs() > 1e-4);
+            // Humanoid clips are converted to muscle curves from the take's transform curves (the
+            // full take is converted and then sliced to `[clip_start_f32, clip_end_f32]` when the
+            // clip covers only part of its take), with masked body parts dropped and extra
+            // transform curves kept according to the clip's mask.
             if self.settings.animation_type == 3 && !range.preview && !empty {
-                let half_frame = 0.5 / fps;
-                if (start - time_begin).abs() > half_frame || (time_end - end).abs() > half_frame {
-                    warnings.push(format!(
-                        "humanoid clip '{}' covers only a part of its take: its muscle curves are not measured (not supported)",
-                        range.name
-                    ));
-                }
                 // The body parts are the meta's `bodyMask`, whatever the mask type (see
                 // ModelClip::human_parts_off); an asset mask's transform list is read where the
                 // model's documents are made, which warns when it turns transforms off.
@@ -2729,140 +2740,253 @@ impl<'a> Builder<'a> {
             let mut human_transforms = human.then(Vec::new);
             let mut human_transform_channels = Vec::new();
             let mut curves = Vec::new();
-            for node in baked.nodes.iter().filter(|_| !empty) {
-                let Some(&index) = self.node_index.get(&node.element_id) else {
-                    continue;
-                };
-                let path = self.path_of(index);
-                // A Humanoid clip's mask does not take a node out of the conversion: it says
-                // which other transforms keep their curves.
-                if !human && !range.mask.keeps(&path) {
-                    continue;
-                }
-                // Every animated translation, rotation and scale gets its curves, constant ones
-                // too (measured with every animation compression, unless `removeConstantScaleCurves`
-                // drops a constant rest-scale curve); a node whose take has no keyed curves
-                // overlapping the take span (including empty or 0-key AnimationCurveNodes) gets
-                // none (tests/projects/modeltoproot, modelaxis Reduced, modelanimempty). Pivoted
-                // nodes with at least one animated channel keep all three channels because their
-                // position follows rotation and scale. Humanoid clips keep all three channels in
-                // `curves` for muscle conversion and record per-path animated channel masks in
-                // `human_transform_channels` so non-humanoid extra bones keep only animated ones.
-                let source = self.sources[index as usize];
-                let pivoted = self.pivoted(index);
-                let animated = animated_channels(
-                    stack,
-                    source,
-                    time_begin,
-                    time_end,
-                    self.settings.remove_constant_scale_curves && !pivoted,
-                );
-                let channels = if human || (pivoted && animated != [false; 3]) {
-                    [true; 3]
-                } else {
-                    animated
-                };
-                if channels == [false; 3] {
-                    continue;
-                }
+            if is_partial_human {
+                let (take_curves, take_channels) = whole_take_human
+                    .entry(stack.element.element_id)
+                    .or_insert_with(|| {
+                        let mut take_curves = Vec::new();
+                        let mut take_channels = Vec::new();
+                        for node in baked.nodes.iter() {
+                            let Some(&index) = self.node_index.get(&node.element_id) else {
+                                continue;
+                            };
+                            let path = self.path_of(index);
+                            let source = self.sources[index as usize];
+                            let pivoted = self.pivoted(index);
+                            let animated = animated_channels(
+                                stack,
+                                source,
+                                time_begin,
+                                time_end,
+                                self.settings.remove_constant_scale_curves && !pivoted,
+                            );
+                            let extra = if pivoted && animated != [false; 3] {
+                                [true; 3]
+                            } else {
+                                animated
+                            };
+                            if extra != [false; 3] {
+                                let mask = (extra[0] as u8)
+                                    | ((extra[1] as u8) << 1)
+                                    | ((extra[2] as u8) << 2);
+                                take_channels.push((path.clone(), mask));
+                            }
+                            let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
+                            let converts_pivots = !self.obj && self.node_converts_pivots(source);
+                            let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
+                            let times = frame_times(time_begin, time_end, fps);
+                            let mut positions = Vec::with_capacity(times.len());
+                            let mut rotations = Vec::with_capacity(times.len());
+                            let mut scales = Vec::with_capacity(times.len());
+                            for time in times {
+                                let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
+                                fallback.apply(source, time, &mut t);
+                                let mut raw_rotation = unity_rotation(t.rotation);
+                                let mut raw_scale =
+                                    [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+                                if converts_pivots {
+                                    apply_pivot_zero_scale(
+                                        stack_keyed,
+                                        t.scale,
+                                        &mut raw_rotation,
+                                        &mut raw_scale,
+                                    );
+                                }
+                                let frame_time = take_key_time(time, fps);
+                                let position_time = if time == time_end {
+                                    time_end as f32
+                                } else {
+                                    frame_time
+                                };
+                                positions.push(Key {
+                                    time: position_time,
+                                    value: self
+                                        .baked_position(self.position(self.placed(index, &t))),
+                                });
+                                rotations.push(Key {
+                                    time: frame_time,
+                                    value: self.baked_rotation(raw_rotation),
+                                });
+                                scales.push(Key {
+                                    time: frame_time,
+                                    value: self.baked_scale(raw_scale),
+                                });
+                            }
+                            if let Some(first) = rotations.first().map(|key| key.value) {
+                                let signed = take_signs
+                                    .entry((stack.element.element_id, index))
+                                    .or_default()
+                                    .at(
+                                        &stack.anim,
+                                        source,
+                                        time_begin,
+                                        time_begin,
+                                        fps,
+                                        self.baked_axes,
+                                        stack_keyed,
+                                    );
+                                if dot(first, signed) < 0.0 {
+                                    for key in &mut rotations {
+                                        key.value = key.value.map(|v| -v);
+                                    }
+                                }
+                            }
+                            let mut node_curves =
+                                NodeCurves::new(path, positions, rotations, scales);
+                            node_curves.shift(time_begin as f32);
+                            take_curves.push(node_curves);
+                        }
+                        take_curves.sort_by(|a, b| a.path.cmp(&b.path));
+                        (take_curves, take_channels)
+                    });
+                curves = take_curves.clone();
                 if let Some(kept) = &mut human_transforms {
-                    let extra = if pivoted && animated != [false; 3] {
+                    for (path, mask) in take_channels.iter() {
+                        if range.mask != ClipMask::None && range.mask.keeps(path) {
+                            kept.push(path.clone());
+                            human_transform_channels.push((path.clone(), *mask));
+                        }
+                    }
+                }
+            } else {
+                for node in baked.nodes.iter().filter(|_| !empty) {
+                    let Some(&index) = self.node_index.get(&node.element_id) else {
+                        continue;
+                    };
+                    let path = self.path_of(index);
+                    // A Humanoid clip's mask does not take a node out of the conversion: it says
+                    // which other transforms keep their curves.
+                    if !human && !range.mask.keeps(&path) {
+                        continue;
+                    }
+                    // Every animated translation, rotation and scale gets its curves, constant ones
+                    // too (measured with every animation compression, unless `removeConstantScaleCurves`
+                    // drops a constant rest-scale curve); a node whose take has no keyed curves
+                    // overlapping the take span (including empty or 0-key AnimationCurveNodes) gets
+                    // none (tests/projects/modeltoproot, modelaxis Reduced, modelanimempty). Pivoted
+                    // nodes with at least one animated channel keep all three channels because their
+                    // position follows rotation and scale. Humanoid clips keep all three channels in
+                    // `curves` for muscle conversion and record per-path animated channel masks in
+                    // `human_transform_channels` so non-humanoid extra bones keep only animated ones.
+                    let source = self.sources[index as usize];
+                    let pivoted = self.pivoted(index);
+                    let animated = animated_channels(
+                        stack,
+                        source,
+                        time_begin,
+                        time_end,
+                        self.settings.remove_constant_scale_curves && !pivoted,
+                    );
+                    let channels = if human || (pivoted && animated != [false; 3]) {
                         [true; 3]
                     } else {
                         animated
                     };
-                    if extra != [false; 3]
-                        && range.mask != ClipMask::None
-                        && range.mask.keeps(&path)
-                    {
-                        kept.push(path.clone());
-                        let mask =
-                            (extra[0] as u8) | ((extra[1] as u8) << 1) | ((extra[2] as u8) << 2);
-                        human_transform_channels.push((path.clone(), mask));
+                    if channels == [false; 3] {
+                        continue;
                     }
-                }
-                let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
-                let converts_pivots = !self.obj && self.node_converts_pivots(source);
-                let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
-                // Every frame of the range; a pivoted node's position follows its rotation and
-                // scale too, so it is evaluated as placed.
-                let times = frame_times(start, end, fps);
-                let mut positions = Vec::with_capacity(if channels[0] { times.len() } else { 0 });
-                let mut rotations = Vec::with_capacity(if channels[1] { times.len() } else { 0 });
-                let mut scales = Vec::with_capacity(if channels[2] { times.len() } else { 0 });
-                for time in times {
-                    let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
-                    fallback.apply(source, time, &mut t);
-                    let mut raw_rotation = unity_rotation(t.rotation);
-                    let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
-                    if converts_pivots {
-                        apply_pivot_zero_scale(
-                            stack_keyed,
-                            t.scale,
-                            &mut raw_rotation,
-                            &mut raw_scale,
-                        );
-                    }
-                    // On the take's times until the curves are made (see `take_key_time`). One
-                    // rule for every rig type. A Humanoid clip's transform keys feed the
-                    // muscle conversion, whose own sample times follow the same single-precision
-                    // frame arithmetic (tests/projects/humanfirstpose, modelclips HumanReduced).
-                    let frame_time = take_key_time(time, fps);
-                    if channels[0] {
-                        // Positions end exactly at the range's end, rotations and scales on its
-                        // last frame's time (tests/projects/modelaxis Reduced: Drift, positions;
-                        // tests/projects/modelclips ends.HumanTwistLate: frames 1 to 31 of a take
-                        // at 30 a second, whose kept positions end at 0.99999994 and rotations and
-                        // scales at 1.00000012).
-                        let position_time = if time == end { end as f32 } else { frame_time };
-                        positions.push(Key {
-                            time: position_time,
-                            value: self.baked_position(self.position(self.placed(index, &t))),
-                        });
-                    }
-                    if channels[1] {
-                        rotations.push(Key {
-                            time: frame_time,
-                            value: self.baked_rotation(raw_rotation),
-                        });
-                    }
-                    if channels[2] {
-                        scales.push(Key {
-                            time: frame_time,
-                            value: self.baked_scale(raw_scale),
-                        });
-                    }
-                }
-                // The first key takes the sign the take's rotations have there and the others
-                // keep theirs towards it (the track then puts each in the previous one's
-                // hemisphere).
-                if let Some(first) = rotations.first().map(|key| key.value) {
-                    let signed = take_signs
-                        .entry((stack.element.element_id, index))
-                        .or_default()
-                        .at(
-                            &stack.anim,
-                            source,
-                            time_begin,
-                            start,
-                            fps,
-                            self.baked_axes,
-                            stack_keyed,
-                        );
-                    if dot(first, signed) < 0.0 {
-                        for key in &mut rotations {
-                            key.value = key.value.map(|v| -v);
+                    if let Some(kept) = &mut human_transforms {
+                        let extra = if pivoted && animated != [false; 3] {
+                            [true; 3]
+                        } else {
+                            animated
+                        };
+                        if extra != [false; 3]
+                            && range.mask != ClipMask::None
+                            && range.mask.keeps(&path)
+                        {
+                            kept.push(path.clone());
+                            let mask = (extra[0] as u8)
+                                | ((extra[1] as u8) << 1)
+                                | ((extra[2] as u8) << 2);
+                            human_transform_channels.push((path.clone(), mask));
                         }
                     }
+                    let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
+                    let converts_pivots = !self.obj && self.node_converts_pivots(source);
+                    let stack_keyed = converts_pivots && stack_has_trs_keys(stack, source);
+                    // Every frame of the range; a pivoted node's position follows its rotation and
+                    // scale too, so it is evaluated as placed.
+                    let times = frame_times(start, end, fps);
+                    let mut positions =
+                        Vec::with_capacity(if channels[0] { times.len() } else { 0 });
+                    let mut rotations =
+                        Vec::with_capacity(if channels[1] { times.len() } else { 0 });
+                    let mut scales = Vec::with_capacity(if channels[2] { times.len() } else { 0 });
+                    for time in times {
+                        let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
+                        fallback.apply(source, time, &mut t);
+                        let mut raw_rotation = unity_rotation(t.rotation);
+                        let mut raw_scale = [t.scale.x as f32, t.scale.y as f32, t.scale.z as f32];
+                        if converts_pivots {
+                            apply_pivot_zero_scale(
+                                stack_keyed,
+                                t.scale,
+                                &mut raw_rotation,
+                                &mut raw_scale,
+                            );
+                        }
+                        // On the take's times until the curves are made (see `take_key_time`). One
+                        // rule for every rig type. A Humanoid clip's transform keys feed the
+                        // muscle conversion, whose own sample times follow the same single-precision
+                        // frame arithmetic (tests/projects/humanfirstpose, modelclips HumanReduced).
+                        let frame_time = take_key_time(time, fps);
+                        if channels[0] {
+                            // Positions end exactly at the range's end, rotations and scales on its
+                            // last frame's time (tests/projects/modelaxis Reduced: Drift, positions;
+                            // tests/projects/modelclips ends.HumanTwistLate: frames 1 to 31 of a take
+                            // at 30 a second, whose kept positions end at 0.99999994 and rotations and
+                            // scales at 1.00000012).
+                            let position_time = if time == end { end as f32 } else { frame_time };
+                            positions.push(Key {
+                                time: position_time,
+                                value: self.baked_position(self.position(self.placed(index, &t))),
+                            });
+                        }
+                        if channels[1] {
+                            rotations.push(Key {
+                                time: frame_time,
+                                value: self.baked_rotation(raw_rotation),
+                            });
+                        }
+                        if channels[2] {
+                            scales.push(Key {
+                                time: frame_time,
+                                value: self.baked_scale(raw_scale),
+                            });
+                        }
+                    }
+                    // The first key takes the sign the take's rotations have there and the others
+                    // keep theirs towards it (the track then puts each in the previous one's
+                    // hemisphere).
+                    if let Some(first) = rotations.first().map(|key| key.value) {
+                        let signed = take_signs
+                            .entry((stack.element.element_id, index))
+                            .or_default()
+                            .at(
+                                &stack.anim,
+                                source,
+                                time_begin,
+                                start,
+                                fps,
+                                self.baked_axes,
+                                stack_keyed,
+                            );
+                        if dot(first, signed) < 0.0 {
+                            for key in &mut rotations {
+                                key.value = key.value.map(|v| -v);
+                            }
+                        }
+                    }
+                    let mut node = match &reduction {
+                        None => NodeCurves::new(path, positions, rotations, scales),
+                        Some(reduction) => reduction.node(path, &positions, &rotations, &scales),
+                    };
+                    node.shift(start as f32);
+                    curves.push(node);
                 }
-                let mut node = match &reduction {
-                    None => NodeCurves::new(path, positions, rotations, scales),
-                    Some(reduction) => reduction.node(path, &positions, &rotations, &scales),
-                };
-                node.shift(start as f32);
-                curves.push(node);
+                curves.sort_by(|a, b| a.path.cmp(&b.path));
             }
-            curves.sort_by(|a, b| a.path.cmp(&b.path));
             // Blend shape weights: the channels' DeformPercent, on their meshes' renderers.
             let mut floats = Vec::new();
             for element in baked.elements.iter().filter(|_| !empty) {
@@ -3038,7 +3162,11 @@ impl<'a> Builder<'a> {
                 name: range.name,
                 legacy,
                 sample_rate: fps as f32,
-                take_start: start as f32,
+                take_start: if is_partial_human {
+                    time_begin as f32
+                } else {
+                    start as f32
+                },
                 length,
                 wrap_mode: range.wrap_mode,
                 loop_time: range.loop_time,
@@ -3063,6 +3191,7 @@ impl<'a> Builder<'a> {
                 human_transforms,
                 human_transform_channels,
                 human_parts_off: if human { range.body_parts_off } else { 0 },
+                human_clip_range: is_partial_human.then_some((clip_start_f32, clip_end_f32)),
                 additive_reference,
                 settings: range.settings.clone(),
                 preview: range.preview,
