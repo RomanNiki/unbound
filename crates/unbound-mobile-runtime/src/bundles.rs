@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use unbound_bundle::bundle::{Bundle, CrcMismatch, NODE_SERIALIZED, cache_form};
+use unbound_bundle::bundle::{Archive, CrcMismatch, NODE_SERIALIZED, cache_form};
 
-fn bundles() -> &'static Mutex<HashMap<u64, Arc<Bundle>>> {
-    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Bundle>>>> = OnceLock::new();
+fn bundles() -> &'static Mutex<HashMap<u64, Arc<Archive>>> {
+    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Archive>>>> = OnceLock::new();
     BUNDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -20,12 +20,9 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Opens a UnityFS archive from bytes, registers it under a fresh handle id, and returns the
-/// JSON response expected by `UnityEngine.AssetBundle` (`id`, `files`, `unityVersion`).
-pub fn open(data: &[u8], crc: u32) -> Result<String> {
-    let bundle = Bundle::parse_with_crc(data, crc)?;
-    let files: Vec<_> = bundle
-        .files
+fn register_archive(archive: Archive) -> String {
+    let files: Vec<_> = archive
+        .nodes
         .iter()
         .map(|f| {
             json!({
@@ -35,12 +32,25 @@ pub fn open(data: &[u8], crc: u32) -> Result<String> {
         })
         .collect();
     let id = next_id();
-    let version = bundle.unity_version.clone();
+    let version = archive.unity_version.clone();
     bundles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id, Arc::new(bundle));
-    Ok(json!({ "id": id, "files": files, "unityVersion": version }).to_string())
+        .insert(id, Arc::new(archive));
+    json!({ "id": id, "files": files, "unityVersion": version }).to_string()
+}
+
+/// Opens a UnityFS archive from bytes, registers it under a fresh handle id, and returns the
+/// JSON response expected by `UnityEngine.AssetBundle` (`id`, `files`, `unityVersion`).
+pub fn open(data: &[u8], crc: u32) -> Result<String> {
+    let archive = Archive::open_slice(data, crc)?;
+    Ok(register_archive(archive))
+}
+
+/// Opens a UnityFS archive from owned bytes without copying when lazy chunked storage is selected.
+pub fn open_owned(data: Vec<u8>, crc: u32) -> Result<String> {
+    let archive = Archive::open_bytes(Arc::from(data), crc)?;
+    Ok(register_archive(archive))
 }
 
 /// Normalizes a bundle path passed by C# (`file://...` URIs, backslashes, or extracted-dir
@@ -97,16 +107,12 @@ pub fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Opens an AssetBundle from a file path starting at byte `offset`.
+/// Opens an AssetBundle from a file path starting at byte `offset` using lazy chunked storage
+/// when supported (`crc == 0` and LZ4/uncompressed blocks).
 pub fn open_file(path: &str, offset: u64, crc: u32, data_dir: Option<&Path>) -> Result<String> {
     let resolved = resolve_bundle_path(path, data_dir);
-    let data = std::fs::read(&resolved)
-        .with_context(|| format!("Unable to open archive file: {}", resolved.display()))?;
-    let start = usize::try_from(offset).context("the offset lies past the file's end")?;
-    let slice = data
-        .get(start..)
-        .context("the offset lies past the file's end")?;
-    open(slice, crc)
+    let archive = Archive::open_file(&resolved, offset, crc)?;
+    Ok(register_archive(archive))
 }
 
 /// Unloads an open AssetBundle by id.
@@ -131,25 +137,13 @@ pub fn read_stream_slice(
         .get(&bundle_id)
         .cloned()
         .with_context(|| format!("AssetBundle {bundle_id} is not open"))?;
-    let entry = bundle
-        .files
-        .iter()
-        .find(|f| {
-            f.path == stream_name
-                || f.path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|base| base == stream_name)
-        })
-        .with_context(|| format!("stream '{stream_name}' not found in AssetBundle {bundle_id}"))?;
-    let end = offset
-        .checked_add(size)
-        .context("AssetBundle stream slice overflow")?;
-    let slice = entry
-        .data
-        .get(offset..end)
-        .with_context(|| format!("stream '{stream_name}' slice {offset}..{end} out of bounds"))?;
-    Ok(slice.to_vec())
+    let bytes = bundle.stream(stream_name, offset, size).with_context(|| {
+        format!(
+            "stream '{stream_name}' slice {offset}..{} out of bounds in AssetBundle {bundle_id}",
+            offset.saturating_add(size)
+        )
+    })?;
+    Ok(bytes.into_owned())
 }
 
 /// Handles `Native.Call("bundle-open", request)`.
@@ -173,7 +167,7 @@ pub fn open_request(request: &str, data_dir: Option<&Path>) -> Result<String> {
         (Some(path), _) => open_file(&path, r.offset, r.crc, data_dir),
         (None, Some(data)) => {
             let bytes = decode_base64(&data).context("bundle data is not valid base64")?;
-            open(&bytes, r.crc)
+            open_owned(bytes, r.crc)
         }
         _ => bail!("bundle-open needs a path or data"),
     };
@@ -267,11 +261,32 @@ pub fn load_umesh_documents(key: &str, unbound_dir: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("reading packed model documents from {}", path.display()))
 }
 
-/// Loads and binary-encodes the documents of a serialized file inside an open bundle
-/// (`key` is `<id>/<file>` or `bundle:<id>/<file>`).
+/// Loads and binary-encodes the documents of a serialized file inside an open bundle.
+/// Supports `bundle:<id>/<file>` (full), `bundle:header:<id>/<file>` (`AssetBundle` 142 and
+/// `MonoScript` 115 only), and `bundle:ids:<id>/<file>#id1,id2,...` (selective object decode)
+/// matching desktop `unbound-runtime::bundles`.
 pub fn documents(key: &str) -> Result<Vec<u8>> {
+    enum Mode {
+        Full,
+        Header,
+        Ids(Vec<i64>),
+    }
     let key = key.strip_prefix("bundle:").unwrap_or(key);
-    let (id_str, file) = key
+    let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
+        (Mode::Header, rest)
+    } else if let Some(rest) = key.strip_prefix("ids:") {
+        let (target, ids_str) = rest
+            .rsplit_once('#')
+            .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
+        let mut ids = Vec::new();
+        for part in ids_str.split(',').filter(|s| !s.is_empty()) {
+            ids.push(part.parse::<i64>().context("bad bundle object path_id")?);
+        }
+        (Mode::Ids(ids), target)
+    } else {
+        (Mode::Full, key)
+    };
+    let (id_str, file) = rest
         .split_once('/')
         .context("a bundle document key is bundle:<id>/<file>")?;
     let id: u64 = id_str.parse().context("a bundle id is a number")?;
@@ -281,7 +296,11 @@ pub fn documents(key: &str) -> Result<Vec<u8>> {
         .get(&id)
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
-    let docs = bundle.documents(file)?;
+    let docs = match mode {
+        Mode::Header => bundle.header_documents(file)?,
+        Mode::Ids(ids) => bundle.documents_for_ids(file, &ids)?,
+        Mode::Full => bundle.documents(file)?,
+    };
     Ok(unbound_scene::encode_documents(&docs))
 }
 
@@ -416,5 +435,41 @@ mod tests {
         let dir = Path::new("/nonexistent");
         assert!(model_mesh_request(r#"{"guid":"../etc/passwd","index":0}"#, dir).is_err());
         assert!(model_mesh_request(r#"{"guid":"","index":0}"#, dir).is_err());
+    }
+
+    #[test]
+    fn bundle_header_and_ids_selective_documents_work() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
+        if !path.is_file() {
+            return;
+        }
+        let resp_str = open_file(&path.to_string_lossy(), 0, 0, None).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        let id = resp["id"].as_u64().unwrap();
+        let file_path = resp["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["serialized"].as_bool() == Some(true))
+            .unwrap()["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let header_bytes = documents(&format!("bundle:header:{id}/{file_path}")).unwrap();
+        let full_bytes = documents(&format!("bundle:{id}/{file_path}")).unwrap();
+        assert!(!header_bytes.is_empty());
+        assert!(
+            header_bytes.len() <= full_bytes.len(),
+            "header documents should not exceed full bundle documents"
+        );
+
+        let empty_ids = documents(&format!("bundle:ids:{id}/{file_path}#")).unwrap();
+        assert!(!empty_ids.is_empty());
+        assert!(documents(&format!("bundle:ids:{id}/{file_path}")).is_err());
+
+        close(id);
+        assert!(documents(&format!("bundle:header:{id}/{file_path}")).is_err());
     }
 }
