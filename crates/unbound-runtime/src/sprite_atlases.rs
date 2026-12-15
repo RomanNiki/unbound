@@ -1519,60 +1519,62 @@ impl Importer for AtlasImporter<'_> {
             }
         };
         let hash = blake3::hash(bytes).to_hex();
-        for (page, &[w, h]) in layout.pages.iter().enumerate() {
-            let texels = layout.page_pixels(page as u32, &settings, |i| {
-                textures[chosen[i].0].1.mip0.as_slice()
-            });
-            let mut page_settings = target_settings.clone();
-            // Pages store alpha whatever their texels (an opaque page is unmeasured).
-            page_settings.format_alpha = Some(true);
-            page_settings.max_size = page_settings.max_size.max(w.max(h));
-            let mut texture = unbound_assets::texture::import_pixels(
-                &def.name,
-                w,
-                h,
-                texels,
-                page_settings.clone(),
-            );
-            self.textures.store(&mut texture)?;
-            let page_name = format!(
-                "sactx-{page}-{w}x{h}-{}-{}-{}",
-                compression_name(&texture),
-                def.name,
-                &hash[..8]
-            );
-            texture.name = page_name.clone();
-            let compressed = texture.is_compressed();
-            let width = texture.width;
-            let height = texture.height;
-            let blob = self
-                .cache
-                .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
-            drop(texture);
-            // The page's secondary pages, one per shader property its sprites have (in the order
-            // the sprites list them); a sprite without one leaves its place empty. A page takes the
-            // atlas's settings and the colour space of its first texture (measured: a linear mask
-            // makes a linear page, an sRGB texture under `_NormalMap` an sRGB one; textures of
-            // both kinds in one page are unmeasured).
-            let mut properties: Vec<(&str, bool)> = Vec::new();
-            for (i, own) in secondary.iter().enumerate() {
-                if layout.placements[i].page != page as u32 {
-                    continue;
-                }
-                for (property, texture) in own {
-                    match properties.iter().find(|(p, _)| p == property) {
+        let build_page =
+            |(page, &[w, h]): (usize, &[u32; 2])| -> Result<(PackedPage, Vec<String>)> {
+                let mut page_warnings = Vec::new();
+                let texels = layout.page_pixels(page as u32, &settings, |i| {
+                    textures[chosen[i].0].1.mip0.as_slice()
+                });
+                let mut page_settings = target_settings.clone();
+                // Pages store alpha whatever their texels (an opaque page is unmeasured).
+                page_settings.format_alpha = Some(true);
+                page_settings.max_size = page_settings.max_size.max(w.max(h));
+                let mut texture = unbound_assets::texture::import_pixels(
+                    &def.name,
+                    w,
+                    h,
+                    texels,
+                    page_settings.clone(),
+                );
+                self.textures.store(&mut texture)?;
+                let page_name = format!(
+                    "sactx-{page}-{w}x{h}-{}-{}-{}",
+                    compression_name(&texture),
+                    def.name,
+                    &hash[..8]
+                );
+                texture.name = page_name.clone();
+                let compressed = texture.is_compressed();
+                let width = texture.width;
+                let height = texture.height;
+                let blob = self
+                    .cache
+                    .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
+                drop(texture);
+                // The page's secondary pages, one per shader property its sprites have (in the order
+                // the sprites list them); a sprite without one leaves its place empty. A page takes the
+                // atlas's settings and the colour space of its first texture (measured: a linear mask
+                // makes a linear page, an sRGB texture under `_NormalMap` an sRGB one; textures of
+                // both kinds in one page are unmeasured).
+                let mut properties: Vec<(&str, bool)> = Vec::new();
+                for (i, own) in secondary.iter().enumerate() {
+                    if layout.placements[i].page != page as u32 {
+                        continue;
+                    }
+                    for (property, texture) in own {
+                        match properties.iter().find(|(p, _)| p == property) {
                         None => properties.push((property, texture.srgb)),
-                        Some(&(_, srgb)) if srgb != texture.srgb => packed.warnings.push(format!(
+                        Some(&(_, srgb)) if srgb != texture.srgb => page_warnings.push(format!(
                             "atlas {}: the {property} textures of page {page} are not all in one \
                              colour space; the page takes the first's (unmeasured)",
                             def.name
                         )),
                         Some(_) => {}
                     }
+                    }
                 }
-            }
-            if !properties.is_empty() && (def.alpha_dilation || page_settings.mipmaps) {
-                packed.warnings.push(format!(
+                if !properties.is_empty() && (def.alpha_dilation || page_settings.mipmaps) {
+                    page_warnings.push(format!(
                     "atlas {}: its secondary pages are made with {} as its page is (unmeasured: \
                      the fill leaves a normal map's x empty, the mipmaps filter plain texels)",
                     def.name,
@@ -1582,42 +1584,66 @@ impl Importer for AtlasImporter<'_> {
                         _ => "mipmaps",
                     }
                 ));
-            }
-            let mut secondary_pages = Vec::new();
-            for (property, srgb) in properties {
-                let texels = layout.page_pixels(page as u32, &settings, |i| {
-                    secondary[i]
-                        .iter()
-                        .find(|(p, _)| p == property)
-                        .map_or(&[][..], |(_, t)| t.mip0.as_slice())
-                });
-                let mut own_settings = page_settings.clone();
-                own_settings.srgb = srgb;
-                own_settings.srgb_flag = srgb;
-                let mut texture =
-                    unbound_assets::texture::import_pixels(&def.name, w, h, texels, own_settings);
-                self.textures.store(&mut texture)?;
-                let sec_name = format!("{page_name}{SECONDARY_SEPARATOR}{property}");
-                texture.name = sec_name.clone();
-                let sec_blob = self
-                    .cache
-                    .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
-                drop(texture);
-                secondary_pages.push(PackedSecondaryPage {
-                    property: property.to_string(),
-                    name: sec_name,
-                    blob: sec_blob,
-                });
-            }
-            packed.pages.push(PackedPage {
-                name: page_name,
-                width,
-                height,
-                uv_size: [w, h],
-                compressed,
-                blob,
-                secondary: secondary_pages,
-            });
+                }
+                let mut secondary_pages = Vec::new();
+                for (property, srgb) in properties {
+                    let texels = layout.page_pixels(page as u32, &settings, |i| {
+                        secondary[i]
+                            .iter()
+                            .find(|(p, _)| p == property)
+                            .map_or(&[][..], |(_, t)| t.mip0.as_slice())
+                    });
+                    let mut own_settings = page_settings.clone();
+                    own_settings.srgb = srgb;
+                    own_settings.srgb_flag = srgb;
+                    let mut texture = unbound_assets::texture::import_pixels(
+                        &def.name,
+                        w,
+                        h,
+                        texels,
+                        own_settings,
+                    );
+                    self.textures.store(&mut texture)?;
+                    let sec_name = format!("{page_name}{SECONDARY_SEPARATOR}{property}");
+                    texture.name = sec_name.clone();
+                    let sec_blob =
+                        self.cache
+                            .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
+                    drop(texture);
+                    secondary_pages.push(PackedSecondaryPage {
+                        property: property.to_string(),
+                        name: sec_name,
+                        blob: sec_blob,
+                    });
+                }
+                Ok((
+                    PackedPage {
+                        name: page_name,
+                        width,
+                        height,
+                        uv_size: [w, h],
+                        compressed,
+                        blob,
+                        secondary: secondary_pages,
+                    },
+                    page_warnings,
+                ))
+            };
+        let page_results: Vec<Result<(PackedPage, Vec<String>)>> = if layout.pages.len() >= 2 {
+            use rayon::prelude::*;
+            layout
+                .pages
+                .par_iter()
+                .enumerate()
+                .map(build_page)
+                .collect()
+        } else {
+            layout.pages.iter().enumerate().map(build_page).collect()
+        };
+        for res in page_results {
+            let (page, page_warnings) = res?;
+            packed.pages.push(page);
+            packed.warnings.extend(page_warnings);
         }
         for i in sprite_atlas::texture_order(&inputs) {
             let (t, s) = chosen[i];
@@ -2740,6 +2766,84 @@ mod tests {
             empty_str,
             serde_json::json!({ "cancelled": null, "atlases": [] })
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multipage_parallel_atlas_packing_preserves_page_order_and_blobs() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-multipage-atlas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let write_meta = |path: &Path, guid: &str, extra: &str| {
+            std::fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n{extra}"),
+            )
+            .unwrap();
+        };
+        let sprite_meta = "TextureImporter:\n  spriteMode: 1\n  textureType: 8\n  isReadable: 1\n  mipmapEnabled: 0\n  textureCompression: 0\n";
+        let g1 = "10101010101010101010101010101011";
+        let g2 = "10101010101010101010101010101012";
+        let g3 = "10101010101010101010101010101013";
+        let g_atlas = "20202020202020202020202020202020";
+        write_tga(&assets.join("s1.tga"), 48, 48, [255, 0, 0, 255]);
+        write_meta(&assets.join("s1.tga"), g1, sprite_meta);
+        write_tga(&assets.join("s2.tga"), 48, 48, [0, 255, 0, 255]);
+        write_meta(&assets.join("s2.tga"), g2, sprite_meta);
+        write_tga(&assets.join("s3.tga"), 48, 48, [0, 0, 255, 255]);
+        write_meta(&assets.join("s3.tga"), g3, sprite_meta);
+
+        let atlas_path = assets.join("Multi.spriteatlas");
+        std::fs::write(
+            &atlas_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &4343727234628468602\n\
+                 SpriteAtlas:\n  m_Name: Multi\n  m_EditorData:\n    textureSettings:\n      \
+                 maxTextureSize: 64\n      textureCompression: 0\n      generateMipMaps: 0\n    \
+                 packingSettings:\n      padding: 4\n      enableRotation: 0\n      \
+                 enableTightPacking: 0\n    packables:\n    \
+                 - {{fileID: 2800000, guid: {g1}, type: 3}}\n    \
+                 - {{fileID: 2800000, guid: {g2}, type: 3}}\n    \
+                 - {{fileID: 2800000, guid: {g3}, type: 3}}\n    bindAsDefault: 1\n"
+            ),
+        )
+        .unwrap();
+        write_meta(&atlas_path, g_atlas, "");
+
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let cache = AssetCache::new(root.join("cache"));
+        let textures = TextureImporter::default();
+        let set = pack_all(
+            &["Assets/Multi.spriteatlas".to_string()],
+            &db,
+            &textures,
+            &cache,
+        );
+        let packed = set
+            .atlases
+            .iter()
+            .find(|(g, _)| *g == Guid::parse(g_atlas).unwrap())
+            .map(|(_, a)| a)
+            .expect("multi-page atlas should be packed");
+        assert_eq!(packed.pages.len(), 3);
+        for (idx, page) in packed.pages.iter().enumerate() {
+            assert!(
+                page.name.starts_with(&format!("sactx-{idx}-")),
+                "page {idx} name out of order: {}",
+                page.name
+            );
+            let loaded = load_page(&cache, &page.blob).unwrap();
+            assert_eq!(loaded.width, page.width);
+            assert_eq!(loaded.height, page.height);
+        }
+        assert_eq!(packed.sprites.len(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }
