@@ -6076,6 +6076,10 @@ struct IosCompiledManaged {
     /// needed for `BinaryFormatter` deserialization of `[Serializable]` `List<T>` types in
     /// assemblies that reference `BinaryFormatter`.
     binary_formatter_rd_types: BTreeSet<String>,
+    /// Closed `Sirenix.Serialization` (Odin Serializer) formatter/serializer Runtime Directives
+    /// (`rd.xml` `<Type Name="..." Dynamic="Required All" />`) needed when Odin instantiates
+    /// generic formatters over value/user types via `MakeGenericType` under NativeAOT.
+    odin_serializer_rd_types: BTreeSet<String>,
     /// Aggregated Unity `link.xml` rules converted into `LinkXmlTrimRoots.xml`.
     link_rules: UnityLinkRules,
     /// Assemblies to scan for `[RuntimeInitializeOnLoadMethod]` at runtime.
@@ -6219,6 +6223,23 @@ fn build_game_binary_formatter_rd_xml(compiled: &IosCompiledManaged) -> Option<S
     Some(rd_xml)
 }
 
+fn build_game_odin_serializer_rd_xml(compiled: &IosCompiledManaged) -> Option<String> {
+    if compiled.odin_serializer_rd_types.is_empty() {
+        return None;
+    }
+    let mut rd_xml = String::from(
+        "<Directives xmlns=\"http://schemas.microsoft.com/netfx/2013/01/metadata\">\n  <Application>\n    <Assembly Name=\"Sirenix.Serialization\">\n",
+    );
+    for ty in &compiled.odin_serializer_rd_types {
+        rd_xml.push_str(&format!(
+            "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
+            xml_escape(ty)
+        ));
+    }
+    rd_xml.push_str("    </Assembly>\n  </Application>\n</Directives>\n");
+    Some(rd_xml)
+}
+
 fn render_ios_game_props(
     libs_output_dir_prop: &str,
     ref_paths: &[String],
@@ -6319,6 +6340,10 @@ fn stage_portable_managed_aot_inputs(
     if let Some(bf_rd_xml) = build_game_binary_formatter_rd_xml(compiled) {
         fs::write(managed_root.join("GameBinaryFormatterRd.xml"), &bf_rd_xml)?;
         rd_xml_paths.push("$(MSBuildThisFileDirectory)GameBinaryFormatterRd.xml".to_string());
+    }
+    if let Some(odin_rd_xml) = build_game_odin_serializer_rd_xml(compiled) {
+        fs::write(managed_root.join("GameOdinSerializerRd.xml"), &odin_rd_xml)?;
+        rd_xml_paths.push("$(MSBuildThisFileDirectory)GameOdinSerializerRd.xml".to_string());
     }
 
     if manifest.has_managed_aot {
@@ -6662,6 +6687,11 @@ fn build_managed_ios_aot(
         let bf_rd_path = aot_work_dir.join("GameBinaryFormatterRd.xml");
         fs::write(&bf_rd_path, &bf_rd_xml)?;
         rd_xml_paths.push(bf_rd_path.to_string_lossy().into_owned());
+    }
+    if let Some(odin_rd_xml) = build_game_odin_serializer_rd_xml(compiled) {
+        let odin_rd_path = aot_work_dir.join("GameOdinSerializerRd.xml");
+        fs::write(&odin_rd_path, &odin_rd_xml)?;
+        rd_xml_paths.push(odin_rd_path.to_string_lossy().into_owned());
     }
 
     let libs_prop = format!(
@@ -7961,6 +7991,8 @@ fn compile_ios_scripts(
             #[serde(default)]
             binary_formatter_rd_types: Vec<String>,
             #[serde(default)]
+            odin_serializer_rd_types: Vec<String>,
+            #[serde(default)]
             root_assemblies: Vec<String>,
             #[serde(default)]
             initializer_assemblies: Vec<String>,
@@ -7993,6 +8025,11 @@ fn compile_ios_scripts(
             for rd_ty in resp.binary_formatter_rd_types {
                 if !rd_ty.is_empty() {
                     result.binary_formatter_rd_types.insert(rd_ty);
+                }
+            }
+            for rd_ty in resp.odin_serializer_rd_types {
+                if !rd_ty.is_empty() {
+                    result.odin_serializer_rd_types.insert(rd_ty);
                 }
             }
             for asm in resp.root_assemblies {
@@ -13404,6 +13441,27 @@ ld: unresolved entries not found for architecture arm64
         ));
         assert!(!is_transient_pod_network_error(
             "[!] Unable to find a specification for `NonexistentPod`"
+        ));
+    }
+
+    #[test]
+    fn builds_odin_serializer_rd_xml_for_closed_generic_formatters() {
+        let mut compiled = IosCompiledManaged::default();
+        assert!(build_game_odin_serializer_rd_xml(&compiled).is_none());
+        compiled.odin_serializer_rd_types.insert(
+            "Sirenix.Serialization.DictionaryFormatter`2[[Game.Kind, GameAsm],[Game.Item, GameAsm]]"
+                .to_string(),
+        );
+        compiled
+            .odin_serializer_rd_types
+            .insert("Sirenix.Serialization.EnumSerializer`1[[Game.Kind, GameAsm]]".to_string());
+        let xml = build_game_odin_serializer_rd_xml(&compiled).expect("non-empty rd.xml");
+        assert!(xml.contains("<Assembly Name=\"Sirenix.Serialization\">"));
+        assert!(xml.contains(
+            "Name=\"Sirenix.Serialization.DictionaryFormatter`2[[Game.Kind, GameAsm],[Game.Item, GameAsm]]\" Dynamic=\"Required All\""
+        ));
+        assert!(xml.contains(
+            "Name=\"Sirenix.Serialization.EnumSerializer`1[[Game.Kind, GameAsm]]\" Dynamic=\"Required All\""
         ));
     }
 }

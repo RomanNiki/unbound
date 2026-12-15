@@ -135,6 +135,7 @@ internal sealed class ScanPluginTypesResponse
     public List<ScannedPluginType> Types { get; set; } = new();
     public List<ScannedPluginType> SerializableTypes { get; set; } = new();
     public List<string> BinaryFormatterRdTypes { get; set; } = new();
+    public List<string> OdinSerializerRdTypes { get; set; } = new();
     public List<string> RootAssemblies { get; set; } = new();
     public List<string> InitializerAssemblies { get; set; } = new();
     public Dictionary<string, List<string>> AssemblyReferences { get; set; } = new(StringComparer.Ordinal);
@@ -910,7 +911,10 @@ public static class BuildCallbacksHost
 
         var definedTypesByAsm = new Dictionary<string, (string CanonicalAsm, HashSet<string> Types)>(StringComparer.OrdinalIgnoreCase);
         var allSerializableTypes = new HashSet<(string Assembly, string FullName)>();
+        var enumTypes = new HashSet<(string Assembly, string FullName)>();
+        var structTypes = new HashSet<(string Assembly, string FullName)>();
         var bfCandidateDlls = new List<string>();
+        bool hasSirenixSerialization = false;
 
         foreach (string dllPath in hierarchyScanPaths)
         {
@@ -930,6 +934,8 @@ public static class BuildCallbacksHost
                     asmTypes = (asmName, new HashSet<string>(StringComparer.Ordinal));
                     definedTypesByAsm[asmName] = asmTypes;
                 }
+                if (asmName.Equals("Sirenix.Serialization", StringComparison.OrdinalIgnoreCase))
+                    hasSirenixSerialization = true;
 
                 foreach (var handle in reader.TypeDefinitions)
                 {
@@ -957,6 +963,10 @@ public static class BuildCallbacksHost
                     if (ResolveBaseTypeName(reader, td.BaseType, out string? baseFull, out string? baseSimple)
                         && !string.IsNullOrEmpty(baseFull))
                     {
+                        if (baseFull == "System.Enum")
+                            enumTypes.Add((asmName, fullName));
+                        else if (baseFull == "System.ValueType")
+                            structTypes.Add((asmName, fullName));
                         entries.Add((asmName, fullName, simpleName, !isAbstract, fromPluginDll, baseFull, baseSimple));
                     }
                 }
@@ -1299,6 +1309,63 @@ public static class BuildCallbacksHost
             }
         }
 
+        // When `Sirenix.Serialization` (Odin Serializer) is staged in the project, scan compiled
+        // player assemblies for closed generic collections and Odin-serialized enum/struct types so
+        // NativeAOT generates metadata & code for `DictionaryFormatter<K,V>`, `EnumSerializer<E>`,
+        // `ListFormatter<T>`, etc. that Odin instantiates via `MakeGenericType` at runtime.
+        if (hasSirenixSerialization
+            && definedTypesByAsm.TryGetValue("Sirenix.Serialization", out var sirenixAsmInfo))
+        {
+            var odinBaseSet = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "Sirenix.OdinInspector.SerializedMonoBehaviour",
+                "Sirenix.OdinInspector.SerializedScriptableObject",
+                "Sirenix.OdinInspector.SerializedBehaviour",
+                "Sirenix.OdinInspector.SerializedComponent",
+            };
+            bool odinChanged = true;
+            while (odinChanged)
+            {
+                odinChanged = false;
+                foreach (var e in entries)
+                {
+                    if (e.BaseFull != null && odinBaseSet.Contains(e.BaseFull) && odinBaseSet.Add(e.FullName))
+                        odinChanged = true;
+                }
+            }
+
+            var odinRdSet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string playerDllPath in playerNonSystemDlls)
+            {
+                try
+                {
+                    using var fs = File.OpenRead(playerDllPath);
+                    using var pe = new PEReader(fs);
+                    if (!pe.HasMetadata) continue;
+                    var reader = pe.GetMetadataReader();
+                    string asmName = reader.IsAssembly
+                        ? reader.GetString(reader.GetAssemblyDefinition().Name)
+                        : Path.GetFileNameWithoutExtension(playerDllPath);
+                    if (asmName.StartsWith("Sirenix.", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    CollectOdinSerializerRdTypes(
+                        reader,
+                        asmName,
+                        sirenixAsmInfo.Types,
+                        definedTypesByAsm,
+                        enumTypes,
+                        structTypes,
+                        odinBaseSet,
+                        odinRdSet,
+                        response.OdinSerializerRdTypes);
+                }
+                catch
+                {
+                    // Skip unreadable DLLs cleanly.
+                }
+            }
+        }
+
         // Preserve sibling concrete subclasses of non-system, non-Unity, non-generic abstract base
         // classes where at least one concrete subclass is explicitly marked `[Preserve]` (e.g.
         // reflection-discovered AOT registration or serializer converter hierarchies).
@@ -1510,6 +1577,391 @@ public static class BuildCallbacksHost
         public BfDecodedType? GetFunctionPointerType(MethodSignature<BfDecodedType?> signature) => null;
         public BfDecodedType? GetGenericMethodParameter(object? genericContext, int index) => null;
         public BfDecodedType? GetGenericTypeParameter(object? genericContext, int index) => null;
+    }
+
+    sealed class OdinDecodedType
+    {
+        public required string RdSpec;
+        public required string Assembly;
+        public required string FullName;
+        public bool IsEnum;
+        public bool IsUserStruct;
+        public bool IsPrimitive;
+    }
+
+    static void CollectOdinSerializerRdTypes(
+        MetadataReader reader,
+        string currentAsmName,
+        HashSet<string> sirenixDefinedTypes,
+        Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> definedTypesByAsm,
+        HashSet<(string Assembly, string FullName)> enumTypes,
+        HashSet<(string Assembly, string FullName)> structTypes,
+        HashSet<string> odinUnityBaseTypes,
+        HashSet<string> emitted,
+        List<string> output)
+    {
+        void EmitIfDefined(string formatterDefName, string closedRdName)
+        {
+            if (sirenixDefinedTypes.Contains(formatterDefName) && emitted.Add(closedRdName))
+                output.Add(closedRdName);
+        }
+
+        void EmitValueTypeHelpers(OdinDecodedType t)
+        {
+            if (t.IsEnum)
+            {
+                EmitIfDefined("Sirenix.Serialization.EnumSerializer`1",
+                    $"Sirenix.Serialization.EnumSerializer`1[[{t.RdSpec}]]");
+            }
+            else if (t.IsUserStruct)
+            {
+                EmitIfDefined("Sirenix.Serialization.ComplexTypeSerializer`1",
+                    $"Sirenix.Serialization.ComplexTypeSerializer`1[[{t.RdSpec}]]");
+                EmitIfDefined("Sirenix.Serialization.ReflectionFormatter`1",
+                    $"Sirenix.Serialization.ReflectionFormatter`1[[{t.RdSpec}]]");
+            }
+        }
+
+        void OnGeneric(string genericFull, System.Collections.Immutable.ImmutableArray<OdinDecodedType?> args)
+        {
+            switch (genericFull)
+            {
+                case "System.Collections.Generic.Dictionary`2" when args.Length == 2 && args[0] != null && args[1] != null:
+                {
+                    var k = args[0]!;
+                    var v = args[1]!;
+                    EmitIfDefined("Sirenix.Serialization.DictionaryFormatter`2",
+                        $"Sirenix.Serialization.DictionaryFormatter`2[[{k.RdSpec}],[{v.RdSpec}]]");
+                    EmitIfDefined("Sirenix.Serialization.KeyValuePairFormatter`2",
+                        $"Sirenix.Serialization.KeyValuePairFormatter`2[[{k.RdSpec}],[{v.RdSpec}]]");
+                    EmitValueTypeHelpers(k);
+                    EmitValueTypeHelpers(v);
+                    break;
+                }
+                case "System.Collections.Generic.List`1" when args.Length == 1 && args[0] != null:
+                {
+                    var elem = args[0]!;
+                    if (elem.IsEnum || elem.IsUserStruct || !IsSystemOrUnityEngineAssembly(elem.Assembly))
+                    {
+                        EmitIfDefined("Sirenix.Serialization.ListFormatter`1",
+                            $"Sirenix.Serialization.ListFormatter`1[[{elem.RdSpec}]]");
+                        EmitValueTypeHelpers(elem);
+                    }
+                    break;
+                }
+                case "System.Collections.Generic.HashSet`1" when args.Length == 1 && args[0] != null:
+                {
+                    var elem = args[0]!;
+                    EmitIfDefined("Sirenix.Serialization.HashSetFormatter`1",
+                        $"Sirenix.Serialization.HashSetFormatter`1[[{elem.RdSpec}]]");
+                    EmitValueTypeHelpers(elem);
+                    break;
+                }
+                case "System.Collections.Generic.Queue`1" when args.Length == 1 && args[0] != null:
+                {
+                    var elem = args[0]!;
+                    string qSpec = $"System.Collections.Generic.Queue`1[[{elem.RdSpec}]], System.Collections";
+                    EmitIfDefined("Sirenix.Serialization.QueueFormatter`2",
+                        $"Sirenix.Serialization.QueueFormatter`2[[{qSpec}],[{elem.RdSpec}]]");
+                    EmitValueTypeHelpers(elem);
+                    break;
+                }
+                case "System.Collections.Generic.Stack`1" when args.Length == 1 && args[0] != null:
+                {
+                    var elem = args[0]!;
+                    string sSpec = $"System.Collections.Generic.Stack`1[[{elem.RdSpec}]], System.Collections";
+                    EmitIfDefined("Sirenix.Serialization.StackFormatter`2",
+                        $"Sirenix.Serialization.StackFormatter`2[[{sSpec}],[{elem.RdSpec}]]");
+                    EmitValueTypeHelpers(elem);
+                    break;
+                }
+                case "System.Collections.Generic.KeyValuePair`2" when args.Length == 2 && args[0] != null && args[1] != null:
+                {
+                    var k = args[0]!;
+                    var v = args[1]!;
+                    if (k.IsEnum || k.IsUserStruct || v.IsEnum || v.IsUserStruct)
+                    {
+                        EmitIfDefined("Sirenix.Serialization.KeyValuePairFormatter`2",
+                            $"Sirenix.Serialization.KeyValuePairFormatter`2[[{k.RdSpec}],[{v.RdSpec}]]");
+                        EmitValueTypeHelpers(k);
+                        EmitValueTypeHelpers(v);
+                    }
+                    break;
+                }
+                case "System.Nullable`1" when args.Length == 1 && args[0] != null:
+                {
+                    var elem = args[0]!;
+                    if (elem.IsEnum || elem.IsUserStruct)
+                    {
+                        EmitIfDefined("Sirenix.Serialization.NullableFormatter`1",
+                            $"Sirenix.Serialization.NullableFormatter`1[[{elem.RdSpec}]]");
+                        EmitValueTypeHelpers(elem);
+                    }
+                    break;
+                }
+            }
+        }
+
+        var provider = new OdinRdTypeProvider(
+            currentAsmName,
+            definedTypesByAsm,
+            enumTypes,
+            structTypes,
+            OnGeneric);
+
+        int typeSpecCount = reader.GetTableRowCount(TableIndex.TypeSpec);
+        for (int row = 1; row <= typeSpecCount; row++)
+        {
+            var tsHandle = MetadataTokens.TypeSpecificationHandle(row);
+            try
+            {
+                reader.GetTypeSpecification(tsHandle).DecodeSignature(provider, null);
+            }
+            catch
+            {
+                // Ignore unsupported or malformed TypeSpecifications.
+            }
+        }
+
+        foreach (var tdHandle in reader.TypeDefinitions)
+        {
+            var td = reader.GetTypeDefinition(tdHandle);
+            string fullName = GetFullTypeName(reader, tdHandle);
+            if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
+                continue;
+            bool isOdinUnityType = odinUnityBaseTypes.Contains(fullName);
+            foreach (var fieldHandle in td.GetFields())
+            {
+                try
+                {
+                    var decoded = reader.GetFieldDefinition(fieldHandle).DecodeSignature(provider, null);
+                    if (isOdinUnityType && decoded != null)
+                        EmitValueTypeHelpers(decoded);
+                }
+                catch
+                {
+                    // Ignore unsupported or malformed field signatures.
+                }
+            }
+        }
+    }
+
+    sealed class OdinRdTypeProvider : ISignatureTypeProvider<OdinDecodedType?, object?>
+    {
+        readonly string _currentAsm;
+        readonly Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> _definedTypesByAsm;
+        readonly HashSet<(string Assembly, string FullName)> _enumTypes;
+        readonly HashSet<(string Assembly, string FullName)> _structTypes;
+        readonly Action<string, System.Collections.Immutable.ImmutableArray<OdinDecodedType?>> _onGeneric;
+
+        public OdinRdTypeProvider(
+            string currentAsm,
+            Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> definedTypesByAsm,
+            HashSet<(string Assembly, string FullName)> enumTypes,
+            HashSet<(string Assembly, string FullName)> structTypes,
+            Action<string, System.Collections.Immutable.ImmutableArray<OdinDecodedType?>> onGeneric)
+        {
+            _currentAsm = currentAsm;
+            _definedTypesByAsm = definedTypesByAsm;
+            _enumTypes = enumTypes;
+            _structTypes = structTypes;
+            _onGeneric = onGeneric;
+        }
+
+        OdinDecodedType? MakeType(string? rawAsm, string fullName)
+        {
+            if (string.IsNullOrEmpty(rawAsm) || string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
+                return null;
+
+            string? resolvedAsm = ResolveNativeAotAssemblyName(rawAsm, fullName);
+            if (resolvedAsm == null)
+                return null;
+
+            string clrName = fullName.Replace('/', '+');
+            bool isEnum = _enumTypes.Contains((resolvedAsm, fullName));
+            bool isUserStruct = !IsSystemOrUnityEngineAssembly(resolvedAsm)
+                && _structTypes.Contains((resolvedAsm, fullName));
+            return new OdinDecodedType
+            {
+                RdSpec = $"{clrName}, {resolvedAsm}",
+                Assembly = resolvedAsm,
+                FullName = fullName,
+                IsEnum = isEnum,
+                IsUserStruct = isUserStruct,
+            };
+        }
+
+        string? ResolveNativeAotAssemblyName(string rawAsm, string fullName)
+        {
+            if (_definedTypesByAsm.TryGetValue(rawAsm, out var asmEntry))
+            {
+                if (asmEntry.Types.Contains(fullName))
+                    return asmEntry.CanonicalAsm;
+                // Unity facade modules forward to UnityEngine.CoreModule in NativeAOT.
+                if (rawAsm.Equals("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                    || (rawAsm.StartsWith("UnityEngine.", StringComparison.OrdinalIgnoreCase)
+                        && rawAsm.EndsWith("Module", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return "UnityEngine.CoreModule";
+                }
+                return null;
+            }
+            if (rawAsm.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+                || rawAsm.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
+                || rawAsm.Equals("System.Runtime", StringComparison.OrdinalIgnoreCase)
+                || rawAsm.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase))
+            {
+                if (fullName is "System.Collections.Generic.HashSet`1"
+                    or "System.Collections.Generic.Queue`1"
+                    or "System.Collections.Generic.Stack`1")
+                {
+                    return "System.Collections";
+                }
+                // Only accept well-known corelib types to avoid emitting unresolvable BCL names.
+                if (fullName is "System.Boolean" or "System.Byte" or "System.SByte"
+                    or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32"
+                    or "System.Int64" or "System.UInt64" or "System.Single" or "System.Double"
+                    or "System.Decimal" or "System.Char" or "System.String" or "System.Object"
+                    or "System.Guid" or "System.DateTime" or "System.TimeSpan" or "System.Type"
+                    or "System.Collections.Generic.Dictionary`2"
+                    or "System.Collections.Generic.List`1"
+                    or "System.Collections.Generic.KeyValuePair`2"
+                    or "System.Nullable`1")
+                {
+                    return "System.Private.CoreLib";
+                }
+                return null;
+            }
+            if (rawAsm.Equals("System.Collections", StringComparison.OrdinalIgnoreCase)
+                && fullName is "System.Collections.Generic.HashSet`1"
+                    or "System.Collections.Generic.Queue`1"
+                    or "System.Collections.Generic.Stack`1")
+            {
+                return "System.Collections";
+            }
+            if (rawAsm.Equals("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                || (rawAsm.StartsWith("UnityEngine.", StringComparison.OrdinalIgnoreCase)
+                    && rawAsm.EndsWith("Module", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "UnityEngine.CoreModule";
+            }
+            return null;
+        }
+
+        public OdinDecodedType? GetPrimitiveType(PrimitiveTypeCode typeCode)
+        {
+            string? full = typeCode switch
+            {
+                PrimitiveTypeCode.Boolean => "System.Boolean",
+                PrimitiveTypeCode.Char => "System.Char",
+                PrimitiveTypeCode.SByte => "System.SByte",
+                PrimitiveTypeCode.Byte => "System.Byte",
+                PrimitiveTypeCode.Int16 => "System.Int16",
+                PrimitiveTypeCode.UInt16 => "System.UInt16",
+                PrimitiveTypeCode.Int32 => "System.Int32",
+                PrimitiveTypeCode.UInt32 => "System.UInt32",
+                PrimitiveTypeCode.Int64 => "System.Int64",
+                PrimitiveTypeCode.UInt64 => "System.UInt64",
+                PrimitiveTypeCode.Single => "System.Single",
+                PrimitiveTypeCode.Double => "System.Double",
+                PrimitiveTypeCode.String => "System.String",
+                PrimitiveTypeCode.Object => "System.Object",
+                _ => null,
+            };
+            if (full == null) return null;
+            return new OdinDecodedType
+            {
+                RdSpec = $"{full}, System.Private.CoreLib",
+                Assembly = "System.Private.CoreLib",
+                FullName = full,
+                IsPrimitive = true,
+            };
+        }
+
+        public OdinDecodedType? GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind)
+        {
+            string full = GetFullTypeName(reader, handle);
+            return MakeType(_currentAsm, full);
+        }
+
+        public OdinDecodedType? GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind)
+        {
+            var tr = reader.GetTypeReference(handle);
+            string name = reader.GetString(tr.Name);
+            string ns = reader.GetString(tr.Namespace);
+            string full;
+            string? asm = null;
+            if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            {
+                var parent = GetTypeFromReference(reader, (TypeReferenceHandle)tr.ResolutionScope, 0);
+                if (parent == null || string.IsNullOrEmpty(parent.FullName)) return null;
+                full = parent.FullName + "/" + name;
+                asm = parent.Assembly;
+            }
+            else
+            {
+                full = string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+                if (tr.ResolutionScope.Kind == HandleKind.AssemblyReference)
+                    asm = reader.GetString(reader.GetAssemblyReference((AssemblyReferenceHandle)tr.ResolutionScope).Name);
+                else if (tr.ResolutionScope.Kind == HandleKind.ModuleDefinition)
+                    asm = _currentAsm;
+            }
+            return MakeType(asm, full);
+        }
+
+        public OdinDecodedType? GetGenericInstantiation(OdinDecodedType? genericType, System.Collections.Immutable.ImmutableArray<OdinDecodedType?> typeArguments)
+        {
+            if (genericType == null || string.IsNullOrEmpty(genericType.FullName))
+                return null;
+
+            _onGeneric(genericType.FullName, typeArguments);
+
+            foreach (var arg in typeArguments)
+            {
+                if (arg == null) return null;
+            }
+            var sb = new System.Text.StringBuilder();
+            sb.Append(genericType.FullName.Replace('/', '+'));
+            sb.Append('[');
+            for (int i = 0; i < typeArguments.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('[').Append(typeArguments[i]!.RdSpec).Append(']');
+            }
+            sb.Append("], ").Append(genericType.Assembly);
+            return new OdinDecodedType
+            {
+                RdSpec = sb.ToString(),
+                Assembly = genericType.Assembly,
+                FullName = genericType.FullName,
+            };
+        }
+
+        public OdinDecodedType? GetSZArrayType(OdinDecodedType? elementType)
+        {
+            if (elementType == null) return null;
+            int comma = elementType.RdSpec.LastIndexOf(", ", StringComparison.Ordinal);
+            if (comma < 0) return null;
+            string typePart = elementType.RdSpec.Substring(0, comma);
+            string asmPart = elementType.RdSpec.Substring(comma + 2);
+            return new OdinDecodedType
+            {
+                RdSpec = $"{typePart}[], {asmPart}",
+                Assembly = elementType.Assembly,
+                FullName = elementType.FullName + "[]",
+            };
+        }
+
+        public OdinDecodedType? GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind)
+            => reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+        public OdinDecodedType? GetArrayType(OdinDecodedType? elementType, ArrayShape shape) => null;
+        public OdinDecodedType? GetByReferenceType(OdinDecodedType? elementType) => null;
+        public OdinDecodedType? GetPointerType(OdinDecodedType? elementType) => null;
+        public OdinDecodedType? GetPinnedType(OdinDecodedType? elementType) => null;
+        public OdinDecodedType? GetModifiedType(OdinDecodedType? modifier, OdinDecodedType? unmodifiedType, bool isRequired) => unmodifiedType;
+        public OdinDecodedType? GetFunctionPointerType(MethodSignature<OdinDecodedType?> signature) => null;
+        public OdinDecodedType? GetGenericMethodParameter(object? genericContext, int index) => null;
+        public OdinDecodedType? GetGenericTypeParameter(object? genericContext, int index) => null;
     }
 
     static bool IsSystemOrUnityEngineAssembly(string asmName)

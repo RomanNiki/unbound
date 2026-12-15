@@ -1087,6 +1087,68 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypes_CollectsOdinSerializerClosedGenericRdTypesWhenSirenixPresent()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-odin-rd-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string sirenixDll = Path.Combine(tempDir, "Sirenix.Serialization.dll");
+                EmitAssemblyWithUnityRef(sirenixDll, "Sirenix.Serialization", """
+                    namespace Sirenix.Serialization
+                    {
+                        public class DictionaryFormatter<TKey, TValue> { }
+                        public class KeyValuePairFormatter<TKey, TValue> { }
+                        public class ListFormatter<T> { }
+                        public class EnumSerializer<T> { }
+                        public class ComplexTypeSerializer<T> { }
+                        public class ReflectionFormatter<T> { }
+                    }
+                    """);
+
+                string gameDll = Path.Combine(tempDir, "SampleGame.Odin.dll");
+                EmitAssemblyWithUnityRef(gameDll, "SampleGame.Odin", """
+                    using System.Collections.Generic;
+                    namespace SampleGame
+                    {
+                        public enum ModeKind { Normal, Hard }
+                        public struct RewardEntry { public int Count; }
+                        public class AssetRef { }
+                        public class Catalog
+                        {
+                            public Dictionary<ModeKind, AssetRef> Modes;
+                            public List<RewardEntry> Rewards;
+                        }
+                    }
+                    """);
+
+                // Control: without Sirenix.Serialization staged, no Odin directives are emitted.
+                var control = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { gameDll },
+                });
+                Assert.Empty(control.OdinSerializerRdTypes);
+
+                // With Sirenix.Serialization staged, closed formatters and value-type serializers are collected.
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { sirenixDll },
+                    PreserveScanDllPaths = new List<string> { sirenixDll, gameDll },
+                });
+                Assert.Contains("Sirenix.Serialization.DictionaryFormatter`2[[SampleGame.ModeKind, SampleGame.Odin],[SampleGame.AssetRef, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.EnumSerializer`1[[SampleGame.ModeKind, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
