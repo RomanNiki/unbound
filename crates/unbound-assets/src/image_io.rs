@@ -150,4 +150,29 @@ mod tests {
         assert_eq!((decoded.width, decoded.height, decoded.jpeg), (1, 2, false));
         assert_eq!(decoded.rgba, pixels);
     }
+
+    #[test]
+    fn decode_for_path_decodes_psd_bottom_up() {
+        // Minimal 1x2 8-bit RGB uncompressed PSD: top row = blue (0,0,255), bottom row = red (255,0,0).
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes()); // version 1
+        psd.extend_from_slice(&[0u8; 6]); // reserved
+        psd.extend_from_slice(&3u16.to_be_bytes()); // 3 channels (RGB)
+        psd.extend_from_slice(&2u32.to_be_bytes()); // height = 2
+        psd.extend_from_slice(&1u32.to_be_bytes()); // width = 1
+        psd.extend_from_slice(&8u16.to_be_bytes()); // 8-bit depth
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data len
+        psd.extend_from_slice(&0u32.to_be_bytes()); // image resources len
+        psd.extend_from_slice(&0u32.to_be_bytes()); // layer/mask len
+        psd.extend_from_slice(&0u16.to_be_bytes()); // compression = raw
+        // Planar channels (top row then bottom row): R=[0,255], G=[0,0], B=[255,0]
+        psd.extend_from_slice(&[0, 255, 0, 0, 255, 0]);
+
+        let decoded = decode_for_path(Path::new("Assets/Textures/sample.psd"), &psd).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.jpeg), (1, 2, false));
+        // Bottom row (red) first, top row (blue) second.
+        assert_eq!(decoded.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
 }

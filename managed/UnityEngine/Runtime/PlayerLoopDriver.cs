@@ -773,7 +773,7 @@ namespace Unbound.Runtime
             long tAfter = swBoot?.ElapsedMilliseconds ?? 0;
             if (swBoot != null)
             {
-                Debug.Log($"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
+                Native.Log(0, $"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
             }
             if (!ProjectInfo.IsAndroidPlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;

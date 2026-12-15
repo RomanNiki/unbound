@@ -2738,7 +2738,6 @@ fn extract_packed_shader_metadata(
     let name = text
         .trim_start_matches('\u{feff}')
         .lines()
-        .take(32)
         .find_map(|line| {
             let trimmed = line.trim().trim_start_matches('\u{feff}');
             let rest = trimmed.strip_prefix("Shader")?;
@@ -4830,11 +4829,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Assets")).unwrap();
         fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
         fs::write(
             dir.join("ProjectSettings/ProjectVersion.txt"),
             "m_EditorVersion: 6000.0.71f1\n",
         )
         .unwrap();
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
         let project = Project::open(&dir).unwrap();
 
         let unbound_assets = dir.join("stage/assets/unbound");

@@ -1592,9 +1592,16 @@ fn ensure_lib_name_meta(activity_xml: &str, screen_orientation: &str) -> String 
             extra_attrs.push_str(" android:exported=\"true\"");
         }
         if !screen_orientation.is_empty() {
-            if let Some(attr_start) = header.find("android:screenOrientation=\"") {
-                let val_start = attr_start + "android:screenOrientation=\"".len();
-                if let Some(rel_end) = header[val_start..].find('"') {
+            let attr_match = header
+                .find("android:screenOrientation=\"")
+                .map(|pos| (pos + "android:screenOrientation=\"".len(), '"'))
+                .or_else(|| {
+                    header
+                        .find("android:screenOrientation='")
+                        .map(|pos| (pos + "android:screenOrientation='".len(), '\''))
+                });
+            if let Some((val_start, quote)) = attr_match {
+                if let Some(rel_end) = header[val_start..].find(quote) {
                     let existing = &header[val_start..val_start + rel_end];
                     // Unity's Android manifest merge replaces default `fullSensor` / `unspecified`
                     // on the launcher activity with the PlayerSettings orientation (e.g.
@@ -1608,7 +1615,7 @@ fn ensure_lib_name_meta(activity_xml: &str, screen_orientation: &str) -> String 
                         );
                     }
                 }
-            } else {
+            } else if !header.contains("android:screenOrientation=") {
                 extra_attrs.push_str(&format!(
                     " android:screenOrientation=\"{}\"",
                     xml_escape(screen_orientation)
@@ -4630,5 +4637,19 @@ dependencies {
         let explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="portrait"></activity>"#;
         let kept = ensure_lib_name_meta(explicit, "sensorLandscape");
         assert!(kept.contains("android:screenOrientation=\"portrait\""));
+
+        // Single-quoted screenOrientation attributes are handled without duplication.
+        let single_default = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='fullSensor'></activity>"#;
+        let single_updated = ensure_lib_name_meta(single_default, "sensorLandscape");
+        assert!(single_updated.contains("android:screenOrientation='sensorLandscape'"));
+        assert_eq!(
+            single_updated.matches("android:screenOrientation=").count(),
+            1
+        );
+
+        let single_explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='portrait'></activity>"#;
+        let single_kept = ensure_lib_name_meta(single_explicit, "sensorLandscape");
+        assert!(single_kept.contains("android:screenOrientation='portrait'"));
+        assert_eq!(single_kept.matches("android:screenOrientation=").count(), 1);
     }
 }

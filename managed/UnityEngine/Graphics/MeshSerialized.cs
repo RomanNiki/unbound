@@ -98,22 +98,36 @@ namespace UnityEngine
             var normalValues = Channel(1);
             if (normalValues != null)
             {
-                var n = new Vector3[count];
-                for (int v = 0; v < count; v++) n[v] = new Vector3(normalValues[v * 3], normalValues[v * 3 + 1], normalValues[v * 3 + 2]);
-                m_Normals = n;
+                if (count > 0)
+                {
+                    var n = new Vector3[count];
+                    for (int v = 0; v < count; v++) n[v] = new Vector3(normalValues[v * 3], normalValues[v * 3 + 1], normalValues[v * 3 + 2]);
+                    m_Normals = n;
+                }
+                else
+                {
+                    m_Normals = null;
+                }
                 InvalidatePackedChannel(VertexAttribute.Normal);
             }
             var tangentValues = Channel(2);
             if (tangentValues != null)
             {
-                var t = new Vector4[count];
-                int d2 = Dim(2);
-                for (int v = 0; v < count; v++)
+                if (count > 0)
                 {
-                    int b = v * d2;
-                    t[v] = new Vector4(tangentValues[b], d2 > 1 ? tangentValues[b + 1] : 0f, d2 > 2 ? tangentValues[b + 2] : 0f, d2 > 3 ? tangentValues[b + 3] : 1f);
+                    var t = new Vector4[count];
+                    int d2 = Dim(2);
+                    for (int v = 0; v < count; v++)
+                    {
+                        int b = v * d2;
+                        t[v] = new Vector4(tangentValues[b], d2 > 1 ? tangentValues[b + 1] : 0f, d2 > 2 ? tangentValues[b + 2] : 0f, d2 > 3 ? tangentValues[b + 3] : 1f);
+                    }
+                    m_Tangents = t;
                 }
-                m_Tangents = t;
+                else
+                {
+                    m_Tangents = null;
+                }
                 InvalidatePackedChannel(VertexAttribute.Tangent);
             }
             var colorValues = Channel(3);

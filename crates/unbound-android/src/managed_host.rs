@@ -601,6 +601,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         }
         let mut preindexed_shaders: HashMap<String, (String, String)> = HashMap::new();
         let mut has_preindexed_shader_names = false;
+        let mut has_missing_shader_name = false;
         for entry in &manifest.asset_index {
             let local = data_dir.join(&entry.pack_path);
             table
@@ -634,6 +635,8 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                         );
                     }
                 }
+            } else if entry.kind == "shader" {
+                has_missing_shader_name = true;
             }
             let indexed = IndexedAsset {
                 guid: entry.guid.to_ascii_lowercase(),
@@ -656,7 +659,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 .by_path
                 .insert(indexed.unity_path.to_ascii_lowercase(), indexed);
         }
-        if has_preindexed_shader_names {
+        if has_preindexed_shader_names && !has_missing_shader_name {
             table.shaders_by_name = Some(
                 preindexed_shaders
                     .into_iter()
@@ -1285,9 +1288,20 @@ pub unsafe extern "C" fn unbound_android_call(
             });
             if let Some(a) = found {
                 // Lazily materialize files that managed importers open directly via `info.File`
-                // (`TextAsset`, `Font`, raw unknown files), without extracting textures, shaders,
-                // audio, or models that native/managed importers resolve without filesystem paths.
-                if matches!(a.kind.as_str(), "text" | "font" | "unknown") {
+                // (`TextAsset`, `Font`, UI Toolkit, ComputeShader, VideoClip, scripts, unknown),
+                // without extracting textures, shaders, audio, or models resolved directly from APK.
+                if matches!(
+                    a.kind.as_str(),
+                    "text"
+                        | "font"
+                        | "uxml"
+                        | "uss"
+                        | "tss"
+                        | "compute"
+                        | "video"
+                        | "script"
+                        | "unknown"
+                ) {
                     let _ = ensure_extracted_asset(&a.pack_path, &a.local_file);
                 }
                 let reply = serde_json::json!({
@@ -1888,7 +1902,7 @@ pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
     format: i32,
     width: u32,
     height: u32,
-    _flags: u32,
+    flags: u32,
     blocks: *const u8,
     blocks_len: i64,
     out_buf: *mut NativeBuffer,
@@ -1900,6 +1914,13 @@ pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
     if blocks.is_null() || blocks_len <= 0 || width == 0 || height == 0 {
         let msg = b"invalid block texture decode arguments".to_vec();
         unsafe { *out_buf = NativeBuffer::from_vec(msg) };
+        return 1;
+    }
+    if flags != 0 {
+        let msg = format!(
+            "unsupported Android block texture decode flags 0x{flags:x} for format {format} ({width}x{height})"
+        );
+        unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
         return 1;
     }
     let slice = unsafe { std::slice::from_raw_parts(blocks, blocks_len as usize) };
@@ -3611,6 +3632,51 @@ mod tests {
                 .map(String::as_str),
             Some("22222222222222222222222222222222")
         );
+    }
+
+    #[test]
+    fn texture_decode_blocks_decodes_etc2_rgba8_and_rejects_unsupported_flags() {
+        let blocks = vec![0u8; 8];
+        let mut out = NativeBuffer::empty();
+        // Unity TextureFormat.ETC2_RGB = 45.
+        let rc = unsafe {
+            unbound_android_texture_decode_blocks(
+                45,
+                4,
+                4,
+                0,
+                blocks.as_ptr(),
+                blocks.len() as i64,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, 0, "expected ETC2_RGB 4x4 decode to succeed");
+        assert_eq!(out.length, 4 * 4 * 4);
+        unsafe { unbound_android_free_buffer(out) };
+
+        // Non-zero flags (float/eac16) must fail loudly instead of returning RGBA8 bytes.
+        let mut err_out = NativeBuffer::empty();
+        let rc_flags = unsafe {
+            unbound_android_texture_decode_blocks(
+                45,
+                4,
+                4,
+                1,
+                blocks.as_ptr(),
+                blocks.len() as i64,
+                &mut err_out,
+            )
+        };
+        assert_ne!(rc_flags, 0);
+        let err_msg = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                err_out.data,
+                err_out.length as usize,
+            ))
+            .into_owned()
+        };
+        assert!(err_msg.contains("unsupported Android block texture decode flags"));
+        unsafe { unbound_android_free_buffer(err_out) };
     }
 
     #[test]
