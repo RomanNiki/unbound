@@ -649,6 +649,13 @@ namespace UnityEngine.Tests
             Assert.Contains("type: 3}", outText);
             Assert.Contains("m_Text: 'different'", outText);
             Assert.Contains("m_Count: 4", outText);
+
+            // Resolve (used by MonoBehaviour script writes) also preserves original wrapped flow-map and scalar formatting.
+            var monoDocs = UnityYamlText.Parse(original);
+            int unlocated = 0;
+            monoDocs[0].Body = SceneFiles.Resolve(written.Clone(), monoDocs[0].Body, ref unlocated);
+            Assert.Equal(0, unlocated);
+            Assert.Equal(original, UnityYamlText.Write(monoDocs));
         }
     }
 }

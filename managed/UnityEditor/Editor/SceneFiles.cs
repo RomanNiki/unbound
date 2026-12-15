@@ -704,7 +704,8 @@ namespace Unbound.Runtime
 
         /// <summary>A written value whose references to assets Unbound cannot name (built-in or
         /// imported objects it has no location of) are taken from the file's value at the same
-        /// place, else written as none; <paramref name="unlocated"/> counts the latter.</summary>
+        /// place, else written as none; <paramref name="unlocated"/> counts the latter. Unchanged
+        /// scalars and flow maps preserve their original file formatting (e.g. line wrapping).</summary>
         internal static YText Resolve(YText written, YText old, ref int unlocated)
         {
             if (IsUnlocated(written))
@@ -713,6 +714,8 @@ namespace Unbound.Runtime
                 unlocated++;
                 return FlowValue("{fileID: 0}");
             }
+            if (old != null && (written.Kind == YKind.Scalar || (written.Kind == YKind.Map && written.Flow)) && SameYamlValue(old, written))
+                return old;
             if (written.Kind == YKind.Seq)
                 for (int i = 0; i < written.Items.Count; i++)
                     written.Items[i] = Resolve(written.Items[i], OldItem(written.Items[i], old, i), ref unlocated);
@@ -2332,7 +2335,8 @@ namespace Unbound.Runtime
                     m_Unwritten.Add("Lighting Settings that are no asset of the project");
                     return;
                 }
-                body.Set("m_LightingSettings", written);
+                if (!SameYamlValue(body.Get("m_LightingSettings"), written))
+                    body.Set("m_LightingSettings", written);
             }
 
             /// <summary>The file's documents Unbound made no object of: kept while their GameObject is.</summary>
