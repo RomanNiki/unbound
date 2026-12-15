@@ -57,9 +57,14 @@ namespace UnityEngine.Tests
         readonly bool m_PrevDetailedTiming = ProfilerCore.DetailedTimingEnabled;
         readonly float m_PrevListenerVolume = AudioListener.volume;
         readonly bool m_PrevListenerPause = AudioListener.pause;
+        readonly List<(string Name, NavMeshBuildSettings Settings)> m_PrevNavAgents;
+        readonly float m_PrevNavArea3Cost;
 
         public EditorGuiE017Tests()
         {
+            _ = NavMesh.GetSettingsCount();
+            m_PrevNavAgents = new List<(string Name, NavMeshBuildSettings Settings)>(NavMeshAreas.Agents);
+            m_PrevNavArea3Cost = NavMesh.GetAreaCost(3);
             EditorSession.IsPlaying = false;
             EditModeView.ShowNavMesh = false;
             EditModeView.PhysicsDebugFlags = 0;
@@ -79,6 +84,13 @@ namespace UnityEngine.Tests
             ProfilerCore.DetailedTimingEnabled = m_PrevDetailedTiming;
             AudioListener.volume = m_PrevListenerVolume;
             AudioListener.pause = m_PrevListenerPause;
+            NavMeshAreas.Agents.Clear();
+            NavMeshAreas.Agents.AddRange(m_PrevNavAgents);
+            NavMesh.SetAreaCost(3, m_PrevNavArea3Cost);
+            if (SceneRegistry.Active != null)
+                SceneNavMesh.SetBakedData(SceneRegistry.Active, null);
+            NavMesh.RemoveAllNavMeshData();
+            NavWorld.RefreshNow();
             EditorSession.IsPlaying = m_PrevPlaying;
             Undo.ClearAll();
             Selection.objects = Array.Empty<Object>();
