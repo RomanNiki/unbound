@@ -1434,9 +1434,6 @@ fn scan_ios_plugins_with_skipped(
                 }
             }
 
-            // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives and
-            // frameworks often ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) or an
-            // incomplete `arm64` Simulator slice. When an `iphonesimulator` static archive lacks a
             // For Apple Silicon iOS Simulator builds, static archives that lack a complete `arm64`
             // Simulator slice can still link and run natively when either a sibling `iphoneos`
             // `arm64` archive (e.g. `iphonesimulator/` paired with `iphoneos/`) or the archive
@@ -3521,11 +3518,29 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
         .with_context(|| format!("stat archive {}", src.display()))?
         .len();
     let slice_range = if let Some(slices) = read_fat_slices(&mut file, file_len) {
-        let (_, off, sz) = slices
+        let arm64_slices: Vec<(u64, u64)> = slices
+            .iter()
+            .copied()
+            .filter(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        let peer_slices: Vec<(u64, u64)> = slices
             .into_iter()
-            .find(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
-            .with_context(|| format!("no arm64 slice in universal archive {}", src.display()))?;
-        (off, sz)
+            .filter(|(cpu, _, _)| *cpu != MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        arm64_slices
+            .into_iter()
+            .find(|&(off, sz)| {
+                ar_slice_is_retaggable_arm64(&mut file, off, sz)
+                    && arm64_ar_slice_is_complete_against_peers(&mut file, off, sz, &peer_slices)
+            })
+            .with_context(|| {
+                format!(
+                    "no complete retaggable arm64 slice in universal archive {}",
+                    src.display()
+                )
+            })?
     } else {
         (0, file_len)
     };
@@ -3549,11 +3564,13 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
             break;
         }
         let raw_name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim();
-        let member_size: usize = std::str::from_utf8(&hdr[48..58])
+        let Ok(member_size) = std::str::from_utf8(&hdr[48..58])
             .unwrap_or("")
             .trim()
-            .parse()
-            .unwrap_or(0);
+            .parse::<usize>()
+        else {
+            break;
+        };
         let payload_start = pos + 60;
         let Some(payload_end) = payload_start.checked_add(member_size) else {
             break;

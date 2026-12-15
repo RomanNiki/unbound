@@ -1340,10 +1340,11 @@ impl NormFormatCaps {
         msaa_sample_mask: 0,
     };
 
-    /// Clamps a requested MSAA sample count down to the highest supported power-of-two sample
-    /// count `<= requested` for this device's render-target formats. Devices such as Apple Metal
-    /// iOS GPUs support `[1, 4]` without `2`, so requesting `2` safely falls back to `1` and
-    /// requesting `8` falls back to `4` across both color and depth attachments.
+    /// Clamps a requested MSAA sample count (rounded up to the next power of two in `[1, 8]`)
+    /// down to the highest supported power-of-two sample count for this device's render-target
+    /// formats. Devices such as Apple Metal iOS GPUs support `[1, 4]` without `2`, so requesting
+    /// `2` safely falls back to `1` and requesting `8` falls back to `4` across both color and
+    /// depth attachments.
     pub fn resolve_msaa_samples(&self, requested: u32) -> u32 {
         let mut samples = requested.clamp(1, 8).next_power_of_two().min(8);
         if self.msaa_sample_mask == 0 {
@@ -1394,7 +1395,9 @@ impl NormFormatCaps {
             mask
         };
         let mut msaa_sample_mask = format_msaa_mask(wgpu::TextureFormat::Rgba8Unorm)
+            & format_msaa_mask(wgpu::TextureFormat::Bgra8Unorm)
             & format_msaa_mask(wgpu::TextureFormat::Rgba16Float)
+            & format_msaa_mask(wgpu::TextureFormat::Depth24PlusStencil8)
             & format_msaa_mask(wgpu::TextureFormat::Depth32Float);
         if packed_float_target {
             msaa_sample_mask &= format_msaa_mask(wgpu::TextureFormat::Rg11b10Ufloat);
