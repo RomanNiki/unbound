@@ -163,6 +163,7 @@ impl EditSession {
         mut self,
         max_frames: Option<u32>,
         screenshot: Option<PathBuf>,
+        mut overlay: Option<Box<dyn unbound_app::overlay::EditorOverlay>>,
     ) -> Result<()> {
         if screenshot.is_some() && self.headless_renderer.is_none() {
             self.finish_shutdown();
@@ -180,6 +181,19 @@ impl EditSession {
             } else {
                 stepped_frames = 1;
                 self.sync_status_from_managed();
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.set_hierarchy_revision(unbound_runtime::hierarchy_revision());
+                    bridge.set_has_custom_windows(unbound_runtime::has_custom_editor_windows());
+                }
+                if let (Some(renderer), Some(ov)) =
+                    (self.headless_renderer.as_ref(), overlay.as_deref_mut())
+                {
+                    let _ = renderer.step_overlay_frame(
+                        ov,
+                        self.width.max(1) as u32,
+                        self.height.max(1) as u32,
+                    );
+                }
             }
         }
 
@@ -192,7 +206,7 @@ impl EditSession {
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
                 );
-                if is_playing || max_frames.is_some() {
+                if is_playing || max_frames.is_some() || overlay.is_some() {
                     self.drain_commands();
                 } else {
                     // In idle Edit mode, block briefly for immediate <1 ms MCP response with near-zero CPU.
@@ -217,14 +231,38 @@ impl EditSession {
 
             self.advance_pending_after_frame();
             self.sync_play_state_from_atomic();
+            if let Some(bridge) = self.gui_bridge.as_ref() {
+                bridge.set_hierarchy_revision(unbound_runtime::hierarchy_revision());
+                bridge.set_has_custom_windows(unbound_runtime::has_custom_editor_windows());
+            }
+            if let (Some(renderer), Some(ov)) =
+                (self.headless_renderer.as_ref(), overlay.as_deref_mut())
+            {
+                let _ = renderer.step_overlay_frame(
+                    ov,
+                    self.width.max(1) as u32,
+                    self.height.max(1) as u32,
+                );
+            }
+        }
+
+        if overlay.is_some() {
+            // Drain any final native GUI reads requested by the last UI frame before capture.
+            self.drain_commands();
         }
 
         let capture_result = if let Some(path) = screenshot.as_deref() {
-            match self.headless_renderer.as_ref() {
-                Some(renderer) => {
+            match (self.headless_renderer.as_ref(), overlay.as_deref_mut()) {
+                (Some(renderer), Some(ov)) => renderer.capture_overlay_png(
+                    ov,
+                    self.width.max(1) as u32,
+                    self.height.max(1) as u32,
+                    path,
+                ),
+                (Some(renderer), None) => {
                     renderer.capture_png(self.width.max(1) as u32, self.height.max(1) as u32, path)
                 }
-                None => Err(anyhow::anyhow!(
+                (None, _) => Err(anyhow::anyhow!(
                     "headless edit --screenshot requires an initialized offscreen GPU renderer"
                 )),
             }
@@ -232,6 +270,9 @@ impl EditSession {
             Ok(())
         };
 
+        if let Some(mut ov) = overlay {
+            ov.shutdown();
+        }
         self.finish_shutdown();
         capture_result
     }

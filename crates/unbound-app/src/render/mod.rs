@@ -670,8 +670,8 @@ impl Presenter {
             .preview_params
             .get_or_insert_with(|| present_params(&self.device))
             .clone();
-        // channel_mask: 0=RGBA(checker), 1=RGB, 2=R, 3=G, 4=B, 5=A -> shader mode.w 1..=6.
-        let shader_ch = f32::from(channel_mask.min(5) + 1);
+        // channel_mask: 0=RGBA(checker), 1=RGB, 2=R, 3=G, 4=B, 5=A, 6=premultiplied RGBA -> shader mode.w 1..=7.
+        let shader_ch = f32::from(channel_mask.min(6) + 1);
         let mode = [
             if preview.gamma_source { 1.0 } else { 0.0 },
             if target_format.is_srgb() { 1.0 } else { 0.0 },
@@ -1505,6 +1505,143 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
             target_format,
         )
     }
+
+    fn blit_published_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+        channel_mask: u8,
+        mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        if expected_handle == 0 {
+            return None;
+        }
+        let tex = self
+            .thumbnail_texs
+            .iter()
+            .rev()
+            .find(|t| t.handle == expected_handle)
+            .or_else(|| self.preview_tex.filter(|p| p.handle == expected_handle))?;
+        blit_published_texture_stateless(
+            &self.presenter.device,
+            &self.presenter.queue,
+            &mut self.presenter.pipelines,
+            &self.presenter.sampler,
+            tex,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
+            channel_mask,
+            mip_level,
+        )
+    }
+}
+
+/// Blits a published texture into `target_view` using a dedicated uniform buffer so multiple
+/// textures with different channel masks can safely share one `CommandEncoder` without overwriting
+/// each other's uniform state prior to submission.
+#[allow(clippy::too_many_arguments)]
+fn blit_published_texture_stateless(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &mut Pipelines,
+    sampler: &wgpu::Sampler,
+    tex: &PublishedPreviewTexture,
+    encoder: &mut wgpu::CommandEncoder,
+    target_view: &wgpu::TextureView,
+    target_size: (u32, u32),
+    target_format: wgpu::TextureFormat,
+    channel_mask: u8,
+    mip_level: u32,
+) -> Option<(u32, u32, u32)> {
+    let fmt = tex.texture.format();
+    if !matches!(
+        fmt.sample_type(None, Some(device.features())),
+        Some(wgpu::TextureSampleType::Float { filterable: true })
+    ) {
+        return None;
+    }
+    let mip = mip_level.min(tex.mip_count.saturating_sub(1));
+    let pipeline = pipelines.blit(device, target_format);
+    let params = present_params(device);
+    let shader_ch = f32::from(channel_mask.min(6) + 1);
+    let mode = [
+        if tex.gamma_source { 1.0f32 } else { 0.0 },
+        if target_format.is_srgb() { 1.0 } else { 0.0 },
+        if tex.top_down { 1.0 } else { 0.0 },
+        shader_ch,
+    ];
+    queue.write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+    let view = tex.texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("unbound editor published texture view"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_mip_level: mip,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+        ..Default::default()
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound editor published texture blit"),
+        layout: &pipelines.blit_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    });
+    let clear = if channel_mask == 6 {
+        wgpu::Color::TRANSPARENT
+    } else {
+        wgpu::Color {
+            r: 0.14,
+            g: 0.14,
+            b: 0.15,
+            a: 1.0,
+        }
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("unbound editor published texture blit"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let present_src = if tex.is_render_target {
+        (tex.width.max(1), tex.height.max(1))
+    } else {
+        target_size
+    };
+    draw_present(
+        &mut pass,
+        (&pipeline, &bind_group),
+        target_size,
+        present_src,
+        false,
+    );
+    Some((tex.width, tex.height, tex.mip_count))
 }
 
 // OpenGL can support texture views without supporting alternate surface views.
@@ -2033,6 +2170,329 @@ pub(crate) fn capture_latest_png(
     let image = image?;
     write_png(&image, path)?;
     tracing::info!("headless screenshot written to {}", path.display());
+    Ok(())
+}
+
+struct HeadlessOverlayBlitter<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    pipelines: &'a mut Pipelines,
+    sampler: &'a wgpu::Sampler,
+    frame: Option<&'a Presented>,
+    scene_frame: Option<&'a Presented>,
+    game_frame: Option<&'a Presented>,
+    preview_tex: Option<&'a PublishedPreviewTexture>,
+    thumbnail_texs: &'a [PublishedPreviewTexture],
+}
+
+impl HeadlessOverlayBlitter<'_> {
+    fn blit_presented(
+        &mut self,
+        presented: &Presented,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) {
+        let params = present_params(self.device);
+        self.queue.write_buffer(
+            &params,
+            0,
+            bytemuck::cast_slice(&present_mode(presented, target_format.is_srgb())),
+        );
+        let bind_group = create_present_bind_group(
+            self.device,
+            &self.pipelines.blit_layout,
+            self.sampler,
+            presented,
+            &params,
+        );
+        let pipeline = self.pipelines.blit(self.device, target_format);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unbound headless overlay viewport blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draw_present(
+            &mut pass,
+            (&pipeline, &bind_group),
+            target_size,
+            presented.size,
+            false,
+        );
+    }
+}
+
+impl crate::overlay::ViewportBlitter for HeadlessOverlayBlitter<'_> {
+    fn blit_latest_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(frame) = self.frame else {
+            return false;
+        };
+        self.blit_presented(frame, encoder, target_view, target_size, target_format);
+        true
+    }
+
+    fn blit_scene_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(frame) = self.scene_frame else {
+            return false;
+        };
+        self.blit_presented(frame, encoder, target_view, target_size, target_format);
+        true
+    }
+
+    fn blit_game_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(frame) = self.game_frame else {
+            return false;
+        };
+        self.blit_presented(frame, encoder, target_view, target_size, target_format);
+        true
+    }
+
+    fn blit_preview_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+        channel_mask: u8,
+        mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let preview = self.preview_tex?;
+        if expected_handle != 0 && preview.handle != expected_handle {
+            return None;
+        }
+        blit_published_texture_stateless(
+            self.device,
+            self.queue,
+            self.pipelines,
+            self.sampler,
+            preview,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
+            channel_mask,
+            mip_level,
+        )
+    }
+
+    fn blit_thumbnail_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+    ) -> Option<(u32, u32)> {
+        if expected_handle == 0 {
+            return None;
+        }
+        let thumb = self
+            .thumbnail_texs
+            .iter()
+            .rev()
+            .find(|t| t.handle == expected_handle)?;
+        blit_published_texture_stateless(
+            self.device,
+            self.queue,
+            self.pipelines,
+            self.sampler,
+            thumb,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
+            0,
+            0,
+        )
+        .map(|(w, h, _)| (w, h))
+    }
+
+    fn blit_published_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+        channel_mask: u8,
+        mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        if expected_handle == 0 {
+            return None;
+        }
+        let tex = self
+            .thumbnail_texs
+            .iter()
+            .rev()
+            .find(|t| t.handle == expected_handle)
+            .or_else(|| self.preview_tex.filter(|p| p.handle == expected_handle))?;
+        blit_published_texture_stateless(
+            self.device,
+            self.queue,
+            self.pipelines,
+            self.sampler,
+            tex,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
+            channel_mask,
+            mip_level,
+        )
+    }
+}
+
+/// Renders one headless offscreen frame of `overlay` (optionally saving it to `capture_path`).
+pub(crate) fn render_headless_overlay(
+    resources: &device::RenderResources,
+    captures: &WindowCaptures,
+    overlay: &mut dyn crate::overlay::EditorOverlay,
+    size: (u32, u32),
+    capture_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    captures.backend.flush();
+    let frame = captures.latest.lock().unwrap().clone();
+    let scene_frame = captures.latest_scene.lock().unwrap().clone();
+    let game_frame = captures.latest_game.lock().unwrap().clone();
+    let preview_tex = captures.latest_preview.lock().unwrap().clone();
+    let thumbnail_texs = captures.latest_thumbnails.lock().unwrap().clone();
+    let (width, height) = (size.0.max(1), size.1.max(1));
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound headless overlay target"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = resources.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("unbound headless overlay sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let mut pipelines = Pipelines::new(&resources.device, resources.pipeline_cache.clone());
+    let ctx = crate::overlay::HeadlessOverlayRenderContext {
+        device: &resources.device,
+        queue: &resources.queue,
+        target_view: &texture_view,
+        target_size: (width, height),
+        target_format: format,
+        has_engine_frame: frame.is_some(),
+        engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
+        has_scene_frame: scene_frame.is_some(),
+        scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
+        has_game_frame: game_frame.is_some(),
+        game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
+    };
+    let mut blitter = HeadlessOverlayBlitter {
+        device: &resources.device,
+        queue: &resources.queue,
+        pipelines: &mut pipelines,
+        sampler: &sampler,
+        frame: frame.as_ref(),
+        scene_frame: scene_frame.as_ref(),
+        game_frame: game_frame.as_ref(),
+        preview_tex: preview_tex.as_ref(),
+        thumbnail_texs: &thumbnail_texs,
+    };
+    overlay.render_headless_frame(&ctx, &mut blitter);
+
+    let Some(path) = capture_path else {
+        return Ok(());
+    };
+    let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound headless overlay capture"),
+        size: u64::from(row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = resources
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("unbound headless overlay copy"),
+        });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        extent,
+    );
+    resources.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    resources
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| {
+            anyhow::anyhow!("polling GPU device for headless overlay screenshot failed: {e}")
+        })?;
+    rx.recv()
+        .context("headless overlay screenshot readback channel closed")?
+        .map_err(|e| anyhow::anyhow!("mapping headless overlay screenshot buffer failed: {e}"))?;
+    let image = {
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            anyhow::anyhow!("reading mapped headless overlay screenshot buffer failed: {e}")
+        })?;
+        rgba_rows(&mapped, width, height, row_bytes, format)
+    };
+    buffer.unmap();
+    let image = image?;
+    write_png(&image, path)?;
+    tracing::info!(
+        "headless editor overlay screenshot written to {}",
+        path.display()
+    );
     Ok(())
 }
 

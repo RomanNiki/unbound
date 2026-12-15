@@ -526,6 +526,40 @@ impl HeadlessRenderer {
         render::capture_latest_png(&self.resources, &self.captures, (width, height), path)
     }
 
+    /// Runs one headless offscreen GPU pass of `overlay` (driving UI state/bridge requests and
+    /// GPU texture blits without creating a native OS window).
+    pub fn step_overlay_frame(
+        &self,
+        overlay: &mut dyn overlay::EditorOverlay,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        render::render_headless_overlay(
+            &self.resources,
+            &self.captures,
+            overlay,
+            (width, height),
+            None,
+        )
+    }
+
+    /// Renders `overlay` offscreen on the GPU and writes the full Editor UI frame to `path`.
+    pub fn capture_overlay_png(
+        &self,
+        overlay: &mut dyn overlay::EditorOverlay,
+        width: u32,
+        height: u32,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        render::render_headless_overlay(
+            &self.resources,
+            &self.captures,
+            overlay,
+            (width, height),
+            Some(path),
+        )
+    }
+
     /// Drains any queued render-thread work and flushes persistent Metal PSO binary archives and
     /// Vulkan pipeline caches to disk. Safe to call multiple times (logs the Metal summary once).
     pub fn flush_caches(&mut self) {

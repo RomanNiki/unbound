@@ -2191,7 +2191,7 @@ impl UnityRenderer {
                         if let Some(pos) = guard.iter().position(|e| e.handle == handle) {
                             guard[pos] = entry;
                         } else {
-                            if guard.len() >= 16 {
+                            if guard.len() >= 64 {
                                 guard.remove(0);
                             }
                             guard.push(entry);

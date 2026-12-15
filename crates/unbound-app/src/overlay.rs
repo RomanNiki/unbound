@@ -122,6 +122,21 @@ pub struct OverlayRenderContext<'a> {
     pub cursor_locked: bool,
 }
 
+/// GPU surface & frame metadata supplied to [`EditorOverlay::render_headless_frame`].
+pub struct HeadlessOverlayRenderContext<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub target_view: &'a wgpu::TextureView,
+    pub target_size: (u32, u32),
+    pub target_format: wgpu::TextureFormat,
+    pub has_engine_frame: bool,
+    pub engine_frame_size: (u32, u32),
+    pub has_scene_frame: bool,
+    pub scene_frame_size: (u32, u32),
+    pub has_game_frame: bool,
+    pub game_frame_size: (u32, u32),
+}
+
 /// Helper passed to [`EditorOverlay::render`] so the UI can blit the engine's latest
 /// rendered 3D/2D frame (with exact gamma/sRGB and Y-flip handling) into its own offscreen
 /// `wgpu::Texture` registered with the UI renderer.
@@ -185,6 +200,25 @@ pub trait ViewportBlitter {
     ) -> Option<(u32, u32)> {
         None
     }
+
+    /// Blits any published native GPU texture (`expected_handle`, searched in both published
+    /// thumbnails/custom textures and the active asset preview) into `target_view` with zero CPU
+    /// pixel readback. `channel_mask`: `0 = RGBA (checkerboard)`, `1 = RGB`, `2 = R`, `3 = G`,
+    /// `4 = B`, `5 = A`, `6 = premultiplied RGBA (transparent)`.
+    /// Returns `Some((tex_width, tex_height, mip_count))` on success.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_published_texture(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target_view: &wgpu::TextureView,
+        _target_size: (u32, u32),
+        _target_format: wgpu::TextureFormat,
+        _expected_handle: u64,
+        _channel_mask: u8,
+        _mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        None
+    }
 }
 
 /// Native GPU overlay rendered over (and embedding) the engine's live viewport.
@@ -212,6 +246,15 @@ pub trait EditorOverlay: 'static {
 
     /// Records and submits the GPU UI pass targeting `ctx.target_view`.
     fn render(&mut self, ctx: &OverlayRenderContext<'_>, blitter: &mut dyn ViewportBlitter);
+
+    /// Records and submits one headless offscreen GPU UI pass targeting `ctx.target_view` without
+    /// requiring a native OS window (used by `unbound edit --headless --screenshot`).
+    fn render_headless_frame(
+        &mut self,
+        _ctx: &HeadlessOverlayRenderContext<'_>,
+        _blitter: &mut dyn ViewportBlitter,
+    ) {
+    }
 
     fn on_resize(&mut self, width: u32, height: u32);
 

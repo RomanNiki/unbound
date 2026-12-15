@@ -2633,6 +2633,26 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         if let Some(fps) = edit.fixed_fps {
             game.fix_frame_rate(fps);
         }
+        let (headless_bridge, headless_overlay): (
+            Option<std::sync::Arc<unbound_editor_ui::EditorBridge>>,
+            Option<Box<dyn unbound_app::overlay::EditorOverlay>>,
+        ) = if screenshot.is_some() {
+            let initial_theme = edit
+                .theme
+                .as_deref()
+                .and_then(unbound_editor_ui::ThemePreset::from_name)
+                .unwrap_or(unbound_editor_ui::ThemePreset::Noir);
+            let gui_bridge = unbound_editor_ui::EditorBridge::new(mcp.shared().clone());
+            let reopen_hub_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let editor_overlay = unbound_editor_ui::EditorApp::new(
+                gui_bridge.clone(),
+                initial_theme,
+                reopen_hub_flag,
+            );
+            (Some(gui_bridge), Some(Box::new(editor_overlay)))
+        } else {
+            (None, None)
+        };
         let session = crate::edit_session::EditSession::new(
             game,
             mcp,
@@ -2643,9 +2663,9 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             width,
             height,
             headless_renderer,
-            None,
+            headless_bridge,
         );
-        return session.run_headless_loop(frames, screenshot);
+        return session.run_headless_loop(frames, screenshot, headless_overlay);
     }
 
     // Record opened project in Unbound Hub's recent projects store.

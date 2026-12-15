@@ -7,7 +7,8 @@ struct Params {
     // y: 1 when the output is an sRGB format (the hardware encodes on write),
     // z: 1 when the intermediate's rows are stored top-down,
     // w: 0 normal present blit, 1 preview RGBA (over checker), 2 preview RGB,
-    //    3 preview R, 4 preview G, 5 preview B, 6 preview A.
+    //    3 preview R, 4 preview G, 5 preview B, 6 preview A,
+    //    7 straight-to-premultiplied RGBA (preserves alpha for egui compositing).
     mode: vec4<f32>,
 }
 
@@ -70,6 +71,9 @@ fn fs_blit(in: Out) -> @location(0) vec4<f32> {
     } else if ch == 6 {
         let a = clamp(c.a, 0.0, 1.0);
         return vec4<f32>(vec3<f32>(a), 1.0);
+    } else if ch == 7 {
+        let a = clamp(c.a, 0.0, 1.0);
+        return vec4<f32>(rgb * a, a);
     }
     return vec4<f32>(rgb, 1.0);
 }

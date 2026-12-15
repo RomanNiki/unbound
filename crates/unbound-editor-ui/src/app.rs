@@ -28,9 +28,9 @@ use std::{
     time::{Duration, Instant},
 };
 use unbound_app::overlay::{
-    EditorOverlay, MonitorWorkArea, OverlayRenderContext, OverlayViewportRouting,
-    SecondaryWindowCommand, SecondaryWindowGeometry, SecondaryWindowId, SecondaryWindowSpec,
-    ViewportBlitter,
+    EditorOverlay, HeadlessOverlayRenderContext, MonitorWorkArea, OverlayRenderContext,
+    OverlayViewportRouting, SecondaryWindowCommand, SecondaryWindowGeometry, SecondaryWindowId,
+    SecondaryWindowSpec, ViewportBlitter,
 };
 use winit::{event::WindowEvent, window::Window};
 
@@ -3665,6 +3665,65 @@ impl EditorOverlay for EditorApp {
         self.state.ui_ms_smoothed = self.state.ui_ms_smoothed * 0.9 + ui_ms * 0.1;
     }
 
+    fn render_headless_frame(
+        &mut self,
+        ctx: &HeadlessOverlayRenderContext<'_>,
+        blitter: &mut dyn ViewportBlitter,
+    ) {
+        if self.renderer.is_none() {
+            self.renderer = Some(Self::renderer(ctx.device, ctx.target_format));
+        }
+        if self.state.theme_dirty {
+            self.state.theme.apply_to_egui(&self.ctx);
+            self.state.theme_dirty = false;
+        }
+        // In headless frame-stepped mode, frames run in milliseconds so expire the wall-clock
+        // custom-window poll throttle whenever custom windows exist.
+        if (self.bridge.has_custom_windows() || !self.state.custom_windows.is_empty())
+            && !self.custom_windows_in_flight
+        {
+            self.state.last_custom_window_poll = Instant::now() - Duration::from_secs(1);
+        }
+        self.sync_shared_and_responses(true);
+        self.dispatch_bridge_requests();
+
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unbound editor headless ui frame"),
+            });
+        self.update_shared_gpu_targets_inner(
+            ctx.device,
+            1.0,
+            ctx.target_size,
+            ctx.has_scene_frame,
+            ctx.scene_frame_size,
+            ctx.has_game_frame,
+            ctx.game_frame_size,
+            blitter,
+            &mut encoder,
+        );
+        self.last_gpu_blit_step = self.step_counter;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(ctx.target_size.0 as f32, ctx.target_size.1 as f32),
+            )),
+            ..Default::default()
+        };
+        let full_output = self.ui_frame(raw_input);
+        self.paint_frame(
+            ctx.device,
+            ctx.queue,
+            encoder,
+            ctx.target_view,
+            ctx.target_size,
+            full_output,
+            None,
+        );
+    }
+
     fn on_resize(&mut self, _width: u32, _height: u32) {
         self.play_ui_cache_dirty = true;
     }
@@ -3705,6 +3764,32 @@ impl EditorApp {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         let fallback_ppp = self.effective_pixels_per_point(ctx.window);
+        self.update_shared_gpu_targets_inner(
+            ctx.device,
+            fallback_ppp,
+            ctx.target_size,
+            ctx.has_scene_frame,
+            ctx.scene_frame_size,
+            ctx.has_game_frame,
+            ctx.game_frame_size,
+            blitter,
+            encoder,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_shared_gpu_targets_inner(
+        &mut self,
+        device: &wgpu::Device,
+        fallback_ppp: f32,
+        target_size: (u32, u32),
+        has_scene_frame: bool,
+        scene_frame_size: (u32, u32),
+        has_game_frame: bool,
+        game_frame_size: (u32, u32),
+        blitter: &mut dyn ViewportBlitter,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let scene_ppp = if self.scene_viewport_ppp.is_finite() && self.scene_viewport_ppp > 0.0 {
             self.scene_viewport_ppp
         } else {
@@ -3722,10 +3807,10 @@ impl EditorApp {
             .scene_viewport_rect
             .map(|r| compute_viewport_routing_rect(r, scene_ppp).1)
             .unwrap_or_else(|| {
-                if ctx.scene_frame_size.0 >= 64 && ctx.scene_frame_size.1 >= 64 {
-                    ctx.scene_frame_size
+                if scene_frame_size.0 >= 64 && scene_frame_size.1 >= 64 {
+                    scene_frame_size
                 } else {
-                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                    (target_size.0.max(64), target_size.1.max(64))
                 }
             });
         let game_desired = self
@@ -3733,22 +3818,22 @@ impl EditorApp {
             .game_viewport_rect
             .map(|r| self.game_viewport_size_px(r, game_ppp))
             .unwrap_or_else(|| {
-                if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
-                    ctx.game_frame_size
+                if game_frame_size.0 >= 64 && game_frame_size.1 >= 64 {
+                    game_frame_size
                 } else {
-                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                    (target_size.0.max(64), target_size.1.max(64))
                 }
             });
 
         if let Some(renderer) = self.renderer.as_mut() {
-            if ctx.has_scene_frame
+            if has_scene_frame
                 && (scene_visible || self.scene_viewport_target.is_none())
                 && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
                     Self::ensure_named_viewport_target(
                         renderer,
                         &mut self.scene_viewport_target,
                         "unbound editor scene viewport target",
-                        ctx.device,
+                        device,
                         scene_desired,
                     )
                 && blitter.blit_scene_frame(encoder, vp_view, vp_size, vp_fmt)
@@ -3758,14 +3843,14 @@ impl EditorApp {
                 self.state.viewport_texture_id = Some(egui_id);
                 self.state.viewport_texture_size = vp_size;
             }
-            if ctx.has_game_frame
+            if has_game_frame
                 && (game_visible || self.game_viewport_target.is_none())
                 && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
                     Self::ensure_named_viewport_target(
                         renderer,
                         &mut self.game_viewport_target,
                         "unbound editor game viewport target",
-                        ctx.device,
+                        device,
                         game_desired,
                     )
                 && blitter.blit_game_frame(encoder, vp_view, vp_size, vp_fmt)
@@ -3803,7 +3888,7 @@ impl EditorApp {
                         renderer,
                         &mut self.asset_preview_target,
                         "unbound editor asset preview target",
-                        ctx.device,
+                        device,
                         pv_desired,
                     )
                     && blitter
@@ -3825,7 +3910,7 @@ impl EditorApp {
             // Blit any newly rendered Project Browser GPU thumbnails into cached egui_wgpu slots.
             self.state.project_frame_counter = self.frame_counter;
             self.state.project_thumbnails.process_pending_blits(
-                ctx.device,
+                device,
                 renderer,
                 encoder,
                 blitter,
