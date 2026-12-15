@@ -5738,9 +5738,21 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.contains("[Serializable")
-            || trimmed.contains("[System.Serializable")
-            || trimmed.contains("Serializable]")
+        if trimmed.starts_with('[')
+            && (trimmed.contains("[Serializable")
+                || trimmed.contains("[System.Serializable")
+                || trimmed.contains("Serializable]")
+                || trimmed
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                    .any(|tok| {
+                        matches!(
+                            tok,
+                            "Serializable"
+                                | "SerializableAttribute"
+                                | "System.Serializable"
+                                | "System.SerializableAttribute"
+                        )
+                    }))
         {
             pending_serializable = true;
         }
@@ -7794,6 +7806,8 @@ fn compile_ios_scripts(
             #[serde(default)]
             types: Vec<ScannedPluginType>,
             #[serde(default)]
+            serializable_types: Vec<ScannedPluginType>,
+            #[serde(default)]
             root_assemblies: Vec<String>,
             #[serde(default)]
             initializer_assemblies: Vec<String>,
@@ -7809,6 +7823,15 @@ fn compile_ios_scripts(
                 if !ty.assembly.is_empty() && !ty.full_name.is_empty() {
                     result
                         .root_types
+                        .entry(ty.assembly)
+                        .or_default()
+                        .insert(ty.full_name);
+                }
+            }
+            for ty in resp.serializable_types {
+                if !ty.assembly.is_empty() && !ty.full_name.is_empty() {
+                    result
+                        .serializable_types
                         .entry(ty.assembly)
                         .or_default()
                         .insert(ty.full_name);
@@ -10448,6 +10471,16 @@ PluginImporter:
                 "Example.Net.OuterHost+NestedA+DeepB".to_string(),
                 "Example.Net.TopWithChild".to_string(),
                 "Example.Net.TopWithChild+ChildCfg".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_serializable_type_names(
+                "[CustomTag(42), Serializable, OtherAttr]\npublic partial class CombinedAttrConfig {}\n[AttrA, System.SerializableAttribute, AttrB]\npublic struct CombinedAttrStruct {}",
+                "Example.Cfg"
+            ),
+            vec![
+                "Example.Cfg.CombinedAttrConfig".to_string(),
+                "Example.Cfg.CombinedAttrStruct".to_string(),
             ]
         );
 

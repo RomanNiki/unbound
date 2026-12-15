@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Unbound.Compiler;
@@ -132,6 +133,7 @@ internal sealed class ScannedPluginType
 internal sealed class ScanPluginTypesResponse
 {
     public List<ScannedPluginType> Types { get; set; } = new();
+    public List<ScannedPluginType> SerializableTypes { get; set; } = new();
     public List<string> RootAssemblies { get; set; } = new();
     public List<string> InitializerAssemblies { get; set; } = new();
     public Dictionary<string, List<string>> AssemblyReferences { get; set; } = new(StringComparer.Ordinal);
@@ -899,6 +901,8 @@ public static class BuildCallbacksHost
                 hierarchyScanPaths.Add(dllPath);
         }
 
+        var definedTypesByAsm = new Dictionary<string, (string CanonicalAsm, HashSet<string> Types)>(StringComparer.OrdinalIgnoreCase);
+
         foreach (string dllPath in hierarchyScanPaths)
         {
             bool fromPluginDll = pluginPathSet.Contains(Path.GetFullPath(dllPath));
@@ -912,14 +916,24 @@ public static class BuildCallbacksHost
                     ? reader.GetString(reader.GetAssemblyDefinition().Name)
                     : Path.GetFileNameWithoutExtension(dllPath);
 
+                if (!definedTypesByAsm.TryGetValue(asmName, out var asmTypes))
+                {
+                    asmTypes = (asmName, new HashSet<string>(StringComparer.Ordinal));
+                    definedTypesByAsm[asmName] = asmTypes;
+                }
+
                 foreach (var handle in reader.TypeDefinitions)
                 {
                     var td = reader.GetTypeDefinition(handle);
-                    if (td.BaseType.IsNil) continue;
+                    string rawName = reader.GetString(td.Name);
+                    if (rawName == "<Module>" || rawName.Contains('<'))
+                        continue;
                     string fullName = GetFullTypeName(reader, handle);
                     if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                         continue;
-                    string simpleName = reader.GetString(td.Name);
+                    asmTypes.Types.Add(fullName);
+                    if (td.BaseType.IsNil) continue;
+                    string simpleName = rawName;
                     bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0
                         || (td.Attributes & TypeAttributes.Interface) != 0;
                     if (ResolveBaseTypeName(reader, td.BaseType, out string? baseFull, out string? baseSimple)
@@ -994,6 +1008,7 @@ public static class BuildCallbacksHost
             : request.DllPaths;
         var rootAsmSet = new HashSet<string>(StringComparer.Ordinal);
         var initAsmSet = new HashSet<string>(StringComparer.Ordinal);
+        var serializableMatched = new HashSet<(string, string)>();
         var preservedAbstractBases = new HashSet<string>(StringComparer.Ordinal);
         var abstractBaseNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var e in entries)
@@ -1055,6 +1070,7 @@ public static class BuildCallbacksHost
                 }
 
                 int preservedInAsm = 0;
+                bool scanSerializableInAsm = !IsSystemOrUnityEngineAssembly(asmName);
                 foreach (var handle in reader.TypeDefinitions)
                 {
                     var td = reader.GetTypeDefinition(handle);
@@ -1065,6 +1081,7 @@ public static class BuildCallbacksHost
                     if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                         continue;
 
+                    bool isInterface = (td.Attributes & TypeAttributes.Interface) != 0;
                     bool isConcreteType = (td.Attributes & (TypeAttributes.Abstract | TypeAttributes.Interface)) == 0;
                     bool preserveType = HasUnityPreserveAttribute(reader, td.GetCustomAttributes(), out bool hasInit);
                     bool hasExplicitPreserve = preserveType;
@@ -1117,8 +1134,10 @@ public static class BuildCallbacksHost
                     if (hasInit && initAsmSet.Add(asmName))
                         response.InitializerAssemblies.Add(asmName);
 
+                    typeBaseByKey.TryGetValue((asmName, fullName), out string? directBase);
+
                     if (hasExplicitPreserve && isConcreteType
-                        && typeBaseByKey.TryGetValue((asmName, fullName), out string? directBase)
+                        && directBase != null
                         && abstractBaseNames.Contains(directBase))
                     {
                         preservedAbstractBases.Add(directBase);
@@ -1136,10 +1155,52 @@ public static class BuildCallbacksHost
                             });
                         }
                     }
+                    else if (scanSerializableInAsm
+                        && !isInterface
+                        && (td.Attributes & TypeAttributes.Serializable) != 0
+                        && !fullName.Contains('`')
+                        && !IsExcludedSerializableBase(directBase)
+                        && !matched.Contains((asmName, fullName))
+                        && serializableMatched.Add((asmName, fullName)))
+                    {
+                        // Preserve fields and constructors on [Serializable] user/plugin classes &
+                        // structs (including abstract bases holding serialized fields) so
+                        // BinaryFormatter, JsonUtility, and reflection-based config serializers
+                        // work under NativeAOT full trimming.
+                        response.SerializableTypes.Add(new ScannedPluginType
+                        {
+                            Assembly = asmName,
+                            FullName = fullName,
+                        });
+                    }
                 }
 
                 if ((asmPreserve || (asmAlwaysLink && preservedInAsm == 0)) && rootAsmSet.Add(asmName))
                     response.RootAssemblies.Add(asmName);
+
+                // Scan IL user string literals (`#US` heap) for assembly-qualified type names
+                // (`"Namespace.Type, TargetAssembly"`) that match an actual TypeDefinition in a
+                // staged player/plugin assembly (e.g. SDK module discovery via `Type.GetType(...)`),
+                // so NativeAOT retains reflection metadata for static-only or dynamically probed types.
+                int usHeapSize = reader.GetHeapSize(HeapIndex.UserString);
+                if (usHeapSize > 1)
+                {
+                    for (var usHandle = MetadataTokens.UserStringHandle(1);
+                         !usHandle.IsNil;
+                         usHandle = reader.GetNextHandle(usHandle))
+                    {
+                        string literal = reader.GetUserString(usHandle);
+                        if (TryMatchAssemblyQualifiedTypeLiteral(literal, definedTypesByAsm, out string targetAsm, out string targetType)
+                            && matched.Add((targetAsm, targetType)))
+                        {
+                            response.Types.Add(new ScannedPluginType
+                            {
+                                Assembly = targetAsm,
+                                FullName = targetType,
+                            });
+                        }
+                    }
+                }
             }
             catch
             {
@@ -1170,39 +1231,70 @@ public static class BuildCallbacksHost
         return response;
     }
 
+    static bool TryMatchAssemblyQualifiedTypeLiteral(
+        string literal,
+        Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> definedTypesByAsm,
+        out string targetAsm,
+        out string targetType)
+    {
+        targetAsm = "";
+        targetType = "";
+        if (string.IsNullOrEmpty(literal) || literal.Length < 5 || literal.Length > 256)
+            return false;
+        int comma = literal.IndexOf(',');
+        if (comma <= 0 || comma >= literal.Length - 1)
+            return false;
+        if (literal.IndexOf('\n') >= 0 || literal.IndexOf('\r') >= 0)
+            return false;
+
+        string typePart = literal.AsSpan(0, comma).Trim().ToString();
+        if (typePart.Length == 0 || typePart.IndexOf(' ') >= 0)
+            return false;
+
+        ReadOnlySpan<char> asmSpan = literal.AsSpan(comma + 1).Trim();
+        int nextComma = asmSpan.IndexOf(',');
+        if (nextComma >= 0)
+            asmSpan = asmSpan.Slice(0, nextComma).Trim();
+        if (asmSpan.Length == 0 || asmSpan.IndexOf(' ') >= 0)
+            return false;
+
+        string asmPart = asmSpan.ToString();
+        if (definedTypesByAsm.TryGetValue(asmPart, out var entry) && entry.Types.Contains(typePart))
+        {
+            targetAsm = entry.CanonicalAsm;
+            targetType = typePart;
+            return true;
+        }
+        return false;
+    }
+
+    static bool IsSystemOrUnityEngineAssembly(string asmName)
+    {
+        return asmName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+            || asmName.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
+            || asmName.Equals("System", StringComparison.OrdinalIgnoreCase)
+            || asmName.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+            || asmName.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase)
+            || asmName.StartsWith("Mono.", StringComparison.OrdinalIgnoreCase)
+            || asmName.Equals("UnityEngine", StringComparison.OrdinalIgnoreCase)
+            || asmName.StartsWith("UnityEngine.", StringComparison.OrdinalIgnoreCase)
+            || asmName.StartsWith("Unity.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsExcludedSerializableBase(string? baseFull)
+    {
+        return baseFull == "System.MulticastDelegate"
+            || baseFull == "System.Delegate"
+            || baseFull == "System.Enum"
+            || baseFull == "System.Attribute"
+            || baseFull == "System.Exception";
+    }
+
     static bool HasInteropGuidAttribute(MetadataReader reader, CustomAttributeHandleCollection attrs)
     {
         foreach (var h in attrs)
         {
-            var ctor = reader.GetCustomAttribute(h).Constructor;
-            string? ns = null;
-            string? name = null;
-            if (ctor.Kind == HandleKind.MemberReference)
-            {
-                var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
-                if (parent.Kind == HandleKind.TypeReference)
-                {
-                    var tr = reader.GetTypeReference((TypeReferenceHandle)parent);
-                    ns = reader.GetString(tr.Namespace);
-                    name = reader.GetString(tr.Name);
-                }
-                else if (parent.Kind == HandleKind.TypeDefinition)
-                {
-                    var td = reader.GetTypeDefinition((TypeDefinitionHandle)parent);
-                    ns = reader.GetString(td.Namespace);
-                    name = reader.GetString(td.Name);
-                }
-            }
-            else if (ctor.Kind == HandleKind.MethodDefinition)
-            {
-                var decl = reader.GetMethodDefinition((MethodDefinitionHandle)ctor).GetDeclaringType();
-                if (!decl.IsNil)
-                {
-                    var td = reader.GetTypeDefinition(decl);
-                    ns = reader.GetString(td.Namespace);
-                    name = reader.GetString(td.Name);
-                }
-            }
+            GetCustomAttributeNameAndNamespace(reader, h, out string? ns, out string? name);
             if (name == "GuidAttribute" && ns == "System.Runtime.InteropServices")
                 return true;
         }
@@ -1215,8 +1307,12 @@ public static class BuildCallbacksHost
         bool preserved = false;
         foreach (var h in attrs)
         {
-            string? name = GetCustomAttributeSimpleName(reader, h);
-            if (name == "PreserveAttribute")
+            GetCustomAttributeNameAndNamespace(reader, h, out string? ns, out string? name);
+            if (name == "PreserveAttribute"
+                || name == "InjectAttribute"
+                || name == "InjectLocalAttribute"
+                || name == "InjectOptionalAttribute"
+                || (ns == "UnityWeld.Binding" && (name == "BindingAttribute" || name == "AdapterAttribute" || name == "WeldContainerAttribute")))
             {
                 preserved = true;
             }
@@ -1231,22 +1327,45 @@ public static class BuildCallbacksHost
 
     static string? GetCustomAttributeSimpleName(MetadataReader reader, CustomAttributeHandle handle)
     {
+        GetCustomAttributeNameAndNamespace(reader, handle, out _, out string? name);
+        return name;
+    }
+
+    static void GetCustomAttributeNameAndNamespace(
+        MetadataReader reader,
+        CustomAttributeHandle handle,
+        out string? ns,
+        out string? name)
+    {
+        ns = null;
+        name = null;
         var ctor = reader.GetCustomAttribute(handle).Constructor;
         if (ctor.Kind == HandleKind.MemberReference)
         {
             var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
             if (parent.Kind == HandleKind.TypeReference)
-                return reader.GetString(reader.GetTypeReference((TypeReferenceHandle)parent).Name);
-            if (parent.Kind == HandleKind.TypeDefinition)
-                return reader.GetString(reader.GetTypeDefinition((TypeDefinitionHandle)parent).Name);
+            {
+                var tr = reader.GetTypeReference((TypeReferenceHandle)parent);
+                ns = reader.GetString(tr.Namespace);
+                name = reader.GetString(tr.Name);
+            }
+            else if (parent.Kind == HandleKind.TypeDefinition)
+            {
+                var td = reader.GetTypeDefinition((TypeDefinitionHandle)parent);
+                ns = reader.GetString(td.Namespace);
+                name = reader.GetString(td.Name);
+            }
         }
         else if (ctor.Kind == HandleKind.MethodDefinition)
         {
             var decl = reader.GetMethodDefinition((MethodDefinitionHandle)ctor).GetDeclaringType();
             if (!decl.IsNil)
-                return reader.GetString(reader.GetTypeDefinition(decl).Name);
+            {
+                var td = reader.GetTypeDefinition(decl);
+                ns = reader.GetString(td.Namespace);
+                name = reader.GetString(td.Name);
+            }
         }
-        return null;
     }
 
     static bool ResolveBaseTypeName(MetadataReader reader, EntityHandle baseType, out string? baseFull, out string? baseSimple)

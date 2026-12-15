@@ -788,6 +788,152 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypes_PreservesAssemblyQualifiedTypeLiteralsForDynamicTypeGetType()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-scan-aqn-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string targetDll = Path.Combine(tempDir, "SampleSdk.Module.dll");
+                string loaderDll = Path.Combine(tempDir, "SampleSdk.Core.dll");
+
+                EmitAssemblyWithUnityRef(targetDll, "SampleSdk.Module", """
+                    namespace SampleSdk.Mod
+                    {
+                        public sealed class StaticOnlyEntry
+                        {
+                            public static void Enable() { }
+                        }
+
+                        public sealed class VersionedEntry
+                        {
+                            public static void Enable() { }
+                        }
+
+                        public sealed class UnreferencedHelper { }
+                    }
+                    """);
+
+                EmitAssemblyWithUnityRef(loaderDll, "SampleSdk.Core", """
+                    namespace SampleSdk
+                    {
+                        public static class ModuleLoader
+                        {
+                            public static readonly string[] Modules = new[]
+                            {
+                                "SampleSdk.Mod.StaticOnlyEntry, SampleSdk.Module",
+                                "SampleSdk.Mod.VersionedEntry, SampleSdk.Module, Version=1.0.0.0, Culture=neutral",
+                                "SampleSdk.Mod.MissingType, SampleSdk.Module",
+                                "Other.Type, MissingAssembly",
+                                "Not a type name, just prose",
+                            };
+                        }
+                    }
+                    """);
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { targetDll, loaderDll },
+                    PreserveScanDllPaths = new List<string> { targetDll, loaderDll },
+                });
+
+                var modTypes = resp.Types
+                    .Where(t => t.Assembly == "SampleSdk.Module")
+                    .Select(t => t.FullName)
+                    .ToList();
+
+                Assert.Contains("SampleSdk.Mod.StaticOnlyEntry", modTypes);
+                Assert.Contains("SampleSdk.Mod.VersionedEntry", modTypes);
+                Assert.DoesNotContain("SampleSdk.Mod.UnreferencedHelper", modTypes);
+                Assert.DoesNotContain("SampleSdk.Mod.MissingType", modTypes);
+                Assert.DoesNotContain(resp.Types, t => t.Assembly == "MissingAssembly");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void ScanPluginTypes_PreservesSerializableTypesAndReflectionAttributes()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-scan-ser-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string dllPath = Path.Combine(tempDir, "SampleGame.Configs.dll");
+                EmitAssemblyWithUnityRef(dllPath, "SampleGame.Configs", """
+                    using System;
+                    namespace UnityWeld.Binding
+                    {
+                        public sealed class BindingAttribute : Attribute { }
+                        public sealed class AdapterAttribute : Attribute { }
+                    }
+                    namespace Unrelated
+                    {
+                        public sealed class BindingAttribute : Attribute { }
+                    }
+                    namespace SampleGame
+                    {
+                        [Serializable]
+                        public abstract class BaseEntity { public string Id; }
+
+                        [Serializable]
+                        public sealed class ConcreteConfig : BaseEntity { public int Level; }
+
+                        [Serializable]
+                        public struct ItemRecord { public float Weight; }
+
+                        [Serializable]
+                        public sealed class GenericRecord<T> { public T Value; }
+
+                        public delegate void SampleCallback();
+                        public enum SampleEnum { A, B }
+
+                        [UnityWeld.Binding.Binding]
+                        public sealed class SampleViewModel { }
+
+                        [UnityWeld.Binding.Adapter]
+                        public sealed class SampleAdapter { }
+
+                        [Unrelated.Binding]
+                        public sealed class UnrelatedBoundType { }
+                    }
+                    """);
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { dllPath },
+                    PreserveScanDllPaths = new List<string> { dllPath },
+                });
+
+                var fullTypes = resp.Types
+                    .Where(t => t.Assembly == "SampleGame.Configs")
+                    .Select(t => t.FullName)
+                    .ToList();
+                var serTypes = resp.SerializableTypes
+                    .Where(t => t.Assembly == "SampleGame.Configs")
+                    .Select(t => t.FullName)
+                    .ToList();
+
+                Assert.Contains("SampleGame.SampleViewModel", fullTypes);
+                Assert.Contains("SampleGame.SampleAdapter", fullTypes);
+                Assert.DoesNotContain("SampleGame.UnrelatedBoundType", fullTypes);
+
+                Assert.Contains("SampleGame.BaseEntity", serTypes);
+                Assert.Contains("SampleGame.ConcreteConfig", serTypes);
+                Assert.Contains("SampleGame.ItemRecord", serTypes);
+                Assert.DoesNotContain("SampleGame.GenericRecord`1", serTypes);
+                Assert.DoesNotContain("SampleGame.SampleCallback", serTypes);
+                Assert.DoesNotContain("SampleGame.SampleEnum", serTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
