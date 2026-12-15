@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Xml;
 using UnityEditor.Build.Reporting;
 using UnityEditor.Callbacks;
 using UnityEngine;
@@ -503,6 +506,9 @@ namespace UnityEditor.Build
                         if (SafeIsAssignableFrom(typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject), type))
                             summary.PostGenerateGradleCount++;
 
+                        if (SafeIsAssignableFrom(typeof(UnityEditor.Android.AndroidProjectFilesModifier), type))
+                            summary.PostGenerateGradleCount++;
+
                         if (SafeIsAssignableFrom(typeof(IPostprocessBuildWithReport), type))
                             summary.PostprocessCount++;
 #pragma warning disable CS0618
@@ -609,10 +615,143 @@ namespace UnityEditor.Build
                             if (TryCreateCallback<UnityEditor.Android.IPostGenerateGradleAndroidProject>(type, out var inst, out int order))
                                 entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPostGenerateGradleAndroidProject(gradlePath)));
                         }
+                        if (SafeIsAssignableFrom(typeof(UnityEditor.Android.AndroidProjectFilesModifier), type))
+                        {
+                            if (TryCreateCallback<UnityEditor.Android.AndroidProjectFilesModifier>(type, out var modifier, out int order))
+                                entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => RunAndroidProjectFilesModifier(modifier, gradlePath)));
+                        }
                     }
                 }
             }
             return ExecuteOrderedWhileBuildingPlayer(entries);
+        }
+
+        static void RunAndroidProjectFilesModifier(UnityEditor.Android.AndroidProjectFilesModifier modifier, string gradlePath)
+        {
+            var context = modifier.Setup() ?? new UnityEditor.Android.AndroidProjectFilesModifierContext();
+            var projectFiles = new UnityEditor.Android.AndroidProjectFiles();
+            projectFiles.CopyDataFrom(context);
+            modifier.OnModifyAndroidProjectFiles(projectFiles);
+            ApplyAndroidProjectFilesModifierOutputs(gradlePath, context, projectFiles);
+        }
+
+        static void ApplyAndroidProjectFilesModifierOutputs(
+            string gradlePath,
+            UnityEditor.Android.AndroidProjectFilesModifierContext context,
+            UnityEditor.Android.AndroidProjectFiles projectFiles)
+        {
+            if (string.IsNullOrEmpty(gradlePath)) return;
+            string gradleRoot = Path.GetDirectoryName(gradlePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) ?? gradlePath;
+
+            foreach (var (source, destination) in context.m_FilesToCopy)
+            {
+                if (!File.Exists(source)) continue;
+                string dst = ResolveAndroidGradleOutputPath(gradlePath, gradleRoot, destination);
+                string parent = Path.GetDirectoryName(dst);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                File.Copy(source, dst, overwrite: true);
+            }
+
+            foreach (var kv in projectFiles.AdditionalFilesWithContentsDictionary)
+            {
+                string dst = ResolveAndroidGradleOutputPath(gradlePath, gradleRoot, kv.Key);
+                string parent = Path.GetDirectoryName(dst);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                File.WriteAllBytes(dst, kv.Value ?? Array.Empty<byte>());
+            }
+
+            foreach (var kv in projectFiles.AdditionalManifestsDictionary)
+            {
+                string xml = global::Unity.Android.Gradle.Manifest.AndroidManifestUtils.GetXmlString(kv.Value);
+                if (string.IsNullOrEmpty(xml)) continue;
+                string dst = ResolveAndroidGradleOutputPath(gradlePath, gradleRoot, kv.Key);
+                string parent = Path.GetDirectoryName(dst);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                string mainAppManifest = Path.GetFullPath(Path.Combine(gradlePath, "src", "main", "AndroidManifest.xml"));
+                if (File.Exists(dst) && string.Equals(Path.GetFullPath(dst), mainAppManifest, StringComparison.OrdinalIgnoreCase))
+                    MergeAndroidManifestXml(dst, xml);
+                else
+                    File.WriteAllText(dst, xml, new UTF8Encoding(false));
+            }
+        }
+
+        internal static string ResolveAndroidGradleOutputPath(string gradlePath, string gradleRoot, string rawRelativePath)
+        {
+            string rel = (rawRelativePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
+            while (rel.StartsWith("./", StringComparison.Ordinal))
+                rel = rel.Substring(2);
+
+            if (rel.StartsWith("unityLibrary/", StringComparison.Ordinal))
+                rel = rel.Substring("unityLibrary/".Length);
+            else if (rel.StartsWith("launcher/", StringComparison.Ordinal))
+                rel = rel.Substring("launcher/".Length);
+
+            int slash = rel.IndexOf('/');
+            if (slash > 0)
+            {
+                string firstSeg = rel.Substring(0, slash);
+                if (firstSeg.EndsWith(".androidlib", StringComparison.OrdinalIgnoreCase))
+                {
+                    string stem = firstSeg.Substring(0, firstSeg.Length - ".androidlib".Length);
+                    string rest = rel.Substring(slash + 1);
+                    string matchedSubproject = FindAndroidlibSubprojectDir(gradleRoot, firstSeg, stem);
+                    if (matchedSubproject != null)
+                        return Path.Combine(matchedSubproject, rest.Replace('/', Path.DirectorySeparatorChar));
+                }
+            }
+
+            return Path.Combine(gradlePath, rel.Replace('/', Path.DirectorySeparatorChar));
+        }
+
+        static string FindAndroidlibSubprojectDir(string gradleRoot, string androidlibName, string stem)
+        {
+            if (string.IsNullOrEmpty(gradleRoot) || !Directory.Exists(gradleRoot))
+                return null;
+            string direct = Path.Combine(gradleRoot, androidlibName);
+            if (Directory.Exists(direct)) return direct;
+            string byStem = Path.Combine(gradleRoot, stem);
+            if (Directory.Exists(byStem)) return byStem;
+
+            string suffix = "_" + stem;
+            foreach (string dir in Directory.GetDirectories(gradleRoot))
+            {
+                string name = Path.GetFileName(dir);
+                if (name.StartsWith("androidlib_", StringComparison.OrdinalIgnoreCase) &&
+                    name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return dir;
+                }
+            }
+            return null;
+        }
+
+        static void MergeAndroidManifestXml(string existingPath, string fragmentXml)
+        {
+            var existingDoc = new XmlDocument();
+            existingDoc.Load(existingPath);
+            var fragDoc = new XmlDocument();
+            fragDoc.LoadXml(fragmentXml);
+
+            var existingManifest = existingDoc.DocumentElement;
+            var fragManifest = fragDoc.DocumentElement;
+            if (existingManifest == null || fragManifest == null) return;
+
+            var existingApp = existingManifest.SelectSingleNode("application") as XmlElement;
+            var fragApp = fragManifest.SelectSingleNode("application") as XmlElement;
+            if (existingApp != null && fragApp != null)
+            {
+                foreach (XmlNode child in fragApp.ChildNodes)
+                {
+                    if (child is XmlElement)
+                        existingApp.AppendChild(existingDoc.ImportNode(child, true));
+                }
+            }
+            foreach (XmlNode child in fragManifest.ChildNodes)
+            {
+                if (child is XmlElement el && !string.Equals(el.LocalName, "application", StringComparison.Ordinal))
+                    existingManifest.AppendChild(existingDoc.ImportNode(el, true));
+            }
+            existingDoc.Save(existingPath);
         }
 
         internal static List<string> RunPostprocessBuild(IEnumerable<Assembly> assemblies, BuildReport report)

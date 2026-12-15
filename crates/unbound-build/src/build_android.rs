@@ -1501,7 +1501,10 @@ fn prepare_editor_build_callbacks(
                 project,
                 "Android",
                 None,
-                &["IPostGenerateGradleAndroidProject"],
+                &[
+                    "IPostGenerateGradleAndroidProject",
+                    "AndroidProjectFilesModifier",
+                ],
                 args.run_build_callbacks,
                 args.no_build_callbacks,
                 args.skip_scripts,

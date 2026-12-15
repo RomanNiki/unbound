@@ -491,5 +491,95 @@ namespace Unbound.Tests
                 PlayerSettings.iOS.s_BuildSdkVersionOverride = prevSdkOverride;
             }
         }
+
+        [Serializable]
+        struct SampleModifierPayload
+        {
+            public string CustomActivity;
+        }
+
+        sealed class SampleAndroidProjectFilesModifier : AndroidProjectFilesModifier
+        {
+            public override int callbackOrder => 7;
+
+            public override AndroidProjectFilesModifierContext Setup()
+            {
+                var ctx = new AndroidProjectFilesModifierContext();
+                ctx.SetData("Payload", new SampleModifierPayload { CustomActivity = "com.unity3d.player.UnityPlayerActivity" });
+                ctx.Outputs.AddManifestFile("unityLibrary/mobilenotifications.androidlib/src/main/AndroidManifest.xml");
+                ctx.Outputs.AddFileWithContents("unityLibrary/src/main/res/drawable-mdpi/test_icon.png");
+                return ctx;
+            }
+
+            public override void OnModifyAndroidProjectFiles(AndroidProjectFiles projectFiles)
+            {
+                var payload = projectFiles.GetData<SampleModifierPayload>("Payload");
+                var manifestFile = new Unity.Android.Gradle.Manifest.AndroidManifestFile();
+                var manifest = manifestFile.Manifest;
+                manifest.SetCustomAttribute("xmlns:android", "http://schemas.android.com/apk/res/android");
+
+                var receiver = new Unity.Android.Gradle.Manifest.Receiver();
+                receiver.Attributes.Name.Set("com.unity.androidnotifications.UnityNotificationManager");
+                receiver.Attributes.Exported.Set(false);
+                manifest.Application.ReceiverList.AddElement(receiver);
+
+                var bootReceiver = manifest.Application.AddReceiver("com.unity.androidnotifications.UnityNotificationRestartReceiver");
+                bootReceiver.Attributes.Exported.Set(false);
+                var filter = new Unity.Android.Gradle.Manifest.IntentFilter();
+                var action = new Unity.Android.Gradle.Manifest.Action();
+                action.Attributes.Name.Set("android.intent.action.BOOT_COMPLETED");
+                filter.ActionList.AddElement(action);
+                bootReceiver.IntentFilterList.AddElement(filter);
+
+                manifest.Application.AddMetaDataValue("custom_notification_android_activity", payload.CustomActivity);
+                manifest.Application.AddMetaDataValue("com.unity.androidnotifications.exact_scheduling", "0");
+                var perm = manifest.AddUsesPermission("android.permission.SCHEDULE_EXACT_ALARM");
+                perm.Attributes.MaxSdkVersion.Set(32);
+                manifest.AddUsesPermissionSdk23("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS");
+
+                projectFiles.SetManifestFile("unityLibrary/mobilenotifications.androidlib/src/main/AndroidManifest.xml", manifestFile);
+                projectFiles.SetFileContents("unityLibrary/src/main/res/drawable-mdpi/test_icon.png", new byte[] { 1, 2, 3, 4 });
+            }
+        }
+
+        [Fact]
+        public void AndroidProjectFilesModifier_WritesAndroidlibManifestAndResFiles()
+        {
+            string gradleRoot = Path.Combine(Path.GetTempPath(), "unbound-gradle-mod-" + Guid.NewGuid().ToString("N"));
+            string appDir = Path.Combine(gradleRoot, "app");
+            string androidlibDir = Path.Combine(gradleRoot, "androidlib_2_mobilenotifications");
+            Directory.CreateDirectory(Path.Combine(appDir, "src", "main"));
+            Directory.CreateDirectory(Path.Combine(androidlibDir, "src", "main"));
+
+            try
+            {
+                var asm = new[] { typeof(AndroidBuildCallbacksTests).Assembly };
+                var discovered = BuildCallbackPipeline.Discover(asm);
+                Assert.True(discovered.PostGenerateGradleCount >= 3);
+
+                var invoked = BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(asm, appDir);
+                Assert.Contains(typeof(SampleAndroidProjectFilesModifier).FullName, invoked);
+
+                string outManifest = Path.Combine(androidlibDir, "src", "main", "AndroidManifest.xml");
+                Assert.True(File.Exists(outManifest), $"Expected manifest at {outManifest}");
+                string xml = File.ReadAllText(outManifest);
+                Assert.Contains("xmlns:android=\"http://schemas.android.com/apk/res/android\"", xml);
+                Assert.Contains("com.unity.androidnotifications.UnityNotificationManager", xml);
+                Assert.Contains("android:exported=\"false\"", xml);
+                Assert.Contains("custom_notification_android_activity", xml);
+                Assert.Contains("com.unity3d.player.UnityPlayerActivity", xml);
+                Assert.Contains("android.intent.action.BOOT_COMPLETED", xml);
+                Assert.Contains("android:maxSdkVersion=\"32\"", xml);
+                Assert.Contains("uses-permission-sdk-23", xml);
+
+                string outIcon = Path.Combine(appDir, "src", "main", "res", "drawable-mdpi", "test_icon.png");
+                Assert.True(File.Exists(outIcon), $"Expected resource file at {outIcon}");
+                Assert.Equal(new byte[] { 1, 2, 3, 4 }, File.ReadAllBytes(outIcon));
+            }
+            finally
+            {
+                if (Directory.Exists(gradleRoot)) Directory.Delete(gradleRoot, recursive: true);
+            }
+        }
     }
 }
