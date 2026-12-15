@@ -556,7 +556,8 @@ mod tests {
         }
         let mut probe_sh_lines = String::new();
         for k in 0..27 {
-            probe_sh_lines.push_str(&format!("    sh[{k:2}]: {}\n", (k as f32) * 0.05));
+            let prefix = if k == 0 { "  - " } else { "    " };
+            probe_sh_lines.push_str(&format!("{prefix}sh[{k:2}]: {}\n", (k as f32) * 0.05));
         }
         let yaml = format!(
             "%YAML 1.1\n\
@@ -599,7 +600,6 @@ LightProbes:\n\
 {ind}    m_Tetrahedra: []\n\
 {ind}    m_HullRays: []\n\
 {ind}m_BakedCoefficients:\n\
-{ind}- sh[ 0]: 0\n\
 {probe_sh_lines}\
 {ind}m_BakedLightOcclusion:\n\
 {ind}- m_ProbeOcclusionLightIndex: [0, -1, -1, -1]\n\
@@ -664,5 +664,22 @@ LightingDataAsset:\n\
                 path_id: 25800002,
             })
         );
+    }
+
+    #[test]
+    fn corrupt_or_incomplete_lighting_data_errors_without_panicking() {
+        // Truncated/corrupt binary bytes fail cleanly.
+        assert!(try_read_lighting_data_bytes(b"\x00\x00\x00\x20bad-header", 112000000).is_err());
+        // Old-version/incomplete YAML missing m_BakedAmbientProbeInLinear fails cleanly.
+        let incomplete_yaml = "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1120 &112000000\n\
+LightingDataAsset:\n\
+  m_Name: LegacyIncomplete\n\
+  m_LightmapsMode: 0\n";
+        let err = try_read_lighting_data_bytes(incomplete_yaml.as_bytes(), 112000000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambient probe"), "{err}");
     }
 }
