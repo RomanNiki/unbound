@@ -2903,7 +2903,7 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 6;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 7;
 
     struct TexJob {
         index: usize,

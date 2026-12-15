@@ -2382,7 +2382,7 @@ impl Importer for TextureImporter {
     //     desktop rendering bypasses that skip CPU ASTC/ETC2 encode->decode round-trips.
     // 69: desktop mobile compression bypass also skips CPU BC7 encoding on unsupported mobile
     //     storage fallbacks (such as automatic NPOT ETC_RGB4).
-    const VERSION: u32 = 69;
+    const VERSION: u32 = 70;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

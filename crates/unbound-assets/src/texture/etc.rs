@@ -1,9 +1,10 @@
 //! ETC1 and ETC2 blocks of imports for targets that store them (Android).
 //!
-//! Colour blocks are ETC1 blocks ([`encode_etc1`]), which are also valid ETC2 RGB blocks;
-//! ETC2 RGBA8 adds an EAC block for the alpha ([`encode_alpha`]). The formats, sizes and layout are the Unity 6000.0.71f1 Editor's
-//! (tests/projects/texturecompression Android profiles); the Editor's encoders search more
-//! modes, so the texels differ slightly from its blocks.
+//! ETC1 blocks use [`encode_etc1`] (Individual / Differential modes); ETC2 RGB blocks
+//! ([`encode_etc2_rgb`]) additionally evaluate ETC2 Planar, T, and H modes and pick the lowest
+//! squared-error representation. ETC2 RGBA8 adds an EAC block for the alpha ([`encode_alpha`]).
+//! The formats, sizes and layout match the Unity 6000.0.71f1 Editor
+//! (`tests/projects/texturecompression` Android profiles).
 
 use super::BlockFormat;
 use rayon::prelude::*;
@@ -194,6 +195,10 @@ fn fit_half(
 /// 4-bit, and the modifier table that fits its texels best; the split (columns or rows) with
 /// the smaller error wins.
 pub fn encode_etc1(block: &[[u8; 4]; 16]) -> [u8; 8] {
+    encode_etc1_with_error(block).1
+}
+
+fn encode_etc1_with_error(block: &[[u8; 4]; 16]) -> (i64, [u8; 8]) {
     let mut best = (i64::MAX, 0u64);
     for flip in [false, true] {
         let average = |second: bool| {
@@ -241,7 +246,411 @@ pub fn encode_etc1(block: &[[u8; 4]; 16]) -> [u8; 8] {
             best = (e1 + e2, word);
         }
     }
-    best.1.to_be_bytes()
+    (best.0, best.1.to_be_bytes())
+}
+
+/// ETC2 T-mode and H-mode distance table from the OpenGL ES 3.0 ETC2 specification.
+const ETC2_DISTANCES: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64];
+
+#[inline]
+fn expand4(v: u8) -> i32 {
+    let v = i32::from(v & 0x0f);
+    (v << 4) | v
+}
+
+#[inline]
+fn expand6(v: u8) -> i32 {
+    let v = i32::from(v & 0x3f);
+    (v << 2) | (v >> 4)
+}
+
+#[inline]
+fn expand7(v: u8) -> i32 {
+    let v = i32::from(v & 0x7f);
+    (v << 1) | (v >> 6)
+}
+
+#[inline]
+fn quant_u8(v: f32, max: i32) -> u8 {
+    ((v * max as f32 / 255.0).round() as i32).clamp(0, max) as u8
+}
+
+/// Packs 4-bit-per-channel ETC2 T/H pixel indices (row-major `block` order) into the big-endian
+/// 32-bit MSB/LSB index words (column-major bit `x * 4 + y`).
+fn pack_etc2_indices(indices: &[u32; 16]) -> [u8; 4] {
+    let mut msb = 0u16;
+    let mut lsb = 0u16;
+    for y in 0..4 {
+        for x in 0..4 {
+            let idx = indices[y * 4 + x];
+            let bit = x * 4 + y;
+            msb |= (((idx >> 1) & 1) as u16) << bit;
+            lsb |= ((idx & 1) as u16) << bit;
+        }
+    }
+    let m = msb.to_be_bytes();
+    let l = lsb.to_be_bytes();
+    [m[0], m[1], l[0], l[1]]
+}
+
+/// Fits a 4-entry RGB palette to all 16 texels, returning `(squared_error, indices)`.
+fn fit_palette4(block: &[[u8; 4]; 16], pal: &[[i32; 3]; 4], bound: i64) -> (i64, [u32; 16]) {
+    let mut sum = 0i64;
+    let mut indices = [0u32; 16];
+    for (i, t) in block.iter().enumerate() {
+        let (r, g, b) = (i32::from(t[0]), i32::from(t[1]), i32::from(t[2]));
+        let (mut best_e, mut pick) = (i32::MAX, 0u32);
+        for (k, p) in pal.iter().enumerate() {
+            let d0 = p[0] - r;
+            let d1 = p[1] - g;
+            let d2 = p[2] - b;
+            let err = d0 * d0 + d1 * d1 + d2 * d2;
+            if err < best_e {
+                best_e = err;
+                pick = k as u32;
+            }
+        }
+        indices[i] = pick;
+        sum += i64::from(best_e);
+        if sum >= bound {
+            return (sum, indices);
+        }
+    }
+    (sum, indices)
+}
+
+/// Fits an ETC2 Planar block via least-squares RGB plane regression across the 4×4 texels.
+fn fit_etc2_planar(block: &[[u8; 4]; 16]) -> (i64, [u8; 8]) {
+    let mut mean = [0.0f32; 3];
+    let mut sx = [0.0f32; 3];
+    let mut sy = [0.0f32; 3];
+    for y in 0..4 {
+        let dy = y as f32 - 1.5;
+        for x in 0..4 {
+            let dx = x as f32 - 1.5;
+            let t = block[y * 4 + x];
+            for c in 0..3 {
+                let v = f32::from(t[c]);
+                mean[c] += v;
+                sx[c] += dx * v;
+                sy[c] += dy * v;
+            }
+        }
+    }
+    let mut o_q = [0u8; 3];
+    let mut h_q = [0u8; 3];
+    let mut v_q = [0u8; 3];
+    let max_bits = [63, 127, 63];
+    for c in 0..3 {
+        let m = mean[c] / 16.0;
+        let gx = sx[c] / 20.0;
+        let gy = sy[c] / 20.0;
+        let o = m - 1.5 * gx - 1.5 * gy;
+        let h = o + 4.0 * gx;
+        let v = o + 4.0 * gy;
+        o_q[c] = quant_u8(o, max_bits[c]);
+        h_q[c] = quant_u8(h, max_bits[c]);
+        v_q[c] = quant_u8(v, max_bits[c]);
+    }
+
+    let o_exp = [expand6(o_q[0]), expand7(o_q[1]), expand6(o_q[2])];
+    let h_exp = [expand6(h_q[0]), expand7(h_q[1]), expand6(h_q[2])];
+    let v_exp = [expand6(v_q[0]), expand7(v_q[1]), expand6(v_q[2])];
+
+    let mut err = 0i64;
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            let t = block[(y * 4 + x) as usize];
+            for c in 0..3 {
+                let pred = ((x * (h_exp[c] - o_exp[c]) + y * (v_exp[c] - o_exp[c]) + 4 * o_exp[c]
+                    + 2)
+                    >> 2)
+                    .clamp(0, 255);
+                let d = pred - i32::from(t[c]);
+                err += i64::from(d * d);
+            }
+        }
+    }
+
+    let (ro, go, bo) = (o_q[0], o_q[1], o_q[2]);
+    let (rh, gh, bh) = (h_q[0], h_q[1], h_q[2]);
+    let (rv, gv, bv) = (v_q[0], v_q[1], v_q[2]);
+
+    // Ensure R does not overflow: bit 7 is free, bits 6..1 = ro[5..0], bit 0 = go[6].
+    let d0_lo = ((ro & 0x3f) << 1) | ((go >> 6) & 1);
+    let r_pad = if (d0_lo & 4) != 0 { 0x80u8 } else { 0x00u8 };
+    let d0 = r_pad | d0_lo;
+
+    // Ensure G does not overflow: bit 7 is free, bits 6..1 = go[5..0], bit 0 = bo[5].
+    let d1_lo = ((go & 0x3f) << 1) | ((bo >> 5) & 1);
+    let g_pad = if (d1_lo & 4) != 0 { 0x80u8 } else { 0x00u8 };
+    let d1 = g_pad | d1_lo;
+
+    // Force B overflow: bits 4..3 = bo[4..3], bits 1..0 = bo[2..1]; bits 7..5 and bit 2 are free.
+    let bo_hi = (bo >> 3) & 3;
+    let bo_mid = (bo >> 1) & 3;
+    let d2 = if bo_hi + bo_mid < 4 {
+        (bo_hi << 3) | 4 | bo_mid
+    } else {
+        0xe0 | (bo_hi << 3) | bo_mid
+    };
+
+    let d3 = ((bo & 1) << 7) | ((rh & 0x3e) << 1) | 2 | (rh & 1);
+    let d4 = ((gh & 0x7f) << 1) | ((bh >> 5) & 1);
+    let d5 = ((bh & 0x1f) << 3) | ((rv >> 3) & 7);
+    let d6 = ((rv & 7) << 5) | ((gv >> 2) & 0x1f);
+    let d7 = ((gv & 3) << 6) | (bv & 0x3f);
+
+    (err, [d0, d1, d2, d3, d4, d5, d6, d7])
+}
+
+/// Finds two 4-bit representative RGB endpoints for a 4×4 block via max-variance channel split
+/// followed by two iterations of 2-means clustering.
+fn cluster_two_colors_4bit(block: &[[u8; 4]; 16]) -> ([u8; 3], [u8; 3]) {
+    let mut min_c = [255u8; 3];
+    let mut max_c = [0u8; 3];
+    for t in block {
+        for c in 0..3 {
+            min_c[c] = min_c[c].min(t[c]);
+            max_c[c] = max_c[c].max(t[c]);
+        }
+    }
+    let span = [
+        max_c[0] - min_c[0],
+        max_c[1] - min_c[1],
+        max_c[2] - min_c[2],
+    ];
+    let axis = if span[0] >= span[1] && span[0] >= span[2] {
+        0
+    } else if span[1] >= span[2] {
+        1
+    } else {
+        2
+    };
+    let mid = (i32::from(min_c[axis]) + i32::from(max_c[axis])) / 2;
+    let mut c0 = [0.0f32; 3];
+    let mut c1 = [0.0f32; 3];
+    let mut n0 = 0u32;
+    let mut n1 = 0u32;
+    for t in block {
+        if i32::from(t[axis]) <= mid {
+            for c in 0..3 {
+                c0[c] += f32::from(t[c]);
+            }
+            n0 += 1;
+        } else {
+            for c in 0..3 {
+                c1[c] += f32::from(t[c]);
+            }
+            n1 += 1;
+        }
+    }
+    if n0 > 0 {
+        for c in &mut c0 {
+            *c /= n0 as f32;
+        }
+    }
+    if n1 > 0 {
+        for c in &mut c1 {
+            *c /= n1 as f32;
+        }
+    } else {
+        c1 = c0;
+    }
+
+    for _ in 0..2 {
+        let mut s0 = [0.0f32; 3];
+        let mut s1 = [0.0f32; 3];
+        let mut k0 = 0u32;
+        let mut k1 = 0u32;
+        for t in block {
+            let mut d0 = 0.0f32;
+            let mut d1 = 0.0f32;
+            for c in 0..3 {
+                let v = f32::from(t[c]);
+                let e0 = v - c0[c];
+                let e1 = v - c1[c];
+                d0 += e0 * e0;
+                d1 += e1 * e1;
+            }
+            if d0 <= d1 {
+                for c in 0..3 {
+                    s0[c] += f32::from(t[c]);
+                }
+                k0 += 1;
+            } else {
+                for c in 0..3 {
+                    s1[c] += f32::from(t[c]);
+                }
+                k1 += 1;
+            }
+        }
+        if k0 > 0 && k1 > 0 {
+            for c in 0..3 {
+                c0[c] = s0[c] / k0 as f32;
+                c1[c] = s1[c] / k1 as f32;
+            }
+        } else {
+            break;
+        }
+    }
+
+    (
+        [
+            quant_u8(c0[0], 15),
+            quant_u8(c0[1], 15),
+            quant_u8(c0[2], 15),
+        ],
+        [
+            quant_u8(c1[0], 15),
+            quant_u8(c1[1], 15),
+            quant_u8(c1[2], 15),
+        ],
+    )
+}
+
+fn pack_etc2_t(c0: [u8; 3], c1: [u8; 3], dist_idx: usize, indices: &[u32; 16]) -> [u8; 8] {
+    let r0_hi = (c0[0] >> 2) & 3;
+    let r0_lo = c0[0] & 3;
+    // Force R overflow: bits 4..3 = r0[3..2], bits 1..0 = r0[1..0]; bits 7..5 and bit 2 are free.
+    let d0 = if r0_hi + r0_lo < 4 {
+        (r0_hi << 3) | 4 | r0_lo
+    } else {
+        0xe0 | (r0_hi << 3) | r0_lo
+    };
+    let d1 = ((c0[1] & 0x0f) << 4) | (c0[2] & 0x0f);
+    let d2 = ((c1[0] & 0x0f) << 4) | (c1[1] & 0x0f);
+    let d3 = ((c1[2] & 0x0f) << 4) | (((dist_idx as u8) & 6) << 1) | 2 | ((dist_idx as u8) & 1);
+    let idx = pack_etc2_indices(indices);
+    [d0, d1, d2, d3, idx[0], idx[1], idx[2], idx[3]]
+}
+
+fn pack_etc2_h(c0: [u8; 3], c1: [u8; 3], dist_idx: usize, indices: &[u32; 16]) -> [u8; 8] {
+    // Prevent R overflow: bit 7 is free, bits 6..3 = r0[3..0], bits 2..0 = g0[3..1].
+    let d0_lo = ((c0[0] & 0x0f) << 3) | ((c0[1] >> 1) & 7);
+    let r_pad = if (d0_lo & 4) != 0 { 0x80u8 } else { 0x00u8 };
+    let d0 = r_pad | d0_lo;
+
+    // Force G overflow: bit 4 = g0[0], bit 3 = b0[3], bits 1..0 = b0[2..1]; bits 7..5 and bit 2 free.
+    let g_lo = ((c0[1] & 1) << 1) | ((c0[2] >> 3) & 1);
+    let b_mid = (c0[2] >> 1) & 3;
+    let d1 = if g_lo + b_mid < 4 {
+        (g_lo << 3) | 4 | b_mid
+    } else {
+        0xe0 | (g_lo << 3) | b_mid
+    };
+
+    let d2 = ((c0[2] & 1) << 7) | ((c1[0] & 0x0f) << 3) | ((c1[1] >> 1) & 7);
+    let d3 = ((c1[1] & 1) << 7)
+        | ((c1[2] & 0x0f) << 3)
+        | (((dist_idx as u8) & 4))
+        | 2
+        | (((dist_idx as u8) >> 1) & 1);
+    let idx = pack_etc2_indices(indices);
+    [d0, d1, d2, d3, idx[0], idx[1], idx[2], idx[3]]
+}
+
+fn fit_etc2_t(block: &[[u8; 4]; 16], ca: [u8; 3], cb: [u8; 3], mut bound: i64) -> Option<(i64, [u8; 8])> {
+    let mut best: Option<(i64, [u8; 3], [u8; 3], usize, [u32; 16])> = None;
+    for (c0, c1) in [(ca, cb), (cb, ca)] {
+        let p0 = [expand4(c0[0]), expand4(c0[1]), expand4(c0[2])];
+        let p1 = [expand4(c1[0]), expand4(c1[1]), expand4(c1[2])];
+        for (dist_idx, &d) in ETC2_DISTANCES.iter().enumerate() {
+            let pal = [
+                p0,
+                [
+                    (p1[0] + d).clamp(0, 255),
+                    (p1[1] + d).clamp(0, 255),
+                    (p1[2] + d).clamp(0, 255),
+                ],
+                p1,
+                [
+                    (p1[0] - d).clamp(0, 255),
+                    (p1[1] - d).clamp(0, 255),
+                    (p1[2] - d).clamp(0, 255),
+                ],
+            ];
+            let (err, indices) = fit_palette4(block, &pal, bound);
+            if err < bound {
+                bound = err;
+                best = Some((err, c0, c1, dist_idx, indices));
+            }
+        }
+    }
+    best.map(|(err, c0, c1, dist_idx, indices)| (err, pack_etc2_t(c0, c1, dist_idx, &indices)))
+}
+
+fn fit_etc2_h(block: &[[u8; 4]; 16], ca: [u8; 3], cb: [u8; 3], mut bound: i64) -> Option<(i64, [u8; 8])> {
+    let mut best: Option<(i64, [u8; 3], [u8; 3], usize, [u32; 16])> = None;
+    let (hi, lo) = if ca >= cb { (ca, cb) } else { (cb, ca) };
+    let same = hi == lo;
+    for (dist_idx, &d) in ETC2_DISTANCES.iter().enumerate() {
+        let need_ge = (dist_idx & 1) == 1;
+        if same && !need_ge {
+            continue;
+        }
+        let (c0, c1) = if need_ge { (hi, lo) } else { (lo, hi) };
+        let p0 = [expand4(c0[0]), expand4(c0[1]), expand4(c0[2])];
+        let p1 = [expand4(c1[0]), expand4(c1[1]), expand4(c1[2])];
+        let pal = [
+            [
+                (p0[0] + d).clamp(0, 255),
+                (p0[1] + d).clamp(0, 255),
+                (p0[2] + d).clamp(0, 255),
+            ],
+            [
+                (p0[0] - d).clamp(0, 255),
+                (p0[1] - d).clamp(0, 255),
+                (p0[2] - d).clamp(0, 255),
+            ],
+            [
+                (p1[0] + d).clamp(0, 255),
+                (p1[1] + d).clamp(0, 255),
+                (p1[2] + d).clamp(0, 255),
+            ],
+            [
+                (p1[0] - d).clamp(0, 255),
+                (p1[1] - d).clamp(0, 255),
+                (p1[2] - d).clamp(0, 255),
+            ],
+        ];
+        let (err, indices) = fit_palette4(block, &pal, bound);
+        if err < bound {
+            bound = err;
+            best = Some((err, c0, c1, dist_idx, indices));
+        }
+    }
+    best.map(|(err, c0, c1, dist_idx, indices)| (err, pack_etc2_h(c0, c1, dist_idx, &indices)))
+}
+
+/// An ETC2 RGB8 colour block of RGBA8 texels row by row: evaluates ETC1 Individual/Differential,
+/// ETC2 Planar (smooth gradients), ETC2 T-mode, and ETC2 H-mode (sharp two-hue edges) and selects
+/// the lowest squared-error mode.
+pub fn encode_etc2_rgb(block: &[[u8; 4]; 16]) -> [u8; 8] {
+    let (mut best_err, mut best_bytes) = encode_etc1_with_error(block);
+    if best_err == 0 {
+        return best_bytes;
+    }
+    let (planar_err, planar_bytes) = fit_etc2_planar(block);
+    if planar_err < best_err {
+        best_err = planar_err;
+        best_bytes = planar_bytes;
+        if best_err == 0 {
+            return best_bytes;
+        }
+    }
+    let (ca, cb) = cluster_two_colors_4bit(block);
+    if let Some((t_err, t_bytes)) = fit_etc2_t(block, ca, cb, best_err) {
+        best_err = t_err;
+        best_bytes = t_bytes;
+        if best_err == 0 {
+            return best_bytes;
+        }
+    }
+    if let Some((_, h_bytes)) = fit_etc2_h(block, ca, cb, best_err) {
+        best_bytes = h_bytes;
+    }
+    best_bytes
 }
 
 /// Fits two 5-bit differential base values (`0..=31`, `c2 - c1 in -4..=3`) close to the two
@@ -446,11 +855,13 @@ fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: 
                     }
                 } else if format == BlockFormat::Etc2Rgba1 {
                     dst.copy_from_slice(&encode_etc2_rgba1(&block));
+                } else if format == BlockFormat::Etc1 {
+                    dst.copy_from_slice(&encode_etc1(&block));
                 } else {
                     if format == BlockFormat::Etc2Rgba8 {
                         dst[..8].copy_from_slice(&encode_alpha(&block.map(|t| t[3])));
                     }
-                    dst[size - 8..].copy_from_slice(&encode_etc1(&block));
+                    dst[size - 8..].copy_from_slice(&encode_etc2_rgb(&block));
                 }
             }
         });
@@ -740,5 +1151,185 @@ mod tests {
                 assert!((decoded - i32::from(alpha_in[y * 4 + x])).abs() <= 24);
             }
         }
+    }
+
+    fn decode_etc2_block_rgb(bytes: &[u8; 8]) -> [[u8; 3]; 16] {
+        let mut out = [0u32; 16];
+        texture2ddecoder::decode_etc2_rgb_block(bytes, &mut out);
+        std::array::from_fn(|i| {
+            let [b, g, r, _] = out[i].to_le_bytes();
+            [r, g, b]
+        })
+    }
+
+    fn block_mse(src: &[[u8; 4]; 16], decoded: &[[u8; 3]; 16]) -> i64 {
+        src.iter()
+            .zip(decoded.iter())
+            .map(|(a, b)| {
+                let dr = i64::from(a[0]) - i64::from(b[0]);
+                let dg = i64::from(a[1]) - i64::from(b[1]);
+                let db = i64::from(a[2]) - i64::from(b[2]);
+                dr * dr + dg * dg + db * db
+            })
+            .sum()
+    }
+
+    #[test]
+    fn etc2_planar_packs_and_decodes_across_all_blue_overflow_cases() {
+        // Test every 6-bit blue origin value (0..64) so both underflow and overflow B-trigger
+        // branches and R/G non-overflow padding are verified against the ETC2 spec decoder.
+        for bo in 0u8..64 {
+            let mut block = [[0u8; 4]; 16];
+            let o = [expand6(19), expand7(73), expand6(bo)];
+            let h = [expand6(45), expand7(101), expand6(bo.wrapping_add(17) & 63)];
+            let v = [expand6(9), expand7(31), expand6(bo.wrapping_add(39) & 63)];
+            for y in 0..4i32 {
+                for x in 0..4i32 {
+                    let r = ((x * (h[0] - o[0]) + y * (v[0] - o[0]) + 4 * o[0] + 2) >> 2)
+                        .clamp(0, 255) as u8;
+                    let g = ((x * (h[1] - o[1]) + y * (v[1] - o[1]) + 4 * o[1] + 2) >> 2)
+                        .clamp(0, 255) as u8;
+                    let b = ((x * (h[2] - o[2]) + y * (v[2] - o[2]) + 4 * o[2] + 2) >> 2)
+                        .clamp(0, 255) as u8;
+                    block[(y * 4 + x) as usize] = [r, g, b, 255];
+                }
+            }
+            let (err, packed) = fit_etc2_planar(&block);
+            let decoded = decode_etc2_block_rgb(&packed);
+            assert_eq!(
+                block_mse(&block, &decoded),
+                err,
+                "planar bit-packing mismatch for bo={bo}"
+            );
+            assert!(
+                err <= 16 * 3 * 16,
+                "planar gradient error too high for bo={bo}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn etc2_t_mode_packs_and_decodes_exact_palette() {
+        for r0 in 0u8..16 {
+            for dist_idx in 0usize..8 {
+                let c0 = [r0, (r0 * 5 + 3) & 15, (r0 * 7 + 1) & 15];
+                let c1 = [(r0 + 7) & 15, (r0 + 11) & 15, (r0 + 3) & 15];
+                let p0 = [expand4(c0[0]), expand4(c0[1]), expand4(c0[2])];
+                let p1 = [expand4(c1[0]), expand4(c1[1]), expand4(c1[2])];
+                let d = ETC2_DISTANCES[dist_idx];
+                let pal = [
+                    p0,
+                    [
+                        (p1[0] + d).clamp(0, 255),
+                        (p1[1] + d).clamp(0, 255),
+                        (p1[2] + d).clamp(0, 255),
+                    ],
+                    p1,
+                    [
+                        (p1[0] - d).clamp(0, 255),
+                        (p1[1] - d).clamp(0, 255),
+                        (p1[2] - d).clamp(0, 255),
+                    ],
+                ];
+                let indices: [u32; 16] = std::array::from_fn(|i| ((i + dist_idx) & 3) as u32);
+                let packed = pack_etc2_t(c0, c1, dist_idx, &indices);
+                let decoded = decode_etc2_block_rgb(&packed);
+                for (i, (&idx, &px)) in indices.iter().zip(decoded.iter()).enumerate() {
+                    let expected = pal[idx as usize].map(|v| v as u8);
+                    assert_eq!(
+                        px, expected,
+                        "T-mode mismatch r0={r0} d={dist_idx} pixel={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn etc2_h_mode_packs_and_decodes_exact_palette() {
+        for seed in 0u8..16 {
+            let ca = [seed, (seed * 3 + 5) & 15, (seed * 11 + 2) & 15];
+            let cb = [(seed + 9) & 15, (seed + 4) & 15, (seed + 13) & 15];
+            let (hi, lo) = if ca >= cb { (ca, cb) } else { (cb, ca) };
+            for dist_idx in 0usize..8 {
+                let (c0, c1) = if (dist_idx & 1) == 1 {
+                    (hi, lo)
+                } else {
+                    (lo, hi)
+                };
+                let p0 = [expand4(c0[0]), expand4(c0[1]), expand4(c0[2])];
+                let p1 = [expand4(c1[0]), expand4(c1[1]), expand4(c1[2])];
+                let d = ETC2_DISTANCES[dist_idx];
+                let pal = [
+                    [
+                        (p0[0] + d).clamp(0, 255),
+                        (p0[1] + d).clamp(0, 255),
+                        (p0[2] + d).clamp(0, 255),
+                    ],
+                    [
+                        (p0[0] - d).clamp(0, 255),
+                        (p0[1] - d).clamp(0, 255),
+                        (p0[2] - d).clamp(0, 255),
+                    ],
+                    [
+                        (p1[0] + d).clamp(0, 255),
+                        (p1[1] + d).clamp(0, 255),
+                        (p1[2] + d).clamp(0, 255),
+                    ],
+                    [
+                        (p1[0] - d).clamp(0, 255),
+                        (p1[1] - d).clamp(0, 255),
+                        (p1[2] - d).clamp(0, 255),
+                    ],
+                ];
+                let indices: [u32; 16] = std::array::from_fn(|i| ((i * 3 + dist_idx) & 3) as u32);
+                let packed = pack_etc2_h(c0, c1, dist_idx, &indices);
+                let decoded = decode_etc2_block_rgb(&packed);
+                for (i, (&idx, &px)) in indices.iter().zip(decoded.iter()).enumerate() {
+                    let expected = pal[idx as usize].map(|v| v as u8);
+                    assert_eq!(
+                        px, expected,
+                        "H-mode mismatch seed={seed} d={dist_idx} pixel={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn etc2_rgb_sharply_outperforms_etc1_on_diagonal_two_hue_edges_and_gradients() {
+        // Diagonal bright-white line across a saturated pink UI band: ETC1 subblocks mix hues,
+        // while ETC2 T/H modes represent both exact hues cleanly.
+        let pink = [238u8, 51, 136, 255];
+        let white = [255u8, 255, 255, 255];
+        let mut diag = [pink; 16];
+        for i in 0..4 {
+            diag[i * 4 + i] = white;
+        }
+        let etc1_mse = block_mse(&diag, &decode_etc2_block_rgb(&encode_etc1(&diag)));
+        let etc2_mse = block_mse(&diag, &decode_etc2_block_rgb(&encode_etc2_rgb(&diag)));
+        assert!(
+            etc2_mse * 10 < etc1_mse,
+            "expected ETC2 T/H mode to cut diagonal edge MSE by >10x: etc1={etc1_mse}, etc2={etc2_mse}"
+        );
+
+        // Smooth 2D RGB gradient: ETC2 Planar mode eliminates subblock staircasing.
+        let mut grad = [[0u8; 4]; 16];
+        for y in 0..4 {
+            for x in 0..4 {
+                grad[y * 4 + x] = [
+                    (40 + x * 48 + y * 12) as u8,
+                    (200 - x * 16 - y * 36) as u8,
+                    (60 + x * 20 + y * 40) as u8,
+                    255,
+                ];
+            }
+        }
+        let g_etc1 = block_mse(&grad, &decode_etc2_block_rgb(&encode_etc1(&grad)));
+        let g_etc2 = block_mse(&grad, &decode_etc2_block_rgb(&encode_etc2_rgb(&grad)));
+        assert!(
+            g_etc2 * 20 < g_etc1,
+            "expected ETC2 Planar mode to cut smooth gradient MSE by >20x: etc1={g_etc1}, etc2={g_etc2}"
+        );
     }
 }
