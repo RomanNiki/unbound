@@ -144,9 +144,11 @@ namespace Unbound.Editor
         internal static readonly List<Bounds> BakedOcclusionCells = new List<Bounds>();
         static Mesh s_NavMeshOverlayMesh;
         static int s_NavMeshOverlayVersion = -1;
+        static bool s_NavMeshOverlayBuilt;
         internal static void InvalidateNavMeshOverlay()
         {
             s_NavMeshOverlayVersion = -1;
+            s_NavMeshOverlayBuilt = false;
             if (s_NavMeshOverlayMesh != null)
             {
                 Object.DestroyImmediate(s_NavMeshOverlayMesh);
@@ -1791,13 +1793,18 @@ namespace Unbound.Editor
         {
             int curVer = NavWorld.Data.Count;
             if (curVer <= 0) return;
-            if (s_NavMeshOverlayMesh == null || s_NavMeshOverlayVersion != curVer)
+            if (!s_NavMeshOverlayBuilt || s_NavMeshOverlayVersion != curVer)
             {
                 s_NavMeshOverlayVersion = curVer;
+                s_NavMeshOverlayBuilt = true;
+                if (s_NavMeshOverlayMesh != null)
+                {
+                    Object.DestroyImmediate(s_NavMeshOverlayMesh);
+                    s_NavMeshOverlayMesh = null;
+                }
                 var tri = UnityEngine.AI.NavMesh.CalculateTriangulation();
                 if (tri.vertices == null || tri.indices == null || tri.vertices.Length == 0 || tri.indices.Length < 3)
                     return;
-                if (s_NavMeshOverlayMesh != null) Object.DestroyImmediate(s_NavMeshOverlayMesh);
                 var m = new Mesh { name = "UnboundNavMeshOverlay", hideFlags = HideFlags.HideAndDontSave };
                 // Lift slightly along +Y to prevent Z-fighting against ground geometry.
                 var verts = new Vector3[tri.vertices.Length];

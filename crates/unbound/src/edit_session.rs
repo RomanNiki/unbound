@@ -465,6 +465,17 @@ impl EditSession {
                 | NativeGuiCommand::SetAsyncShaderCompilation { .. }
                 | NativeGuiCommand::MenuExecute { .. }
                 | NativeGuiCommand::CustomWindowClose { .. }
+                | NativeGuiCommand::NavMeshBake { .. }
+                | NativeGuiCommand::NavMeshClear
+                | NativeGuiCommand::NavMeshSetArea { .. }
+                | NativeGuiCommand::LightingSettingsSet { .. }
+                | NativeGuiCommand::LightingBake
+                | NativeGuiCommand::LightingClear
+                | NativeGuiCommand::OcclusionBake { .. }
+                | NativeGuiCommand::OcclusionClear
+                | NativeGuiCommand::AudioMixerMasterSet { .. }
+                | NativeGuiCommand::AudioMixerGroupSet { .. }
+                | NativeGuiCommand::AudioMixerSnapshotSet { .. }
         );
         let is_asset_mut = refresh.assets
             || matches!(

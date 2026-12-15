@@ -835,6 +835,7 @@ pub struct Engine {
     virtual_channels: usize,
     output_rules: unbound_compat::AudioOutputRules,
     microphone: microphone::Recorder,
+    meter_cache: Mutex<(f32, f32, Vec<(u64, f32, f32)>)>,
 }
 
 /// Overrides the channel count of the virtual device that runs without an output device.
@@ -965,6 +966,7 @@ impl Engine {
             virtual_channels,
             output_rules,
             microphone: microphone::Recorder::new(),
+            meter_cache: Mutex::new((0.0, 0.0, Vec::new())),
         };
         engine
             .start(configuration, open_device)
@@ -978,12 +980,23 @@ impl Engine {
     }
 
     /// Reads the latest master and per-group linear peak amplitudes `(master_l, master_r, groups)`.
+    /// Uses `try_lock()` so polling from the Editor GUI never blocks the real-time audio callback.
     pub fn read_meter_peaks(&self) -> (f32, f32, Vec<(u64, f32, f32)>) {
         if !self.meter_enabled.load(Ordering::Acquire) {
             return (0.0, 0.0, Vec::new());
         }
-        let guard = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
-        guard.read_meter_peaks()
+        if let Ok(guard) = self.mixer.try_lock() {
+            let peaks = guard.read_meter_peaks();
+            if let Ok(mut cache) = self.meter_cache.lock() {
+                *cache = peaks.clone();
+            }
+            peaks
+        } else {
+            self.meter_cache
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_else(|_| (0.0, 0.0, Vec::new()))
+        }
     }
 
     pub fn mixer(&self) -> MutexGuard<'_, Mixer> {

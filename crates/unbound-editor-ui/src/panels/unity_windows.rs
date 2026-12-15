@@ -909,10 +909,8 @@ fn show_light_explorer_lights(
                         }
                     });
 
-                if ui
-                    .color_edit_button_rgba_unmultiplied(&mut row.color)
-                    .changed()
-                {
+                let col_resp = ui.color_edit_button_rgba_unmultiplied(&mut row.color);
+                if col_resp.changed() {
                     dirty = true;
                     bridge.coalesce_command(
                         format!("le_col::{}", row.comp_id),
@@ -925,59 +923,93 @@ fn show_light_explorer_lights(
                                 "b": row.color[2],
                                 "a": row.color[3],
                             }),
-                            undo_group_name: Some("Edit Light Color".into()),
+                            undo_group_name: None,
                         },
                         "Edit Light Color",
                         RefreshFlags::INSPECTOR,
                     );
                 }
 
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut row.intensity)
-                            .range(0.0..=100.0)
-                            .speed(0.05)
-                            .max_decimals(2),
-                    )
-                    .changed()
-                {
+                let int_resp = ui.add(
+                    egui::DragValue::new(&mut row.intensity)
+                        .range(0.0..=100.0)
+                        .speed(0.05)
+                        .max_decimals(2),
+                );
+                if int_resp.drag_started() {
+                    bridge.send_command(
+                        NativeGuiCommand::UndoBeginGroup {
+                            name: "Edit Light Intensity".into(),
+                        },
+                        "Begin Light Intensity",
+                        RefreshFlags::NONE,
+                    );
+                }
+                if int_resp.changed() {
                     dirty = true;
+                    let single_edit = !int_resp.dragged();
                     bridge.coalesce_command(
                         format!("le_int::{}", row.comp_id),
                         NativeGuiCommand::PropertySet {
                             target_id: row.comp_id.clone(),
                             property_path: "m_Intensity".into(),
                             value: json!(row.intensity),
-                            undo_group_name: Some("Edit Light Intensity".into()),
+                            undo_group_name: single_edit
+                                .then(|| "Edit Light Intensity".to_string()),
                         },
                         "Edit Light Intensity",
+                        RefreshFlags::INSPECTOR,
+                    );
+                }
+                if int_resp.drag_stopped() {
+                    bridge.send_command(
+                        NativeGuiCommand::UndoEndGroup { collapse: true },
+                        "End Light Intensity",
                         RefreshFlags::INSPECTOR,
                     );
                 }
 
                 if row.light_type == "Directional" {
                     ui.label(RichText::new("-").color(theme.text_3));
-                } else if ui
-                    .add(
+                } else {
+                    let rng_resp = ui.add(
                         egui::DragValue::new(&mut row.range)
                             .range(0.01..=5000.0)
                             .speed(0.1)
                             .max_decimals(1),
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                    bridge.coalesce_command(
-                        format!("le_rng::{}", row.comp_id),
-                        NativeGuiCommand::PropertySet {
-                            target_id: row.comp_id.clone(),
-                            property_path: "m_Range".into(),
-                            value: json!(row.range),
-                            undo_group_name: Some("Edit Light Range".into()),
-                        },
-                        "Edit Light Range",
-                        RefreshFlags::INSPECTOR,
                     );
+                    if rng_resp.drag_started() {
+                        bridge.send_command(
+                            NativeGuiCommand::UndoBeginGroup {
+                                name: "Edit Light Range".into(),
+                            },
+                            "Begin Light Range",
+                            RefreshFlags::NONE,
+                        );
+                    }
+                    if rng_resp.changed() {
+                        dirty = true;
+                        let single_edit = !rng_resp.dragged();
+                        bridge.coalesce_command(
+                            format!("le_rng::{}", row.comp_id),
+                            NativeGuiCommand::PropertySet {
+                                target_id: row.comp_id.clone(),
+                                property_path: "m_Range".into(),
+                                value: json!(row.range),
+                                undo_group_name: single_edit
+                                    .then(|| "Edit Light Range".to_string()),
+                            },
+                            "Edit Light Range",
+                            RefreshFlags::INSPECTOR,
+                        );
+                    }
+                    if rng_resp.drag_stopped() {
+                        bridge.send_command(
+                            NativeGuiCommand::UndoEndGroup { collapse: true },
+                            "End Light Range",
+                            RefreshFlags::INSPECTOR,
+                        );
+                    }
                 }
 
                 egui::ComboBox::from_id_salt(("le_shd", &row.comp_id))
@@ -1027,12 +1059,12 @@ fn show_light_explorer_refl_probes(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let probes = state.light_explorer.reflection_probes.clone();
-    let filtered: Vec<_> = probes
+    let mut probes = state.light_explorer.reflection_probes.clone();
+    let mut dirty = false;
+    if !probes
         .iter()
-        .filter(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
-        .collect();
-    if filtered.is_empty() {
+        .any(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
+    {
         ui.label(
             RichText::new("No ReflectionProbe components found in open scenes.")
                 .size(11.5)
@@ -1049,13 +1081,16 @@ fn show_light_explorer_refl_probes(
                 ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
             }
             ui.end_row();
-            for row in filtered {
-                let mut en = row.enabled;
-                if ui.checkbox(&mut en, "").changed() {
+            for row in probes.iter_mut() {
+                if !needle.is_empty() && !row.go_name.to_ascii_lowercase().contains(needle) {
+                    continue;
+                }
+                if ui.checkbox(&mut row.enabled, "").changed() {
+                    dirty = true;
                     bridge.send_command(
                         NativeGuiCommand::ComponentSetEnabled {
                             id: row.comp_id.clone(),
-                            enabled: en,
+                            enabled: row.enabled,
                         },
                         format!("Toggle {}", row.go_name),
                         RefreshFlags::HIERARCHY_AND_INSPECTOR,
@@ -1091,6 +1126,9 @@ fn show_light_explorer_refl_probes(
                 ui.end_row();
             }
         });
+    if dirty {
+        state.light_explorer.reflection_probes = probes;
+    }
 }
 
 fn show_light_explorer_light_probes(
@@ -1100,12 +1138,12 @@ fn show_light_explorer_light_probes(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let groups = state.light_explorer.light_probes.clone();
-    let filtered: Vec<_> = groups
+    let mut groups = state.light_explorer.light_probes.clone();
+    let mut dirty = false;
+    if !groups
         .iter()
-        .filter(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
-        .collect();
-    if filtered.is_empty() {
+        .any(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
+    {
         ui.label(
             RichText::new("No LightProbeGroup components found in open scenes.")
                 .size(11.5)
@@ -1122,17 +1160,21 @@ fn show_light_explorer_light_probes(
                 ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
             }
             ui.end_row();
-            for row in filtered {
-                let mut en = row.enabled;
-                if ui.checkbox(&mut en, "").changed() {
+            for row in groups.iter_mut() {
+                if !needle.is_empty() && !row.go_name.to_ascii_lowercase().contains(needle) {
+                    continue;
+                }
+                if ui.checkbox(&mut row.enabled, "").changed() {
+                    dirty = true;
                     bridge.send_command(
                         NativeGuiCommand::ComponentSetEnabled {
                             id: row.comp_id.clone(),
-                            enabled: en,
+                            enabled: row.enabled,
                         },
                         format!("Toggle {}", row.go_name),
                         RefreshFlags::HIERARCHY_AND_INSPECTOR,
                     );
+                    bridge.request_native(NativeGuiRequest::LightExplorerState);
                 }
                 if ui
                     .selectable_label(
@@ -1166,6 +1208,9 @@ fn show_light_explorer_light_probes(
                 ui.end_row();
             }
         });
+    if dirty {
+        state.light_explorer.light_probes = groups;
+    }
 }
 
 fn show_light_explorer_emissives(

@@ -298,6 +298,7 @@ public static unsafe partial class EditorGuiNativeBridge
             SaveDirtyPrefabStagesAboveOrThrow(0);
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
+        RestoreAnimPreviewPose();
         ClearSceneDragPreviewState();
         DisposeAudioPreviewResources();
         CloseGuiPrefabStage();
@@ -962,6 +963,7 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         RequireEditModeOp("scene_save");
         RequireWritableProjectOp("scene_save");
+        RestoreAnimPreviewPose();
         string? sceneArg = ReadOptStr(req, ref pos);
         string? rawDst = ReadOptStr(req, ref pos);
         string? dstPath = !string.IsNullOrWhiteSpace(rawDst) ? ValidateGuiAssetPath(rawDst) : null;
@@ -977,6 +979,7 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         RequireEditModeOp("scene_save_all");
         RequireWritableProjectOp("scene_save_all");
+        RestoreAnimPreviewPose();
         foreach (var s in SceneRegistry.Loaded)
         {
             if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && string.IsNullOrEmpty(s.Path) && s.IsDirty)

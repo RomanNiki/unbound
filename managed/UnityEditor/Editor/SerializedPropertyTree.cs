@@ -350,6 +350,12 @@ namespace Unbound.Runtime
             internal readonly List<object> ReferencePath = new List<object>();
         }
 
+        [Serializable]
+        struct LightShadowSettings
+        {
+            public LightShadows m_Type;
+        }
+
         internal sealed class NativeField
         {
             internal string Name;
@@ -1217,6 +1223,18 @@ namespace Unbound.Runtime
                 {
                     Name = "m_InnerSpotAngle", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
                     Get = o => ((Light)o).innerSpotAngle, Set = (o, v) => ((Light)o).innerSpotAngle = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Lightmapping", Type = typeof(LightmapBakeType), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Light)o).lightmapBakeType,
+                    Set = (o, v) => ((Light)o).lightmapBakeType = v is LightmapBakeType e ? e : (LightmapBakeType)Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_Shadows", Type = typeof(LightShadowSettings), Shape = Shape.Composite, TypeName = "ShadowSettings",
+                    Get = o => new LightShadowSettings { m_Type = ((Light)o).shadows },
+                    Set = (o, v) => { if (v is LightShadowSettings s) ((Light)o).shadows = s.m_Type; },
                 };
             }
             else if (target is Grid)

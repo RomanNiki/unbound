@@ -283,6 +283,26 @@ namespace UnityEngine.Audio
             return false;
         }
 
+        internal AudioMixerSnapshot ActiveSnapshot
+        {
+            get
+            {
+                Build();
+                lock (m_ParamLock) return m_SelectedSnapshot ?? m_TargetSnapshot ?? m_StartSnapshot;
+            }
+        }
+
+        internal void SetParameterOverride(string guid, float value)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            Build();
+            lock (m_ParamLock)
+            {
+                m_PendingClears.Remove(guid);
+                m_Overrides[guid] = value;
+            }
+        }
+
         internal bool HasOverride(string guid)
         {
             lock (m_ParamLock) return HasOverrideLocked(guid);

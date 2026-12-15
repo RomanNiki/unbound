@@ -264,6 +264,10 @@ public static unsafe partial class EditorGuiNativeBridge
         settings.agentHeight = height;
         settings.agentSlope = slope;
         settings.agentClimb = climb;
+        if (NavMeshAreas.Agents.Count > 0)
+            NavMeshAreas.Agents[0] = (NavMeshAreas.Agents[0].Name, settings);
+        else
+            NavMeshAreas.Agents.Add(("Humanoid", settings));
 
         var activeScene = SceneRegistry.Active ?? SceneRegistry.EnsureActive();
         var sources = new List<NavMeshBuildSource>();
@@ -760,24 +764,14 @@ public static unsafe partial class EditorGuiNativeBridge
         var mixersArr = new List<BinVal>(mixers.Count);
         foreach (var mixer in mixers)
         {
+            mixer.Build();
+            var activeSnap = mixer.ActiveSnapshot;
             var groupsArr = new List<BinVal>(mixer.m_Groups.Count);
             foreach (var g in mixer.m_Groups)
             {
                 if (g == null || g.m_Destroyed) continue;
-                float volDb = 0f;
-                if (!string.IsNullOrEmpty(g.m_VolumeGuid))
-                {
-                    if (mixer.m_Overrides.TryGetValue(g.m_VolumeGuid, out var ov)) volDb = ov;
-                    else if (mixer.m_Values.TryGetValue(g.m_VolumeGuid, out var val)) volDb = val;
-                    else if (mixer.m_Defaults.TryGetValue(g.m_VolumeGuid, out var def)) volDb = def;
-                }
-                float pitch = 1f;
-                if (!string.IsNullOrEmpty(g.m_PitchGuid))
-                {
-                    if (mixer.m_Overrides.TryGetValue(g.m_PitchGuid, out var ov)) pitch = ov;
-                    else if (mixer.m_Values.TryGetValue(g.m_PitchGuid, out var val)) pitch = val;
-                    else if (mixer.m_Defaults.TryGetValue(g.m_PitchGuid, out var def)) pitch = def;
-                }
+                float volDb = !string.IsNullOrEmpty(g.m_VolumeGuid) ? mixer.Value(g.m_VolumeGuid) : 0f;
+                float pitch = !string.IsNullOrEmpty(g.m_PitchGuid) ? mixer.Value(g.m_PitchGuid) : 1f;
                 groupsArr.Add(BinVal.Obj(new Dictionary<string, BinVal>
                 {
                     ["name"] = BinVal.Str(g.name ?? "Group"),
@@ -798,7 +792,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 snapsArr.Add(BinVal.Obj(new Dictionary<string, BinVal>
                 {
                     ["name"] = BinVal.Str(snap.name ?? ""),
-                    ["active"] = BinVal.Bool(ReferenceEquals(snap, mixer.m_StartSnapshot)),
+                    ["active"] = BinVal.Bool(ReferenceEquals(snap, activeSnap)),
                 }));
             }
             string assetPath = AssetDatabase.GetAssetPath(mixer);
@@ -904,9 +898,9 @@ public static unsafe partial class EditorGuiNativeBridge
             ?? throw new GuiOpError("not_found", $"AudioMixerGroup '{groupName}' not found.");
 
         if (args.GetFloat("volumeDb") is float gDb && !string.IsNullOrEmpty(group.m_VolumeGuid))
-            target.m_Overrides[group.m_VolumeGuid] = Math.Clamp(gDb, -80f, 20f);
+            target.SetParameterOverride(group.m_VolumeGuid, Math.Clamp(gDb, -80f, 20f));
         if (args.GetFloat("pitch") is float gPitch && !string.IsNullOrEmpty(group.m_PitchGuid))
-            target.m_Overrides[group.m_PitchGuid] = Math.Clamp(gPitch, 0.01f, 10f);
+            target.SetParameterOverride(group.m_PitchGuid, Math.Clamp(gPitch, 0.01f, 10f));
         if (args.GetBool("muted") is bool m) group.m_Mute = m;
         if (args.GetBool("solo") is bool s) group.m_Solo = s;
         if (args.GetBool("bypassEffects") is bool b) group.m_BypassEffects = b;
@@ -1105,7 +1099,9 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (c == null || c.m_Destroyed) continue;
                 if (c is OcclusionArea oa)
                 {
-                    var b = new Bounds(t.TransformPoint(oa.center), Vector3.Scale(oa.size, t.lossyScale));
+                    var scaled = Vector3.Scale(oa.size, t.lossyScale);
+                    var absSize = new Vector3(MathF.Abs(scaled.x), MathF.Abs(scaled.y), MathF.Abs(scaled.z));
+                    var b = new Bounds(t.TransformPoint(oa.center), absSize);
                     if (!hasAny) { worldBounds = b; hasAny = true; } else worldBounds.Encapsulate(b);
                 }
                 else if (occ && c is Renderer r && r.enabled)

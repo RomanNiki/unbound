@@ -11,6 +11,7 @@ using Unbound.Runtime.Profiling;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine.AI;
+using UnityEngine.Audio;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -23,6 +24,7 @@ namespace UnityEngine.Tests
         const uint MagicCameraPatch = 0x31434255; // "UBC1"
 
         const int OpEditorCameraSet = 32;
+        const int OpPropertySet = 59;
         const int OpNavMeshGet = 140;
         const int OpNavMeshBake = 141;
         const int OpNavMeshClear = 142;
@@ -31,6 +33,7 @@ namespace UnityEngine.Tests
         const int OpLightingSettingsSet = 145;
         const int OpLightingClear = 147;
         const int OpLightExplorerGet = 148;
+        const int OpAnimationPreviewSample = 149;
         const int OpAudioMixerStateGet = 150;
         const int OpAudioMixerSet = 151;
         const int OpPhysicsDebugStatsGet = 152;
@@ -269,6 +272,10 @@ namespace UnityEngine.Tests
             Assert.True((bool)baked["hasData"]!);
             Assert.True((long)baked["sourceCount"]! >= 1);
             Assert.True((long)baked["polygonCount"]! > 0 || (long)baked["triangleCount"]! > 0);
+            Assert.InRange((double)baked["agentRadius"]!, 0.44, 0.46);
+            Assert.InRange((double)baked["agentHeight"]!, 1.89, 1.91);
+            Assert.InRange((double)baked["agentSlope"]!, 41.9, 42.1);
+            Assert.InRange((double)baked["agentClimb"]!, 0.34, 0.36);
 
             // Clear then Undo restores the baked NavMesh.
             var cleared = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpNavMeshClear, BuildReq()));
@@ -366,6 +373,7 @@ namespace UnityEngine.Tests
                 StaticEditorFlags.OccluderStatic | StaticEditorFlags.OccludeeStatic);
 
             var occAreaGo = new GameObject("MainOccArea");
+            occAreaGo.transform.localScale = new Vector3(-1f, 1f, -1f);
             var occArea = occAreaGo.AddComponent<OcclusionArea>();
             occArea.size = new Vector3(12f, 5f, 12f);
 
@@ -405,6 +413,172 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(trigGo);
             Object.DestroyImmediate(staticWall);
             Object.DestroyImmediate(occAreaGo);
+        }
+
+        [Fact]
+        public void LightModeAndShadowsPropertySetRoundTripWithUndo()
+        {
+            using var engine = MainThreadCheck.Engine();
+
+            var lightGo = new GameObject("ExplorerLight");
+            var light = lightGo.AddComponent<Light>();
+            light.lightmapBakeType = LightmapBakeType.Realtime;
+            light.shadows = LightShadows.None;
+
+            var le = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpLightExplorerGet, BuildReq()));
+            var lights = Assert.IsType<List<object?>>(le["lights"]);
+            var row = Assert.IsType<Dictionary<string, object?>>(
+                lights.Find(item => item is Dictionary<string, object?> d && (string?)d["goName"] == "ExplorerLight"));
+            string compId = Assert.IsType<string>(row["compId"]);
+
+            // Set Light Mode -> Mixed (1)
+            var modeReq = BuildReq(w =>
+            {
+                WriteUtf8(w, compId);
+                WriteUtf8(w, "m_Lightmapping");
+                WriteVal(w, (int)LightmapBakeType.Mixed);
+                w.Write((byte)1);
+                WriteUtf8(w, "Change Light Mode");
+            });
+            var modeResp = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPropertySet, modeReq);
+            Assert.Equal((byte)0, modeResp[4]);
+            Assert.Equal(LightmapBakeType.Mixed, light.lightmapBakeType);
+
+            // Set Light Shadows -> Soft (2)
+            var shdReq = BuildReq(w =>
+            {
+                WriteUtf8(w, compId);
+                WriteUtf8(w, "m_Shadows.m_Type");
+                WriteVal(w, (int)LightShadows.Soft);
+                w.Write((byte)1);
+                WriteUtf8(w, "Change Light Shadows");
+            });
+            var shdResp = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPropertySet, shdReq);
+            Assert.Equal((byte)0, shdResp[4]);
+            Assert.Equal(LightShadows.Soft, light.shadows);
+
+            Undo.PerformUndo();
+            Assert.Equal(LightShadows.None, light.shadows);
+            Undo.PerformUndo();
+            Assert.Equal(LightmapBakeType.Realtime, light.lightmapBakeType);
+
+            Object.DestroyImmediate(lightGo);
+        }
+
+        [Fact]
+        public void AudioMixerGroupOverridesAndActiveSnapshotTransitionRoundTrip()
+        {
+            using var engine = MainThreadCheck.Engine();
+
+            var mixer = new AudioMixer { name = "E017Mixer" };
+            var master = new AudioMixerGroup { name = "Master", m_Mixer = mixer, m_GroupId = "master-id", m_VolumeGuid = "vol-master", m_PitchGuid = "pitch-master" };
+            var sfx = new AudioMixerGroup { name = "SFX", m_Mixer = mixer, m_Parent = master, m_GroupId = "sfx-id", m_VolumeGuid = "vol-sfx", m_PitchGuid = "pitch-sfx" };
+            master.m_Children.Add(sfx);
+            mixer.m_MasterGroup = master;
+            mixer.m_Groups.Add(master);
+            mixer.m_Groups.Add(sfx);
+
+            var snapDefault = new AudioMixerSnapshot { name = "Default", m_Mixer = mixer };
+            snapDefault.m_Values["vol-sfx"] = 0f;
+            var snapCombat = new AudioMixerSnapshot { name = "Combat", m_Mixer = mixer };
+            snapCombat.m_Values["vol-sfx"] = -4f;
+            mixer.m_Snapshots.Add(snapDefault);
+            mixer.m_Snapshots.Add(snapCombat);
+            mixer.m_StartSnapshot = snapDefault;
+            mixer.m_Defaults["vol-master"] = 0f;
+            mixer.m_Defaults["pitch-master"] = 1f;
+            mixer.m_Defaults["vol-sfx"] = 0f;
+            mixer.m_Defaults["pitch-sfx"] = 1f;
+
+            var go = new GameObject("MixerHost");
+            var src = go.AddComponent<AudioSource>();
+            src.outputAudioMixerGroup = sfx;
+
+            var grpReq = BuildReq(w => WriteObj(w,
+                ("op", "group"),
+                ("mixerName", "E017Mixer"),
+                ("groupName", "SFX"),
+                ("volumeDb", -9.5f),
+                ("muted", true),
+                ("solo", true),
+                ("bypassEffects", true)));
+            var grpState = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpAudioMixerSet, grpReq));
+            var mixers = Assert.IsType<List<object?>>(grpState["mixers"]);
+            var mObj = Assert.IsType<Dictionary<string, object?>>(
+                mixers.Find(x => x is Dictionary<string, object?> d && (string?)d["name"] == "E017Mixer"));
+            var groups = Assert.IsType<List<object?>>(mObj["groups"]);
+            var sfxObj = Assert.IsType<Dictionary<string, object?>>(
+                groups.Find(x => x is Dictionary<string, object?> d && (string?)d["name"] == "SFX"));
+            Assert.InRange((double)sfxObj["volumeDb"]!, -9.6, -9.4);
+            Assert.True((bool)sfxObj["muted"]!);
+            Assert.True((bool)sfxObj["solo"]!);
+            Assert.True((bool)sfxObj["bypassEffects"]!);
+
+            var snapReq = BuildReq(w => WriteObj(w,
+                ("op", "snapshot"),
+                ("mixerName", "E017Mixer"),
+                ("snapshot", "Combat"),
+                ("time", 0f)));
+            var snapState = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpAudioMixerSet, snapReq));
+            var mixersAfter = Assert.IsType<List<object?>>(snapState["mixers"]);
+            var mAfter = Assert.IsType<Dictionary<string, object?>>(
+                mixersAfter.Find(x => x is Dictionary<string, object?> d && (string?)d["name"] == "E017Mixer"));
+            var snapsAfter = Assert.IsType<List<object?>>(mAfter["snapshots"]);
+            var combatSnap = Assert.IsType<Dictionary<string, object?>>(
+                snapsAfter.Find(x => x is Dictionary<string, object?> d && (string?)d["name"] == "Combat"));
+            Assert.True((bool)combatSnap["active"]!);
+
+            Object.DestroyImmediate(go);
+            Object.DestroyImmediate(snapCombat);
+            Object.DestroyImmediate(snapDefault);
+            Object.DestroyImmediate(sfx);
+            Object.DestroyImmediate(master);
+            Object.DestroyImmediate(mixer);
+        }
+
+        [Fact]
+        public void AnimationPreviewSampleAndCleanPoseRestore()
+        {
+            using var engine = MainThreadCheck.Engine();
+
+            string tmpProj = Path.Combine(Path.GetTempPath(), $"unbound-e017-anim-{Guid.NewGuid():N}");
+            string assetsDir = Path.Combine(tmpProj, "Assets");
+            Directory.CreateDirectory(assetsDir);
+            string prevProjectDir = ProjectInfo.ProjectPath;
+            try
+            {
+                ProjectInfo.ProjectPath = tmpProj;
+                var clip = new AnimationClip { name = "MoveClip" };
+                clip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 10f));
+                AssetDatabase.CreateAsset(clip, "Assets/MoveClip.anim");
+
+                var target = new GameObject("AnimatedActor");
+                target.transform.localPosition = new Vector3(1f, 2f, 3f);
+                Selection.activeGameObject = target;
+
+                var sampleReq = BuildReq(w => WriteObj(w,
+                    ("active", true),
+                    ("clipPath", "Assets/MoveClip.anim"),
+                    ("time", 0.5f)));
+                var sampleResp = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpAnimationPreviewSample, sampleReq));
+                Assert.True((bool)sampleResp["active"]!);
+                Assert.InRange(target.transform.localPosition.x, 4.9f, 5.1f);
+
+                // Stopping preview cleanly restores the original saved pose.
+                var stopReq = BuildReq(w => WriteObj(w, ("active", false)));
+                var stopResp = DecodeRespObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpAnimationPreviewSample, stopReq));
+                Assert.False((bool)stopResp["active"]!);
+                Assert.InRange(target.transform.localPosition.x, 0.99f, 1.01f);
+                Assert.InRange(target.transform.localPosition.y, 1.99f, 2.01f);
+                Assert.InRange(target.transform.localPosition.z, 2.99f, 3.01f);
+
+                Object.DestroyImmediate(target);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProjectDir;
+                try { Directory.Delete(tmpProj, recursive: true); } catch { }
+            }
         }
     }
 }

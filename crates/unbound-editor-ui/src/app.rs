@@ -944,6 +944,19 @@ impl EditorApp {
             if !live_dragging {
                 self.state.inspector_dirty = true;
             }
+            if self.layout.is_tab_visible(&EditorTab::Navigation) {
+                self.bridge.request_native(NativeGuiRequest::NavMeshState);
+            }
+            if self.layout.is_tab_visible(&EditorTab::Lighting) {
+                self.bridge.request_native(NativeGuiRequest::LightingState);
+            }
+            if self.layout.is_tab_visible(&EditorTab::LightExplorer) {
+                self.bridge
+                    .request_native(NativeGuiRequest::LightExplorerState);
+            }
+            if self.layout.is_tab_visible(&EditorTab::OcclusionCulling) {
+                self.bridge.request_native(NativeGuiRequest::OcclusionState);
+            }
         }
         let insp_rev = self.bridge.inspector_revision();
         if insp_rev != self.state.last_seen_inspector_rev {
@@ -1085,7 +1098,8 @@ impl EditorApp {
         let physics_debugger_visible = self.layout.is_tab_visible(&EditorTab::PhysicsDebugger);
         let animation_visible = self.layout.is_tab_visible(&EditorTab::Animation);
 
-        let want_profiler_detailed = profiler_visible && self.state.profiler_recording;
+        let want_profiler_detailed =
+            profiler_visible && self.state.profiler_recording && self.state.profiler_deep_profile;
         if want_profiler_detailed != self.last_profiler_detailed_synced {
             self.last_profiler_detailed_synced = want_profiler_detailed;
             self.bridge.send_command(
@@ -1145,8 +1159,10 @@ impl EditorApp {
                 .request_native(NativeGuiRequest::PhysicsDebugStats);
         }
 
-        // Cleanly exit live Animation pose preview if the Animation tab is closed.
-        if !animation_visible && self.state.animation_preview_active {
+        // Cleanly exit live Animation pose preview if the Animation tab closes or Play Mode starts.
+        if (!animation_visible || self.state.status.is_playing)
+            && self.state.animation_preview_active
+        {
             self.state.animation_preview_active = false;
             self.state.animation_playing = false;
             self.bridge.send_command(
