@@ -543,7 +543,12 @@ namespace UnityEditor.Build
                 }
             }
             var prev = BuildPlayerContext.ActiveInstance;
+            bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
             BuildPlayerContext.SetActiveInstance(context);
+            // BuildPlayerProcessor.PrepareForBuild runs before the player build flag is set
+            // so processors such as AddressablesPlayerBuildProcessor can invoke
+            // ContentPipeline.BuildAssetBundles (which rejects BuildPipeline.isBuildingPlayer == true).
+            BuildPipeline.s_IsBuildingPlayer = false;
             try
             {
                 var invoked = ExecuteOrdered(entries);
@@ -552,6 +557,7 @@ namespace UnityEditor.Build
             }
             finally
             {
+                BuildPipeline.s_IsBuildingPlayer = prevBuilding;
                 BuildPlayerContext.SetActiveInstance(prev);
             }
         }

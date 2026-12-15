@@ -11,6 +11,7 @@ namespace UnityEditor
     public partial class BuildPipeline
     {
         internal static bool s_IsBuildingPlayer;
+        internal static bool s_InBuildPlayerCall;
 
         /// <summary>Native Unbound build delegate wired by <c>Unbound.Host.BuildPipelineHost</c>
         /// when running <c>unbound build</c> or <c>--execute-method</c>.</summary>
@@ -83,7 +84,7 @@ namespace UnityEditor
             if (opts.targetGroup == BuildTargetGroup.Unknown)
                 opts.targetGroup = GetBuildTargetGroup(opts.target);
 
-            if (s_IsBuildingPlayer)
+            if (s_InBuildPlayerCall || s_IsBuildingPlayer)
             {
                 const string err = "BuildPipeline.BuildPlayer cannot be invoked recursively while another player build is already in progress.";
                 Debug.LogError(err);
@@ -138,6 +139,7 @@ namespace UnityEditor
                 return RecordFailedBuild(opts, startedAt, err);
             }
 
+            s_InBuildPlayerCall = true;
             s_IsBuildingPlayer = true;
             var buildSw = Stopwatch.StartNew();
             try
@@ -160,6 +162,7 @@ namespace UnityEditor
                 buildSw.Stop();
                 s_BuildPlayerElapsedMs += buildSw.ElapsedMilliseconds;
                 s_IsBuildingPlayer = false;
+                s_InBuildPlayerCall = false;
             }
         }
 

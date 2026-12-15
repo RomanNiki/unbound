@@ -517,19 +517,38 @@ public static class BuildCallbacksHost
                         TargetRelativePath = rel,
                     });
                 }
-                var preInvoked = BuildCallbackPipeline.RunPreprocessBuild(loaded, report);
+                bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
+                BuildPipeline.s_IsBuildingPlayer = true;
+                List<string> preInvoked;
+                try
+                {
+                    preInvoked = BuildCallbackPipeline.RunPreprocessBuild(loaded, report);
+                }
+                finally
+                {
+                    BuildPipeline.s_IsBuildingPlayer = prevBuilding;
+                }
                 invoked = new List<string>(procInvoked.Count + preInvoked.Count);
                 invoked.AddRange(procInvoked);
                 invoked.AddRange(preInvoked);
             }
             else
             {
-                invoked = request.Phase switch
+                bool prevBuilding = BuildPipeline.s_IsBuildingPlayer;
+                BuildPipeline.s_IsBuildingPlayer = true;
+                try
                 {
-                    "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
-                    "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
-                    _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
-                };
+                    invoked = request.Phase switch
+                    {
+                        "post_generate_gradle" => BuildCallbackPipeline.RunPostGenerateGradleAndroidProject(loaded, request.GradlePath ?? string.Empty),
+                        "postprocess" => BuildCallbackPipeline.RunPostprocessBuild(loaded, report),
+                        _ => throw new ArgumentException($"unknown build callback phase `{request.Phase}`"),
+                    };
+                }
+                finally
+                {
+                    BuildPipeline.s_IsBuildingPlayer = prevBuilding;
+                }
             }
 
             return new RunBuildCallbacksResponse
