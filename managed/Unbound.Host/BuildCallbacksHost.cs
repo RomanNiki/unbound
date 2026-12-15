@@ -1622,6 +1622,17 @@ public static class BuildCallbacksHost
             }
         }
 
+        void EmitEnumComparerHelpers(OdinDecodedType t)
+        {
+            if (!t.IsEnum)
+                return;
+            string comparerType = $"System.Collections.Generic.EnumEqualityComparer`1[[{t.RdSpec}]]";
+            if (emitted.Add(comparerType))
+                output.Add(comparerType);
+            EmitIfDefined("Sirenix.Serialization.SerializableFormatter`1",
+                $"Sirenix.Serialization.SerializableFormatter`1[[{comparerType}, System.Private.CoreLib]]");
+        }
+
         void OnGeneric(string genericFull, System.Collections.Immutable.ImmutableArray<OdinDecodedType?> args)
         {
             switch (genericFull)
@@ -1635,6 +1646,7 @@ public static class BuildCallbacksHost
                     EmitIfDefined("Sirenix.Serialization.KeyValuePairFormatter`2",
                         $"Sirenix.Serialization.KeyValuePairFormatter`2[[{k.RdSpec}],[{v.RdSpec}]]");
                     EmitValueTypeHelpers(k);
+                    EmitEnumComparerHelpers(k);
                     EmitValueTypeHelpers(v);
                     break;
                 }
@@ -1655,6 +1667,7 @@ public static class BuildCallbacksHost
                     EmitIfDefined("Sirenix.Serialization.HashSetFormatter`1",
                         $"Sirenix.Serialization.HashSetFormatter`1[[{elem.RdSpec}]]");
                     EmitValueTypeHelpers(elem);
+                    EmitEnumComparerHelpers(elem);
                     break;
                 }
                 case "System.Collections.Generic.Queue`1" when args.Length == 1 && args[0] != null:

@@ -6247,20 +6247,56 @@ fn build_game_binary_formatter_rd_xml(compiled: &IosCompiledManaged) -> Option<S
     Some(rd_xml)
 }
 
+fn is_primary_assets_asmdef_path(assets_root: &Path, asmdef_path: &Path) -> bool {
+    asmdef_path
+        .strip_prefix(assets_root)
+        .ok()
+        .is_some_and(|rel| {
+            rel.components().count() == 1
+                || rel
+                    .components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("scripts"))
+        })
+}
+
 fn build_game_odin_serializer_rd_xml(compiled: &IosCompiledManaged) -> Option<String> {
     if compiled.odin_serializer_rd_types.is_empty() {
         return None;
     }
-    let mut rd_xml = String::from(
-        "<Directives xmlns=\"http://schemas.microsoft.com/netfx/2013/01/metadata\">\n  <Application>\n    <Assembly Name=\"Sirenix.Serialization\">\n",
-    );
+    let mut sirenix_types = Vec::new();
+    let mut corelib_types = Vec::new();
     for ty in &compiled.odin_serializer_rd_types {
-        rd_xml.push_str(&format!(
-            "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
-            xml_escape(ty)
-        ));
+        if ty.starts_with("System.") {
+            corelib_types.push(ty);
+        } else {
+            sirenix_types.push(ty);
+        }
     }
-    rd_xml.push_str("    </Assembly>\n  </Application>\n</Directives>\n");
+    let mut rd_xml = String::from(
+        "<Directives xmlns=\"http://schemas.microsoft.com/netfx/2013/01/metadata\">\n  <Application>\n",
+    );
+    if !sirenix_types.is_empty() {
+        rd_xml.push_str("    <Assembly Name=\"Sirenix.Serialization\">\n");
+        for ty in sirenix_types {
+            rd_xml.push_str(&format!(
+                "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
+                xml_escape(ty)
+            ));
+        }
+        rd_xml.push_str("    </Assembly>\n");
+    }
+    if !corelib_types.is_empty() {
+        rd_xml.push_str("    <Assembly Name=\"System.Private.CoreLib\">\n");
+        for ty in corelib_types {
+            rd_xml.push_str(&format!(
+                "      <Type Name=\"{}\" Dynamic=\"Required All\" />\n",
+                xml_escape(ty)
+            ));
+        }
+        rd_xml.push_str("    </Assembly>\n");
+    }
+    rd_xml.push_str("  </Application>\n</Directives>\n");
     Some(rd_xml)
 }
 
@@ -8117,13 +8153,10 @@ fn compile_ios_scripts(
             }
             let is_predefined =
                 asm.name == "Assembly-CSharp" || asm.name == "Assembly-CSharp-firstpass";
-            let is_primary_assets_asmdef = asm.asmdef.as_ref().is_some_and(|p| {
-                p.strip_prefix(&assets_root).ok().is_some_and(|rel| {
-                    rel.components()
-                        .next()
-                        .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("scripts"))
-                })
-            });
+            let is_primary_assets_asmdef = asm
+                .asmdef
+                .as_ref()
+                .is_some_and(|p| is_primary_assets_asmdef_path(&assets_root, p));
             if is_predefined || is_primary_assets_asmdef {
                 primary_game_asms.insert(asm.name.clone());
             }
@@ -13540,13 +13573,44 @@ ld: unresolved entries not found for architecture arm64
         compiled
             .odin_serializer_rd_types
             .insert("Sirenix.Serialization.EnumSerializer`1[[Game.Kind, GameAsm]]".to_string());
+        compiled.odin_serializer_rd_types.insert(
+            "System.Collections.Generic.EnumEqualityComparer`1[[Game.Kind, GameAsm]]".to_string(),
+        );
         let xml = build_game_odin_serializer_rd_xml(&compiled).expect("non-empty rd.xml");
         assert!(xml.contains("<Assembly Name=\"Sirenix.Serialization\">"));
+        assert!(xml.contains("<Assembly Name=\"System.Private.CoreLib\">"));
         assert!(xml.contains(
             "Name=\"Sirenix.Serialization.DictionaryFormatter`2[[Game.Kind, GameAsm],[Game.Item, GameAsm]]\" Dynamic=\"Required All\""
         ));
         assert!(xml.contains(
             "Name=\"Sirenix.Serialization.EnumSerializer`1[[Game.Kind, GameAsm]]\" Dynamic=\"Required All\""
+        ));
+        assert!(xml.contains(
+            "Name=\"System.Collections.Generic.EnumEqualityComparer`1[[Game.Kind, GameAsm]]\" Dynamic=\"Required All\""
+        ));
+    }
+
+    #[test]
+    fn recognizes_root_assets_and_scripts_asmdefs_as_primary_game_assemblies() {
+        let assets = Path::new("/proj/Assets");
+        assert!(is_primary_assets_asmdef_path(
+            assets,
+            Path::new("/proj/Assets/GameMain.asmdef")
+        ));
+        assert!(is_primary_assets_asmdef_path(
+            assets,
+            Path::new("/proj/Assets/Scripts/Gameplay/Game.asmdef")
+        ));
+        // Control: third-party/plugin subfolders are not rooted as primary game assemblies.
+        assert!(!is_primary_assets_asmdef_path(
+            assets,
+            Path::new("/proj/Assets/Plugins/Vendor/Vendor.asmdef")
+        ));
+        assert!(!is_primary_assets_asmdef_path(
+            assets,
+            Path::new(
+                "/proj/Packages/com.unity.2d.spriteshape/Runtime/Unity.2D.SpriteShape.Runtime.asmdef"
+            )
         ));
     }
 }

@@ -1104,6 +1104,7 @@ namespace UnityEngine.Tests
                         public class EnumSerializer<T> { }
                         public class ComplexTypeSerializer<T> { }
                         public class ReflectionFormatter<T> { }
+                        public class SerializableFormatter<T> { }
                     }
                     """);
 
@@ -1113,6 +1114,7 @@ namespace UnityEngine.Tests
                     namespace SampleGame
                     {
                         public enum ModeKind { Normal, Hard }
+                        public enum UnusedKind { A, B }
                         public struct RewardEntry { public int Count; }
                         public class AssetRef { }
                         public class Catalog
@@ -1139,6 +1141,9 @@ namespace UnityEngine.Tests
                 });
                 Assert.Contains("Sirenix.Serialization.DictionaryFormatter`2[[SampleGame.ModeKind, SampleGame.Odin],[SampleGame.AssetRef, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.EnumSerializer`1[[SampleGame.ModeKind, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("System.Collections.Generic.EnumEqualityComparer`1[[SampleGame.ModeKind, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.SerializableFormatter`1[[System.Collections.Generic.EnumEqualityComparer`1[[SampleGame.ModeKind, SampleGame.Odin]], System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
+                Assert.DoesNotContain("System.Collections.Generic.EnumEqualityComparer`1[[SampleGame.UnusedKind, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
