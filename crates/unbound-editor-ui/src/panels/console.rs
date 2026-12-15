@@ -1323,7 +1323,11 @@ fn spec_for_custom_template(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut args = Vec::new();
-    for token in template.split_whitespace() {
+    for raw_token in template.split_whitespace() {
+        let token = raw_token
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_token);
         let expanded = token
             .replace("$(File)", path_str)
             .replace("$(Line)", &line_str)

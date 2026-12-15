@@ -1064,18 +1064,41 @@ pub fn show_toolbar(
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.;
 
+                let compiled = Arc::clone(&state.shortcuts_compiled);
+
                 // Segmented Tool Group
                 toolbar_group(ui, |ui| {
                     let tools = [
-                        (EditorTool::View, IconKind::ViewTool, "View Tool (Q)"),
-                        (EditorTool::Move, IconKind::MoveTool, "Move Tool (W)"),
-                        (EditorTool::Rotate, IconKind::RotateTool, "Rotate Tool (E)"),
-                        (EditorTool::Scale, IconKind::ScaleTool, "Scale Tool (R)"),
-                        (EditorTool::Rect, IconKind::RectTool, "Rect Tool (T)"),
+                        (
+                            EditorTool::View,
+                            IconKind::ViewTool,
+                            compiled.display_tooltip(ShortcutAction::SetTool(EditorTool::View)),
+                        ),
+                        (
+                            EditorTool::Move,
+                            IconKind::MoveTool,
+                            compiled.display_tooltip(ShortcutAction::SetTool(EditorTool::Move)),
+                        ),
+                        (
+                            EditorTool::Rotate,
+                            IconKind::RotateTool,
+                            compiled.display_tooltip(ShortcutAction::SetTool(EditorTool::Rotate)),
+                        ),
+                        (
+                            EditorTool::Scale,
+                            IconKind::ScaleTool,
+                            compiled.display_tooltip(ShortcutAction::SetTool(EditorTool::Scale)),
+                        ),
+                        (
+                            EditorTool::Rect,
+                            IconKind::RectTool,
+                            compiled.display_tooltip(ShortcutAction::SetTool(EditorTool::Rect)),
+                        ),
                         (
                             EditorTool::Transform,
                             IconKind::TransformTool,
-                            "Transform Tool (Y)",
+                            compiled
+                                .display_tooltip(ShortcutAction::SetTool(EditorTool::Transform)),
                         ),
                     ];
                     for (tool, icon, tip) in tools {
@@ -1104,7 +1127,7 @@ pub fn show_toolbar(
                         false,
                         (full_rect.width() > 900.).then_some(IconKind::Pivot),
                         state.pivot_mode.display_name(),
-                        "Toggle Pivot / Center handle position (Z)",
+                        compiled.display_tooltip(ShortcutAction::TogglePivotMode),
                     )
                     .clicked()
                     {
@@ -1126,7 +1149,7 @@ pub fn show_toolbar(
                         false,
                         (full_rect.width() > 900.).then_some(IconKind::Global),
                         state.pivot_space.display_name(),
-                        "Toggle Local / Global handle orientation (X)",
+                        compiled.display_tooltip(ShortcutAction::TogglePivotSpace),
                     )
                     .clicked()
                     {
@@ -1178,21 +1201,13 @@ pub fn show_toolbar(
                         },
                     );
 
-                    // Quick Search trigger button
-                    let search_hint = state
-                        .shortcuts_compiled
-                        .display_hint(ShortcutAction::OpenQuickSearch);
-                    let search_label = if search_hint.is_empty() {
-                        "Search".to_string()
-                    } else {
-                        format!("Search   {search_hint}")
-                    };
+                    // Quick Search trigger button (zero per-frame alloc)
                     let search_btn = widgets::toolbar_label(
                         ui,
                         &theme,
                         false,
                         Some(IconKind::Search),
-                        &search_label,
+                        compiled.toolbar_search_label(),
                         "Open Quick Search",
                     );
                     if search_btn.clicked() {
@@ -1213,14 +1228,6 @@ pub fn show_toolbar(
             );
             toolbar_group(&mut center_ui, |ui| {
                 let compiled = Arc::clone(&state.shortcuts_compiled);
-                let play_hint = compiled.display_hint(ShortcutAction::TogglePlay);
-                let pause_hint = compiled.display_hint(ShortcutAction::TogglePause);
-                let step_hint = compiled.display_hint(ShortcutAction::StepFrame);
-                let play_tip = if play_hint.is_empty() {
-                    "Play / Stop".to_string()
-                } else {
-                    format!("Play / Stop ({play_hint})")
-                };
                 if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
@@ -1231,36 +1238,26 @@ pub fn show_toolbar(
                     } else {
                         IconKind::Play
                     },
-                    &play_tip,
+                    compiled.display_tooltip(ShortcutAction::TogglePlay),
                 )
                 .clicked()
                 {
                     toggle_play(state, bridge);
                 }
 
-                let pause_tip = if pause_hint.is_empty() {
-                    "Pause / Resume".to_string()
-                } else {
-                    format!("Pause / Resume ({pause_hint})")
-                };
                 if widgets::toolbar_icon_btn(
                     ui,
                     &theme,
                     state.status.is_paused,
                     true,
                     IconKind::Pause,
-                    &pause_tip,
+                    compiled.display_tooltip(ShortcutAction::TogglePause),
                 )
                 .clicked()
                 {
                     toggle_pause(state, bridge);
                 }
 
-                let step_tip = if step_hint.is_empty() {
-                    "Step Frame".to_string()
-                } else {
-                    format!("Step Frame ({step_hint})")
-                };
                 ui.add_enabled_ui(state.status.is_playing, |ui| {
                     if widgets::toolbar_icon_btn(
                         ui,
@@ -1268,7 +1265,7 @@ pub fn show_toolbar(
                         false,
                         false,
                         IconKind::Step,
-                        &step_tip,
+                        compiled.display_tooltip(ShortcutAction::StepFrame),
                     )
                     .clicked()
                     {

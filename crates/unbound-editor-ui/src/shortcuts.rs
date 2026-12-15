@@ -589,7 +589,7 @@ impl ShortcutChord {
                 cmd: modifiers.command,
                 shift,
                 alt: modifiers.alt,
-                ctrl: modifiers.ctrl && !modifiers.command,
+                ctrl: modifiers.ctrl,
             })
         } else {
             Some(Self {
@@ -1463,9 +1463,12 @@ impl ShortcutProfileStore {
         chord: Option<ShortcutChord>,
         default_chord: Option<ShortcutChord>,
     ) {
-        self.ensure_editable_profile();
         let normalized_chord = chord.map(ShortcutChord::normalized);
         let normalized_default = default_chord.map(ShortcutChord::normalized);
+        if self.is_default_active() && normalized_chord == normalized_default {
+            return;
+        }
+        self.ensure_editable_profile();
         if let Some(profile) = self.active_profile_mut() {
             if normalized_chord == normalized_default {
                 profile.overrides.remove(command_id);
@@ -1542,6 +1545,8 @@ pub struct ShortcutCommandEntry {
     pub default_chord: Option<ShortcutChord>,
     pub active_chord: Option<ShortcutChord>,
     pub active_display: String,
+    /// Pre-lowercased search string so filtering in Shortcuts Manager performs zero per-frame allocs.
+    pub search_haystack: String,
     pub is_modified: bool,
     pub is_conflicting: bool,
     pub menu_index: Option<usize>,
@@ -1572,6 +1577,11 @@ pub struct CompiledShortcutMap {
     rmb_suppressed_bindings: Vec<CompiledBinding>,
     /// Pre-formatted menu display strings indexed by `BUILTIN_SHORTCUTS` position (`O(1)` `&str`).
     builtin_display_hints: Vec<String>,
+    /// Pre-formatted `"Display Name (Shortcut)"` tooltips indexed by `BUILTIN_SHORTCUTS` position
+    /// so `chrome::show_toolbar` performs zero per-frame `String` allocations.
+    builtin_tooltips: Vec<String>,
+    /// Pre-formatted `"Search   <shortcut>"` toolbar label for zero per-frame allocations.
+    toolbar_search_label: String,
     /// Pre-formatted menu display strings for overridden dynamic `[MenuItem]`s (keyed by menu path).
     menu_display_overrides: HashMap<String, String>,
     /// Pre-computed unified command entries for the Shortcuts Manager UI & keyboard map.
@@ -1603,6 +1613,8 @@ impl CompiledShortcutMap {
             plain_global_bindings: Vec::with_capacity(8),
             rmb_suppressed_bindings: Vec::with_capacity(32),
             builtin_display_hints: Vec::with_capacity(BUILTIN_SHORTCUTS.len()),
+            builtin_tooltips: Vec::with_capacity(BUILTIN_SHORTCUTS.len()),
+            toolbar_search_label: String::new(),
             menu_display_overrides: HashMap::new(),
             entries: Vec::with_capacity(BUILTIN_SHORTCUTS.len() + dynamic_menus.len()),
             conflicting_ids: HashSet::new(),
@@ -1619,11 +1631,15 @@ impl CompiledShortcutMap {
         self.plain_global_bindings.clear();
         self.rmb_suppressed_bindings.clear();
         self.builtin_display_hints.clear();
+        self.builtin_tooltips.clear();
         self.menu_display_overrides.clear();
         self.entries.clear();
         self.conflicting_ids.clear();
 
         let overrides = store.active_overrides();
+        let mut claimed_active_chords: HashSet<ShortcutChord> =
+            HashSet::with_capacity(BUILTIN_SHORTCUTS.len() + dynamic_menus.len());
+        let mut pending_alt_bindings: Vec<CompiledBinding> = Vec::with_capacity(4);
 
         // 1. Built-in shortcuts
         for desc in BUILTIN_SHORTCUTS {
@@ -1636,8 +1652,15 @@ impl CompiledShortcutMap {
                 .map(ShortcutChord::format_display)
                 .unwrap_or_default();
             self.builtin_display_hints.push(display.clone());
+            let tooltip = if display.is_empty() {
+                desc.display_name.to_string()
+            } else {
+                format!("{} ({display})", desc.display_name)
+            };
+            self.builtin_tooltips.push(tooltip);
 
             if let Some(chord) = active_chord {
+                claimed_active_chords.insert(chord.normalized());
                 self.push_compiled(CompiledBinding {
                     chord,
                     action: desc.action,
@@ -1647,13 +1670,15 @@ impl CompiledShortcutMap {
                 });
             }
 
-            // Include alt default chord only when the command has NOT been overridden.
+            // Defer alt default chords until all active chords (including user overrides and
+            // dynamic `[MenuItem]`s) are collected so a hidden alt chord never silently hijacks
+            // an explicit user binding.
             if custom.is_none()
                 && let Some(alt_chord) = desc.alt_default_chord
                 && (!desc.alt_macos_only || cfg!(target_os = "macos"))
             {
                 let norm = alt_chord.normalized();
-                self.push_compiled(CompiledBinding {
+                pending_alt_bindings.push(CompiledBinding {
                     chord: norm,
                     action: desc.action,
                     allow_in_play_mode: desc.allow_in_play_mode,
@@ -1662,6 +1687,13 @@ impl CompiledShortcutMap {
                 });
             }
 
+            let search_haystack = format!(
+                "{} {} {} {}",
+                desc.display_name.to_ascii_lowercase(),
+                desc.id.to_ascii_lowercase(),
+                display.to_ascii_lowercase(),
+                desc.category.display_name().to_ascii_lowercase()
+            );
             self.entries.push(ShortcutCommandEntry {
                 command_id: desc.id.to_string(),
                 display_name: desc.display_name.to_string(),
@@ -1670,11 +1702,20 @@ impl CompiledShortcutMap {
                 default_chord: desc.default_chord.map(ShortcutChord::normalized),
                 active_chord,
                 active_display: display,
+                search_haystack,
                 is_modified: custom.is_some(),
                 is_conflicting: false,
                 menu_index: None,
             });
         }
+
+        // Precompute toolbar Quick Search label once per recompile (zero per-frame alloc).
+        let search_hint = self.display_hint(ShortcutAction::OpenQuickSearch);
+        self.toolbar_search_label = if search_hint.is_empty() {
+            "Search".to_string()
+        } else {
+            format!("Search   {search_hint}")
+        };
 
         // 2. Dynamic C# `[MenuItem]` shortcuts
         for (idx, item) in dynamic_menus.iter().enumerate() {
@@ -1702,6 +1743,7 @@ impl CompiledShortcutMap {
             if item.enabled
                 && let Some(chord) = active_chord
             {
+                claimed_active_chords.insert(chord.normalized());
                 let is_single_or_shift = !chord.has_non_shift_modifier();
                 self.push_compiled(CompiledBinding {
                     chord,
@@ -1711,6 +1753,12 @@ impl CompiledShortcutMap {
                     requires_hierarchy_focus: false,
                 });
             }
+            let search_haystack = format!(
+                "{} {} {} menuitem",
+                item.path.to_ascii_lowercase(),
+                cmd_id.to_ascii_lowercase(),
+                display.to_ascii_lowercase(),
+            );
             self.entries.push(ShortcutCommandEntry {
                 command_id: cmd_id,
                 display_name: item.path.clone(),
@@ -1719,10 +1767,18 @@ impl CompiledShortcutMap {
                 default_chord,
                 active_chord,
                 active_display: display,
+                search_haystack,
                 is_modified: custom.is_some(),
                 is_conflicting: false,
                 menu_index: Some(idx),
             });
+        }
+
+        // Emit alt default chords only when no active binding claimed that chord.
+        for alt_binding in pending_alt_bindings {
+            if !claimed_active_chords.contains(&alt_binding.chord.normalized()) {
+                self.push_compiled(alt_binding);
+            }
         }
 
         // 3. Precompute chord conflicts across all active entries
@@ -1843,6 +1899,62 @@ impl CompiledShortcutMap {
         } else {
             ""
         }
+    }
+
+    /// Zero-allocation `O(1)` lookup of the pre-formatted `"Name (Shortcut)"` tooltip for toolbar controls.
+    pub fn display_tooltip(&self, action: ShortcutAction) -> &str {
+        if let Some(idx) = builtin_index_for_action(action) {
+            self.builtin_tooltips
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    /// Zero-allocation pre-formatted `"Search   <shortcut>"` label for the main toolbar.
+    pub fn toolbar_search_label(&self) -> &str {
+        self.toolbar_search_label.as_str()
+    }
+
+    /// Computes visual keyboard status for every bound key in a single `O(N)` pass over `entries`,
+    /// avoiding repeated per-keycap linear scans when painting the ANSI keyboard map.
+    pub fn compute_key_statuses(
+        &self,
+        cmd: bool,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
+    ) -> HashMap<ShortcutKey, KeyVisualStatus> {
+        let mut counts: HashMap<ShortcutKey, (usize, bool, bool)> = HashMap::new();
+        for entry in &self.entries {
+            if let Some(chord) = entry.active_chord
+                && chord.matches_modifier_filter(cmd, shift, alt, ctrl)
+            {
+                let slot = counts.entry(chord.key).or_insert((0, false, false));
+                slot.0 += 1;
+                if entry.scope == ShortcutScope::Global {
+                    slot.1 = true;
+                }
+                if entry.is_conflicting {
+                    slot.2 = true;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(key, (count, any_global, any_conflict))| {
+                let status = if count > 1 || any_conflict {
+                    KeyVisualStatus::Conflict
+                } else if any_global {
+                    KeyVisualStatus::Global
+                } else {
+                    KeyVisualStatus::Contextual
+                };
+                (key, status)
+            })
+            .collect()
     }
 
     /// Zero-allocation lookup of the formatted shortcut hint for a dynamic `[MenuItem]`.
@@ -2760,6 +2872,36 @@ mod tests {
             reset.display_hint(ShortcutAction::SetTool(EditorTool::Move)),
             "W"
         );
+    }
+
+    #[test]
+    fn custom_binding_overrides_hidden_alt_default_chord_and_noop_default_stays_readonly() {
+        // No-op rebind on Default profile must NOT spawn an empty Custom profile.
+        let mut store = ShortcutProfileStore::default();
+        store.set_binding(
+            "Tools/Move",
+            Some(ShortcutChord::key(ShortcutKey::W)),
+            Some(ShortcutChord::key(ShortcutKey::W)),
+        );
+        assert!(store.is_default_active());
+        assert!(store.profiles.is_empty());
+
+        // Binding Tools/Move to Ctrl+Y must dispatch Tools/Move rather than being hijacked by
+        // Redo's alt_default_chord (Ctrl+Y).
+        store.set_binding(
+            "Tools/Move",
+            Some(ShortcutChord::cmd(ShortcutKey::Y)),
+            Some(ShortcutChord::key(ShortcutKey::W)),
+        );
+        let compiled = CompiledShortcutMap::compile(&store, &[]);
+        let fired = run_chords_with_map(
+            &compiled,
+            vec![key_event(Key::Y, egui::Modifiers::COMMAND)],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(fired, vec![ShortcutAction::SetTool(EditorTool::Move)]);
     }
 
     #[test]

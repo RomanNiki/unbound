@@ -36,7 +36,9 @@ fn fixture() -> EditorApp {
     );
     app.layout.apply_preset(LayoutPreset::Default);
     let s = &mut app.state;
+    s.theme = crate::Theme::from_preset(ThemePreset::Noir);
     s.preferences = crate::panels::preferences::EditorPreferences::default();
+    s.preferences.clone().apply_to_state(s);
     s.shortcuts_store = crate::shortcuts::ShortcutProfileStore::default();
     s.recompile_shortcuts();
     s.status.phase = unbound_mcp::SessionPhase::Edit;
@@ -4273,5 +4275,35 @@ fn shortcuts_manager_renders_keyboard_map_conflict_badge_rebind_and_popout() {
     assert!(
         sec_texts.iter().any(|t| t.contains("Conflicts (2)")),
         "Popped-out Shortcuts Manager must render conflict badge and keyboard map"
+    );
+
+    // P1-1 regression check: hiding/switching away from ShortcutsManager during an active
+    // rebind capture must immediately cancel capture so normal editor shortcuts keep working.
+    let mut app2 = fixture();
+    app2.layout.focus_or_open(EditorTab::ShortcutsManager);
+    app2.state.shortcuts_ui.capturing = Some(PendingRebindCapture {
+        command_id: "Tools/Scale".into(),
+        display_name: "Scale Tool".into(),
+        default_chord: Some(ShortcutChord::key(ShortcutKey::R)),
+    });
+    app2.layout.focus_or_open(EditorTab::Scene);
+    assert!(!app2.layout.is_tab_visible(&EditorTab::ShortcutsManager));
+    let mut raw = input(1);
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::E,
+        physical_key: Some(egui::Key::E),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    app2.ui_frame(raw).textures_delta.clear();
+    assert!(
+        !app2.state.is_capturing_shortcut(),
+        "switching away from ShortcutsManager must clear stale capture state"
+    );
+    assert_eq!(
+        app2.state.active_tool,
+        EditorTool::Rotate,
+        "normal shortcuts must resume once stale capture is cleared"
     );
 }

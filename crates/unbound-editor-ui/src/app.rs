@@ -243,6 +243,9 @@ impl EditorApp {
         ctx.set_embed_viewports(false);
         let mut state = EditorState::new(initial_theme);
         state.preferences = panels::preferences::EditorPreferences::load_default();
+        if let Some(saved_preset) = state.preferences.general.theme_preset {
+            state.set_theme_preset(saved_preset);
+        }
         state.preferences.clone().apply_to_state(&mut state);
         state.shortcuts_store = shortcuts::ShortcutProfileStore::load_default();
         state.recompile_shortcuts();
@@ -4114,6 +4117,11 @@ impl EditorApp {
                 && (self.state.game_viewport_focused
                     || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
+            if self.state.is_capturing_shortcut()
+                && !self.layout.is_tab_visible(&EditorTab::ShortcutsManager)
+            {
+                self.state.shortcuts_ui.capturing = None;
+            }
             if !self.prewarm_modal.should_display() && !self.state.is_capturing_shortcut() {
                 self.state.shortcuts_compiled.collect_into(
                     &egui_ctx,
@@ -4322,6 +4330,11 @@ impl EditorApp {
                 && (self.state.game_viewport_focused
                     || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
+            if self.state.is_capturing_shortcut()
+                && !self.layout.is_tab_visible(&EditorTab::ShortcutsManager)
+            {
+                self.state.shortcuts_ui.capturing = None;
+            }
             if !self.prewarm_modal.should_display() && !self.state.is_capturing_shortcut() {
                 self.state.shortcuts_compiled.collect_into(
                     &egui_ctx,

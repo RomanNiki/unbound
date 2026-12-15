@@ -17,7 +17,11 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 // ── Preferences Data Model & Atomic Persistence ──────────────────────────────────────────────────
 
@@ -522,9 +526,7 @@ impl EditorPreferences {
             state.inspector_debug_mode = self.diagnostics.show_debug_inspector;
             state.inspector_dirty = true;
         }
-        if self.diagnostics.frame_timing_overlay {
-            state.game_show_stats = true;
-        }
+        state.game_show_stats = self.diagnostics.frame_timing_overlay;
 
         // Apply Playmode tint and optional custom Prefab tint into live Theme tokens.
         let play_col = self.colors.playmode_color();
@@ -681,6 +683,7 @@ pub fn measure_dir_bounded(root: &Path, max_entries: usize) -> (u64, usize) {
 }
 
 /// Safe, bounded cleanup of disposable shader/preview/thumbnail/GI cache subdirectories only.
+/// Uses `symlink_metadata` on both each root and child target so symlinks are never traversed.
 pub fn clean_safe_cache_subdirs(roots: &[&Path]) -> (u64, usize) {
     const SAFE_SUBDIRS: [&str; 6] = [
         "shaders",
@@ -690,15 +693,16 @@ pub fn clean_safe_cache_subdirs(roots: &[&Path]) -> (u64, usize) {
         "gi-cache",
         "GI",
     ];
+    let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
     let mut freed_bytes = 0u64;
     let mut removed_files = 0usize;
     for root in roots {
-        if !root.is_dir() {
+        if !is_real_dir(root) {
             continue;
         }
         for sub in SAFE_SUBDIRS {
             let target = root.join(sub);
-            if target.is_dir() && !target.is_symlink() {
+            if is_real_dir(&target) {
                 let (bytes, files) = measure_dir_bounded(&target, 20_000);
                 if std::fs::remove_dir_all(&target).is_ok() {
                     freed_bytes = freed_bytes.saturating_add(bytes);
@@ -1538,6 +1542,11 @@ fn show_cache_section(ui: &mut Ui, state: &mut EditorState, theme: &Theme) -> bo
             if resp.changed() {
                 changed = true;
             }
+            if resp.lost_focus() {
+                let custom = state.preferences.cache.custom_cache_location.clone();
+                let proj = state.status.project_path.clone();
+                state.preferences_ui.refresh_cache_telemetry(&custom, &proj);
+            }
         });
 
         ui.add_space(4.0);
@@ -1577,8 +1586,9 @@ fn show_cache_section(ui: &mut Ui, state: &mut EditorState, theme: &Theme) -> bo
                 )
                 .clicked()
             {
-                let g = state.preferences_ui.cache_telemetry.global_cache_dir.clone();
-                let p = state.preferences_ui.cache_telemetry.project_cache_dir.clone();
+                let g = resolve_global_cache_dir(&state.preferences.cache.custom_cache_location);
+                let p = (!state.status.project_path.trim().is_empty())
+                    .then(|| unbound_project::unbound_dir(Path::new(&state.status.project_path)));
                 let mut roots: Vec<&Path> = vec![g.as_path()];
                 if let Some(pd) = p.as_deref() {
                     roots.push(pd);
@@ -1766,6 +1776,10 @@ pub struct ShortcutsManagerUiState {
     pub capturing: Option<PendingRebindCapture>,
     pub pending_conflict: Option<PendingConflictResolution>,
     pub profile_modal: Option<(ProfileModalAction, String)>,
+    /// Cached key-status map keyed by `(compiled.revision, cmd, shift, alt, ctrl)` so painting
+    /// all ~70 keycaps performs zero linear scans per frame.
+    key_status_cache_key: (u64, bool, bool, bool, bool),
+    key_status_cache: HashMap<ShortcutKey, KeyVisualStatus>,
 }
 
 impl ShortcutsManagerUiState {
@@ -1877,30 +1891,36 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                         .color(theme.text),
                 );
                 let active_label = if state.shortcuts_store.is_default_active() {
-                    "Default (Read-Only)".to_string()
+                    "Default (Read-Only)"
                 } else {
-                    state.shortcuts_store.active_profile.clone()
+                    state.shortcuts_store.active_profile.as_str()
                 };
-                let profile_names = state.shortcuts_store.profile_names();
+                let mut switch_to_profile: Option<String> = None;
                 egui::ComboBox::from_id_salt("shortcuts_profile_combo")
                     .width(180.0)
                     .icon(widgets::combo_arrow)
                     .selected_text(active_label)
                     .show_ui(ui, |ui| {
-                        for name in &profile_names {
-                            let label = if name == DEFAULT_PROFILE_NAME {
-                                "Default (Read-Only)".to_string()
-                            } else {
-                                name.clone()
-                            };
-                            let selected = state.shortcuts_store.active_profile == *name;
-                            if ui.selectable_label(selected, label).clicked()
-                                && state.shortcuts_store.set_active_profile(name)
-                            {
-                                store_changed = true;
+                        let def_selected = state.shortcuts_store.is_default_active();
+                        if ui
+                            .selectable_label(def_selected, "Default (Read-Only)")
+                            .clicked()
+                            && !def_selected
+                        {
+                            switch_to_profile = Some(DEFAULT_PROFILE_NAME.to_string());
+                        }
+                        for profile in &state.shortcuts_store.profiles {
+                            let selected = state.shortcuts_store.active_profile == profile.name;
+                            if ui.selectable_label(selected, &profile.name).clicked() && !selected {
+                                switch_to_profile = Some(profile.name.clone());
                             }
                         }
                     });
+                if let Some(target) = switch_to_profile
+                    && state.shortcuts_store.set_active_profile(&target)
+                {
+                    store_changed = true;
+                }
 
                 widgets::toolbar_menu(ui, &theme, None, "Profile Actions", false, |ui| {
                     if ui.button("Create new profile...").clicked() {
@@ -2191,7 +2211,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                 .to_ascii_lowercase();
             let cat_filter = state.shortcuts_ui.category_filter;
             let key_filter = state.shortcuts_ui.selected_key_filter;
-            let entries = state.shortcuts_compiled.entries().to_vec();
+            let compiled = Arc::clone(&state.shortcuts_compiled);
 
             let mut begin_capture: Option<PendingRebindCapture> = None;
             let mut remove_cmd: Option<(String, Option<ShortcutChord>)> = None;
@@ -2203,7 +2223,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let mut shown = 0usize;
-                    for entry in &entries {
+                    for entry in compiled.entries() {
                         match cat_filter {
                             ShortcutCategoryFilter::All => {}
                             ShortcutCategoryFilter::Conflicts => {
@@ -2222,18 +2242,8 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                         {
                             continue;
                         }
-                        if !q.is_empty() {
-                            let hit = entry.display_name.to_ascii_lowercase().contains(&q)
-                                || entry.command_id.to_ascii_lowercase().contains(&q)
-                                || entry.active_display.to_ascii_lowercase().contains(&q)
-                                || entry
-                                    .category
-                                    .display_name()
-                                    .to_ascii_lowercase()
-                                    .contains(&q);
-                            if !hit {
-                                continue;
-                            }
+                        if !q.is_empty() && !entry.search_haystack.contains(&q) {
+                            continue;
                         }
 
                         shown += 1;
@@ -2844,11 +2854,7 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
                 units: 1.25,
             },
             KeycapSpec {
-                kind: if cfg!(target_os = "macos") {
-                    KeycapKind::ModCmd
-                } else {
-                    KeycapKind::ModCmd
-                },
+                kind: KeycapKind::ModCmd,
                 units: 1.5,
             },
             KeycapSpec {
@@ -2883,6 +2889,19 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
     let mod_alt = state.shortcuts_ui.mod_alt;
     let mod_ctrl = state.shortcuts_ui.mod_ctrl;
     let selected_key = state.shortcuts_ui.selected_key_filter;
+    let cache_key = (
+        state.shortcuts_compiled.revision,
+        mod_cmd,
+        mod_shift,
+        mod_alt,
+        mod_ctrl,
+    );
+    if state.shortcuts_ui.key_status_cache_key != cache_key {
+        state.shortcuts_ui.key_status_cache = state
+            .shortcuts_compiled
+            .compute_key_statuses(mod_cmd, mod_shift, mod_alt, mod_ctrl);
+        state.shortcuts_ui.key_status_cache_key = cache_key;
+    }
 
     let mut clicked_key: Option<ShortcutKey> = None;
     let mut toggle_cmd = false;
@@ -2901,8 +2920,11 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
         let (label, fill, fg, border, is_selected) = match spec.kind {
             KeycapKind::Key(sk) => {
                 let status = state
-                    .shortcuts_compiled
-                    .key_visual_status(sk, mod_cmd, mod_shift, mod_alt, mod_ctrl);
+                    .shortcuts_ui
+                    .key_status_cache
+                    .get(&sk)
+                    .copied()
+                    .unwrap_or(KeyVisualStatus::Unbound);
                 let sel = selected_key == Some(sk);
                 let (bg, text_c, stroke_c) = match status {
                     KeyVisualStatus::Unbound => (theme.elevated, theme.text_2, theme.border),
@@ -3174,22 +3196,31 @@ mod tests {
         assert!(state.inspector_debug_mode);
 
         // Verify custom template wires cleanly into console IDE launch spec builder
+        // including Unity-style quoted placeholders like `"$(File)"`.
         let spec = console::build_ide_launch_spec_with_args(
             Path::new("/proj/Assets/Scripts/Hero.cs"),
             Some(Path::new("/proj")),
             Some(88),
             state.external_script_editor.as_deref(),
-            state.external_script_editor_args.as_deref(),
+            Some("\"$(File)\" +$(Line)"),
             None,
             None,
             |_| false,
         );
         assert_eq!(spec.program, "/opt/bin/zed");
-        assert_eq!(spec.args, vec!["/proj/Assets/Scripts/Hero.cs:88"]);
+        assert_eq!(spec.args, vec!["/proj/Assets/Scripts/Hero.cs", "+88"]);
+
+        // Two-way sync for Frame Timing Overlay toggle
+        prefs.diagnostics.frame_timing_overlay = true;
+        prefs.apply_to_state(&mut state);
+        assert!(state.game_show_stats);
+        prefs.diagnostics.frame_timing_overlay = false;
+        prefs.apply_to_state(&mut state);
+        assert!(!state.game_show_stats);
     }
 
     #[test]
-    fn clean_safe_cache_subdirs_only_removes_cache_children() {
+    fn clean_safe_cache_subdirs_only_removes_cache_children_and_never_follows_symlinks() {
         let dir =
             std::env::temp_dir().join(format!("unbound_cache_clean_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3200,12 +3231,38 @@ mod tests {
         std::fs::write(dir.join("previews").join("b.png"), vec![2u8; 128]).unwrap();
         std::fs::write(dir.join("user_keep").join("important.txt"), b"keep").unwrap();
 
+        #[cfg(unix)]
+        let symlink_guard = {
+            let ext_target = dir.join("external_target");
+            let ext_shaders = ext_target.join("shaders");
+            std::fs::create_dir_all(&ext_shaders).unwrap();
+            std::fs::write(ext_shaders.join("keep.bin"), b"do-not-delete").unwrap();
+
+            let link_root = dir.join("symlinked_root");
+            std::os::unix::fs::symlink(&ext_target, &link_root).unwrap();
+
+            let child_link_target = dir.join("child_link_target");
+            std::fs::create_dir_all(&child_link_target).unwrap();
+            std::fs::write(child_link_target.join("keep2.bin"), b"do-not-delete").unwrap();
+            std::os::unix::fs::symlink(&child_link_target, dir.join("gi-cache")).unwrap();
+            (ext_shaders, child_link_target, link_root)
+        };
+
+        #[cfg(unix)]
+        let (freed, files) = clean_safe_cache_subdirs(&[dir.as_path(), symlink_guard.2.as_path()]);
+        #[cfg(not(unix))]
         let (freed, files) = clean_safe_cache_subdirs(&[dir.as_path()]);
+
         assert_eq!(freed, 384);
         assert_eq!(files, 2);
         assert!(!dir.join("shaders").exists());
         assert!(!dir.join("previews").exists());
         assert!(dir.join("user_keep").join("important.txt").exists());
+        #[cfg(unix)]
+        {
+            assert!(symlink_guard.0.join("keep.bin").exists());
+            assert!(symlink_guard.1.join("keep2.bin").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
