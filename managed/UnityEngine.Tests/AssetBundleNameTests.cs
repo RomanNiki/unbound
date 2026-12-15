@@ -77,5 +77,41 @@ namespace UnityEngine.Tests
             Assert.True(Bundle(7, "assets/a/Über.asset").Contains("ASSETS/A/Über.asset"));
             Assert.False(Bundle(7, "assets/a/über.asset").Contains("assets/a/Über.asset"));
         }
+
+        [Fact]
+        public void StreamedSceneBundlePopulatesScenesFromSceneHashesAndLegacyBuildPlayerFiles()
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse("""
+                {
+                  "m_Name": "scenes.bundle",
+                  "m_IsStreamedSceneAssetBundle": true,
+                  "m_SceneHashes": [
+                    { "first": "b81dd5395b3815e4cad884247cd0adc1", "second": "CAB-227398a6627faa06d4ff47ef321aef97" }
+                  ]
+                }
+                """);
+            var body = Unbound.Runtime.YNode.FromJson(doc.RootElement);
+
+            var sbpBundle = new AssetBundle { m_NativeId = 42 };
+            sbpBundle.m_Files.Add("CAB-227398a6627faa06d4ff47ef321aef97.sharedAssets");
+            sbpBundle.m_Files.Add("CAB-227398a6627faa06d4ff47ef321aef97");
+            sbpBundle.ReadContentsDocument(body);
+            sbpBundle.PopulateStreamedScenes();
+
+            Assert.True(sbpBundle.isStreamedSceneAssetBundle);
+            Assert.Equal(new[] { "b81dd5395b3815e4cad884247cd0adc1" }, sbpBundle.GetAllScenePaths());
+            Assert.Single(sbpBundle.m_Scenes);
+            Assert.Equal("bundle:42/CAB-227398a6627faa06d4ff47ef321aef97", sbpBundle.m_Scenes[0].Key);
+
+            // Legacy BuildPipeline bundle without m_SceneHashes continues to map BuildPlayer-<Scene>.
+            var legacyBundle = new AssetBundle { m_NativeId = 7, m_IsStreamedScene = true };
+            legacyBundle.m_Files.Add("BuildPlayer-Level1.sharedAssets");
+            legacyBundle.m_Files.Add("BuildPlayer-Level1");
+            legacyBundle.m_Container.Add(("assets/scenes/level1.unity", 0, 0, 0));
+            legacyBundle.PopulateStreamedScenes();
+
+            Assert.Equal(new[] { "assets/scenes/level1.unity" }, legacyBundle.GetAllScenePaths());
+            Assert.Equal("bundle:7/BuildPlayer-Level1", legacyBundle.m_Scenes[0].Key);
+        }
     }
 }

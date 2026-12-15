@@ -27,6 +27,7 @@ namespace UnityEngine
         /// <summary>The AssetBundle cache version it was loaded from, in use until it unloads.</summary>
         internal BundleCaches.Version m_CacheVersion;
         internal readonly List<(string Path, string Key)> m_Scenes = new List<(string, string)>();
+        internal readonly List<(string Path, string File)> m_SceneHashes = new List<(string, string)>();
         static readonly List<AssetBundle> s_Loaded = new List<AssetBundle>();
 
         public AssetBundle() { }
@@ -283,10 +284,15 @@ namespace UnityEngine
         /// preload table, whether it holds scenes; the scripts the files name.</summary>
         void ReadContents()
         {
+            var fileSet = new HashSet<string>(m_Files, StringComparer.OrdinalIgnoreCase);
             foreach (var file in m_Files)
             {
                 // A built scene's documents load with the scene (its scripts are its shared assets').
-                bool isScene = !file.EndsWith(".sharedAssets", StringComparison.Ordinal) && file.StartsWith("BuildPlayer-", StringComparison.Ordinal);
+                // Legacy BuildPipeline names scene files `BuildPlayer-<Name>`; Scriptable Build
+                // Pipeline / Addressables names them `CAB-<hash>` alongside `CAB-<hash>.sharedAssets`.
+                bool isScene = !file.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)
+                    && (file.StartsWith("BuildPlayer-", StringComparison.Ordinal)
+                        || fileSet.Contains(file + ".sharedAssets"));
                 if (isScene) continue;
                 var documents = BundleFiles.HeaderDocuments(this, file);
                 BundleFiles.RegisterScripts(file, documents);
@@ -300,14 +306,26 @@ namespace UnityEngine
                 }
             }
             if (m_IsStreamedScene)
+                PopulateStreamedScenes();
+        }
+
+        internal void PopulateStreamedScenes()
+        {
+            var mappedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (scenePath, sceneFile) in m_SceneHashes)
             {
-                foreach (var file in m_Files)
-                {
-                    if (!file.StartsWith("BuildPlayer-", StringComparison.Ordinal) || file.EndsWith(".sharedAssets", StringComparison.Ordinal)) continue;
-                    string sceneName = file.Substring("BuildPlayer-".Length);
-                    string path = m_Container.Select(c => c.Name).FirstOrDefault(n => string.Equals(Path.GetFileNameWithoutExtension(n), sceneName, StringComparison.OrdinalIgnoreCase)) ?? sceneName;
-                    m_Scenes.Add((path, $"bundle:{m_NativeId}/{file}"));
-                }
+                string actualFile = m_Files.FirstOrDefault(f => string.Equals(f, sceneFile, StringComparison.OrdinalIgnoreCase));
+                if (actualFile == null) continue;
+                m_Scenes.Add((scenePath, $"bundle:{m_NativeId}/{actualFile}"));
+                mappedFiles.Add(actualFile);
+            }
+            foreach (var file in m_Files)
+            {
+                if (mappedFiles.Contains(file)) continue;
+                if (!file.StartsWith("BuildPlayer-", StringComparison.Ordinal) || file.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)) continue;
+                string sceneName = file.Substring("BuildPlayer-".Length);
+                string path = m_Container.Select(c => c.Name).FirstOrDefault(n => string.Equals(Path.GetFileNameWithoutExtension(n), sceneName, StringComparison.OrdinalIgnoreCase)) ?? sceneName;
+                m_Scenes.Add((path, $"bundle:{m_NativeId}/{file}"));
             }
         }
 
@@ -326,6 +344,13 @@ namespace UnityEngine
             {
                 var second = entry.Get("second");
                 m_Container.Add((entry.Str("first"), second?.Int("preloadIndex") ?? 0, second?.Int("preloadSize") ?? 0, second?.Get("asset")?.Long("fileID") ?? 0));
+            }
+            foreach (var entry in body.Get("m_SceneHashes")?.Seq() ?? Array.Empty<YNode>())
+            {
+                var scenePath = entry.Str("first");
+                var sceneFile = entry.Str("second");
+                if (!string.IsNullOrEmpty(scenePath) && !string.IsNullOrEmpty(sceneFile))
+                    m_SceneHashes.Add((scenePath, sceneFile));
             }
         }
 
