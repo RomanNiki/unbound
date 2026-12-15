@@ -479,5 +479,59 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(s.root); Object.DestroyImmediate(s.mesh);
             }
         }
+
+        /// <summary>World-space skinning flips winding from the effective root bone's world parity
+        /// (rootBone when set, else the renderer's transform), matching Unity 6000.0.71f1: a
+        /// negatively scaled rootBone flips winding even under a positively scaled renderer, two
+        /// negations cancel to no flip, local-buffer skinning does not double-flip, and unmeasured
+        /// families do not flip.</summary>
+        [Fact]
+        public void DrawFlipWindingFollowsEffectiveRootBoneParity()
+        {
+            var s = OneBoneSkin();
+            try
+            {
+                s.renderer.rootBone = s.bone;
+
+                // Positive renderer + positive rootBone -> no flip.
+                s.root.transform.localScale = Vector3.one;
+                s.bone.localScale = Vector3.one;
+                Assert.False(s.renderer.DrawFlipWinding(Matrix4x4.identity));
+
+                // Positive renderer + negatively scaled rootBone -> flip for world-space skinning.
+                s.bone.localScale = new Vector3(-1f, 1f, 1f);
+                Assert.True(s.renderer.DrawFlipWinding(Matrix4x4.identity));
+
+                // Local-buffer skinning submits SkinRoot.localToWorldMatrix (det < 0) -> no extra flip.
+                Assert.False(s.renderer.DrawFlipWinding(s.bone.localToWorldMatrix));
+
+                // Negatively scaled renderer + negatively scaled child rootBone -> rootBone world
+                // determinant is positive (+1), so world-space skinning must NOT flip.
+                s.root.transform.localScale = new Vector3(-1f, 1f, 1f);
+                s.bone.localScale = new Vector3(-1f, 1f, 1f);
+                Assert.True(s.bone.localToWorldMatrix.determinant > 0f);
+                Assert.False(s.renderer.DrawFlipWinding(Matrix4x4.identity));
+
+                // With rootBone unset, falls back to the renderer's own transform (det < 0 -> flip).
+                s.renderer.rootBone = null;
+                Assert.True(s.renderer.DrawFlipWinding(Matrix4x4.identity));
+
+                // Unskinned renderer (no bones) uses renderer transform parity against model.
+                s.renderer.bones = System.Array.Empty<Transform>();
+                Assert.False(s.renderer.DrawFlipWinding(s.root.transform.localToWorldMatrix));
+
+                // Unmeasured release family disables the measured flip.
+                s.renderer.bones = new[] { s.bone };
+                s.renderer.rootBone = s.bone;
+                s.root.transform.localScale = Vector3.one;
+                s.bone.localScale = new Vector3(-1f, 1f, 1f);
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                    Assert.False(s.renderer.DrawFlipWinding(Matrix4x4.identity));
+            }
+            finally
+            {
+                Object.DestroyImmediate(s.root); Object.DestroyImmediate(s.mesh);
+            }
+        }
     }
 }

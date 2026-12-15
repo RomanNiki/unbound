@@ -1420,10 +1420,29 @@ namespace UnityEngine
             return mesh;
         }
 
-        // World-space skinning submits an identity model. Keep the renderer's winding even
-        // when its transform was applied to the vertices; local-buffer skinning already has it.
+        bool SkinRootNegativeDeterminant()
+        {
+            if (!IsSkinned)
+                return transform.localToWorldMatrix.determinant < 0;
+            if (rootBone == null && m_Bones.Length == 0)
+            {
+                var skeleton = SkeletonSkin();
+                if (skeleton != null && m_SkinAnimator != null)
+                {
+                    var rootMatrix = m_SkinRoot > 0
+                        ? m_SkinAnimator.transform.localToWorldMatrix * skeleton.Global(m_SkinRoot)
+                        : m_SkinAnimator.transform.localToWorldMatrix;
+                    return rootMatrix.determinant < 0;
+                }
+            }
+            return SkinRoot.localToWorldMatrix.determinant < 0;
+        }
+
+        // World-space skinning submits an identity model. Match the effective root bone's winding
+        // parity (rootBone when set, else transform, or the optimized skeleton root) when skinning
+        // into world space; local-buffer skinning submits SkinRoot.localToWorldMatrix.
         internal override bool DrawFlipWinding(in Matrix4x4 model) => Compat.RenderingMeasured
-            && ((transform.localToWorldMatrix.determinant < 0) != (model.determinant < 0));
+            && (SkinRootNegativeDeterminant() != (model.determinant < 0));
 
         internal override Mesh DrawGeometry(out Matrix4x4 model) => Geometry(out model, forceMatrixRecalculationPerRender, false);
 
