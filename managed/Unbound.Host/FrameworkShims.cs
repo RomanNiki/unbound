@@ -70,6 +70,8 @@ static class FrameworkShims
         [("System.AppDomain", "GetAssemblies")] = typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.GetAssemblies))!,
         // Mono on Unix parses single-quoted tokens in ProcessStartInfo.Arguments (e.g. `/bin/bash -c '...'`).
         [("System.Diagnostics.Process", "Start")] = typeof(Unbound.MonoProcess).GetMethod(nameof(Unbound.MonoProcess.Start), new[] { typeof(System.Diagnostics.Process) })!,
+        // Restore phantom cross-generic-parameter constraints relaxed by GenericConstraints for CoreCLR MakeGenericType parity.
+        [("System.Type", "GetGenericParameterConstraints")] = typeof(Unbound.MonoGenericConstraints).GetMethod(nameof(Unbound.MonoGenericConstraints.GetGenericParameterConstraints), new[] { typeof(Type) })!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -77,6 +79,7 @@ static class FrameworkShims
     static readonly HashSet<(string Type, string Name)> s_VirtualOnly = new()
     {
         ("System.Type", "get_AssemblyQualifiedName"), ("System.Type", "get_FullName"),
+        ("System.Type", "GetGenericParameterConstraints"),
         ("System.Reflection.Assembly", "get_FullName"), ("System.Reflection.Assembly", "GetName"),
         ("System.Reflection.Assembly", "GetReferencedAssemblies"),
         ("System.Reflection.Assembly", "get_Location"), ("System.Reflection.Assembly", "get_CodeBase"),

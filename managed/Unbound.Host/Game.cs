@@ -459,7 +459,7 @@ public static unsafe class Game
             AccessChecks.Symbols = pdb;
             try
             {
-                var filtered = NumberFormatShims.TryRedirect(FrameworkShims.Redirect(NativeCallbacks.KeepAlive(AccessChecks.Relax(ModuleNestedTypes.Repair(image)))));
+                var filtered = NumberFormatShims.TryRedirect(FrameworkShims.Redirect(NativeCallbacks.KeepAlive(AccessChecks.Relax(GenericConstraints.Relax(ModuleNestedTypes.Repair(image))))));
                 if (Unbound.Runtime.Compat.ScriptFloatsWide) filtered = WideFloats.TryWiden(filtered);
                 filtered = LifetimeChecks.TryInstrument(filtered);
                 // A precompiled plugin's classes that miss implementations fail at their first use.

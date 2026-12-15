@@ -622,7 +622,8 @@ public static class BuildCallbacksHost
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 
-    /// <summary>Applies all 8 desktop Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
+    /// <summary>Applies all 9 desktop Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
+    /// <see cref="GenericConstraints.Relax"/>,
     /// <see cref="AccessChecks.Relax"/>, <see cref="NativeCallbacks.KeepAlive"/>,
     /// <see cref="FrameworkShims.RedirectForPlayer"/>, <see cref="NumberFormatShims.TryRedirectForPlayer"/>,
     /// <see cref="WideFloats.TryWiden"/>, <see cref="LifetimeChecks.TryInstrument"/>, and
@@ -652,6 +653,7 @@ public static class BuildCallbacksHost
             response.PassesExecuted.AddRange(new[]
             {
                 "ModuleNestedTypes",
+                "GenericConstraints",
                 "AccessChecks",
                 "NativeCallbacks",
                 "FrameworkShims",
@@ -700,6 +702,7 @@ public static class BuildCallbacksHost
                 {
                     byte[] original = File.ReadAllBytes(dllPath);
                     byte[] updated = ModuleNestedTypes.Repair(original);
+                    updated = GenericConstraints.Relax(updated);
                     updated = AccessChecks.Relax(updated);
                     updated = NativeCallbacks.KeepAlive(updated);
                     updated = FrameworkShims.RedirectForPlayer(updated);

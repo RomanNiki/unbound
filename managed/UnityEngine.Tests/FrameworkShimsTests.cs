@@ -2132,5 +2132,128 @@ namespace UnityEngine.Tests
                     () => Unbound.NrbfBinaryFormatter.Deserialize(ms));
             }
         }
+
+        [Fact]
+        public void GenericConstraintsRelaxPermitsPartiallyOpenMakeGenericTypeAndRestoresReflectionMetadata()
+        {
+            const string source = @"
+using System;
+
+public abstract class BaseDrawer<T> { }
+public abstract class BaseAttrDrawer<TAttr> where TAttr : Attribute { }
+public abstract class BaseItem { }
+public sealed class DerivedItem : BaseItem { }
+public class CustomAttr : Attribute { }
+
+public sealed class PhantomValueWrapper<TDrawer, TDrawnType, T> : BaseDrawer<T>
+    where TDrawer : new()
+    where T : TDrawnType
+{
+    public T Value;
+}
+
+public sealed class PhantomAttrWrapper<TDrawer, TAttr, TAttrConstraint> : BaseAttrDrawer<TAttr>
+    where TDrawer : new()
+    where TAttr : TAttrConstraint
+    where TAttrConstraint : Attribute
+{
+    public TAttr Attr;
+}
+
+public sealed class NonPhantomPair<TBase, TDerived> where TDerived : TBase
+{
+    public TBase Upcast(TDerived value) => value;
+}
+
+public static class Probe
+{
+    public static Type MakePartiallyOpenValue()
+    {
+        var def = typeof(PhantomValueWrapper<,,>);
+        return def.MakeGenericType(typeof(object), typeof(BaseItem), def.GetGenericArguments()[2]);
+    }
+
+    public static Type MakePartiallyOpenAttr()
+    {
+        var def = typeof(PhantomAttrWrapper<,,>);
+        return def.MakeGenericType(typeof(object), def.GetGenericArguments()[1], typeof(CustomAttr));
+    }
+
+    public static string[] ValueOpenParamConstraints()
+    {
+        var openT = MakePartiallyOpenValue().GetGenericArguments()[2];
+        var cs = openT.GetGenericParameterConstraints();
+        var names = new string[cs.Length];
+        for (int i = 0; i < cs.Length; i++) names[i] = cs[i].Name;
+        return names;
+    }
+
+    public static string[] AttrOpenParamConstraints()
+    {
+        var openA = MakePartiallyOpenAttr().GetGenericArguments()[1];
+        var cs = openA.GetGenericParameterConstraints();
+        var names = new string[cs.Length];
+        for (int i = 0; i < cs.Length; i++) names[i] = cs[i].Name;
+        return names;
+    }
+
+    public static bool CanInstantiateClosed()
+    {
+        var v = new PhantomValueWrapper<object, BaseItem, DerivedItem> { Value = new DerivedItem() };
+        var a = new PhantomAttrWrapper<object, CustomAttr, Attribute> { Attr = new CustomAttr() };
+        var p = new NonPhantomPair<BaseItem, DerivedItem>();
+        return v.Value != null && a.Attr != null && p.Upcast(v.Value) == v.Value;
+    }
+
+    public static Type MakePartiallyOpenNonPhantom()
+    {
+        var def = typeof(NonPhantomPair<,>);
+        return def.MakeGenericType(typeof(BaseItem), def.GetGenericArguments()[1]);
+    }
+}
+";
+            byte[] raw = Compile(source);
+
+            // Control WITHOUT GenericConstraints.Relax: CoreCLR rejects partially-open MakeGenericType on T : TDrawnType.
+            var rawAlc = new System.Runtime.Loader.AssemblyLoadContext("gc-raw", isCollectible: true);
+            try
+            {
+                var rawAsm = rawAlc.LoadFromStream(new MemoryStream(raw));
+                var rawProbe = rawAsm.GetType("Probe");
+                var tie = Assert.Throws<TargetInvocationException>(() => rawProbe.GetMethod("MakePartiallyOpenValue").Invoke(null, null));
+                Assert.IsType<TypeLoadException>(tie.InnerException);
+            }
+            finally { rawAlc.Unload(); }
+
+            // Fixed WITH GenericConstraints.Relax + FrameworkShims.Redirect:
+            byte[] adapted = FrameworkShims.Redirect(GenericConstraints.Relax(raw));
+            Assert.NotSame(raw, adapted);
+            var fixedAlc = new System.Runtime.Loader.AssemblyLoadContext("gc-fixed", isCollectible: true);
+            try
+            {
+                var fixedAsm = fixedAlc.LoadFromStream(new MemoryStream(adapted));
+                var probe = fixedAsm.GetType("Probe");
+
+                var partialValue = (Type)probe.GetMethod("MakePartiallyOpenValue").Invoke(null, null);
+                Assert.NotNull(partialValue);
+                Assert.True(partialValue.ContainsGenericParameters);
+
+                var partialAttr = (Type)probe.GetMethod("MakePartiallyOpenAttr").Invoke(null, null);
+                Assert.NotNull(partialAttr);
+                Assert.True(partialAttr.ContainsGenericParameters);
+
+                // Reflection via FrameworkShims restores the original cross-parameter constraint names.
+                Assert.Equal(new[] { "TDrawnType" }, (string[])probe.GetMethod("ValueOpenParamConstraints").Invoke(null, null));
+                Assert.Equal(new[] { "TAttrConstraint" }, (string[])probe.GetMethod("AttrOpenParamConstraints").Invoke(null, null));
+
+                // Closed instantiations and non-phantom upcast methods still verify and run cleanly.
+                Assert.True((bool)probe.GetMethod("CanInstantiateClosed").Invoke(null, null));
+
+                // Control: NonPhantomPair uses TBase in a method signature/body so its constraint is NOT relaxed.
+                var nonPhantomTie = Assert.Throws<TargetInvocationException>(() => probe.GetMethod("MakePartiallyOpenNonPhantom").Invoke(null, null));
+                Assert.IsType<TypeLoadException>(nonPhantomTie.InnerException);
+            }
+            finally { fixedAlc.Unload(); }
+        }
     }
 }

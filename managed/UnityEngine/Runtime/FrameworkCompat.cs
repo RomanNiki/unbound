@@ -1665,4 +1665,63 @@ namespace Unbound
             return false;
         }
     }
+
+    /// <summary>Records a cross-generic-parameter constraint (<c>where T : U</c>) that Unbound's
+    /// IL compatibility pass relaxed on a declaring type so CoreCLR permits Mono-style
+    /// partially-open <see cref="Type.MakeGenericType"/> instantiations, while
+    /// <see cref="MonoGenericConstraints.GetGenericParameterConstraints"/> restores the original
+    /// constraint metadata for reflection callers.</summary>
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct | AttributeTargets.Interface, AllowMultiple = true, Inherited = false)]
+    public sealed class RelaxedGenericConstraintAttribute : Attribute
+    {
+        public int ParameterPosition { get; }
+        public int ConstraintParameterPosition { get; }
+        public Type[] PropagatedConstraints { get; }
+
+        public RelaxedGenericConstraintAttribute(int parameterPosition, int constraintParameterPosition, Type[] propagatedConstraints)
+        {
+            ParameterPosition = parameterPosition;
+            ConstraintParameterPosition = constraintParameterPosition;
+            PropagatedConstraints = propagatedConstraints ?? Array.Empty<Type>();
+        }
+    }
+
+    /// <summary>Restores cross-generic-parameter constraints recorded by
+    /// <see cref="RelaxedGenericConstraintAttribute"/> when reflection callers query
+    /// <see cref="Type.GetGenericParameterConstraints"/>.</summary>
+    public static class MonoGenericConstraints
+    {
+        public static Type[] GetGenericParameterConstraints(Type type)
+        {
+            var constraints = type.GetGenericParameterConstraints();
+            if (!type.IsGenericTypeParameter) return constraints;
+            var decl = type.DeclaringType;
+            if (decl == null || !decl.IsDefined(typeof(RelaxedGenericConstraintAttribute), false))
+                return constraints;
+            var attrs = (RelaxedGenericConstraintAttribute[])decl.GetCustomAttributes(typeof(RelaxedGenericConstraintAttribute), false);
+            int pos = type.GenericParameterPosition;
+            List<Type> result = null;
+            Type[] declArgs = null;
+            for (int i = 0; i < attrs.Length; i++)
+            {
+                var attr = attrs[i];
+                if (attr.ParameterPosition != pos) continue;
+                declArgs ??= decl.GetGenericArguments();
+                if ((uint)attr.ConstraintParameterPosition >= (uint)declArgs.Length) continue;
+                if (result == null)
+                {
+                    result = new List<Type>(constraints.Length + 1);
+                    for (int c = 0; c < constraints.Length; c++)
+                        result.Add(constraints[c]);
+                }
+                var propagated = attr.PropagatedConstraints;
+                for (int p = 0; p < propagated.Length; p++)
+                    result.Remove(propagated[p]);
+                var restored = declArgs[attr.ConstraintParameterPosition];
+                if (!result.Contains(restored))
+                    result.Add(restored);
+            }
+            return result != null ? result.ToArray() : constraints;
+        }
+    }
 }

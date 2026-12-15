@@ -73,11 +73,12 @@ public static class MobileProbe
                     PluginDllNames = new List<string>(),
                 });
 
-                Assert.Equal(8, resp.PassesExecuted.Count);
+                Assert.Equal(9, resp.PassesExecuted.Count);
                 Assert.Equal(
                     new[]
                     {
                         "ModuleNestedTypes",
+                        "GenericConstraints",
                         "AccessChecks",
                         "NativeCallbacks",
                         "FrameworkShims",
@@ -171,7 +172,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(8, defaultResp.PassesExecuted.Count);
+                Assert.Equal(9, defaultResp.PassesExecuted.Count);
                 Assert.True(defaultResp.Rewritten >= 1);
                 Assert.Null(defaultResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(defaultDir, "Unbound.EngineMath.dll")));
@@ -190,7 +191,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(8, controlResp.PassesExecuted.Count);
+                Assert.Equal(9, controlResp.PassesExecuted.Count);
                 Assert.Null(controlResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(controlDir, "Unbound.EngineMath.dll")));
             }
