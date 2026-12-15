@@ -1437,9 +1437,12 @@ fn scan_ios_plugins_with_skipped(
             // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives and
             // frameworks often ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) or an
             // incomplete `arm64` Simulator slice. When an `iphonesimulator` static archive lacks a
-            // complete `arm64` Simulator slice but a sibling `iphoneos` `arm64` archive with
-            // `LC_BUILD_VERSION` exists, stage a Simulator-retagged `arm64` copy so the plugin
-            // links and runs natively on Apple Silicon Simulator. Otherwise skip cleanly.
+            // For Apple Silicon iOS Simulator builds, static archives that lack a complete `arm64`
+            // Simulator slice can still link and run natively when either a sibling `iphoneos`
+            // `arm64` archive (e.g. `iphonesimulator/` paired with `iphoneos/`) or the archive
+            // itself carries a complete `arm64` `iphoneos` slice (`LC_BUILD_VERSION` or
+            // `LC_VERSION_MIN_IPHONEOS`) that can be retagged in place to `IOSSIMULATOR` on the
+            // staged copy. Otherwise skip cleanly.
             let mut staged_source_path = path.to_path_buf();
             let mut retag_arm64_for_sim = false;
             if prune_sim_binaries
@@ -1461,6 +1464,14 @@ fn scan_ios_plugins_with_skipped(
                         asset_path
                     );
                     staged_source_path = sibling_dev;
+                    retag_arm64_for_sim = true;
+                } else if kind == IosPluginKind::StaticLib
+                    && archive_has_retaggable_iphoneos_arm64(path)
+                {
+                    println!(
+                        "Retagging device-only iphoneos arm64 archive for iOS plugin '{}' on iphonesimulator (arm64)",
+                        asset_path
+                    );
                     retag_arm64_for_sim = true;
                 } else {
                     println!(
@@ -2623,6 +2634,7 @@ const MACHO_LC_SEGMENT: u32 = 0x0000_0001;
 const MACHO_LC_SYMTAB: u32 = 0x0000_0002;
 const MACHO_LC_SEGMENT_64: u32 = 0x0000_0019;
 const MACHO_LC_VERSION_MIN_IPHONEOS: u32 = 0x0000_0025;
+const MACHO_LC_SOURCE_VERSION: u32 = 0x0000_002a;
 const MACHO_LC_BUILD_VERSION: u32 = 0x0000_0032;
 const MACHO_PLATFORM_IOS: u32 = 2;
 const MACHO_PLATFORM_IOSSIMULATOR: u32 = 7;
@@ -3294,8 +3306,9 @@ fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool
 }
 
 /// Checks whether a Mach-O member slice in a static archive is a 64-bit `arm64` object whose
-/// platform tag can be safely retagged in-place to `PLATFORM_IOSSIMULATOR` (`LC_BUILD_VERSION`
-/// present, without a legacy `LC_VERSION_MIN_IPHONEOS`-only command).
+/// platform tag can be safely retagged in-place for Apple Silicon iOS Simulator
+/// (`LC_BUILD_VERSION` with `PLATFORM_IOS`/`PLATFORM_IOSSIMULATOR`, or legacy 16-byte
+/// `LC_VERSION_MIN_IPHONEOS`).
 fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -3325,8 +3338,7 @@ fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -
     if file.read_exact(&mut cmds).is_err() {
         return Some(false);
     }
-    let mut has_build_version = false;
-    let mut has_legacy_min = false;
+    let mut has_retaggable_tag = false;
     let mut pos = 0usize;
     for _ in 0..ncmds {
         if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
@@ -3343,14 +3355,14 @@ fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -
         if cmd == MACHO_LC_BUILD_VERSION && cmdsize >= 12 {
             let platform = read_u32_endian(&cmds[pos + 8..pos + 12], little_endian);
             if platform == MACHO_PLATFORM_IOS || platform == MACHO_PLATFORM_IOSSIMULATOR {
-                has_build_version = true;
+                has_retaggable_tag = true;
             }
-        } else if cmd == MACHO_LC_VERSION_MIN_IPHONEOS {
-            has_legacy_min = true;
+        } else if cmd == MACHO_LC_VERSION_MIN_IPHONEOS && cmdsize == 16 {
+            has_retaggable_tag = true;
         }
         pos = next_pos;
     }
-    Some(has_build_version && !has_legacy_min)
+    Some(has_retaggable_tag)
 }
 
 fn ar_slice_is_retaggable_arm64(file: &mut fs::File, offset: u64, size: u64) -> bool {
@@ -3480,6 +3492,18 @@ fn retag_macho64_arm64_member_in_place(buf: &mut [u8]) -> usize {
                 );
                 changed += 1;
             }
+        } else if cmd == MACHO_LC_VERSION_MIN_IPHONEOS && cmdsize == 16 {
+            // Mach-O has no 16-byte simulator counterpart for legacy `LC_VERSION_MIN_IPHONEOS`
+            // (unlike `LC_BUILD_VERSION`). Replacing it in-place with a canonical 16-byte
+            // `LC_SOURCE_VERSION` (version=0) strips the device-only tag on relocatable `.o`
+            // archive members so Apple's linker links them cleanly for `iOS-simulator`.
+            write_u32_endian(
+                &mut buf[pos..pos + 4],
+                MACHO_LC_SOURCE_VERSION,
+                little_endian,
+            );
+            buf[pos + 8..pos + 16].fill(0);
+            changed += 1;
         }
         pos = next_pos;
     }
@@ -11997,22 +12021,58 @@ end
             IosPluginKind::StaticLib
         ));
 
-        // Simulator pruning keeps only arm64-simulator archive and records all 3 skipped archives.
+        // Simulator scan keeps arm64-simulator directly, retags complete arm64 device archives
+        // (both LC_BUILD_VERSION and legacy LC_VERSION_MIN_IPHONEOS), and skips x86_64-only.
         let (kept_sim, skipped_sim) =
             scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true).unwrap();
-        assert_eq!(kept_sim.len(), 1);
-        assert!(kept_sim[0].rel_path.ends_with("libSimArm64.a"));
-        assert_eq!(skipped_sim.len(), 3);
+        assert_eq!(kept_sim.len(), 3);
+        let sim_entry = kept_sim
+            .iter()
+            .find(|e| e.rel_path.ends_with("libSimArm64.a"))
+            .expect("libSimArm64.a kept");
+        assert!(!sim_entry.retag_arm64_for_sim);
+        let dev_entry = kept_sim
+            .iter()
+            .find(|e| e.rel_path.ends_with("libDeviceOnly.a"))
+            .expect("libDeviceOnly.a retagged");
+        assert!(dev_entry.retag_arm64_for_sim);
+        let fat_entry = kept_sim
+            .iter()
+            .find(|e| e.rel_path.ends_with("libLegacyFat.a"))
+            .expect("libLegacyFat.a retagged");
+        assert!(fat_entry.retag_arm64_for_sim);
+        assert_eq!(skipped_sim, vec![x86_path.clone()]);
 
-        // Device builds keep all archives untouched (no simulator pruning).
+        // Staging retagged device archives produces Simulator-compatible arm64 slices without
+        // modifying the source archives.
+        let staged_xcode = dir.join("StagedRetagXcode");
+        let staged_libs = stage_ios_plugins(&staged_xcode, &kept_sim).unwrap();
+        for lib in &staged_libs {
+            assert!(binary_supports_ios_simulator_arm64(
+                &staged_xcode.join(&lib.xcode_rel_path),
+                IosPluginKind::StaticLib
+            ));
+        }
+        assert!(!binary_supports_ios_simulator_arm64(
+            &dev_path,
+            IosPluginKind::StaticLib
+        ));
+        assert!(!binary_supports_ios_simulator_arm64(
+            &fat_path,
+            IosPluginKind::StaticLib
+        ));
+
+        // Device builds keep all archives untouched (no simulator pruning or retagging).
         let (kept_dev, skipped_dev) =
             scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true).unwrap();
         assert_eq!(kept_dev.len(), 4);
+        assert!(kept_dev.iter().all(|e| !e.retag_arm64_for_sim));
         assert!(skipped_dev.is_empty());
 
         // Export stub staging records candidate C exports and registers placeholder C file.
+        let stub_inputs = vec![dev_path.clone(), x86_path.clone(), fat_path.clone()];
         let xcode_dir = dir.join("ExportedXcode");
-        let staged = stage_sim_skipped_stubs_for_export(&xcode_dir, &skipped_sim)
+        let staged = stage_sim_skipped_stubs_for_export(&xcode_dir, &stub_inputs)
             .unwrap()
             .expect("should stage simulator stubs placeholder");
         assert_eq!(staged.xcode_rel_path, SIM_SKIPPED_STUBS_REL_PATH);
@@ -12234,7 +12294,7 @@ end
         )
         .unwrap();
 
-        // Control: legacy LC_VERSION_MIN_IPHONEOS-only sibling cannot be retagged in place.
+        // Legacy LC_VERSION_MIN_IPHONEOS sibling is also retaggable (0x25 -> 0x2a).
         let legacy_arm64_obj = make_synthetic_macho64_object(
             MACHO_CPU_TYPE_ARM64,
             None,
@@ -12248,11 +12308,8 @@ end
             make_synthetic_ar_archive(&[("x64.o", &x64_obj)]),
         )
         .unwrap();
-        fs::write(
-            &legacy_dev_archive,
-            make_synthetic_ar_archive(&[("legacy.o", &legacy_arm64_obj)]),
-        )
-        .unwrap();
+        let legacy_dev_bytes = make_synthetic_ar_archive(&[("legacy.o", &legacy_arm64_obj)]);
+        fs::write(&legacy_dev_archive, &legacy_dev_bytes).unwrap();
         fs::write(
             sim_dir.join("libLegacyOnly.a.meta"),
             "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: SimulatorSDK\n",
@@ -12264,38 +12321,100 @@ end
         )
         .unwrap();
 
+        // Control: x86_64-only simulator archive with no iphoneos sibling is skipped cleanly.
+        let orphan_sim_archive = sim_dir.join("libX86Orphan.a");
+        fs::write(
+            &orphan_sim_archive,
+            make_synthetic_ar_archive(&[("x64.o", &x64_obj)]),
+        )
+        .unwrap();
+        fs::write(
+            sim_dir.join("libX86Orphan.a.meta"),
+            "fileFormatVersion: 2\nguid: 55555555555555555555555555555555\nPluginImporter:\n  platformData:\n    iOS:\n      enabled: 1\n      settings:\n        SDK: SimulatorSDK\n",
+        )
+        .unwrap();
+
         assert_eq!(
             find_sibling_iphoneos_arm64_archive(&sim_archive).as_deref(),
             Some(dev_archive.as_path())
         );
-        assert!(find_sibling_iphoneos_arm64_archive(&legacy_sim_archive).is_none());
+        assert_eq!(
+            find_sibling_iphoneos_arm64_archive(&legacy_sim_archive).as_deref(),
+            Some(legacy_dev_archive.as_path())
+        );
+        assert!(find_sibling_iphoneos_arm64_archive(&orphan_sim_archive).is_none());
 
         let (kept, skipped) =
             scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true).unwrap();
-        assert_eq!(kept.len(), 1);
-        assert!(
-            kept[0]
-                .rel_path
-                .ends_with("iphonesimulator/Profile/libAudioEngine.a")
-        );
-        assert_eq!(kept[0].source_path, dev_archive);
-        assert!(kept[0].retag_arm64_for_sim);
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0], legacy_sim_archive);
+        assert_eq!(kept.len(), 2);
+        let audio = kept
+            .iter()
+            .find(|e| {
+                e.rel_path
+                    .ends_with("iphonesimulator/Profile/libAudioEngine.a")
+            })
+            .expect("libAudioEngine.a retagged");
+        assert_eq!(audio.source_path, dev_archive);
+        assert!(audio.retag_arm64_for_sim);
+        let legacy = kept
+            .iter()
+            .find(|e| {
+                e.rel_path
+                    .ends_with("iphonesimulator/Profile/libLegacyOnly.a")
+            })
+            .expect("libLegacyOnly.a retagged");
+        assert_eq!(legacy.source_path, legacy_dev_archive);
+        assert!(legacy.retag_arm64_for_sim);
+        assert_eq!(skipped, vec![orphan_sim_archive]);
 
         let xcode_dir = dir.join("XcodeOut");
         let staged = stage_ios_plugins(&xcode_dir, &kept).unwrap();
-        assert_eq!(staged.len(), 1);
-        let staged_path = xcode_dir.join(&staged[0].xcode_rel_path);
-        assert!(binary_supports_ios_simulator_arm64(
-            &staged_path,
-            IosPluginKind::StaticLib
-        ));
-        // Source iphoneos archive remains completely untouched.
+        assert_eq!(staged.len(), 2);
+        for lib in &staged {
+            let staged_path = xcode_dir.join(&lib.xcode_rel_path);
+            assert!(binary_supports_ios_simulator_arm64(
+                &staged_path,
+                IosPluginKind::StaticLib
+            ));
+        }
+        // Source iphoneos archives remain completely untouched.
         assert_eq!(fs::read(&dev_archive).unwrap(), dev_bytes);
+        assert_eq!(fs::read(&legacy_dev_archive).unwrap(), legacy_dev_bytes);
         assert!(!binary_supports_ios_simulator_arm64(
             &dev_archive,
             IosPluginKind::StaticLib
+        ));
+        assert!(!binary_supports_ios_simulator_arm64(
+            &legacy_dev_archive,
+            IosPluginKind::StaticLib
+        ));
+
+        // Control: device-only Mach-O dylib with BOTH LC_VERSION_MIN_IPHONEOS and
+        // LC_SOURCE_VERSION (0x2A) must NOT be misclassified as simulator.
+        let mut fw_cmds = Vec::new();
+        fw_cmds.extend_from_slice(&MACHO_LC_VERSION_MIN_IPHONEOS.to_le_bytes());
+        fw_cmds.extend_from_slice(&16u32.to_le_bytes());
+        fw_cmds.extend_from_slice(&0x000c_0000u32.to_le_bytes());
+        fw_cmds.extend_from_slice(&0x000c_0000u32.to_le_bytes());
+        fw_cmds.extend_from_slice(&MACHO_LC_SOURCE_VERSION.to_le_bytes());
+        fw_cmds.extend_from_slice(&16u32.to_le_bytes());
+        fw_cmds.extend_from_slice(&0u64.to_le_bytes());
+        let mut device_with_srcver = Vec::new();
+        device_with_srcver.extend_from_slice(&MACHO_MH_MAGIC_64.to_le_bytes());
+        device_with_srcver.extend_from_slice(&MACHO_CPU_TYPE_ARM64.to_le_bytes());
+        device_with_srcver.extend_from_slice(&0u32.to_le_bytes());
+        device_with_srcver.extend_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+        device_with_srcver.extend_from_slice(&2u32.to_le_bytes()); // ncmds
+        device_with_srcver.extend_from_slice(&(fw_cmds.len() as u32).to_le_bytes());
+        device_with_srcver.extend_from_slice(&0u32.to_le_bytes());
+        device_with_srcver.extend_from_slice(&0u32.to_le_bytes());
+        device_with_srcver.extend_from_slice(&fw_cmds);
+        let dev_fw_dir = dir.join("Assets/Plugins/iOS/DeviceOnly.framework");
+        fs::create_dir_all(&dev_fw_dir).unwrap();
+        fs::write(dev_fw_dir.join("DeviceOnly"), &device_with_srcver).unwrap();
+        assert!(!binary_supports_ios_simulator_arm64(
+            &dev_fw_dir,
+            IosPluginKind::Framework
         ));
 
         let _ = fs::remove_dir_all(&dir);
