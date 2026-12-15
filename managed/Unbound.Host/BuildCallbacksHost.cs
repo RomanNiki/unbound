@@ -1166,19 +1166,10 @@ public static class BuildCallbacksHost
                     {
                         if (!fromPluginDll)
                         {
-                            // Preserve fields and constructors on [Serializable] compiled player
-                            // classes & structs (including abstract bases holding serialized fields)
-                            // so BinaryFormatter, JsonUtility, and reflection-based config serializers
-                            // work under NativeAOT full trimming without bloating third-party SDK DLLs.
-                            if (!matched.Contains((asmName, fullName))
-                                && serializableMatched.Add((asmName, fullName)))
-                            {
-                                response.SerializableTypes.Add(new ScannedPluginType
-                                {
-                                    Assembly = asmName,
-                                    FullName = fullName,
-                                });
-                            }
+                            // Compiled player [Serializable] types are already rooted by source
+                            // scanning or primary-assembly roots; record their base classes so any
+                            // [Serializable] base DTO in a precompiled plugin DLL (holding
+                            // serialized base fields) is also preserved without bloating UPM DLLs.
                             if (!string.IsNullOrEmpty(directBase))
                                 pendingSerializableBases.Enqueue(directBase);
                         }

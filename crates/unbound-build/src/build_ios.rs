@@ -5724,6 +5724,28 @@ fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String
 /// Extracts all concrete, non-generic `[Serializable]` / `[System.Serializable]` class/struct
 /// full names declared in a C# source file (including nested types such as `Outer+Inner` and
 /// helper data types declared alongside a primary `MonoBehaviour`/`ScriptableObject`).
+fn extract_first_namespace(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or(line).trim();
+        let Some(rest) = code.strip_prefix("namespace ") else {
+            continue;
+        };
+        let ns = rest
+            .split(['{', ';', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !ns.is_empty()
+            && ns
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return Some(ns.to_string());
+        }
+    }
+    None
+}
+
 fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending_serializable = false;
@@ -7421,7 +7443,13 @@ fn compile_ios_scripts(
         let (namespace, class_name) = source_text
             .as_deref()
             .and_then(|text| unbound_project::script_class::script_class(text, stem))
-            .unwrap_or_else(|| (String::new(), stem.to_string()));
+            .unwrap_or_else(|| {
+                let ns = source_text
+                    .as_deref()
+                    .and_then(extract_first_namespace)
+                    .unwrap_or_default();
+                (ns, stem.to_string())
+            });
         if !class_name.is_empty() {
             let full_name = if namespace.is_empty() {
                 class_name.clone()
@@ -10472,6 +10500,16 @@ PluginImporter:
                 "Example.Net.TopWithChild".to_string(),
                 "Example.Net.TopWithChild+ChildCfg".to_string(),
             ]
+        );
+        assert_eq!(
+            extract_first_namespace(
+                "// header\nusing System;\nnamespace Example.Cfg\n{\n  public enum Mode { A }\n}"
+            ),
+            Some("Example.Cfg".to_string())
+        );
+        assert_eq!(
+            extract_first_namespace("namespace Example.FileScoped;\npublic class Foo {}"),
+            Some("Example.FileScoped".to_string())
         );
         assert_eq!(
             extract_serializable_type_names(

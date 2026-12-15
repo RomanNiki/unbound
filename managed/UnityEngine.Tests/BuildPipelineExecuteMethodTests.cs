@@ -935,12 +935,7 @@ namespace UnityEngine.Tests
                 Assert.Contains("SampleGame.SampleAdapter", fullTypes);
                 Assert.DoesNotContain("SampleGame.UnrelatedBoundType", fullTypes);
 
-                Assert.Contains("SampleGame.ConcreteConfig", playerSerTypes);
-                Assert.Contains("SampleGame.ItemRecord", playerSerTypes);
-                Assert.DoesNotContain("SampleGame.GenericRecord`1", playerSerTypes);
-                Assert.DoesNotContain("SampleGame.SampleCallback", playerSerTypes);
-                Assert.DoesNotContain("SampleGame.SampleEnum", playerSerTypes);
-
+                Assert.Empty(playerSerTypes);
                 Assert.Contains("SamplePlugin.BaseEntity", pluginSerTypes);
                 Assert.DoesNotContain("SamplePlugin.UnrelatedPluginDto", pluginSerTypes);
             }
