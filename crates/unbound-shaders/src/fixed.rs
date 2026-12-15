@@ -30,6 +30,24 @@ pub struct LightingMaterial {
     pub shininess: Option<ColorValue>,
 }
 
+/// Fixed-function `Fog { Mode ... }` mode (matches Unity 6000.0.71f1,
+/// `tests/projects/fixedfunctionfog`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FixedFogMode {
+    /// No explicit `Fog { Mode ... }` or `Fog { Mode Global }`: compiles with
+    /// `#pragma multi_compile_fog` and follows `RenderSettings.fog`.
+    #[default]
+    Global,
+    /// `Fog { Mode Off }`: disables fog and declares no fog keywords.
+    Off,
+    /// `Fog { Mode Linear }`: fixes `FOG_LINEAR` without declaring fog keywords.
+    Linear,
+    /// `Fog { Mode Exp }`: fixes `FOG_EXP` without declaring fog keywords.
+    Exp,
+    /// `Fog { Mode Exp2 }`: fixes `FOG_EXP2` without declaring fog keywords.
+    Exp2,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FixedFunction {
     /// `Lighting On`.
@@ -46,6 +64,8 @@ pub struct FixedFunction {
     pub stages: Vec<TextureStage>,
     /// `BindChannels { Bind "texcoord1", texcoord }`: (source, target).
     pub bindings: Vec<(String, String)>,
+    /// `Fog { Mode ... }`.
+    pub fog_mode: FixedFogMode,
 }
 
 /// The program's source (CG: `HLSLSupport.cginc`, `UnityShaderVariables.cginc` and
@@ -221,6 +241,18 @@ pub fn generate(ff: &FixedFunction) -> Result<String> {
     let mut out = String::new();
     out.push_str("#pragma vertex unbound_ff_vert\n#pragma fragment unbound_ff_frag\n");
     out.push_str("#include \"UnityCG.cginc\"\n#include \"UnityLightingCommon.cginc\"\n");
+    // Fog directive follows `UnityCG.cginc`, matching the Unity 6000.0.71f1 Editor
+    // (`tests/projects/fixedfunctionfog`): `Global` adds `multi_compile_fog` (so active
+    // `RenderSettings` fog keywords take effect inside `UnityCG.cginc`), `Off` omits fog
+    // altogether, and explicit `Linear`/`Exp`/`Exp2` define the mode macro after `UnityCG.cginc`
+    // without declaring multi-compile fog keywords.
+    match ff.fog_mode {
+        FixedFogMode::Global => out.push_str("#pragma multi_compile_fog\n"),
+        FixedFogMode::Off => {}
+        FixedFogMode::Linear => out.push_str("#define FOG_LINEAR\n"),
+        FixedFogMode::Exp => out.push_str("#define FOG_EXP\n"),
+        FixedFogMode::Exp2 => out.push_str("#define FOG_EXP2\n"),
+    }
     for u in &uniforms {
         out.push_str(u);
         out.push('\n');
@@ -242,6 +274,13 @@ struct unbound_ff_v2f {
     for i in 0..ff.stages.len() {
         writeln!(out, "    float2 uv{i} : TEXCOORD{i};")?;
     }
+    if ff.fog_mode != FixedFogMode::Off {
+        writeln!(
+            out,
+            "#if defined(FOG_LINEAR) || defined(FOG_EXP) || defined(FOG_EXP2)\n    fixed fog : TEXCOORD{};\n#endif",
+            ff.stages.len()
+        )?;
+    }
     out.push_str(
         "};
 unbound_ff_v2f unbound_ff_vert(unbound_ff_appdata v)
@@ -251,6 +290,17 @@ unbound_ff_v2f unbound_ff_vert(unbound_ff_appdata v)
 ",
     );
     out.push_str(&vertex);
+    if ff.fog_mode != FixedFogMode::Off {
+        out.push_str(
+            "#if defined(FOG_LINEAR) || defined(FOG_EXP) || defined(FOG_EXP2)
+    float3 ff_fogEyePos = UnityObjectToViewPos(v.vertex);
+    float ff_fogCoord = length(ff_fogEyePos.xyz);
+    UNITY_CALC_FOG_FACTOR_RAW(ff_fogCoord);
+    o.fog = saturate(unityFogFactor);
+#endif
+",
+        );
+    }
     out.push_str(
         "    return o;
 }
@@ -261,6 +311,14 @@ fixed4 unbound_ff_frag(unbound_ff_v2f i) : SV_Target
 ",
     );
     out.push_str(&fragment);
+    if ff.fog_mode != FixedFogMode::Off {
+        out.push_str(
+            "#if defined(FOG_LINEAR) || defined(FOG_EXP) || defined(FOG_EXP2)
+    ff_previous.rgb = lerp(unity_FogColor.rgb, ff_previous.rgb, i.fog);
+#endif
+",
+        );
+    }
     out.push_str("    return ff_previous;\n}\n");
     Ok(out)
 }
@@ -466,6 +524,46 @@ mod tests {
             "ff_previous.a > r",
         ] {
             assert!(source.contains(part), "{part}:\n{source}");
+        }
+    }
+
+    #[test]
+    fn fog_modes_emit_expected_directives_after_unity_cg() {
+        let global = generate(&FixedFunction {
+            fog_mode: FixedFogMode::Global,
+            ..Default::default()
+        })
+        .unwrap();
+        let cg_idx = global.find("#include \"UnityCG.cginc\"").unwrap();
+        let mc_idx = global.find("#pragma multi_compile_fog").unwrap();
+        assert!(mc_idx > cg_idx);
+        assert!(global.contains("UNITY_CALC_FOG_FACTOR_RAW(ff_fogCoord);"));
+        assert!(global.contains("lerp(unity_FogColor.rgb, ff_previous.rgb, i.fog);"));
+
+        let off = generate(&FixedFunction {
+            fog_mode: FixedFogMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!off.contains("multi_compile_fog"));
+        assert!(!off.contains("UNITY_CALC_FOG_FACTOR_RAW"));
+        assert!(!off.contains("unity_FogColor"));
+
+        for (mode, macro_name) in [
+            (FixedFogMode::Linear, "#define FOG_LINEAR"),
+            (FixedFogMode::Exp, "#define FOG_EXP"),
+            (FixedFogMode::Exp2, "#define FOG_EXP2"),
+        ] {
+            let src = generate(&FixedFunction {
+                fog_mode: mode,
+                ..Default::default()
+            })
+            .unwrap();
+            let cg = src.find("#include \"UnityCG.cginc\"").unwrap();
+            let def = src.find(macro_name).unwrap();
+            assert!(def > cg, "{macro_name} must follow UnityCG.cginc");
+            assert!(!src.contains("multi_compile_fog"));
+            assert!(src.contains("UNITY_CALC_FOG_FACTOR_RAW(ff_fogCoord);"));
         }
     }
 }

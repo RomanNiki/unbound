@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 8;
+const PRECOMPILE_CACHE_VERSION: u32 = 9;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(

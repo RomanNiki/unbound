@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/fixedfunctionfog/run.py gate"
+  ],
+  "summary": "fixedfunctionfog: .*",
+  "engine_paths": [
+    "crates/unbound-shaders/src/fixed.rs",
+    "crates/unbound-shaders/src/keywords.rs",
+    "crates/unbound-shaders/src/shaderlab.rs",
+    "crates/unbound-shaders/src/lib.rs",
+    "crates/unbound-runtime/src/shader_declarations.rs",
+    "crates/unbound-shaders/src/materials.rs",
+    "crates/unbound-build/src/shader_precompile.rs",
+    "tests/projects/uitk/"
+  ]
+}

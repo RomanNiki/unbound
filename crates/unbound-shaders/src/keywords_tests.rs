@@ -150,6 +150,27 @@ fn fixed_function_passes_declare_the_fog_set() {
     ];
     assert_eq!(names(&plain.keywords), want);
     assert_eq!(names(&fixed.keywords), want);
+
+    // Explicit Fog Mode Off/Linear/Exp/Exp2 declare no fog keywords; Global declares FOG_*.
+    let stereo_only = [
+        "STEREO_INSTANCING_ON",
+        "UNITY_SINGLE_PASS_STEREO",
+        "STEREO_MULTIVIEW_ON",
+        "STEREO_CUBEMAP_RENDER_ON",
+    ];
+    for mode in [
+        crate::fixed::FixedFogMode::Off,
+        crate::fixed::FixedFogMode::Linear,
+        crate::fixed::FixedFogMode::Exp,
+        crate::fixed::FixedFogMode::Exp2,
+    ] {
+        let mut s = Space::shader();
+        s.add_fixed_function_with_fog(mode);
+        assert_eq!(names(&s.keywords), stereo_only, "{mode:?}");
+    }
+    let mut global = Space::shader();
+    global.add_fixed_function_with_fog(crate::fixed::FixedFogMode::Global);
+    assert_eq!(names(&global.keywords), want);
 }
 
 /// The canonical `compute.space.keywordNames` of the probe's `KwCompute.compute`.

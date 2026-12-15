@@ -105,7 +105,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 8;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 9;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -2638,17 +2638,17 @@ impl State {
                         return Err(Unknown::fixed("a GLSLPROGRAM pass's keywords are not read"));
                     }
                     let Some(program) = &pass.program else {
-                        if pass.states.fog_mode.is_some() {
+                        let Some(fog_mode) = pass.states.fixed_fog_mode() else {
                             return Err(Unknown::fixed(
-                                "a fixed-function pass with explicit Fog Mode is not measured",
+                                "a fixed-function pass with an unrecognized Fog Mode is not measured",
                             ));
-                        }
+                        };
                         if pass.states.fixed.lighting == Some(true) {
                             return Err(Unknown::fixed(
                                 "a fixed-function pass with Lighting On is not measured",
                             ));
                         }
-                        space.add_fixed_function();
+                        space.add_fixed_function_with_fog(fog_mode);
                         continue;
                     };
                     if program.surface && surface_done {

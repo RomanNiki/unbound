@@ -963,9 +963,29 @@ fn fog_mode_metadata_inherits_and_pass_modes_override_it() {
         Some(Value::Word("Global".into()))
     );
     assert_eq!(
+        s.passes[0].states.fixed_function().fog_mode,
+        FixedFogMode::Off
+    );
+    assert_eq!(
+        s.passes[1].states.fixed_function().fog_mode,
+        FixedFogMode::Global
+    );
+    assert_ne!(
         s.passes[0].states.fixed_function(),
         s.passes[1].states.fixed_function()
     );
+
+    let unrecognized = ShaderLab::parse(
+        r#"Shader "Tests/FogUnrecognized" {
+        SubShader {
+            Pass { Fog { Mode Bogus } Color (1,1,1,1) }
+            Pass { Fog { Mode [_FogProp] } Color (1,1,1,1) }
+        }
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(unrecognized.passes[0].states.fixed_fog_mode(), None);
+    assert_eq!(unrecognized.passes[1].states.fixed_fog_mode(), None);
 }
 
 #[test]

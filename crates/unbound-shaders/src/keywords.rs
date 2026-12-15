@@ -21,8 +21,8 @@
 //!
 //! A declaration form these rules do not know makes the whole space unknown (an error), never a
 //! partial list. The provider also checks the Fallback chain; an extension/flag merge it cannot
-//! establish remains unknown. Surface options, explicit fixed-function Fog Mode, and lightpass
-//! ordering are unsupported metadata cases, not guessed complete spaces.
+//! establish remains unknown. Surface options, unrecognized fixed-function Fog Mode values, and
+//! lightpass ordering are unsupported metadata cases, not guessed complete spaces.
 use crate::preprocess::Pragma;
 use anyhow::{Result, bail};
 
@@ -383,10 +383,18 @@ impl Space {
         Ok(())
     }
 
-    /// An unlit fixed-function pass without an explicit Fog Mode. The provider rejects
-    /// unmeasured lit/Fog variants before adding their keywords.
+    /// An unlit fixed-function pass with default (`Global`) Fog Mode.
     pub fn add_fixed_function(&mut self) {
-        self.add_declarations(&[set(&FOG, Group::Builtin)]);
+        self.add_fixed_function_with_fog(crate::fixed::FixedFogMode::Global);
+    }
+
+    /// An unlit fixed-function pass with the given `Fog { Mode ... }` (matches the Unity
+    /// 6000.0.71f1 Editor, `tests/projects/fixedfunctionfog`: `Global` declares `FOG_LINEAR`,
+    /// `FOG_EXP`, `FOG_EXP2`; explicit `Off`, `Linear`, `Exp`, `Exp2` declare no fog keywords).
+    pub fn add_fixed_function_with_fog(&mut self, fog_mode: crate::fixed::FixedFogMode) {
+        if fog_mode == crate::fixed::FixedFogMode::Global {
+            self.add_declarations(&[set(&FOG, Group::Builtin)]);
+        }
     }
 
     /// The passes Unity generates for a surface shader ([`surface_passes`]): each has the

@@ -3,7 +3,7 @@
 //! one's render states (Blend, BlendOp, ZWrite, ZTest, Cull, ColorMask, Offset, Stencil, Tags),
 //! its program (CG/HLSL, a surface shader's, or the fixed-function commands). State values may be
 //! literals or `[_Property]` references, resolved per material.
-pub use crate::fixed::{ColorValue, FixedFunction, LightingMaterial, TextureStage};
+pub use crate::fixed::{ColorValue, FixedFogMode, FixedFunction, LightingMaterial, TextureStage};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -547,7 +547,9 @@ pub struct States {
     pub zclip: Option<Value>,
     /// `Conservative True|False` (or a property).
     pub conservative: Option<Value>,
-    /// `Fog { Mode ... }`, retained for declaration metadata; rendering is unchanged.
+    /// `Fog { Mode ... }`, inherited across `Category`/`SubShader`/`Pass` and used by
+    /// fixed-function keyword space and generated fixed-function programs
+    /// (`tests/projects/fixedfunctionfog`).
     pub fog_mode: Option<Value>,
     pub tags: HashMap<String, String>,
     /// Fixed-function setup (used by passes without a program).
@@ -625,6 +627,29 @@ impl States {
         }
     }
 
+    /// Parsed fixed-function `Fog { Mode ... }` value (`None` only for an unrecognized token).
+    pub fn fixed_fog_mode(&self) -> Option<FixedFogMode> {
+        match &self.fog_mode {
+            None => Some(FixedFogMode::Global),
+            Some(Value::Word(w)) => {
+                if w.eq_ignore_ascii_case("Global") {
+                    Some(FixedFogMode::Global)
+                } else if w.eq_ignore_ascii_case("Off") {
+                    Some(FixedFogMode::Off)
+                } else if w.eq_ignore_ascii_case("Linear") {
+                    Some(FixedFogMode::Linear)
+                } else if w.eq_ignore_ascii_case("Exp") {
+                    Some(FixedFogMode::Exp)
+                } else if w.eq_ignore_ascii_case("Exp2") {
+                    Some(FixedFogMode::Exp2)
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+        }
+    }
+
     /// The fixed-function program these states describe.
     pub fn fixed_function(&self) -> FixedFunction {
         let f = &self.fixed;
@@ -637,6 +662,7 @@ impl States {
             alpha_test: f.alpha_test.clone().flatten(),
             stages: f.stages.clone(),
             bindings: f.bindings.clone().unwrap_or_default(),
+            fog_mode: self.fixed_fog_mode().unwrap_or(FixedFogMode::Global),
         }
     }
 }
