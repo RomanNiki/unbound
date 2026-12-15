@@ -27,7 +27,7 @@
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
     <MetricsSupport>false</MetricsSupport>
     <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
-    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <EnableUnsafeBinaryFormatterSerialization>true</EnableUnsafeBinaryFormatterSerialization>
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
     <EnableAotAnalyzer>false</EnableAotAnalyzer>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
@@ -36,7 +36,9 @@
 
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <PackageReference Include="System.Runtime.Serialization.Formatters" Version="10.0.0" />
     <TrimmerRootDescriptor Include="../TrimRoots.xml" />
+    <RdXmlFile Include="../BinaryFormatterRd.xml" />
     <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points
          in the final iOS executable (matches Unity iOS IL2CPP static linking). -->
     <DirectPInvoke Include="__Internal" />

@@ -10,6 +10,7 @@
          Unbound.Mcp are already excluded by the assembly split (not referenced here). -->
     <PublishTrimmed>false</PublishTrimmed>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <EnableUnsafeBinaryFormatterSerialization>true</EnableUnsafeBinaryFormatterSerialization>
     <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <DebuggerSupport>false</DebuggerSupport>
     <EventSourceSupport>false</EventSourceSupport>
@@ -22,6 +23,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <PackageReference Include="System.Runtime.Serialization.Formatters" Version="10.0.0" />
     <TrimmerRootDescriptor Include="../TrimRoots.xml" />
   </ItemGroup>
   <ItemGroup>
