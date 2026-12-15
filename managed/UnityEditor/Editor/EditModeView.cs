@@ -136,6 +136,23 @@ namespace Unbound.Editor
         internal static bool ShowSelectionOutline { get => s_ShowSelectionOutline; set => s_ShowSelectionOutline = value; }
         internal static bool ShowSelectionWire { get; set; }
         internal static bool ShowColliders { get; set; }
+        internal static bool ShowNavMesh { get; set; }
+        /// <summary>Bitflags for Scene View Physics Debugger wireframe overlay:
+        /// 1=Static, 2=Dynamic, 4=Kinematic, 8=Triggers, 16=Sleeping, 32=2D.</summary>
+        internal static uint PhysicsDebugFlags { get; set; }
+        internal static bool ShowOcclusionVisualization { get; set; }
+        internal static readonly List<Bounds> BakedOcclusionCells = new List<Bounds>();
+        static Mesh s_NavMeshOverlayMesh;
+        static int s_NavMeshOverlayVersion = -1;
+        internal static void InvalidateNavMeshOverlay()
+        {
+            s_NavMeshOverlayVersion = -1;
+            if (s_NavMeshOverlayMesh != null)
+            {
+                Object.DestroyImmediate(s_NavMeshOverlayMesh);
+                s_NavMeshOverlayMesh = null;
+            }
+        }
         internal static bool ShowMarkers { get; set; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
         internal static bool EffectsEnabled
@@ -796,6 +813,9 @@ namespace Unbound.Editor
             if (s_ShadingMode == 2)
                 DrawShadedWireframeOverlay(camera);
             if (s_ShowGrid) DrawGrid(camera);
+            if (ShowNavMesh) DrawNavMeshOverlay();
+            if (PhysicsDebugFlags != 0u) DrawPhysicsDebugOverlay();
+            if (ShowOcclusionVisualization) DrawOcclusionDebugOverlay();
             if (s_ShowGizmos)
             {
                 if (s_ShowSelectionOutline)
@@ -1754,6 +1774,235 @@ namespace Unbound.Editor
                 s_CaptureCameras.Clear();
                 RenderTexture.ReleaseTemporary(rt);
             }
+        }
+
+        static readonly Color s_NavMeshFillColor = new Color(0.18f, 0.72f, 0.96f, 0.36f);
+        static readonly Color s_NavMeshWireColor = new Color(0.08f, 0.42f, 0.68f, 0.85f);
+        static readonly Color s_PhysStaticColor = new Color(0.30f, 0.65f, 1.00f, 0.78f);
+        static readonly Color s_PhysDynamicColor = new Color(0.30f, 0.90f, 0.40f, 0.86f);
+        static readonly Color s_PhysKinematicColor = new Color(0.20f, 0.85f, 0.90f, 0.86f);
+        static readonly Color s_PhysSleepingColor = new Color(0.55f, 0.60f, 0.65f, 0.65f);
+        static readonly Color s_PhysTriggerColor = new Color(1.00f, 0.60f, 0.15f, 0.82f);
+        static readonly Color s_OcclusionCellColor = new Color(0.22f, 0.78f, 0.95f, 0.50f);
+        static readonly Color s_OcclusionAreaColor = new Color(0.95f, 0.82f, 0.20f, 0.85f);
+        static readonly Color s_OccluderColor = new Color(0.25f, 0.90f, 0.45f, 0.70f);
+
+        static void DrawNavMeshOverlay()
+        {
+            int curVer = NavWorld.Data.Count;
+            if (curVer <= 0) return;
+            if (s_NavMeshOverlayMesh == null || s_NavMeshOverlayVersion != curVer)
+            {
+                s_NavMeshOverlayVersion = curVer;
+                var tri = UnityEngine.AI.NavMesh.CalculateTriangulation();
+                if (tri.vertices == null || tri.indices == null || tri.vertices.Length == 0 || tri.indices.Length < 3)
+                    return;
+                if (s_NavMeshOverlayMesh != null) Object.DestroyImmediate(s_NavMeshOverlayMesh);
+                var m = new Mesh { name = "UnboundNavMeshOverlay", hideFlags = HideFlags.HideAndDontSave };
+                // Lift slightly along +Y to prevent Z-fighting against ground geometry.
+                var verts = new Vector3[tri.vertices.Length];
+                for (int i = 0; i < verts.Length; i++)
+                    verts[i] = tri.vertices[i] + new Vector3(0f, 0.03f, 0f);
+                m.vertices = verts;
+                m.triangles = tri.indices;
+                m.RecalculateNormals();
+                s_NavMeshOverlayMesh = m;
+            }
+            if (s_NavMeshOverlayMesh == null) return;
+            Gizmos.DrawEditorSolidMesh(s_NavMeshOverlayMesh, Matrix4x4.identity, s_NavMeshFillColor, lit: false);
+            bool prevWire = GL.wireframe;
+            GL.wireframe = true;
+            try
+            {
+                Gizmos.DrawEditorWireMesh(s_NavMeshOverlayMesh, Matrix4x4.identity, s_NavMeshWireColor);
+            }
+            finally { GL.wireframe = prevWire; }
+        }
+
+        static void DrawPhysicsDebugOverlay()
+        {
+            uint flags = PhysicsDebugFlags;
+            if (flags == 0u) return;
+            bool showStatic = (flags & 1u) != 0;
+            bool showDynamic = (flags & 2u) != 0;
+            bool showKinematic = (flags & 4u) != 0;
+            bool showTriggers = (flags & 8u) != 0;
+            bool showSleeping = (flags & 16u) != 0;
+            bool show2D = (flags & 32u) != 0;
+
+            var scenes = SceneRegistry.Loaded;
+            for (int si = 0; si < scenes.Count; si++)
+            {
+                var sc = scenes[si];
+                if (sc == null || !sc.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(sc)) continue;
+                var roots = sc.Roots;
+                for (int ri = 0; ri < roots.Count; ri++)
+                {
+                    var root = roots[ri];
+                    if (root != null && !root.m_Destroyed)
+                        DrawPhysicsDebugRecursive(root.m_Transform, showStatic, showDynamic, showKinematic, showTriggers, showSleeping, show2D);
+                }
+            }
+        }
+
+        static void DrawPhysicsDebugRecursive(
+            Transform t, bool showStatic, bool showDynamic, bool showKinematic, bool showTriggers, bool showSleeping, bool show2D)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+
+            Rigidbody rb3d = null;
+            Rigidbody2D rb2d = null;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed) continue;
+                if (rb3d == null && c is Rigidbody r3) rb3d = r3;
+                else if (rb2d == null && c is Rigidbody2D r2) rb2d = r2;
+            }
+
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed) continue;
+                if (c is Collider col && col.enabled)
+                {
+                    var body = rb3d ?? col.attachedRigidbody;
+                    bool isTrig = col.isTrigger;
+                    bool isKin = body != null && body.isKinematic;
+                    bool isSleep = body != null && !isKin && body.IsSleeping();
+                    bool isDyn = body != null && !isKin && !isSleep;
+                    bool isStat = body == null;
+
+                    Color color;
+                    bool draw = false;
+                    if (isTrig) { draw = showTriggers; color = s_PhysTriggerColor; }
+                    else if (isKin) { draw = showKinematic; color = s_PhysKinematicColor; }
+                    else if (isSleep) { draw = showSleeping; color = s_PhysSleepingColor; }
+                    else if (isDyn) { draw = showDynamic; color = s_PhysDynamicColor; }
+                    else { draw = showStatic && isStat; color = s_PhysStaticColor; }
+
+                    if (draw)
+                    {
+                        if (col is BoxCollider box)
+                        {
+                            var m = t.localToWorldMatrix * Matrix4x4.TRS(box.center, Quaternion.identity, box.size);
+                            Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, color);
+                        }
+                        else if (col is SphereCollider sph)
+                        {
+                            Vector3 center = t.TransformPoint(sph.center);
+                            Vector3 ls = t.lossyScale;
+                            float maxS = Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                            DrawWireSphere(center, t.rotation, Mathf.Max(1e-4f, sph.radius * maxS), color);
+                        }
+                        else if (col is CapsuleCollider cap)
+                        {
+                            DrawWireCapsule(t, cap, color);
+                        }
+                        else
+                        {
+                            var b = col.bounds;
+                            if (b.size.sqrMagnitude > 1e-6f)
+                                Gizmos.DrawEditorWireCube(b.center, b.size, color);
+                        }
+                    }
+                }
+                else if (show2D && c is Collider2D col2 && col2.enabled)
+                {
+                    var body2 = rb2d ?? col2.attachedRigidbody;
+                    bool isTrig = col2.isTrigger;
+                    bool isKin = body2 != null && body2.bodyType == RigidbodyType2D.Kinematic;
+                    bool isSleep = body2 != null && body2.bodyType == RigidbodyType2D.Dynamic && body2.IsSleeping();
+                    bool isDyn = body2 != null && body2.bodyType == RigidbodyType2D.Dynamic && !isSleep;
+                    bool isStat = body2 == null || body2.bodyType == RigidbodyType2D.Static;
+
+                    Color color;
+                    bool draw = false;
+                    if (isTrig) { draw = showTriggers; color = s_PhysTriggerColor; }
+                    else if (isKin) { draw = showKinematic; color = s_PhysKinematicColor; }
+                    else if (isSleep) { draw = showSleeping; color = s_PhysSleepingColor; }
+                    else if (isDyn) { draw = showDynamic; color = s_PhysDynamicColor; }
+                    else { draw = showStatic && isStat; color = s_PhysStaticColor; }
+
+                    if (draw)
+                    {
+                        if (col2 is BoxCollider2D box2)
+                        {
+                            var m = t.localToWorldMatrix * Matrix4x4.TRS(new Vector3(box2.offset.x, box2.offset.y, 0f), Quaternion.identity, new Vector3(box2.size.x, box2.size.y, 0.001f));
+                            Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, color);
+                        }
+                        else if (col2 is CircleCollider2D circ2)
+                        {
+                            Vector3 center = t.TransformPoint(new Vector3(circ2.offset.x, circ2.offset.y, 0f));
+                            Vector3 ls = t.lossyScale;
+                            float r = Mathf.Max(1e-4f, circ2.radius * Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y)));
+                            Gizmos.DrawEditorWireMesh(s_UnitCircleXY, Matrix4x4.TRS(center, t.rotation, new Vector3(r, r, r)), color);
+                        }
+                        else
+                        {
+                            var b = col2.bounds;
+                            if (b.size.sqrMagnitude > 1e-6f)
+                                Gizmos.DrawEditorWireCube(b.center, new Vector3(b.size.x, b.size.y, Mathf.Max(b.size.z, 0.01f)), color);
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < t.m_Children.Count; i++)
+                DrawPhysicsDebugRecursive(t.m_Children[i], showStatic, showDynamic, showKinematic, showTriggers, showSleeping, show2D);
+        }
+
+        static void DrawOcclusionDebugOverlay()
+        {
+            // Baked occlusion cells
+            for (int i = 0; i < BakedOcclusionCells.Count; i++)
+            {
+                var b = BakedOcclusionCells[i];
+                if (b.size.sqrMagnitude > 1e-6f)
+                    Gizmos.DrawEditorWireCube(b.center, b.size, s_OcclusionCellColor);
+            }
+            // Scene OcclusionArea volumes and OccluderStatic bounds
+            var scenes = SceneRegistry.Loaded;
+            for (int si = 0; si < scenes.Count; si++)
+            {
+                var sc = scenes[si];
+                if (sc == null || !sc.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(sc)) continue;
+                var roots = sc.Roots;
+                for (int ri = 0; ri < roots.Count; ri++)
+                {
+                    var root = roots[ri];
+                    if (root != null && !root.m_Destroyed)
+                        DrawOcclusionSceneRecursive(root.m_Transform);
+                }
+            }
+        }
+
+        static void DrawOcclusionSceneRecursive(Transform t)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+            bool isOccluder = ((uint)GameObjectUtility.GetStaticEditorFlags(go) & (uint)StaticEditorFlags.OccluderStatic) != 0u;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed) continue;
+                if (c is OcclusionArea area)
+                {
+                    var m = t.localToWorldMatrix * Matrix4x4.TRS(area.center, Quaternion.identity, area.size);
+                    Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, s_OcclusionAreaColor);
+                }
+                else if (isOccluder && c is Renderer r && r.enabled)
+                {
+                    var b = r.bounds;
+                    if (b.size.sqrMagnitude > 1e-6f)
+                        Gizmos.DrawEditorWireCube(b.center, b.size, s_OccluderColor);
+                }
+            }
+            for (int i = 0; i < t.m_Children.Count; i++)
+                DrawOcclusionSceneRecursive(t.m_Children[i]);
         }
     }
 }

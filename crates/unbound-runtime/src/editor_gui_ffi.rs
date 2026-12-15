@@ -188,6 +188,24 @@ pub enum GuiOpCode {
     AnimatorControllerInspect = 132,
     AnimatorControllerEdit = 133,
     GameObjectCopyPaste = 135,
+
+    // Built-in Core Windows (140..159)
+    NavMeshGet = 140,
+    NavMeshBake = 141,
+    NavMeshClear = 142,
+    NavMeshSetArea = 143,
+    LightingStateGet = 144,
+    LightingSettingsSet = 145,
+    LightingBake = 146,
+    LightingClear = 147,
+    LightExplorerGet = 148,
+    AnimationPreviewSample = 149,
+    AudioMixerStateGet = 150,
+    AudioMixerSet = 151,
+    PhysicsDebugStatsGet = 152,
+    OcclusionStateGet = 153,
+    OcclusionBake = 154,
+    OcclusionClear = 155,
 }
 
 /// Strictly typed binary patch for `GuiOpCode::EditorCameraSet` (`"UBC1"`, zero JSON).
@@ -245,6 +263,14 @@ pub struct EditorCameraPatch {
     pub push_grid_to_selected: Option<bool>,
     /// Syncs Console `Error Pause` into managed Play Mode log handling.
     pub console_error_pause: Option<bool>,
+    /// Scene View baked NavMesh wireframe overlay toggle.
+    pub show_navmesh: Option<bool>,
+    /// Bitflags for Scene View Physics Debugger color-coded collider wireframes.
+    pub physics_debug_flags: Option<u32>,
+    /// Scene View Occlusion Culling visualization overlay toggle.
+    pub show_occlusion: Option<bool>,
+    /// Enables per-phase CPU timing in `ProfilerCore` (active only while Profiler is open).
+    pub profiler_detailed_timing: Option<bool>,
 }
 
 impl EditorCameraPatch {
@@ -301,6 +327,10 @@ impl EditorCameraPatch {
         bit(43, self.grid_offset.is_some());
         bit(44, self.push_grid_to_selected.is_some());
         bit(45, self.console_error_pause.is_some());
+        bit(46, self.show_navmesh.is_some());
+        bit(47, self.physics_debug_flags.is_some());
+        bit(48, self.show_occlusion.is_some());
+        bit(49, self.profiler_detailed_timing.is_some());
         mask
     }
 }
@@ -454,6 +484,18 @@ pub fn encode_editor_camera_patch(patch: &EditorCameraPatch, buf: &mut Vec<u8>) 
     if let Some(v) = patch.console_error_pause {
         buf.push(u8::from(v));
     }
+    if let Some(v) = patch.show_navmesh {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.physics_debug_flags {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.show_occlusion {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.profiler_detailed_timing {
+        buf.push(u8::from(v));
+    }
 }
 
 /// Decodes a `"UBC1"` binary payload into an [`EditorCameraPatch`].
@@ -604,6 +646,18 @@ pub fn decode_editor_camera_patch(bytes: &[u8]) -> Result<EditorCameraPatch> {
     if has(45) {
         p.console_error_pause = Some(r.read_u8()? != 0);
     }
+    if has(46) {
+        p.show_navmesh = Some(r.read_u8()? != 0);
+    }
+    if has(47) {
+        p.physics_debug_flags = Some(r.read_u32()?);
+    }
+    if has(48) {
+        p.show_occlusion = Some(r.read_u8()? != 0);
+    }
+    if has(49) {
+        p.profiler_detailed_timing = Some(r.read_u8()? != 0);
+    }
     if r.pos != r.bytes.len() {
         bail!("trailing bytes in EditorCameraPatch payload");
     }
@@ -722,6 +776,17 @@ pub struct NativeRuntimeStats {
     pub rigidbody2d_count: u32,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub cpu_scripts_ms: f32,
+    pub cpu_physics_ms: f32,
+    pub cpu_rendering_ms: f32,
+    pub cpu_animation_ms: f32,
+    pub cpu_audio_ms: f32,
+    pub cpu_ui_ms: f32,
+    pub cpu_wait_ms: f32,
+    pub _pad_stats: u32,
+    pub gc_alloc_bytes_frame: u64,
+    pub native_memory_mb: f64,
+    pub gc_reserved_mb: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2636,6 +2701,10 @@ mod tests {
             grid_offset: Some([1.5, 2.5, -3.5]),
             push_grid_to_selected: Some(true),
             console_error_pause: Some(true),
+            show_navmesh: Some(true),
+            physics_debug_flags: Some(0x1F),
+            show_occlusion: Some(true),
+            profiler_detailed_timing: Some(true),
         };
         let mut full_buf = Vec::new();
         encode_editor_camera_patch(&full, &mut full_buf);
@@ -2644,6 +2713,21 @@ mod tests {
         // Reject bad magic and truncated payloads.
         assert!(decode_editor_camera_patch(&[0, 0, 0, 0]).is_err());
         assert!(decode_editor_camera_patch(&full_buf[..full_buf.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn native_runtime_stats_abi_layout() {
+        assert_eq!(std::mem::size_of::<NativeRuntimeStats>(), 152);
+        assert_eq!(std::mem::align_of::<NativeRuntimeStats>(), 8);
+        assert_eq!(std::mem::offset_of!(NativeRuntimeStats, cpu_scripts_ms), 96);
+        assert_eq!(
+            std::mem::offset_of!(NativeRuntimeStats, gc_alloc_bytes_frame),
+            128
+        );
+        assert_eq!(
+            std::mem::offset_of!(NativeRuntimeStats, gc_reserved_mb),
+            144
+        );
     }
 
     #[test]

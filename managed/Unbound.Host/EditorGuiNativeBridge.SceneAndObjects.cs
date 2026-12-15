@@ -525,6 +525,10 @@ public static unsafe partial class EditorGuiNativeBridge
         if (Has(43)) EditModeView.GridOffset = new Vector3(ReadF32(req, ref pos), ReadF32(req, ref pos), ReadF32(req, ref pos));
         if (Has(44)) { bool push = ReadBool(req, ref pos); if (push) EditModeView.PushGridToSelected(); }
         if (Has(45)) EditModeView.ConsoleErrorPause = ReadBool(req, ref pos);
+        if (Has(46)) EditModeView.ShowNavMesh = ReadBool(req, ref pos);
+        if (Has(47)) EditModeView.PhysicsDebugFlags = ReadU32(req, ref pos);
+        if (Has(48)) EditModeView.ShowOcclusionVisualization = ReadBool(req, ref pos);
+        if (Has(49)) Unbound.Runtime.Profiling.ProfilerCore.DetailedTimingEnabled = ReadBool(req, ref pos);
         return null;
     }
 

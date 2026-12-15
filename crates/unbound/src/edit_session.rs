@@ -19,9 +19,14 @@ use unbound_editor_ui::{
     app::{parse_assets, parse_prefab_overrides, parse_serialized_props},
     imgui_stream::{GuiCmd, GuiStreamSnapshot},
     state::{
-        AssetEntry, ComponentCatalogItem, ComponentPropMeta, ComponentSummary, GameObjectNode,
-        PrefabOverridesData, RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp,
-        SubAssetEntry, TransformData,
+        AssetEntry, AudioMixerStateData, BakedLightmapEntry, ComponentCatalogItem,
+        ComponentPropMeta, ComponentSummary, GameObjectNode, LightExplorerData,
+        LightExplorerEmissiveRow, LightExplorerLightProbeRow, LightExplorerLightRow,
+        LightExplorerProbeRow, LightingStateData, LiveAudioMixerAsset, LiveAudioMixerGroup,
+        LiveAudioMixerSnapshot, LiveAudioSourceRow, NavMeshAreaEntry, NavMeshStateData,
+        OcclusionStateData, OcclusionVolumeRow, PhysicsDebugStatsData, PrefabOverridesData,
+        RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp, SubAssetEntry,
+        TransformData,
     },
 };
 use unbound_mcp::{
@@ -561,6 +566,28 @@ impl EditSession {
                     NativeGuiCommand::AnimatorControllerEdit { path, .. } => {
                         NativeGuiResponse::AnimatorController { path, data }
                     }
+                    NativeGuiCommand::NavMeshBake { .. }
+                    | NativeGuiCommand::NavMeshClear
+                    | NativeGuiCommand::NavMeshSetArea { .. } => NativeGuiResponse::NavMeshState {
+                        data: parse_navmesh_state(&data),
+                    },
+                    NativeGuiCommand::LightingSettingsSet { .. }
+                    | NativeGuiCommand::LightingBake
+                    | NativeGuiCommand::LightingClear => NativeGuiResponse::LightingState {
+                        data: parse_lighting_state(&data),
+                    },
+                    NativeGuiCommand::AudioMixerMasterSet { .. }
+                    | NativeGuiCommand::AudioMixerGroupSet { .. }
+                    | NativeGuiCommand::AudioMixerSnapshotSet { .. } => {
+                        NativeGuiResponse::AudioMixerState {
+                            data: parse_audio_mixer_state(&data),
+                        }
+                    }
+                    NativeGuiCommand::OcclusionBake { .. } | NativeGuiCommand::OcclusionClear => {
+                        NativeGuiResponse::OcclusionState {
+                            data: parse_occlusion_state(&data),
+                        }
+                    }
                     _ => NativeGuiResponse::CommandApplied {
                         label,
                         refresh,
@@ -945,6 +972,16 @@ impl EditSession {
                         rigidbody2d_count: s.rigidbody2d_count,
                         screen_width: s.screen_width,
                         screen_height: s.screen_height,
+                        cpu_scripts_ms: s.cpu_scripts_ms,
+                        cpu_physics_ms: s.cpu_physics_ms,
+                        cpu_rendering_ms: s.cpu_rendering_ms,
+                        cpu_animation_ms: s.cpu_animation_ms,
+                        cpu_audio_ms: s.cpu_audio_ms,
+                        cpu_ui_ms: s.cpu_ui_ms,
+                        cpu_wait_ms: s.cpu_wait_ms,
+                        gc_alloc_bytes_frame: s.gc_alloc_bytes_frame,
+                        native_memory_mb: s.native_memory_mb,
+                        gc_reserved_mb: s.gc_reserved_mb,
                     },
                     Err(err) => {
                         tracing::warn!("native runtime stats read failed: {err:#}");
@@ -1361,6 +1398,42 @@ impl EditSession {
             NativeGuiRequest::SceneValidate => {
                 let report = exec_op_value(&ffi, GuiOpCode::SceneValidate, &[]);
                 NativeGuiResponse::SceneValidate { report }
+            }
+            NativeGuiRequest::NavMeshState => {
+                let data = exec_op_value(&ffi, GuiOpCode::NavMeshGet, &[]);
+                NativeGuiResponse::NavMeshState {
+                    data: parse_navmesh_state(&data),
+                }
+            }
+            NativeGuiRequest::LightingState => {
+                let data = exec_op_value(&ffi, GuiOpCode::LightingStateGet, &[]);
+                NativeGuiResponse::LightingState {
+                    data: parse_lighting_state(&data),
+                }
+            }
+            NativeGuiRequest::LightExplorerState => {
+                let data = exec_op_value(&ffi, GuiOpCode::LightExplorerGet, &[]);
+                NativeGuiResponse::LightExplorerState {
+                    data: parse_light_explorer_state(&data),
+                }
+            }
+            NativeGuiRequest::AudioMixerState => {
+                let data = exec_op_value(&ffi, GuiOpCode::AudioMixerStateGet, &[]);
+                NativeGuiResponse::AudioMixerState {
+                    data: parse_audio_mixer_state(&data),
+                }
+            }
+            NativeGuiRequest::PhysicsDebugStats => {
+                let data = exec_op_value(&ffi, GuiOpCode::PhysicsDebugStatsGet, &[]);
+                NativeGuiResponse::PhysicsDebugStats {
+                    data: parse_physics_debug_stats(&data),
+                }
+            }
+            NativeGuiRequest::OcclusionState => {
+                let data = exec_op_value(&ffi, GuiOpCode::OcclusionStateGet, &[]);
+                NativeGuiResponse::OcclusionState {
+                    data: parse_occlusion_state(&data),
+                }
             }
         }
     }
@@ -3531,6 +3604,24 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
         NativeGuiRequest::SceneValidate => NativeGuiResponse::SceneValidate {
             report: Value::Null,
         },
+        NativeGuiRequest::NavMeshState => NativeGuiResponse::NavMeshState {
+            data: NavMeshStateData::default(),
+        },
+        NativeGuiRequest::LightingState => NativeGuiResponse::LightingState {
+            data: LightingStateData::default(),
+        },
+        NativeGuiRequest::LightExplorerState => NativeGuiResponse::LightExplorerState {
+            data: LightExplorerData::default(),
+        },
+        NativeGuiRequest::AudioMixerState => NativeGuiResponse::AudioMixerState {
+            data: AudioMixerStateData::default(),
+        },
+        NativeGuiRequest::PhysicsDebugStats => NativeGuiResponse::PhysicsDebugStats {
+            data: PhysicsDebugStatsData::default(),
+        },
+        NativeGuiRequest::OcclusionState => NativeGuiResponse::OcclusionState {
+            data: OcclusionStateData::default(),
+        },
     }
 }
 
@@ -4210,7 +4301,724 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             w.write_value(patch);
             (GuiOpCode::AnimatorControllerEdit, w.finish())
         }
+        NativeGuiCommand::NavMeshBake {
+            agent_radius,
+            agent_height,
+            agent_slope,
+            agent_climb,
+            static_only,
+            collect_geometry,
+        } => {
+            let mut w = BinOpWriter::new();
+            let geom = if *collect_geometry == 1 {
+                "PhysicsColliders"
+            } else {
+                "RenderMeshes"
+            };
+            w.write_value(&json!({
+                "agentRadius": agent_radius,
+                "agentHeight": agent_height,
+                "agentSlope": agent_slope,
+                "agentClimb": agent_climb,
+                "staticOnly": static_only,
+                "collectGeometry": geom,
+            }));
+            (GuiOpCode::NavMeshBake, w.finish())
+        }
+        NativeGuiCommand::NavMeshClear => (GuiOpCode::NavMeshClear, Vec::new()),
+        NativeGuiCommand::NavMeshSetArea { index, name, cost } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(&json!({
+                "index": index,
+                "name": name,
+                "cost": cost,
+            }));
+            (GuiOpCode::NavMeshSetArea, w.finish())
+        }
+        NativeGuiCommand::LightingSettingsSet {
+            baked_gi,
+            realtime_gi,
+            lightmaps_mode,
+            lightmap_max_size,
+            lightmap_resolution,
+            max_bounces,
+            ambient_occlusion,
+        } => {
+            let mut map = serde_json::Map::new();
+            if let Some(v) = baked_gi {
+                map.insert("bakedGI".into(), json!(v));
+            }
+            if let Some(v) = realtime_gi {
+                map.insert("realtimeGI".into(), json!(v));
+            }
+            if let Some(v) = lightmaps_mode {
+                map.insert("lightmapsMode".into(), json!(v));
+            }
+            if let Some(v) = lightmap_max_size {
+                map.insert("lightmapMaxSize".into(), json!(v));
+            }
+            if let Some(v) = lightmap_resolution {
+                map.insert("lightmapResolution".into(), json!(v));
+            }
+            if let Some(v) = max_bounces {
+                map.insert("maxBounces".into(), json!(v));
+            }
+            if let Some(v) = ambient_occlusion {
+                map.insert("ambientOcclusion".into(), json!(v));
+            }
+            let mut w = BinOpWriter::new();
+            w.write_value(&Value::Object(map));
+            (GuiOpCode::LightingSettingsSet, w.finish())
+        }
+        NativeGuiCommand::LightingBake => (GuiOpCode::LightingBake, Vec::new()),
+        NativeGuiCommand::LightingClear => (GuiOpCode::LightingClear, Vec::new()),
+        NativeGuiCommand::AnimationPreviewSample {
+            go_id,
+            clip_path,
+            time,
+            active,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(&json!({
+                "goId": go_id,
+                "clipPath": clip_path,
+                "time": time,
+                "active": active,
+            }));
+            (GuiOpCode::AnimationPreviewSample, w.finish())
+        }
+        NativeGuiCommand::AudioMixerMasterSet { volume_db, paused } => {
+            let mut map = serde_json::Map::new();
+            map.insert("op".into(), json!("master"));
+            if let Some(v) = volume_db {
+                map.insert("volumeDb".into(), json!(v));
+            }
+            if let Some(v) = paused {
+                map.insert("paused".into(), json!(v));
+            }
+            let mut w = BinOpWriter::new();
+            w.write_value(&Value::Object(map));
+            (GuiOpCode::AudioMixerSet, w.finish())
+        }
+        NativeGuiCommand::AudioMixerGroupSet {
+            mixer_path,
+            mixer_name,
+            group_path,
+            group_name,
+            volume_db,
+            pitch,
+            muted,
+            solo,
+            bypass_effects,
+        } => {
+            let mut map = serde_json::Map::new();
+            map.insert("op".into(), json!("group"));
+            map.insert("mixerPath".into(), json!(mixer_path));
+            map.insert("mixerName".into(), json!(mixer_name));
+            map.insert("groupPath".into(), json!(group_path));
+            map.insert("groupName".into(), json!(group_name));
+            if let Some(v) = volume_db {
+                map.insert("volumeDb".into(), json!(v));
+            }
+            if let Some(v) = pitch {
+                map.insert("pitch".into(), json!(v));
+            }
+            if let Some(v) = muted {
+                map.insert("muted".into(), json!(v));
+            }
+            if let Some(v) = solo {
+                map.insert("solo".into(), json!(v));
+            }
+            if let Some(v) = bypass_effects {
+                map.insert("bypassEffects".into(), json!(v));
+            }
+            let mut w = BinOpWriter::new();
+            w.write_value(&Value::Object(map));
+            (GuiOpCode::AudioMixerSet, w.finish())
+        }
+        NativeGuiCommand::AudioMixerSnapshotSet {
+            mixer_path,
+            mixer_name,
+            snapshot,
+            time,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(&json!({
+                "op": "snapshot",
+                "mixerPath": mixer_path,
+                "mixerName": mixer_name,
+                "snapshot": snapshot,
+                "time": time,
+            }));
+            (GuiOpCode::AudioMixerSet, w.finish())
+        }
+        NativeGuiCommand::OcclusionBake {
+            smallest_occluder,
+            smallest_hole,
+            backface_threshold,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(&json!({
+                "smallestOccluder": smallest_occluder,
+                "smallestHole": smallest_hole,
+                "backfaceThreshold": backface_threshold,
+            }));
+            (GuiOpCode::OcclusionBake, w.finish())
+        }
+        NativeGuiCommand::OcclusionClear => (GuiOpCode::OcclusionClear, Vec::new()),
     }
+}
+
+fn parse_bin_color_arr(v: Option<&Value>, fallback: [f32; 4]) -> [f32; 4] {
+    let Some(v) = v else {
+        return fallback;
+    };
+    if let Some(arr) = v.as_array()
+        && arr.len() >= 3
+    {
+        return [
+            arr[0].as_f64().unwrap_or(fallback[0] as f64) as f32,
+            arr[1].as_f64().unwrap_or(fallback[1] as f64) as f32,
+            arr[2].as_f64().unwrap_or(fallback[2] as f64) as f32,
+            arr.get(3)
+                .and_then(|x| x.as_f64())
+                .unwrap_or(fallback[3] as f64) as f32,
+        ];
+    }
+    if let Some(obj) = v.as_object() {
+        return [
+            obj.get("r")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(fallback[0] as f64) as f32,
+            obj.get("g")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(fallback[1] as f64) as f32,
+            obj.get("b")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(fallback[2] as f64) as f32,
+            obj.get("a")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(fallback[3] as f64) as f32,
+        ];
+    }
+    fallback
+}
+
+fn parse_navmesh_state(v: &Value) -> NavMeshStateData {
+    let mut out = NavMeshStateData::default();
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    out.has_data = v.get("hasData").and_then(|x| x.as_bool()).unwrap_or(false);
+    out.tile_count = v.get("tileCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.polygon_count = v.get("polygonCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.vertex_count = v.get("vertexCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.triangle_count = v.get("triangleCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.source_count = v.get("sourceCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.agent_radius = v.get("agentRadius").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32;
+    out.agent_height = v.get("agentHeight").and_then(|x| x.as_f64()).unwrap_or(2.0) as f32;
+    out.agent_slope = v.get("agentSlope").and_then(|x| x.as_f64()).unwrap_or(45.0) as f32;
+    out.agent_climb = v.get("agentClimb").and_then(|x| x.as_f64()).unwrap_or(0.4) as f32;
+    out.show_overlay = v
+        .get("showNavMesh")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if let Some(arr) = v.get("areas").and_then(|x| x.as_array()) {
+        out.areas = arr
+            .iter()
+            .map(|a| NavMeshAreaEntry {
+                index: a.get("index").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                name: a
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                cost: a.get("cost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                builtin: a.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false),
+            })
+            .collect();
+    }
+    out
+}
+
+fn parse_lighting_state(v: &Value) -> LightingStateData {
+    let mut out = LightingStateData::default();
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    out.has_settings_asset = v
+        .get("hasSettingsAsset")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    out.baked_gi = v.get("bakedGI").and_then(|x| x.as_bool()).unwrap_or(true);
+    out.realtime_gi = v
+        .get("realtimeGI")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    out.lightmaps_mode = v
+        .get("lightmapsMode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("CombinedDirectional")
+        .to_string();
+    out.lightmap_max_size = v
+        .get("lightmapMaxSize")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(1024) as i32;
+    out.lightmap_resolution = v
+        .get("lightmapResolution")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(40.0) as f32;
+    out.max_bounces = v.get("maxBounces").and_then(|x| x.as_i64()).unwrap_or(2) as i32;
+    out.ambient_occlusion = v
+        .get("ambientOcclusion")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    out.is_baking = v.get("isBaking").and_then(|x| x.as_bool()).unwrap_or(false);
+    out.lightmap_count = v.get("lightmapCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.light_probe_count = v
+        .get("lightProbeCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.last_bake_ms = v.get("lastBakeMs").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    if let Some(arr) = v.get("lightmaps").and_then(|x| x.as_array()) {
+        out.lightmaps = arr
+            .iter()
+            .map(|m| BakedLightmapEntry {
+                index: m.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                width: m.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                height: m.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                has_color: m.get("hasColor").and_then(|x| x.as_bool()).unwrap_or(false),
+                has_dir: m.get("hasDir").and_then(|x| x.as_bool()).unwrap_or(false),
+                has_shadow_mask: m
+                    .get("hasShadowMask")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            })
+            .collect();
+    }
+    out
+}
+
+fn parse_light_explorer_state(v: &Value) -> LightExplorerData {
+    let mut out = LightExplorerData::default();
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    if let Some(arr) = v.get("lights").and_then(|x| x.as_array()) {
+        out.lights = arr
+            .iter()
+            .map(|l| LightExplorerLightRow {
+                go_id: l.get("goId").and_then(|x| x.as_str()).unwrap_or("").into(),
+                comp_id: l
+                    .get("compId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_name: l
+                    .get("goName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_path: l
+                    .get("goPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                active: l.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+                enabled: l.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                layer: l.get("layer").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                is_static: l.get("isStatic").and_then(|x| x.as_bool()).unwrap_or(false),
+                light_type: l
+                    .get("lightType")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Point")
+                    .into(),
+                light_mode: l
+                    .get("lightMode")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Realtime")
+                    .into(),
+                color: parse_bin_color_arr(l.get("color"), [1.0, 1.0, 1.0, 1.0]),
+                intensity: l.get("intensity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                range: l.get("range").and_then(|x| x.as_f64()).unwrap_or(10.0) as f32,
+                shadows: l
+                    .get("shadows")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("None")
+                    .into(),
+            })
+            .collect();
+    }
+    if let Some(arr) = v.get("reflectionProbes").and_then(|x| x.as_array()) {
+        out.reflection_probes = arr
+            .iter()
+            .map(|p| LightExplorerProbeRow {
+                go_id: p.get("goId").and_then(|x| x.as_str()).unwrap_or("").into(),
+                comp_id: p
+                    .get("compId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_name: p
+                    .get("goName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_path: p
+                    .get("goPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                active: p.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+                enabled: p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                mode: p
+                    .get("mode")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Baked")
+                    .into(),
+                resolution: p.get("resolution").and_then(|x| x.as_i64()).unwrap_or(128) as i32,
+                intensity: p.get("intensity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                box_projection: p
+                    .get("boxProjection")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            })
+            .collect();
+    }
+    if let Some(arr) = v.get("lightProbes").and_then(|x| x.as_array()) {
+        out.light_probes = arr
+            .iter()
+            .map(|p| LightExplorerLightProbeRow {
+                go_id: p.get("goId").and_then(|x| x.as_str()).unwrap_or("").into(),
+                comp_id: p
+                    .get("compId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_name: p
+                    .get("goName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_path: p
+                    .get("goPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                active: p.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+                enabled: p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                probe_count: p.get("probeCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            })
+            .collect();
+    }
+    if let Some(arr) = v.get("emissives").and_then(|x| x.as_array()) {
+        out.emissives = arr
+            .iter()
+            .map(|e| LightExplorerEmissiveRow {
+                go_id: e.get("goId").and_then(|x| x.as_str()).unwrap_or("").into(),
+                comp_id: e
+                    .get("compId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_name: e
+                    .get("goName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_path: e
+                    .get("goPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                material_name: e
+                    .get("materialName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                emission_color: parse_bin_color_arr(e.get("emissionColor"), [1.0, 1.0, 1.0, 1.0]),
+            })
+            .collect();
+    }
+    out
+}
+
+fn parse_audio_mixer_state(v: &Value) -> AudioMixerStateData {
+    let mut out = AudioMixerStateData::default();
+    let (master_l, master_r, group_peaks) = unbound_runtime::state::read_audio_meter_peaks();
+    out.master_peak_left = master_l;
+    out.master_peak_right = master_r;
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    out.master_volume_db = v
+        .get("masterVolumeDb")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0) as f32;
+    out.master_paused = v
+        .get("masterPaused")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if let Some(arr) = v.get("mixers").and_then(|x| x.as_array()) {
+        out.mixers = arr
+            .iter()
+            .map(|m| {
+                let groups = m
+                    .get("groups")
+                    .and_then(|x| x.as_array())
+                    .map(|ga| {
+                        ga.iter()
+                            .map(|g| {
+                                let handle = g
+                                    .get("handle")
+                                    .and_then(|x| x.as_i64())
+                                    .map(|h| h as u64)
+                                    .unwrap_or(0);
+                                let (pl, pr) = group_peaks
+                                    .iter()
+                                    .find(|(h, _, _)| *h == handle && handle != 0)
+                                    .map(|&(_, l, r)| (l, r))
+                                    .unwrap_or((0.0, 0.0));
+                                LiveAudioMixerGroup {
+                                    name: g
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("Group")
+                                        .into(),
+                                    path: g
+                                        .get("path")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .into(),
+                                    group_id: g
+                                        .get("groupId")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .into(),
+                                    handle,
+                                    volume_db: g
+                                        .get("volumeDb")
+                                        .and_then(|x| x.as_f64())
+                                        .unwrap_or(0.0)
+                                        as f32,
+                                    pitch: g.get("pitch").and_then(|x| x.as_f64()).unwrap_or(1.0)
+                                        as f32,
+                                    muted: g
+                                        .get("muted")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false),
+                                    solo: g.get("solo").and_then(|x| x.as_bool()).unwrap_or(false),
+                                    bypass_effects: g
+                                        .get("bypassEffects")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false),
+                                    peak_left: pl,
+                                    peak_right: pr,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let snapshots = m
+                    .get("snapshots")
+                    .and_then(|x| x.as_array())
+                    .map(|sa| {
+                        sa.iter()
+                            .map(|s| LiveAudioMixerSnapshot {
+                                name: s.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
+                                active: s.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                LiveAudioMixerAsset {
+                    name: m
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("AudioMixer")
+                        .into(),
+                    path: m.get("path").and_then(|x| x.as_str()).unwrap_or("").into(),
+                    groups,
+                    snapshots,
+                }
+            })
+            .collect();
+    }
+    if let Some(arr) = v.get("sources").and_then(|x| x.as_array()) {
+        out.sources = arr
+            .iter()
+            .map(|s| LiveAudioSourceRow {
+                go_id: s.get("goId").and_then(|x| x.as_str()).unwrap_or("").into(),
+                comp_id: s
+                    .get("compId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_name: s
+                    .get("goName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                go_path: s
+                    .get("goPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                clip_name: s
+                    .get("clipName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("None")
+                    .into(),
+                enabled: s.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                volume: s.get("volume").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                pitch: s.get("pitch").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                mute: s.get("mute").and_then(|x| x.as_bool()).unwrap_or(false),
+                looping: s.get("loop").and_then(|x| x.as_bool()).unwrap_or(false),
+                is_playing: s
+                    .get("isPlaying")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                mixer_group: s
+                    .get("mixerGroup")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Master")
+                    .into(),
+            })
+            .collect();
+    }
+    out
+}
+
+fn parse_physics_debug_stats(v: &Value) -> PhysicsDebugStatsData {
+    let mut out = PhysicsDebugStatsData::default();
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    out.rigidbodies_3d = v.get("rigidbodies3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.awake_3d = v.get("awake3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.sleeping_3d = v.get("sleeping3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.kinematic_3d = v.get("kinematic3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.static_colliders_3d = v
+        .get("staticColliders3d")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.dynamic_colliders_3d = v
+        .get("dynamicColliders3d")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.triggers_3d = v.get("triggers3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.contacts_3d = v.get("contacts3d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.rigidbodies_2d = v.get("rigidbodies2d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.awake_2d = v.get("awake2d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.sleeping_2d = v.get("sleeping2d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.kinematic_2d = v.get("kinematic2d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.static_colliders_2d = v
+        .get("staticColliders2d")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.dynamic_colliders_2d = v
+        .get("dynamicColliders2d")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.triggers_2d = v.get("triggers2d").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.overlay_flags = v
+        .get("physicsDebugFlags")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out
+}
+
+fn parse_occlusion_state(v: &Value) -> OcclusionStateData {
+    let mut out = OcclusionStateData::default();
+    if v.is_null() {
+        return out;
+    }
+    out.loaded = true;
+    out.smallest_occluder = v
+        .get("smallestOccluder")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(5.0) as f32;
+    out.smallest_hole = v
+        .get("smallestHole")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.25) as f32;
+    out.backface_threshold = v
+        .get("backfaceThreshold")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(100.0) as f32;
+    out.occluder_static_count = v
+        .get("occluderStaticCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.occludee_static_count = v
+        .get("occludeeStaticCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.occlusion_area_count = v
+        .get("occlusionAreaCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.occlusion_portal_count = v
+        .get("occlusionPortalCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.baked_cell_count = v
+        .get("bakedCellCount")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+    out.has_baked_data = v
+        .get("hasBakedData")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    out.data_size_kb = v.get("dataSizeKb").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    out.show_visualization = v
+        .get("showVisualization")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if let Some(arr) = v.get("volumes").and_then(|x| x.as_array()) {
+        out.volumes = arr
+            .iter()
+            .map(|row| {
+                let sz = row.get("size");
+                let size = if let Some(a) = sz.and_then(|s| s.as_array())
+                    && a.len() >= 3
+                {
+                    [
+                        a[0].as_f64().unwrap_or(1.0) as f32,
+                        a[1].as_f64().unwrap_or(1.0) as f32,
+                        a[2].as_f64().unwrap_or(1.0) as f32,
+                    ]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                OcclusionVolumeRow {
+                    go_id: row
+                        .get("goId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .into(),
+                    name: row
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .into(),
+                    kind: row
+                        .get("kind")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("OcclusionArea")
+                        .into(),
+                    open: row.get("open").and_then(|x| x.as_bool()).unwrap_or(true),
+                    size,
+                }
+            })
+            .collect();
+    }
+    out
 }
 
 fn convert_native_scene(s: unbound_runtime::editor_gui_ffi::NativeSceneTree) -> SceneTree {

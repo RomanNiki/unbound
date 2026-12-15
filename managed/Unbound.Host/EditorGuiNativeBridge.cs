@@ -149,6 +149,24 @@ public static unsafe partial class EditorGuiNativeBridge
         AnimatorControllerInspect = 132,
         AnimatorControllerEdit = 133,
         GameObjectCopyPaste = 135,
+
+        // Built-in Core Windows (E017)
+        NavMeshGet = 140,
+        NavMeshBake = 141,
+        NavMeshClear = 142,
+        NavMeshSetArea = 143,
+        LightingStateGet = 144,
+        LightingSettingsSet = 145,
+        LightingBake = 146,
+        LightingClear = 147,
+        LightExplorerGet = 148,
+        AnimationPreviewSample = 149,
+        AudioMixerStateGet = 150,
+        AudioMixerSet = 151,
+        PhysicsDebugStatsGet = 152,
+        OcclusionStateGet = 153,
+        OcclusionBake = 154,
+        OcclusionClear = 155,
     }
 
     sealed class GuiOpError : Exception
@@ -223,6 +241,17 @@ public static unsafe partial class EditorGuiNativeBridge
         public uint Rigidbody2DCount;
         public uint ScreenWidth;
         public uint ScreenHeight;
+        public float CpuScriptsMs;
+        public float CpuPhysicsMs;
+        public float CpuRenderingMs;
+        public float CpuAnimationMs;
+        public float CpuAudioMs;
+        public float CpuUiMs;
+        public float CpuWaitMs;
+        public uint _PadStats;
+        public ulong GcAllocBytesFrame;
+        public double NativeMemoryMb;
+        public double GcReservedMb;
     }
 
     // Reusable pooled scratch streams to avoid per-read managed array churn on the main thread.
@@ -2287,6 +2316,16 @@ public static unsafe partial class EditorGuiNativeBridge
             outStats->Rigidbody2DCount = (uint)rigidbody2DCount;
             outStats->ScreenWidth = (uint)Math.Max(0, Screen.width);
             outStats->ScreenHeight = (uint)Math.Max(0, Screen.height);
+            outStats->CpuScriptsMs = Unbound.Runtime.Profiling.ProfilerCore.LastScriptsMs;
+            outStats->CpuPhysicsMs = Unbound.Runtime.Profiling.ProfilerCore.LastPhysicsMs;
+            outStats->CpuRenderingMs = Unbound.Runtime.Profiling.ProfilerCore.LastRenderingMs;
+            outStats->CpuAnimationMs = Unbound.Runtime.Profiling.ProfilerCore.LastAnimationMs;
+            outStats->CpuAudioMs = Unbound.Runtime.Profiling.ProfilerCore.LastAudioMs;
+            outStats->CpuUiMs = Unbound.Runtime.Profiling.ProfilerCore.LastUiMs;
+            outStats->CpuWaitMs = Unbound.Runtime.Profiling.ProfilerCore.LastWaitMs;
+            outStats->GcAllocBytesFrame = (ulong)Math.Max(0L, Unbound.Runtime.Profiling.ProfilerCore.LastGcAllocBytes);
+            outStats->NativeMemoryMb = Environment.WorkingSet / (1024.0 * 1024.0);
+            outStats->GcReservedMb = GC.GetGCMemoryInfo().TotalCommittedBytes / (1024.0 * 1024.0);
             return 0;
         }
         catch (Exception e)
@@ -2694,6 +2733,24 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.AnimationClipSetCurve => OpAnimationClipSetCurve(req, ref pos),
         GuiOp.AnimatorControllerInspect => OpAnimatorControllerInspect(req, ref pos),
         GuiOp.AnimatorControllerEdit => OpAnimatorControllerEdit(req, ref pos),
+
+        // Built-in Core Windows (E017)
+        GuiOp.NavMeshGet => OpNavMeshGet(),
+        GuiOp.NavMeshBake => OpNavMeshBake(req, ref pos),
+        GuiOp.NavMeshClear => OpNavMeshClear(),
+        GuiOp.NavMeshSetArea => OpNavMeshSetArea(req, ref pos),
+        GuiOp.LightingStateGet => OpLightingStateGet(),
+        GuiOp.LightingSettingsSet => OpLightingSettingsSet(req, ref pos),
+        GuiOp.LightingBake => OpLightingBake(),
+        GuiOp.LightingClear => OpLightingClear(),
+        GuiOp.LightExplorerGet => OpLightExplorerGet(),
+        GuiOp.AnimationPreviewSample => OpAnimationPreviewSample(req, ref pos),
+        GuiOp.AudioMixerStateGet => OpAudioMixerStateGet(),
+        GuiOp.AudioMixerSet => OpAudioMixerSet(req, ref pos),
+        GuiOp.PhysicsDebugStatsGet => OpPhysicsDebugStatsGet(),
+        GuiOp.OcclusionStateGet => OpOcclusionStateGet(),
+        GuiOp.OcclusionBake => OpOcclusionBake(req, ref pos),
+        GuiOp.OcclusionClear => OpOcclusionClear(),
 
         _ => throw new GuiOpError("unknown_op", $"Unknown native GUI opcode {(int)op}."),
     };
