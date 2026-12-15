@@ -569,23 +569,30 @@ namespace UnityEngine
 
         public static T FindFirstObjectByType<T>() where T : Object => FindObjectOfType<T>(false);
 
-        public static T FindAnyObjectByType<T>() where T : Object => FindObjectOfType<T>(false);
+        public static T FindAnyObjectByType<T>() where T : Object => FindAnyObjectByType<T>(FindObjectsInactive.Exclude);
 
         public static T FindFirstObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Object =>
             FindObjectOfType<T>(findObjectsInactive == FindObjectsInactive.Include);
 
-        public static T FindAnyObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Object =>
-            FindObjectOfType<T>(findObjectsInactive == FindObjectsInactive.Include);
+        public static T FindAnyObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Object
+        {
+            MainThreadCheck.Check("FindObjectsByType");
+            return ObjectRegistry.FindAnySceneObject<T>(findObjectsInactive == FindObjectsInactive.Include);
+        }
 
         public static Object FindFirstObjectByType(Type type) => FindObjectOfType(type, false);
 
-        public static Object FindAnyObjectByType(Type type) => FindObjectOfType(type, false);
+        public static Object FindAnyObjectByType(Type type) => FindAnyObjectByType(type, FindObjectsInactive.Exclude);
 
         public static Object FindFirstObjectByType(Type type, FindObjectsInactive findObjectsInactive) =>
             FindObjectOfType(type, findObjectsInactive == FindObjectsInactive.Include);
 
-        public static Object FindAnyObjectByType(Type type, FindObjectsInactive findObjectsInactive) =>
-            FindObjectOfType(type, findObjectsInactive == FindObjectsInactive.Include);
+        public static Object FindAnyObjectByType(Type type, FindObjectsInactive findObjectsInactive)
+        {
+            MainThreadCheck.Check("FindObjectsByType");
+            if (!ObjectErrors.FindTypeIsValid(type)) throw new NullReferenceException(ObjectErrors.RuntimeNullReference);
+            return ObjectRegistry.FindAnySceneObject(type, findObjectsInactive == FindObjectsInactive.Include);
+        }
 
         [Obsolete("Please use Resources.FindObjectsOfTypeAll instead")]
         public static Object[] FindObjectsOfTypeAll(Type type) => Resources.FindObjectsOfTypeAll(type);

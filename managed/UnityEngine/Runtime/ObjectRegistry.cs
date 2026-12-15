@@ -621,7 +621,124 @@ namespace Unbound.Runtime
             return result.ToArray();
         }
 
+        /// <summary>Returns the matching scene object with the lowest <see cref="Object.m_InstanceID"/>
+        /// (matching <see cref="FindSceneObjects(Type, bool, bool)"/> with <c>sorted: true</c> and Unity
+        /// 6000.0.71f1's <c>FindObjectOfType</c> / <c>FindFirstObjectByType</c>) without allocating.</summary>
         internal static Object FindFirstSceneObject(Type type, bool includeInactive)
+        {
+            if (typeof(Component).IsAssignableFrom(type) || type.IsInterface)
+            {
+                Object best = null;
+                int bestId = int.MaxValue;
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (!c.m_Destroyed && type.IsInstanceOfType(c) && (best == null || c.m_InstanceID < bestId))
+                        {
+                            best = c;
+                            bestId = c.m_InstanceID;
+                        }
+                    }
+                }
+                return best;
+            }
+            if (type == typeof(GameObject) || type == typeof(Object))
+            {
+                bool includeComponents = type == typeof(Object);
+                Object best = null;
+                int bestId = int.MaxValue;
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    if (best == null || go.m_InstanceID < bestId)
+                    {
+                        best = go;
+                        bestId = go.m_InstanceID;
+                    }
+                    if (includeComponents)
+                    {
+                        var comps = go.m_Components;
+                        for (int i = 0; i < comps.Count; i++)
+                        {
+                            var c = comps[i];
+                            if (!c.m_Destroyed && (best == null || c.m_InstanceID < bestId))
+                            {
+                                best = c;
+                                bestId = c.m_InstanceID;
+                            }
+                        }
+                    }
+                }
+                return best;
+            }
+            foreach (var obj in All(type))
+                if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
+                    return obj;
+            return null;
+        }
+
+        internal static T FindFirstSceneObject<T>(bool includeInactive) where T : Object
+        {
+            if (typeof(Component).IsAssignableFrom(typeof(T)) || typeof(T).IsInterface)
+            {
+                T best = null;
+                int bestId = int.MaxValue;
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (!c.m_Destroyed && c is T typed && (best == null || c.m_InstanceID < bestId))
+                        {
+                            best = typed;
+                            bestId = c.m_InstanceID;
+                        }
+                    }
+                }
+                return best;
+            }
+            if (typeof(T) == typeof(GameObject) || typeof(T) == typeof(Object))
+            {
+                bool includeComponents = typeof(T) == typeof(Object);
+                T best = null;
+                int bestId = int.MaxValue;
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    if (best == null || go.m_InstanceID < bestId)
+                    {
+                        best = (T)(Object)go;
+                        bestId = go.m_InstanceID;
+                    }
+                    if (includeComponents)
+                    {
+                        var comps = go.m_Components;
+                        for (int i = 0; i < comps.Count; i++)
+                        {
+                            var c = comps[i];
+                            if (!c.m_Destroyed && (best == null || c.m_InstanceID < bestId))
+                            {
+                                best = (T)(Object)c;
+                                bestId = c.m_InstanceID;
+                            }
+                        }
+                    }
+                }
+                return best;
+            }
+            foreach (var obj in All<T>())
+                if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
+                    return obj;
+            return null;
+        }
+
+        internal static Object FindAnySceneObject(Type type, bool includeInactive)
         {
             if (typeof(Component).IsAssignableFrom(type) || type.IsInterface)
             {
@@ -653,7 +770,7 @@ namespace Unbound.Runtime
             return null;
         }
 
-        internal static T FindFirstSceneObject<T>(bool includeInactive) where T : Object
+        internal static T FindAnySceneObject<T>(bool includeInactive) where T : Object
         {
             if (typeof(Component).IsAssignableFrom(typeof(T)) || typeof(T).IsInterface)
             {
