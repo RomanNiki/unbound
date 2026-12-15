@@ -14,7 +14,8 @@
     <PublishTrimmed>true</PublishTrimmed>
     <TrimMode>full</TrimMode>
     <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
-    <InvariantGlobalization>true</InvariantGlobalization>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <HybridGlobalization>true</HybridGlobalization>
     <OptimizationPreference>Size</OptimizationPreference>
     <StackTraceSupport Condition="'$(Configuration)' == 'Release'">false</StackTraceSupport>
     <IlcGenerateStackTraceData Condition="'$(Configuration)' == 'Release'">false</IlcGenerateStackTraceData>
