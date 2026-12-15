@@ -252,39 +252,7 @@ namespace UnityEditor
                 return cachedHandler.OnGUI(position, property, label, includeChildren);
             var drawers = DrawerDispatch.For(property);
             int level = DrawerNesting.LevelFor(property, out bool decorated);
-            if (decorated && drawers.Decorators != null)
-            {
-                float bottom = position.yMax;
-                foreach (var decorator in drawers.Decorators)
-                {
-                    position.height = PropertyHeights.OfDecorator(decorator);
-                    // The engine's decorators (a space, a header) have no IMGUI of their own here.
-                    if (DrawerNesting.IsGameDrawer(decorator))
-                    {
-                        float labelWidth = EditorGUIUtility.labelWidth, fieldWidth = EditorGUIUtility.fieldWidth;
-                        decorator.OnGUI(position);
-                        EditorGUIUtility.labelWidth = labelWidth;
-                        EditorGUIUtility.fieldWidth = fieldWidth;
-                    }
-                    else if (EditorGuiStream.IsRecording)
-                    {
-                        if (decorator.attribute is HeaderAttribute ha)
-                            EditorGuiStream.RecordHeader(ha.header);
-                        else if (decorator.attribute is SpaceAttribute sa)
-                            EditorGuiStream.RecordSpace(sa.height);
-                    }
-                    position.y += position.height;
-                }
-                position.height = bottom - position.y;
-            }
-            var drawer = drawers.DrawerAt(level);
-            if (!DrawerNesting.IsGameDrawer(drawer)) return EditorGUIControls.Property(position, property, label);
-            float oldLabelWidth = EditorGUIUtility.labelWidth, oldFieldWidth = EditorGUIUtility.fieldWidth;
-            using (DrawerNesting.Enter(property, level))
-                drawer.OnGUI(position, property.Copy(), label ?? new GUIContent(property.displayName));
-            EditorGUIUtility.labelWidth = oldLabelWidth;
-            EditorGUIUtility.fieldWidth = oldFieldWidth;
-            return false;
+            return DrawerDispatch.DrawWithDrawers(position, property, label, drawers.Decorators, drawers.PropertyDrawers, level, decorated);
         }
         public static Rect PrefixLabel(Rect totalPosition, GUIContent label)
         {
@@ -866,21 +834,10 @@ namespace UnityEditor
             if (ScriptAttributeUtility.TryGetCachedHandler(property, out var cachedHandler))
                 return cachedHandler.GetHeight(property, label, includeChildren);
             var drawers = DrawerDispatch.For(property);
-            float height = 0f;
             // A drawer measuring its own property again gets the next drawer, without the
             // decorators; so does a PropertyField that shows the decorators itself.
             int level = DrawerNesting.LevelFor(property, out bool decorated);
-            if (drawers.Decorators != null && decorated)
-            {
-                foreach (var decorator in drawers.Decorators) height += OfDecorator(decorator);
-            }
-            var drawer = drawers.DrawerAt(level);
-            if (DrawerNesting.IsGameDrawer(drawer))
-            {
-                using (DrawerNesting.Enter(property, level))
-                    return height + drawer.GetPropertyHeight(property.Copy(), label ?? new GUIContent(property.displayName));
-            }
-            return height + OfBuiltIn(property, drawer, label, includeChildren);
+            return DrawerDispatch.MeasureWithDrawers(property, label, includeChildren, drawers.Decorators, drawers.PropertyDrawers, level, decorated);
         }
 
         internal static float OfBuiltIn(SerializedProperty property, PropertyDrawer drawer, GUIContent label, bool includeChildren)

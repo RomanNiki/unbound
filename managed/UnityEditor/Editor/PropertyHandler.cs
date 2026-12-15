@@ -165,10 +165,12 @@ namespace UnityEditor
                         list.Add(new DrawerEntry(drawer, pipelines, attribute.m_UseForChildren));
                     }
                 }
+                bool generationChanged = s_Table != null;
                 s_Table = table.ToDictionary(p => p.Key, p => p.Value.ToArray());
                 s_TableGeneration = Unbound.Runtime.GameDomain.Generation;
                 s_DrawerForType.Clear();
                 s_Sets.Clear();
+                if (generationChanged) ScriptAttributeUtility.ClearGlobalCache();
                 return s_Table;
             }
         }
@@ -383,6 +385,92 @@ namespace UnityEditor
             picked = supported ?? byBase ?? any ?? default;
             return supported != null || byBase != null || any != null;
         }
+        internal static bool DrawWithDrawers(
+            Rect position,
+            SerializedProperty property,
+            GUIContent label,
+            List<DecoratorDrawer> decorators,
+            List<PropertyDrawer> propertyDrawers,
+            int level,
+            bool drawDecorators,
+            Action<PropertyDrawer, Rect, SerializedProperty, GUIContent> invokeDrawer = null)
+        {
+            if (drawDecorators && decorators != null)
+            {
+                float bottom = position.yMax;
+                foreach (var decorator in decorators)
+                {
+                    position.height = PropertyHeights.OfDecorator(decorator);
+                    if (DrawerNesting.IsGameDrawer(decorator))
+                    {
+                        float labelWidth = EditorGUIUtility.labelWidth, fieldWidth = EditorGUIUtility.fieldWidth;
+                        decorator.OnGUI(position);
+                        EditorGUIUtility.labelWidth = labelWidth;
+                        EditorGUIUtility.fieldWidth = fieldWidth;
+                    }
+                    else if (Unbound.Editor.EditorGuiStream.IsRecording)
+                    {
+                        if (decorator.attribute is HeaderAttribute ha)
+                            Unbound.Editor.EditorGuiStream.RecordHeader(ha.header);
+                        else if (decorator.attribute is SpaceAttribute sa)
+                            Unbound.Editor.EditorGuiStream.RecordSpace(sa.height);
+                    }
+                    position.y += position.height;
+                }
+                position.height = bottom - position.y;
+            }
+            var drawer = propertyDrawers != null && level < propertyDrawers.Count ? propertyDrawers[level] : null;
+            if (!DrawerNesting.IsGameDrawer(drawer))
+                return EditorGUIControls.Property(position, property, label);
+            float oldLabelWidth = EditorGUIUtility.labelWidth, oldFieldWidth = EditorGUIUtility.fieldWidth;
+            using (DrawerNesting.Enter(property, level))
+            {
+                var copy = property.Copy();
+                var effectiveLabel = label ?? new GUIContent(property.displayName);
+                try
+                {
+                    if (invokeDrawer != null) invokeDrawer(drawer, position, copy, effectiveLabel);
+                    else drawer.OnGUI(position, copy, effectiveLabel);
+                }
+                finally
+                {
+                    EditorGUIUtility.labelWidth = oldLabelWidth;
+                    EditorGUIUtility.fieldWidth = oldFieldWidth;
+                }
+            }
+            return false;
+        }
+
+        internal static float MeasureWithDrawers(
+            SerializedProperty property,
+            GUIContent label,
+            bool includeChildren,
+            List<DecoratorDrawer> decorators,
+            List<PropertyDrawer> propertyDrawers,
+            int level,
+            bool includeDecorators,
+            Func<PropertyDrawer, SerializedProperty, GUIContent, float> invokeHeight = null)
+        {
+            float height = 0f;
+            if (includeDecorators && decorators != null)
+            {
+                foreach (var decorator in decorators)
+                    height += PropertyHeights.OfDecorator(decorator);
+            }
+            var drawer = propertyDrawers != null && level < propertyDrawers.Count ? propertyDrawers[level] : null;
+            if (DrawerNesting.IsGameDrawer(drawer))
+            {
+                using (DrawerNesting.Enter(property, level))
+                {
+                    var copy = property.Copy();
+                    var effectiveLabel = label ?? new GUIContent(property.displayName);
+                    return height + (invokeHeight != null
+                        ? invokeHeight(drawer, copy, effectiveLabel)
+                        : drawer.GetPropertyHeight(copy, effectiveLabel));
+                }
+            }
+            return height + PropertyHeights.OfBuiltIn(property, drawer, label, includeChildren);
+        }
     }
 
     internal partial class PropertyHandler : IDisposable
@@ -425,74 +513,34 @@ namespace UnityEditor
         public bool OnGUI(Rect position, SerializedProperty property, GUIContent label, bool includeChildren)
         {
             EditorGUI.RequireGUI();
-            if (m_NestingLevel == 0 && !skipDecoratorDrawers && m_DecoratorDrawers != null)
-            {
-                float bottom = position.yMax;
-                foreach (var decorator in m_DecoratorDrawers)
+            int stackLevel = DrawerNesting.LevelFor(property, out bool stackDecorated);
+            int level = Math.Max(m_NestingLevel, stackLevel);
+            bool drawDecorators = level == 0 && !skipDecoratorDrawers && stackDecorated;
+            return DrawerDispatch.DrawWithDrawers(
+                position, property, label, m_DecoratorDrawers, m_PropertyDrawers, level, drawDecorators,
+                (drawer, rect, prop, content) =>
                 {
-                    position.height = PropertyHeights.OfDecorator(decorator);
-                    if (DrawerNesting.IsGameDrawer(decorator))
-                    {
-                        float labelWidth = EditorGUIUtility.labelWidth, fieldWidth = EditorGUIUtility.fieldWidth;
-                        decorator.OnGUI(position);
-                        EditorGUIUtility.labelWidth = labelWidth;
-                        EditorGUIUtility.fieldWidth = fieldWidth;
-                    }
-                    else if (Unbound.Editor.EditorGuiStream.IsRecording)
-                    {
-                        if (decorator.attribute is HeaderAttribute ha)
-                            Unbound.Editor.EditorGuiStream.RecordHeader(ha.header);
-                        else if (decorator.attribute is SpaceAttribute sa)
-                            Unbound.Editor.EditorGuiStream.RecordSpace(sa.height);
-                    }
-                    position.y += position.height;
-                }
-                position.height = bottom - position.y;
-            }
-            var drawer = m_PropertyDrawers != null && m_NestingLevel < m_PropertyDrawers.Count
-                ? m_PropertyDrawers[m_NestingLevel]
-                : null;
-            if (!DrawerNesting.IsGameDrawer(drawer))
-                return EditorGUIControls.Property(position, property, label);
-            float oldLabelWidth = EditorGUIUtility.labelWidth, oldFieldWidth = EditorGUIUtility.fieldWidth;
-            m_NestingLevel++;
-            try
-            {
-                drawer.OnGUI(position, property.Copy(), label ?? new GUIContent(property.displayName));
-            }
-            finally
-            {
-                m_NestingLevel--;
-                EditorGUIUtility.labelWidth = oldLabelWidth;
-                EditorGUIUtility.fieldWidth = oldFieldWidth;
-            }
-            return false;
+                    int prev = m_NestingLevel;
+                    m_NestingLevel = level + 1;
+                    try { drawer.OnGUI(rect, prop, content); }
+                    finally { m_NestingLevel = prev; }
+                });
         }
 
         public float GetHeight(SerializedProperty property, GUIContent label, bool includeChildren)
         {
-            float height = 0f;
-            if (m_NestingLevel == 0 && !skipDecoratorDrawers && m_DecoratorDrawers != null)
-            {
-                foreach (var decorator in m_DecoratorDrawers)
-                    height += PropertyHeights.OfDecorator(decorator);
-            }
-            var drawer = m_PropertyDrawers != null && m_NestingLevel < m_PropertyDrawers.Count
-                ? m_PropertyDrawers[m_NestingLevel]
-                : null;
-            if (DrawerNesting.IsGameDrawer(drawer))
-            {
-                m_NestingLevel++;
-                try
+            int stackLevel = DrawerNesting.LevelFor(property, out bool stackDecorated);
+            int level = Math.Max(m_NestingLevel, stackLevel);
+            bool includeDecorators = level == 0 && !skipDecoratorDrawers && stackDecorated;
+            return DrawerDispatch.MeasureWithDrawers(
+                property, label, includeChildren, m_DecoratorDrawers, m_PropertyDrawers, level, includeDecorators,
+                (drawer, prop, content) =>
                 {
-                    return height + drawer.GetPropertyHeight(property.Copy(), label ?? new GUIContent(property.displayName));
-                }
-                finally
-                {
-                    m_NestingLevel--;
-                }
-            }
-            return height + PropertyHeights.OfBuiltIn(property, drawer, label, includeChildren);
+                    int prev = m_NestingLevel;
+                    m_NestingLevel = level + 1;
+                    try { return drawer.GetPropertyHeight(prop, content); }
+                    finally { m_NestingLevel = prev; }
+                });
         }
 
         public void AddMenuItems(SerializedProperty property, GenericMenu menu)
@@ -539,6 +587,7 @@ namespace UnityEditor
 
         internal PropertyHandler GetHandler(SerializedProperty property)
         {
+            if (m_PropertyHandlers.Count == 0) return null;
             int key = GetPropertyHash(property);
             return key != 0 && m_PropertyHandlers.TryGetValue(key, out var handler) ? handler : null;
         }

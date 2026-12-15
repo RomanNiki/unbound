@@ -287,10 +287,14 @@ public static unsafe partial class EditorGuiNativeBridge
         DisposeAudioPreviewResources();
         s_AudioPreviewDomainGen = -1;
         s_AudioPreviewSessionGen = -1;
+        DisposeClipboardResources();
+        s_ClipboardDomainGen = -1;
+        s_ClipboardSessionGen = -1;
+        ClearSceneDragPreviewState();
+        s_SceneDragIgnoreIds.Clear();
+        s_AnimPreviewRootId = 0;
         s_AnimPreviewSavedPose.Clear();
         s_DiscoveredMixers.Clear();
-        s_SceneDragGhost = null;
-        s_SceneDragIgnoreIds.Clear();
         s_HierarchyTypeNameIdx.Clear();
         s_HierarchyPrefabCache.Clear();
         s_HierarchyPrefabPathIdx.Clear();

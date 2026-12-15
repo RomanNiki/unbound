@@ -2425,18 +2425,20 @@ namespace Unbound.Runtime
     {
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>> s_Unresolved =
             new System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>>();
+        static volatile bool s_AnyRecorded;
 
         internal static void Record(Object owner, string fieldName, ObjectRef reference)
         {
-            if (owner == null || string.IsNullOrEmpty(fieldName) || reference.IsNull || string.IsNullOrEmpty(reference.Guid))
+            if (owner is null || string.IsNullOrEmpty(fieldName) || reference.IsNull || string.IsNullOrEmpty(reference.Guid))
                 return;
             var map = s_Unresolved.GetOrCreateValue(owner);
             lock (map) map[fieldName] = reference;
+            s_AnyRecorded = true;
         }
 
         internal static bool TryGet(Object owner, string fieldName, out ObjectRef reference)
         {
-            if (owner != null && !string.IsNullOrEmpty(fieldName) && s_Unresolved.TryGetValue(owner, out var map))
+            if (s_AnyRecorded && !(owner is null) && !string.IsNullOrEmpty(fieldName) && s_Unresolved.TryGetValue(owner, out var map))
             {
                 lock (map) return map.TryGetValue(fieldName, out reference);
             }
@@ -2446,7 +2448,7 @@ namespace Unbound.Runtime
 
         internal static bool HasAny(Object owner)
         {
-            if (owner == null || !s_Unresolved.TryGetValue(owner, out var map)) return false;
+            if (!s_AnyRecorded || owner is null || !s_Unresolved.TryGetValue(owner, out var map)) return false;
             lock (map) return map.Count > 0;
         }
 
@@ -2454,7 +2456,7 @@ namespace Unbound.Runtime
 
         internal static void Clear(Object owner, string fieldName)
         {
-            if (owner == null || string.IsNullOrEmpty(fieldName) || !s_Unresolved.TryGetValue(owner, out var map))
+            if (!s_AnyRecorded || owner is null || string.IsNullOrEmpty(fieldName) || !s_Unresolved.TryGetValue(owner, out var map))
                 return;
             lock (map) map.Remove(fieldName);
         }

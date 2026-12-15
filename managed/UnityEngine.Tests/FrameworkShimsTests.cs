@@ -2386,10 +2386,10 @@ public static class LoadFileProbe
                     ProjectInfo.UnboundDirectoryPath = savedUnbound;
                 }
             }
-                finally
-                {
-                    try { Directory.Delete(tempDir, recursive: true); } catch { }
-                }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
 
         [Fact]
@@ -2543,6 +2543,30 @@ public static class LoadFileProbe
 
                 UnityEditor.ScriptAttributeUtility.ClearGlobalCache();
                 Assert.Null(UnityEditor.ScriptAttributeUtility.propertyHandlerCache.GetHandler(prop));
+
+                // Control: synchronizing nesting with DrawerNesting prevents re-entry even when
+                // an outer DrawerNesting scope enters before a PropertyHandler is cached.
+                var drawer2 = new CountingNestedPropertyDrawer();
+                var handler2 = new UnityEditor.PropertyHandler();
+                drawersField.SetValue(handler2, new List<UnityEditor.PropertyDrawer> { drawer2 });
+                UnityEditor.ScriptAttributeUtility.propertyHandlerCache.SetHandler(prop, handler2);
+                using (UnityEditor.DrawerNesting.Enter(prop, 0))
+                {
+                    var prevEvt = Event.current;
+                    try
+                    {
+                        Event.current = new Event { type = EventType.Repaint };
+                        UnityEditor.EditorGUI.PropertyField(new Rect(0, 0, 200, 18), prop, new GUIContent("Value"), includeChildren: false);
+                        Assert.Equal(0, drawer2.OnGuiCalls);
+                        Assert.Equal(UnityEditor.EditorGUIUtility.singleLineHeight,
+                            UnityEditor.EditorGUI.GetPropertyHeight(prop, new GUIContent("Value"), includeChildren: false));
+                        Assert.Equal(0, drawer2.GetHeightCalls);
+                    }
+                    finally
+                    {
+                        Event.current = prevEvt;
+                    }
+                }
             }
             finally
             {
