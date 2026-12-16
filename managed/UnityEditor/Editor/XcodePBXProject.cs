@@ -521,6 +521,7 @@ namespace UnityEditor.iOS.Xcode
                 { ".dylib", ("compiled.mach-o.dylib", "PBXFrameworksBuildPhase") },
                 { ".tbd", ("sourcecode.text-based-dylib-definition", "PBXFrameworksBuildPhase") },
                 { ".entitlements", ("text.plist.entitlements", null) },
+                { ".modulemap", ("sourcecode.module-map", null) },
                 { ".metal", ("sourcecode.metal", "PBXSourcesBuildPhase") },
                 { ".metallib", ("file", "PBXResourcesBuildPhase") },
             };
@@ -878,8 +879,8 @@ namespace UnityEditor.iOS.Xcode
 
             string path = fref.GetString("path") ?? fref.GetString("name") ?? string.Empty;
             string ext = Path.GetExtension(path);
-            if (s_ExtensionInfo.TryGetValue(ext, out var info) && info.Phase != null)
-                return FindOrCreateBuildPhase(targetGuid, info.Phase, true);
+            if (s_ExtensionInfo.TryGetValue(ext, out var info))
+                return info.Phase != null ? FindOrCreateBuildPhase(targetGuid, info.Phase, true) : null;
 
             return FindOrCreateBuildPhase(targetGuid, "PBXResourcesBuildPhase", true);
         }

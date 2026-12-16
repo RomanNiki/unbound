@@ -2013,11 +2013,161 @@ fn for_each_pbx_object(raw: &str, mut f: impl FnMut(&str, &str)) {
     }
 }
 
+/// Relocates any `.modulemap` files placed by iOS postprocess scripts under Unity's
+/// `Libraries/<subpath>/` layout into Unbound's staged `Libraries/Plugins/<subpath>/`
+/// directory whenever that sibling directory exists, returning `(old_rel_dir, new_rel_dir)` pairs
+/// so `project.pbxproj` (`SWIFT_INCLUDE_PATHS` and `PBXFileReference` paths) stay aligned.
+fn relocate_postprocess_modulemaps(xcode_dir: &Path) -> Result<Vec<(String, String)>> {
+    let libs_dir = xcode_dir.join("Libraries");
+    if !libs_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut remaps: Vec<(String, String)> = Vec::new();
+    let mut stack = vec![libs_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path == libs_dir.join("Plugins") {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            let is_modulemap = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("modulemap"));
+            if !is_modulemap {
+                continue;
+            }
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Ok(rel_dir) = parent.strip_prefix(&libs_dir) else {
+                continue;
+            };
+            if rel_dir.as_os_str().is_empty() {
+                continue;
+            }
+            let target_dir = libs_dir.join("Plugins").join(rel_dir);
+            if !target_dir.is_dir() {
+                continue;
+            }
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let target_file = target_dir.join(file_name);
+            fs::copy(&path, &target_file)?;
+            let _ = fs::remove_file(&path);
+            let rel_posix = rel_dir.to_string_lossy().replace('\\', "/");
+            let old_rel = format!("Libraries/{rel_posix}");
+            let new_rel = format!("Libraries/Plugins/{rel_posix}");
+            println!("Relocated postprocess module map: {old_rel} -> {new_rel}");
+            if !remaps.iter().any(|(o, _)| o == &old_rel) {
+                remaps.push((old_rel, new_rel));
+            }
+        }
+    }
+    Ok(remaps)
+}
+
+/// Scans `Libraries/**/*.modulemap` for `header "<name>"` declarations whose headers exist
+/// alongside the module map and adds guarded `#import` fallbacks to
+/// `Classes/UnityFramework/UnityFramework-Swift.h` when `!__has_feature(objc_modules)` (ObjC++),
+/// since Swift's generated Objective-C interface header emits `@import <Module>;` only under
+/// `objc_modules`.
+fn forward_plugin_modulemap_headers_to_swift_bridge(xcode_dir: &Path) -> Result<()> {
+    let libs_dir = xcode_dir.join("Libraries");
+    let swift_bridge = xcode_dir.join("Classes/UnityFramework/UnityFramework-Swift.h");
+    if !libs_dir.is_dir() || !swift_bridge.is_file() {
+        return Ok(());
+    }
+    let mut headers: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![libs_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let is_modulemap = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("modulemap"));
+            if !is_modulemap {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let parent = path.parent().unwrap_or(xcode_dir);
+            for line in content.lines() {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("header ") else {
+                    continue;
+                };
+                let rest = rest.trim();
+                let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                    continue;
+                };
+                if inner.is_empty()
+                    || inner.starts_with('/')
+                    || inner.contains("..")
+                    || inner.contains('"')
+                {
+                    continue;
+                }
+                if parent.join(inner).is_file() {
+                    headers.insert(inner.to_string());
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let existing = fs::read_to_string(&swift_bridge)?;
+    const MARKER: &str = "// Unbound: ObjC++ plugin modulemap header fallbacks";
+    if existing.contains(MARKER) {
+        return Ok(());
+    }
+    let anchor = "#if __has_include(<UnityFramework-Swift.h>)";
+    if !existing.contains(anchor) {
+        return Ok(());
+    }
+    let mut block = String::from(MARKER);
+    block.push_str("\n#if !__has_feature(objc_modules)\n");
+    for hdr in &headers {
+        block.push_str(&format!(
+            "#if __has_include(\"{hdr}\")\n#import \"{hdr}\"\n#endif\n"
+        ));
+    }
+    block.push_str("#endif\n");
+    block.push_str(anchor);
+    let updated = existing.replacen(anchor, &block, 1);
+    fs::write(&swift_bridge, updated)?;
+    Ok(())
+}
+
 /// Sanitizes a postprocessed `Unity-iPhone.xcodeproj/project.pbxproj`:
-/// 1. Remaps postprocessor `-force_load` entries pointing at Unity's `Libraries/<subpath>` layout
+/// 1. Relocates postprocessor `.modulemap` files from `Libraries/<subpath>` into Unbound's
+///    staged `Libraries/Plugins/<subpath>` directory when present, updates `project.pbxproj`
+///    references, and forwards module-map headers into `UnityFramework-Swift.h` for ObjC++.
+/// 2. Prunes bogus `System/Library/Frameworks/UnityFramework.framework` references in
+///    single-target `Unity-iPhone` projects (where no separate `UnityFramework` target exists)
+///    and prunes `.modulemap` entries from `PBXResourcesBuildPhase`.
+/// 3. Remaps postprocessor `-force_load` entries pointing at Unity's `Libraries/<subpath>` layout
 ///    to Unbound's staged `Libraries/Plugins/<subpath>` layout when present, and prunes missing
 ///    (or on Simulator, device-only) `-force_load` entries in `OTHER_LDFLAGS`.
-/// 2. On Apple Silicon iOS Simulator (`iphonesimulator`, `arm64`), unlinks postprocessor-added
+/// 4. On Apple Silicon iOS Simulator (`iphonesimulator`, `arm64`), unlinks postprocessor-added
 ///    device-only `.framework`/`.a`/`.dylib`/`.xcframework` entries from `PBXFrameworksBuildPhase`
 ///    and `PBXCopyFilesBuildPhase` while preserving `PBXFileReference` and `FRAMEWORK_SEARCH_PATHS`
 ///    so plugin `.m`/`.mm` headers still compile.
@@ -2026,76 +2176,120 @@ fn for_each_pbx_object(raw: &str, mut f: impl FnMut(&str, &str)) {
 /// `IosSdk::Device`) so weak Simulator stubs can be generated for their exported entries if needed.
 fn sanitize_postprocess_pbxproj(xcode_dir: &Path, sdk: IosSdk) -> Result<Vec<PathBuf>> {
     let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
-    let Ok(raw) = fs::read_to_string(&pbxproj_path) else {
+    let Ok(mut raw) = fs::read_to_string(&pbxproj_path) else {
         return Ok(Vec::new());
     };
+    let mut changed = false;
 
-    // 1. On Simulator, identify PBXFileReference GUIDs pointing to local device-only binaries inside xcode_dir.
-    let mut device_only_file_refs: BTreeSet<String> = BTreeSet::new();
-    let mut skipped_binaries: Vec<PathBuf> = Vec::new();
-    let mut device_only_build_files: BTreeSet<String> = BTreeSet::new();
-    if sdk == IosSdk::Simulator {
-        for_each_pbx_object(&raw, |guid, block| {
-            if !block.contains("isa = PBXFileReference;") {
-                return;
-            }
-            let Some(rel_path) = extract_pbx_prop(block, "path") else {
-                return;
-            };
-            let source_tree = extract_pbx_prop(block, "sourceTree").unwrap_or("<group>");
-            if matches!(
-                source_tree,
-                "SDKROOT" | "BUILT_PRODUCTS_DIR" | "DEVELOPER_DIR"
-            ) {
-                return;
-            }
-            if rel_path.starts_with("Pods/")
-                || rel_path.starts_with("System/")
-                || rel_path.starts_with("usr/")
-                || rel_path.contains("libunbound_")
-            {
-                return;
-            }
-            let full_path = expand_xcode_path(xcode_dir, rel_path);
-            let Some(kind) = plugin_kind_for_binary_path(&full_path) else {
-                return;
-            };
-            if !full_path.exists() {
-                return;
-            }
-            if !binary_supports_ios_simulator_arm64(&full_path, kind) {
-                println!(
-                    "Skipping postprocess device-only iOS binary '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
-                    rel_path
-                );
-                device_only_file_refs.insert(guid.to_string());
-                push_skipped_sim_binary_paths(&full_path, kind, &mut skipped_binaries);
-            }
-        });
-
-        // 2. Map those PBXFileReference GUIDs to PBXBuildFile GUIDs.
-        if !device_only_file_refs.is_empty() {
-            for_each_pbx_object(&raw, |bf_guid, block| {
-                if !block.contains("isa = PBXBuildFile;") {
-                    return;
-                }
-                if let Some(fref_raw) = extract_pbx_prop(block, "fileRef") {
-                    let fref_guid = fref_raw.split_whitespace().next().unwrap_or(fref_raw);
-                    if device_only_file_refs.contains(fref_guid) {
-                        device_only_build_files.insert(bf_guid.to_string());
-                    }
-                }
-            });
+    let modulemap_remaps = relocate_postprocess_modulemaps(xcode_dir)?;
+    for (old_rel, new_rel) in &modulemap_remaps {
+        if raw.contains(old_rel.as_str()) {
+            raw = raw.replace(old_rel.as_str(), new_rel.as_str());
+            changed = true;
         }
     }
+    forward_plugin_modulemap_headers_to_swift_bridge(xcode_dir)?;
 
-    // 3. Rewrite project.pbxproj: prune device-only PBXBuildFile entries from Frameworks and
-    //    CopyFiles phases (Simulator), and remap/prune `-force_load` flags from OTHER_LDFLAGS.
+    let mut has_unity_framework_target = false;
+    for_each_pbx_object(&raw, |_guid, block| {
+        if block.contains("isa = PBXNativeTarget;")
+            && extract_pbx_prop(block, "name") == Some("UnityFramework")
+        {
+            has_unity_framework_target = true;
+        }
+    });
+
+    // 1. Identify PBXFileReference GUIDs to prune:
+    //    - On single-target Unity-iPhone projects, bogus SDKROOT UnityFramework.framework refs
+    //    - Any .modulemap file refs accidentally added to PBXResourcesBuildPhase
+    //    - On Simulator, local device-only binaries inside xcode_dir.
+    let mut pruned_fw_file_refs: BTreeSet<String> = BTreeSet::new();
+    let mut modulemap_file_refs: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_binaries: Vec<PathBuf> = Vec::new();
+    let mut pruned_fw_build_files: BTreeSet<String> = BTreeSet::new();
+    let mut modulemap_res_build_files: BTreeSet<String> = BTreeSet::new();
+
+    for_each_pbx_object(&raw, |guid, block| {
+        if !block.contains("isa = PBXFileReference;") {
+            return;
+        }
+        let Some(rel_path) = extract_pbx_prop(block, "path") else {
+            return;
+        };
+        let source_tree = extract_pbx_prop(block, "sourceTree").unwrap_or("<group>");
+        if !has_unity_framework_target
+            && source_tree == "SDKROOT"
+            && (rel_path == "System/Library/Frameworks/UnityFramework.framework"
+                || extract_pbx_prop(block, "name") == Some("UnityFramework.framework"))
+        {
+            println!(
+                "Pruning bogus SDKROOT UnityFramework.framework link entry in single-target Unity-iPhone project"
+            );
+            pruned_fw_file_refs.insert(guid.to_string());
+            return;
+        }
+        if rel_path.to_ascii_lowercase().ends_with(".modulemap") {
+            modulemap_file_refs.insert(guid.to_string());
+        }
+        if sdk != IosSdk::Simulator {
+            return;
+        }
+        if matches!(
+            source_tree,
+            "SDKROOT" | "BUILT_PRODUCTS_DIR" | "DEVELOPER_DIR"
+        ) {
+            return;
+        }
+        if rel_path.starts_with("Pods/")
+            || rel_path.starts_with("System/")
+            || rel_path.starts_with("usr/")
+            || rel_path.contains("libunbound_")
+        {
+            return;
+        }
+        let full_path = expand_xcode_path(xcode_dir, rel_path);
+        let Some(kind) = plugin_kind_for_binary_path(&full_path) else {
+            return;
+        };
+        if !full_path.exists() {
+            return;
+        }
+        if !binary_supports_ios_simulator_arm64(&full_path, kind) {
+            println!(
+                "Skipping postprocess device-only iOS binary '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
+                rel_path
+            );
+            pruned_fw_file_refs.insert(guid.to_string());
+            push_skipped_sim_binary_paths(&full_path, kind, &mut skipped_binaries);
+        }
+    });
+
+    // 2. Map those PBXFileReference GUIDs to PBXBuildFile GUIDs.
+    if !pruned_fw_file_refs.is_empty() || !modulemap_file_refs.is_empty() {
+        for_each_pbx_object(&raw, |bf_guid, block| {
+            if !block.contains("isa = PBXBuildFile;") {
+                return;
+            }
+            if let Some(fref_raw) = extract_pbx_prop(block, "fileRef") {
+                let fref_guid = fref_raw.split_whitespace().next().unwrap_or(fref_raw);
+                if pruned_fw_file_refs.contains(fref_guid) {
+                    pruned_fw_build_files.insert(bf_guid.to_string());
+                }
+                if modulemap_file_refs.contains(fref_guid) {
+                    modulemap_res_build_files.insert(bf_guid.to_string());
+                }
+            }
+        });
+    }
+
+    // 3. Rewrite project.pbxproj: prune device-only / bogus UnityFramework PBXBuildFile entries
+    //    from Frameworks and CopyFiles phases, prune .modulemap from Resources phase, and
+    //    remap/prune `-force_load` flags from OTHER_LDFLAGS.
     let lines: Vec<&str> = raw.lines().collect();
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
-    let mut changed = false;
     let mut in_other_ldflags = false;
     let mut in_prunable_phase = false;
+    let mut in_resources_phase = false;
     let mut in_phase_files = false;
     let mut i = 0usize;
     while i < lines.len() {
@@ -2106,19 +2300,27 @@ fn sanitize_postprocess_pbxproj(xcode_dir: &Path, sdk: IosSdk) -> Result<Vec<Pat
             || trimmed.contains("isa = PBXCopyFilesBuildPhase;")
         {
             in_prunable_phase = true;
+            in_resources_phase = false;
             in_phase_files = false;
-        } else if in_prunable_phase {
+        } else if trimmed.contains("isa = PBXResourcesBuildPhase;") {
+            in_prunable_phase = false;
+            in_resources_phase = true;
+            in_phase_files = false;
+        } else if in_prunable_phase || in_resources_phase {
             if trimmed == "files = (" {
                 in_phase_files = true;
             } else if in_phase_files && trimmed == ");" {
                 in_phase_files = false;
             } else if trimmed == "};" {
                 in_prunable_phase = false;
+                in_resources_phase = false;
                 in_phase_files = false;
-            } else if in_phase_files && !device_only_build_files.is_empty() {
+            } else if in_phase_files {
                 if let Some(entry_tok) = trimmed.split_whitespace().next() {
                     let entry_guid = entry_tok.trim_end_matches(',');
-                    if device_only_build_files.contains(entry_guid) {
+                    if (in_prunable_phase && pruned_fw_build_files.contains(entry_guid))
+                        || (in_resources_phase && modulemap_res_build_files.contains(entry_guid))
+                    {
                         changed = true;
                         i += 1;
                         continue;
@@ -10559,14 +10761,21 @@ fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
     let classes_dir = xcode_dir.join("Classes");
     let plugin_base_dir = classes_dir.join("PluginBase");
     let unity_headers_dir = plugin_base_dir.join("Unity");
+    let unity_classes_dir = classes_dir.join("Unity");
     let unity_fw_headers_dir = classes_dir.join("UnityFramework");
     let ui_dir = classes_dir.join("UI");
     fs::create_dir_all(&unity_headers_dir)?;
+    fs::create_dir_all(&unity_classes_dir)?;
     fs::create_dir_all(&unity_fw_headers_dir)?;
     fs::create_dir_all(&ui_dir)?;
 
     fs::write(classes_dir.join("Prefix.pch"), PREFIX_PCH)?;
     fs::write(classes_dir.join("Preprocessor.h"), PREPROCESSOR_H)?;
+    fs::write(classes_dir.join("UnityInterface.h"), UNITY_INTERFACE_H)?;
+    fs::write(
+        unity_classes_dir.join("UnityInterface.h"),
+        UNITY_INTERFACE_H,
+    )?;
     fs::write(ui_dir.join("Keyboard.mm"), KEYBOARD_MM)?;
     fs::write(
         plugin_base_dir.join("AppDelegateListener.h"),
@@ -10623,6 +10832,8 @@ const UNITY_FRAMEWORK_H: &str = include_str!("../templates/ios/UnityFramework.h"
 const UNITY_FRAMEWORK_SWIFT_H: &str = include_str!("../templates/ios/UnityFramework-Swift.h");
 
 const IUNITY_INTERFACE_H: &str = include_str!("../templates/ios/IUnityInterface.h");
+
+const UNITY_INTERFACE_H: &str = include_str!("../templates/ios/UnityInterface.h");
 
 const IUNITY_GRAPHICS_H: &str = include_str!("../templates/ios/IUnityGraphics.h");
 
@@ -14029,6 +14240,94 @@ ld: unresolved entries not found for architecture arm64
         assert!(!updated_sim.contains("libSpaced.a"));
         assert!(!updated_sim.contains("libMissing.a"));
         assert!(updated_sim.contains("$(PODS_ROOT)/SamplePod/libPod.a"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_postprocess_pbxproj_handles_modulemaps_swift_bridge_and_unity_framework() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-modulemap-sanitize-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let xcode_dir = dir.join("XcodeProject");
+        fs::create_dir_all(xcode_dir.join("Unity-iPhone.xcodeproj")).unwrap();
+        write_unity_ios_runtime_sources(&xcode_dir).unwrap();
+        assert!(xcode_dir.join("Classes/UnityInterface.h").is_file());
+        assert!(xcode_dir.join("Classes/Unity/UnityInterface.h").is_file());
+
+        // Simulate a postprocessor placing module.modulemap under Unity's Libraries/<subpath>/
+        // while Unbound staged the plugin header under Libraries/Plugins/<subpath>/, and also
+        // adding a bogus SDKROOT UnityFramework.framework + modulemap resource entry.
+        let post_dir = xcode_dir.join("Libraries/HapticsKit/Plugins/iOS/Swift");
+        let staged_dir = xcode_dir.join("Libraries/Plugins/HapticsKit/Plugins/iOS/Swift");
+        fs::create_dir_all(&post_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::write(
+            post_dir.join("module.modulemap"),
+            "module HapticsPrivate {\n    header \"HapticsBridge.h\"\n    export *\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            staged_dir.join("HapticsBridge.h"),
+            "typedef void (*HapticCb)(void);\n",
+        )
+        .unwrap();
+
+        let pbxproj = r#"// !$*UTF8*$!
+{
+	objects = {
+		111111111111111111111111 /* module.modulemap in Resources */ = {isa = PBXBuildFile; fileRef = 222222222222222222222222 /* module.modulemap */; };
+		333333333333333333333333 /* UnityFramework.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 444444444444444444444444 /* UnityFramework.framework */; };
+		222222222222222222222222 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = file; name = module.modulemap; path = Libraries/HapticsKit/Plugins/iOS/Swift/module.modulemap; sourceTree = SOURCE_ROOT; };
+		444444444444444444444444 /* UnityFramework.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UnityFramework.framework; path = System/Library/Frameworks/UnityFramework.framework; sourceTree = SDKROOT; };
+		555555555555555555555555 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+				333333333333333333333333 /* UnityFramework.framework in Frameworks */,
+			);
+		};
+		666666666666666666666666 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+				111111111111111111111111 /* module.modulemap in Resources */,
+			);
+		};
+		777777777777777777777777 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SWIFT_INCLUDE_PATHS = Libraries/HapticsKit/Plugins/iOS/Swift/;
+			};
+			name = Release;
+		};
+	};
+}
+"#;
+        let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+        fs::write(&pbxproj_path, pbxproj).unwrap();
+
+        let skipped = sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Device).unwrap();
+        assert!(skipped.is_empty());
+        assert!(!post_dir.join("module.modulemap").exists());
+        assert!(staged_dir.join("module.modulemap").is_file());
+
+        let updated = fs::read_to_string(&pbxproj_path).unwrap();
+        assert!(
+            updated
+                .contains("SWIFT_INCLUDE_PATHS = Libraries/Plugins/HapticsKit/Plugins/iOS/Swift/;")
+        );
+        assert!(!updated.contains("111111111111111111111111 /* module.modulemap in Resources */,"));
+        assert!(
+            !updated
+                .contains("333333333333333333333333 /* UnityFramework.framework in Frameworks */,")
+        );
+
+        let swift_bridge =
+            fs::read_to_string(xcode_dir.join("Classes/UnityFramework/UnityFramework-Swift.h"))
+                .unwrap();
+        assert!(swift_bridge.contains("#if !__has_feature(objc_modules)"));
+        assert!(swift_bridge.contains("#import \"HapticsBridge.h\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

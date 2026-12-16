@@ -307,5 +307,30 @@ namespace UnityEngine.Tests
             entField.SetValue(fallbackInner, "Fallback.entitlements");
             Assert.Equal("Fallback.entitlements", fallbackProj.GetEntitlementFilePathForTarget(fallbackProj.GetUnityMainTargetGuid()));
         }
+
+        [Fact]
+        public void PBXProject_AddFileToBuild_SkipsNonBuildableModuleMapsAndEntitlements()
+        {
+            var proj = new PBXProject();
+            proj.ReadFromString(SamplePbxproj);
+            string mainGuid = proj.GetUnityMainTargetGuid();
+
+            Assert.True(PBXProject.IsKnownExtension(".modulemap"));
+            Assert.False(PBXProject.IsBuildable(".modulemap"));
+            Assert.False(PBXProject.IsBuildable(".entitlements"));
+
+            string mmGuid = proj.AddFile("Libraries/Plugin/module.modulemap", "Libraries/Plugin/module.modulemap", PBXSourceTree.Source);
+            string entGuid = proj.AddFile("Unity-iPhone/App.entitlements", "Unity-iPhone/App.entitlements", PBXSourceTree.Source);
+            proj.AddFileToBuild(mainGuid, mmGuid);
+            proj.AddFileToBuild(mainGuid, entGuid);
+
+            string pbx = proj.WriteToString();
+            Assert.Contains(mmGuid, pbx);
+            Assert.Contains(entGuid, pbx);
+            Assert.DoesNotContain("module.modulemap in Resources", pbx);
+            Assert.DoesNotContain("App.entitlements in Resources", pbx);
+            Assert.DoesNotContain($"fileRef = {mmGuid}", pbx);
+            Assert.DoesNotContain($"fileRef = {entGuid}", pbx);
+        }
     }
 }
