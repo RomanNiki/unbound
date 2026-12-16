@@ -1177,6 +1177,146 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypes_PreservesNonSerializableGenericAndAbstractBaseClassesOfSerializableTypes()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-nonser-base-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string pluginDll = Path.Combine(tempDir, "SamplePlugin.Base.dll");
+                EmitAssemblyWithUnityRef(pluginDll, "SamplePlugin.Base", """
+                    namespace SamplePlugin
+                    {
+                        public abstract class PluginBaseBuffer<T> { public T[] SerializedContents; }
+                        public class UnrelatedPluginHelper { public int Unused; }
+                    }
+                    """);
+
+                string playerDll = Path.Combine(tempDir, "SampleGame.Core.dll");
+                EmitAssemblyWithUnityRef(playerDll, "SampleGame.Core", """
+                    using System;
+                    using SamplePlugin;
+                    namespace SampleGame
+                    {
+                        // Non-[Serializable] generic and non-generic abstract bases in player assembly
+                        public abstract class NativeListBase<T> where T : struct { public T[] serializedContents; }
+                        [Serializable]
+                        public class NativeIntList : NativeListBase<int> { }
+
+                        public abstract class ConstraintsBatchBase { public int activeCount; }
+                        [Serializable]
+                        public class ShapeBatch : ConstraintsBatchBase { }
+
+                        // Inheriting a non-[Serializable] generic base from a precompiled plugin DLL
+                        [Serializable]
+                        public class PluginDerivedBuffer : PluginBaseBuffer<float> { }
+
+                        // Control: uninherited non-[Serializable] player class should not be added
+                        public class UnrelatedPlainClass { public int Value; }
+                    }
+                    """, new[] { pluginDll });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { pluginDll },
+                    PreserveScanDllPaths = new List<string> { pluginDll, playerDll },
+                });
+
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleGame.Core" && t.FullName == "SampleGame.NativeListBase`1");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleGame.Core" && t.FullName == "SampleGame.ConstraintsBatchBase");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SamplePlugin.Base" && t.FullName == "SamplePlugin.PluginBaseBuffer`1");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "SamplePlugin.UnrelatedPluginHelper");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "SampleGame.UnrelatedPlainClass");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void ScanPluginTypes_ExpandsOdinGenericContainerFieldTemplatesAcrossAssemblies()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-odin-generic-tmpl-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string sirenixDll = Path.Combine(tempDir, "Sirenix.Serialization.dll");
+                EmitAssemblyWithUnityRef(sirenixDll, "Sirenix.Serialization", """
+                    namespace Sirenix.Serialization
+                    {
+                        public class DictionaryFormatter<TKey, TValue> { }
+                        public class KeyValuePairFormatter<TKey, TValue> { }
+                        public class ListFormatter<T> { }
+                        public class EnumSerializer<T> { }
+                        public class ComplexTypeSerializer<T> { }
+                        public class ReflectionFormatter<T> { }
+                        public class SerializableFormatter<T> { }
+                        public class PrimitiveArrayFormatter<T> { }
+                    }
+                    """);
+
+                string sharedDll = Path.Combine(tempDir, "SampleShared.Collections.dll");
+                EmitAssemblyWithUnityRef(sharedDll, "SampleShared.Collections", """
+                    using System;
+                    using System.Collections.Generic;
+                    namespace SampleShared
+                    {
+                        [Serializable]
+                        public class SerializableMap<TKey, TValue>
+                        {
+                            public List<TKey> keysList;
+                            public List<TValue> valuesList;
+                        }
+
+                        public class NestedMapWrapper<TKey, TValue> : SerializableMap<TKey, TValue>
+                        {
+                        }
+                    }
+                    """);
+
+                string gameDll = Path.Combine(tempDir, "SampleGame.Maps.dll");
+                EmitAssemblyWithUnityRef(gameDll, "SampleGame.Maps", """
+                    using System;
+                    using SampleShared;
+                    namespace SampleGame
+                    {
+                        public enum StageKind { Intro, Main, Ending }
+                        public enum UnusedStageKind { None }
+                        public struct StageMeta { public int Order; }
+                        public class StageRef { }
+
+                        [Serializable]
+                        public class StageMap : SerializableMap<StageKind, StageRef> { }
+
+                        public class Holder
+                        {
+                            public NestedMapWrapper<StageKind, StageMeta> Nested;
+                        }
+                    }
+                    """, new[] { sharedDll });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { sirenixDll },
+                    PreserveScanDllPaths = new List<string> { sirenixDll, sharedDll, gameDll },
+                });
+
+                Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.StageKind, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.EnumSerializer`1[[SampleGame.StageKind, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.StageRef, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.StageMeta, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[SampleGame.StageMeta, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.StageMeta, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+                Assert.DoesNotContain("Sirenix.Serialization.ListFormatter`1[[SampleGame.UnusedStageKind, SampleGame.Maps]]", resp.OdinSerializerRdTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
