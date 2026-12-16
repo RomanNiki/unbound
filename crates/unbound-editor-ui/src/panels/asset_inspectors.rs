@@ -97,9 +97,8 @@ pub fn show_specialized_asset_inspector(
         return false;
     }
 
-    let dirty = is_importer_dirty(state, asset_path);
     let mut trigger_apply: Option<ImporterApplyAction> = None;
-    let mut trigger_revert = false;
+
     let mut trigger_set_shader: Option<String> = None;
     let mut trigger_open_scene: Option<&'static str> = None;
     let mut trigger_select_asset: Option<String> = None;
@@ -119,7 +118,7 @@ pub fn show_specialized_asset_inspector(
                 asset_path,
                 bridge,
             );
-            show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+
             true
         }
         NativeImporterPayload::Model(model) => {
@@ -131,7 +130,7 @@ pub fn show_specialized_asset_inspector(
                 asset_path,
                 &mut trigger_apply,
             );
-            show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+
             true
         }
         NativeImporterPayload::Audio(audio) => {
@@ -142,7 +141,7 @@ pub fn show_specialized_asset_inspector(
                 &mut state.inspected_importer_platform_tab,
                 asset_path,
             );
-            show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+
             true
         }
         NativeImporterPayload::Material(mat) => {
@@ -151,8 +150,7 @@ pub fn show_specialized_asset_inspector(
                 .as_ref()
                 .filter(|(p, _)| p == asset_path)
                 .map(|(_, s)| s);
-            let has_shader_gui =
-                custom_gui.is_some_and(|s| s.has_custom_editor && !s.commands.is_empty());
+
             let mut dispatch_gui_events = Vec::new();
             let prev_use_shader_gui = state.inspected_material_use_shader_gui;
             show_material_inspector(
@@ -188,15 +186,12 @@ pub fn show_specialized_asset_inspector(
                     path: asset_path.to_string(),
                 });
             }
-            let showing_shader_gui = state.inspected_material_use_shader_gui && has_shader_gui;
-            if !showing_shader_gui {
-                show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
-            }
+
             true
         }
         NativeImporterPayload::Asmdef(asmdef) => {
             show_asmdef_inspector(ui, theme, asmdef, asset_path);
-            show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+
             true
         }
         NativeImporterPayload::ScriptText(script) => {
@@ -251,10 +246,6 @@ pub fn show_specialized_asset_inspector(
 
     state.inspected_importer_draft = Some(draft);
 
-    if trigger_revert {
-        revert_importer_draft(state);
-        state.toast("Reverted import settings");
-    }
     if let Some(action) = trigger_apply {
         apply_importer_draft(state, bridge, action);
     }
@@ -334,73 +325,69 @@ fn enum_combo(
     });
 }
 
-fn show_revert_apply_bar(
+pub(super) fn has_staged_settings(state: &EditorState, path: &str) -> bool {
+    let Some(data) = state
+        .inspected_importer_draft
+        .as_ref()
+        .filter(|d| d.asset_path == path)
+    else {
+        return false;
+    };
+    match &data.payload {
+        NativeImporterPayload::Material(_) => {
+            !(state.inspected_material_use_shader_gui
+                && state
+                    .inspected_asset_custom_gui
+                    .as_ref()
+                    .is_some_and(|(p, s)| {
+                        p == path && s.has_custom_editor && !s.commands.is_empty()
+                    }))
+        }
+        NativeImporterPayload::Texture(_)
+        | NativeImporterPayload::Audio(_)
+        | NativeImporterPayload::Model(_)
+        | NativeImporterPayload::Asmdef(_) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn show_revert_apply_bar(
     ui: &mut Ui,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
     theme: &Theme,
-    dirty: bool,
-    trigger_revert: &mut bool,
-    trigger_apply: &mut Option<ImporterApplyAction>,
+    path: &str,
 ) {
-    ui.add_space(4.0);
+    let dirty = is_importer_dirty(state, path);
     egui::Frame::NONE
-        .fill(if dirty { theme.panel_alt } else { theme.panel })
-        .stroke(Stroke::new(
-            1.0,
-            if dirty {
-                theme.sem_prefab.linear_multiply(0.75)
-            } else {
-                theme.border
-            },
-        ))
-        .corner_radius(theme.small_radius())
+        .fill(theme.chrome)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if dirty {
-                    ui.label(
-                        RichText::new("Unapplied import settings")
-                            .size(10.5)
-                            .color(theme.sem_warn),
-                    );
-                } else {
-                    ui.label(RichText::new("Up to date").size(10.5).color(theme.text_3));
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        dirty,
+                        widgets::action_button(theme, "Apply").fill(theme.selected_strong),
+                    )
+                    .clicked()
+                {
+                    apply_importer_draft(state, bridge, ImporterApplyAction::Apply);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let apply_btn = ui.add_enabled(
-                        dirty,
-                        egui::Button::new(
-                            RichText::new("Apply").size(11.0).strong().color(if dirty {
-                                theme.text
-                            } else {
-                                theme.text_3
-                            }),
-                        )
-                        .fill(if dirty {
-                            theme.selected_strong
-                        } else {
-                            theme.elevated
-                        })
-                        .stroke(Stroke::new(1.0, theme.border_strong))
-                        .corner_radius(theme.small_radius()),
+                if ui
+                    .add_enabled(dirty, widgets::action_button(theme, "Revert"))
+                    .clicked()
+                {
+                    revert_importer_draft(state);
+                    state.toast("Reverted import settings");
+                }
+                if ui.available_width() > 92. {
+                    ui.label(
+                        RichText::new(if dirty { "Modified" } else { "Up to date" })
+                            .size(12.)
+                            .color(if dirty { theme.sem_warn } else { theme.text_3 }),
                     );
-                    if apply_btn.clicked() {
-                        *trigger_apply = Some(ImporterApplyAction::Apply);
-                    }
-                    let revert_btn = ui.add_enabled(
-                        dirty,
-                        egui::Button::new(RichText::new("Revert").size(11.0).color(if dirty {
-                            theme.text
-                        } else {
-                            theme.text_3
-                        }))
-                        .fill(theme.elevated)
-                        .stroke(Stroke::new(1.0, theme.border_strong))
-                        .corner_radius(theme.small_radius()),
-                    );
-                    if revert_btn.clicked() {
-                        *trigger_revert = true;
-                    }
-                });
+                }
             });
         });
 }

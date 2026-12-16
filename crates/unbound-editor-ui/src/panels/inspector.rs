@@ -448,10 +448,17 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         avail_total_h
     };
 
+    let staged = inspected_gos.is_empty()
+        && state
+            .selected_asset_path
+            .as_deref()
+            .is_some_and(|path| super::asset_inspectors::has_staged_settings(state, path));
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("inspector_main_scroll")
         .auto_shrink([false, false]);
-    if preview_asset_path.is_some() {
+    if staged {
+        scroll = scroll.max_height((scroll_max_h - 42.).max(60.));
+    } else if preview_asset_path.is_some() {
         scroll = scroll.max_height(scroll_max_h);
     }
 
@@ -496,6 +503,12 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         });
     });
 
+    if staged
+        && let Some(path) = state.selected_asset_path.clone()
+        && super::asset_inspectors::has_staged_settings(state, &path)
+    {
+        super::asset_inspectors::show_revert_apply_bar(ui, state, bridge, &theme, &path);
+    }
     // Resizable Live GPU Bottom Preview Pane docked at the bottom of the Inspector.
     if let Some(asset_path) = preview_asset_path {
         super::preview_pane::show(ui, state, bridge, &theme, &asset_path, avail_total_h);
