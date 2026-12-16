@@ -688,6 +688,8 @@ namespace UnityEngine
         /// <summary>PreUpdate.WindUpdate.</summary>
         internal static void Update()
         {
+            if (WindZone.All.Count == 0 && s_Assets.Count == 0 && s_Locals.Count == 0 && !s_AnyWind && !s_AnySpherical)
+                return;
             bool prevSpherical = s_AnySpherical;
             bool prevAnyWind = s_AnyWind;
             bool prevHadLocals = s_Locals.Count > 0;
