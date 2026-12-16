@@ -626,7 +626,7 @@ namespace Unbound.Runtime
         internal static void BootEditMode(string firstScene)
         {
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
-            SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
+            MainThreadContext.Instance.InstallCurrentDomainContext(force: true);
             FrameBuilder.EnsureRegistered();
             AssetImporters.EnsureRegistered();
             CanvasSystem.EnsureRegistered();
@@ -700,7 +700,7 @@ namespace Unbound.Runtime
             long tPrep = swBoot?.ElapsedMilliseconds ?? 0;
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
             LoadNativePlugins();
-            SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
+            MainThreadContext.Instance.InstallCurrentDomainContext(force: true);
             AssetImporters.EnsureRegistered();
             FrameBuilder.EnsureRegistered();
             CanvasSystem.EnsureRegistered();
@@ -1464,32 +1464,159 @@ namespace Unbound.Runtime
     /// thread run there, during the frame after Update, like UnitySynchronizationContext.</summary>
     internal sealed class MainThreadContext : SynchronizationContext
     {
+        private sealed class DomainSynchronizationContext : SynchronizationContext
+        {
+            readonly MainThreadContext m_Owner;
+            internal readonly int Generation;
+            volatile bool m_Disposed;
+
+            internal DomainSynchronizationContext(MainThreadContext owner, int generation)
+            {
+                m_Owner = owner;
+                Generation = generation;
+            }
+
+            internal bool IsDisposed => m_Disposed;
+            internal void Dispose() => m_Disposed = true;
+
+            public override void Post(SendOrPostCallback d, object state)
+            {
+                if (m_Disposed || d == null) return;
+                m_Owner.PostForGeneration(Generation, d, state);
+            }
+
+            public override void Send(SendOrPostCallback d, object state)
+            {
+                if (m_Disposed || d == null) return;
+                m_Owner.SendForGeneration(Generation, d, state);
+            }
+
+            public override SynchronizationContext CreateCopy() => this;
+        }
+
         internal static readonly MainThreadContext Instance = new MainThreadContext();
-        readonly Queue<(SendOrPostCallback Callback, object State)> m_Queue = new Queue<(SendOrPostCallback, object)>();
+        readonly Queue<(SendOrPostCallback Callback, object State, int Generation, ManualResetEventSlim CancelSignal)> m_Queue =
+            new Queue<(SendOrPostCallback, object, int, ManualResetEventSlim)>();
         readonly object m_Lock = new object();
+        volatile DomainSynchronizationContext m_CurrentDomainContext;
+        int m_ActiveGeneration;
+
+        internal SynchronizationContext GetCurrentDomainContext()
+        {
+            int gen = GameDomain.CurrentCollectibleGeneration;
+            if (gen <= 0) return this;
+            var existing = m_CurrentDomainContext;
+            if (existing != null && existing.Generation == gen && !existing.IsDisposed)
+                return existing;
+            lock (m_Lock)
+            {
+                if (m_CurrentDomainContext == null || m_CurrentDomainContext.Generation != gen || m_CurrentDomainContext.IsDisposed)
+                {
+                    m_CurrentDomainContext?.Dispose();
+                    m_ActiveGeneration = gen;
+                    m_CurrentDomainContext = new DomainSynchronizationContext(this, gen);
+                }
+                return m_CurrentDomainContext;
+            }
+        }
+
+        internal void InstallCurrentDomainContext(bool force = false)
+        {
+            var current = SynchronizationContext.Current;
+            if (!force && current != null && !ReferenceEquals(current, this) && current is not DomainSynchronizationContext)
+                return;
+            SynchronizationContext.SetSynchronizationContext(GetCurrentDomainContext());
+        }
 
         public override void Post(SendOrPostCallback d, object state)
         {
-            lock (m_Lock) m_Queue.Enqueue((d, state));
+            if (d == null) return;
+            lock (m_Lock) m_Queue.Enqueue((d, state, 0, null));
         }
 
-        public override void Send(SendOrPostCallback d, object state)
+        public override void Send(SendOrPostCallback d, object state) => SendForGeneration(0, d, state);
+
+        internal void PostForGeneration(int generation, SendOrPostCallback d, object state)
         {
+            if (d == null) return;
+            lock (m_Lock)
+            {
+                if (generation != 0 && generation != m_ActiveGeneration) return;
+                m_Queue.Enqueue((d, state, generation, null));
+            }
+        }
+
+        internal void SendForGeneration(int generation, SendOrPostCallback d, object state)
+        {
+            if (d == null) return;
             if (PlayerLoopDriver.IsMainThread)
             {
                 d(state);
                 return;
             }
             using var done = new ManualResetEventSlim();
-            Post(s => { try { d(s); } finally { done.Set(); } }, state);
-            done.Wait();
+            bool enqueued = false;
+            lock (m_Lock)
+            {
+                if (generation == 0 || generation == m_ActiveGeneration)
+                {
+                    m_Queue.Enqueue((s => { try { d(s); } finally { done.Set(); } }, state, generation, done));
+                    enqueued = true;
+                }
+            }
+            if (enqueued) done.Wait();
         }
 
         public override SynchronizationContext CreateCopy() => this;
 
+        /// <summary>Invalidates the per-domain SynchronizationContext wrapper for
+        /// <paramref name="oldGeneration"/> and drops every queued continuation posted through it
+        /// (including BCL-wrapped callbacks such as WebClient/AsyncOperation completions whose
+        /// direct delegate target is a BCL type rather than a domain type), while preserving
+        /// engine-internal items queued directly on <see cref="Instance"/> (generation 0).</summary>
+        internal void DeactivateDomainGeneration(int oldGeneration)
+        {
+            if (oldGeneration <= 0) return;
+            DomainSynchronizationContext disposed = null;
+            List<ManualResetEventSlim> canceled = null;
+            lock (m_Lock)
+            {
+                if (m_ActiveGeneration == oldGeneration)
+                    m_ActiveGeneration = 0;
+                if (m_CurrentDomainContext != null && m_CurrentDomainContext.Generation == oldGeneration)
+                {
+                    disposed = m_CurrentDomainContext;
+                    disposed.Dispose();
+                    m_CurrentDomainContext = null;
+                }
+                int count = m_Queue.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = m_Queue.Dequeue();
+                    if (item.Generation == oldGeneration)
+                    {
+                        if (item.CancelSignal != null)
+                            (canceled ??= new List<ManualResetEventSlim>()).Add(item.CancelSignal);
+                        continue;
+                    }
+                    m_Queue.Enqueue(item);
+                }
+            }
+            if (disposed != null && ReferenceEquals(SynchronizationContext.Current, disposed))
+                SynchronizationContext.SetSynchronizationContext(this);
+            if (canceled != null)
+            {
+                for (int i = 0; i < canceled.Count; i++)
+                {
+                    try { canceled[i].Set(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
         internal void RemoveDomainItems(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
+            List<ManualResetEventSlim> canceled = null;
             lock (m_Lock)
             {
                 int count = m_Queue.Count;
@@ -1499,7 +1626,21 @@ namespace Unbound.Runtime
                     bool belongs = GameDomain.BelongsTo(item.Callback, oldContext)
                         || (item.State is Delegate del && GameDomain.BelongsTo(del, oldContext))
                         || (item.State != null && GameDomain.BelongsTo(item.State.GetType(), oldContext));
-                    if (!belongs) m_Queue.Enqueue(item);
+                    if (!belongs)
+                    {
+                        m_Queue.Enqueue(item);
+                    }
+                    else if (item.CancelSignal != null)
+                    {
+                        (canceled ??= new List<ManualResetEventSlim>()).Add(item.CancelSignal);
+                    }
+                }
+            }
+            if (canceled != null)
+            {
+                for (int i = 0; i < canceled.Count; i++)
+                {
+                    try { canceled[i].Set(); } catch (ObjectDisposedException) { }
                 }
             }
         }
@@ -1538,16 +1679,32 @@ namespace Unbound.Runtime
                 }
                 return false;
             }
+            List<ManualResetEventSlim> canceled = null;
             lock (m_Lock)
             {
                 int count = m_Queue.Count;
                 for (int i = 0; i < count; i++)
                 {
                     var item = m_Queue.Dequeue();
-                    bool stale = IsStaleDelegate(item.Callback)
+                    bool stale = (item.Generation != 0 && item.Generation != m_ActiveGeneration)
+                        || IsStaleDelegate(item.Callback)
                         || (item.State is Delegate del && IsStaleDelegate(del))
                         || (item.State != null && IsStaleType(item.State.GetType()));
-                    if (!stale) m_Queue.Enqueue(item);
+                    if (!stale)
+                    {
+                        m_Queue.Enqueue(item);
+                    }
+                    else if (item.CancelSignal != null)
+                    {
+                        (canceled ??= new List<ManualResetEventSlim>()).Add(item.CancelSignal);
+                    }
+                }
+            }
+            if (canceled != null)
+            {
+                for (int i = 0; i < canceled.Count; i++)
+                {
+                    try { canceled[i].Set(); } catch (ObjectDisposedException) { }
                 }
             }
         }
@@ -1559,11 +1716,21 @@ namespace Unbound.Runtime
             // Only what was queued before this pass: continuations that queue more run next frame.
             for (int i = 0; i < count; i++)
             {
-                (SendOrPostCallback Callback, object State) item;
+                (SendOrPostCallback Callback, object State, int Generation, ManualResetEventSlim CancelSignal) item;
+                bool run;
                 lock (m_Lock)
                 {
                     if (m_Queue.Count == 0) break;
                     item = m_Queue.Dequeue();
+                    run = item.Generation == 0 || item.Generation == m_ActiveGeneration;
+                }
+                if (!run)
+                {
+                    if (item.CancelSignal != null)
+                    {
+                        try { item.CancelSignal.Set(); } catch (ObjectDisposedException) { }
+                    }
+                    continue;
                 }
                 try { item.Callback(item.State); }
                 catch (Exception e) { Debug.LogException(e); }

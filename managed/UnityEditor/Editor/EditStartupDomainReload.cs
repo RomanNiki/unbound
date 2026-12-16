@@ -162,6 +162,7 @@ namespace UnityEditor
                 Debug.LogWarning("Unbound: the previous collectible game domain stayed referenced after reload; continuing with a fresh domain.");
             t0 = EditorSession.PlayPerfNow();
             GameDomain.ReloadAfterUnload(collectible: collectible, updatedAssemblies: updatedAssemblies);
+            MainThreadContext.Instance.InstallCurrentDomainContext(force: false);
             double msReload = EditorSession.PlayPerfMs(t0);
             t0 = EditorSession.PlayPerfNow();
             RestoreCapturedAssets(captured);
@@ -191,6 +192,7 @@ namespace UnityEditor
             double msDelegates = EditorSession.PlayPerfMs(t0);
             t0 = EditorSession.PlayPerfNow();
             pinnedByNativeCallbacks = Unbound.NativeCallbackRoots.HasPInvokeDelegates(oldContext);
+            MainThreadContext.Instance.DeactivateDomainGeneration(oldGeneration);
             ClearDomainState(oldContext);
             double msClear = EditorSession.PlayPerfMs(t0);
             NativeInput.ResetForDomainReload();
@@ -337,6 +339,7 @@ namespace UnityEditor
             foreach (var guid in domainGuids)
                 AssetDatabase.RemoveCreatedForDomainReload(guid);
             AssetDatabaseRuntime.EvictForDomainReloadBatch(domainGuids);
+            AssetDatabaseRuntime.EvictStrayDomainObjectsForDomainReload(oldContext);
 
             return captured;
         }

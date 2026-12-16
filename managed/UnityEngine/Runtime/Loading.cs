@@ -4470,6 +4470,50 @@ namespace Unbound.Runtime
             for (int i = 0; i < keys.Count; i++) RemoveCachedObject(keys[i]);
         }
 
+        /// <summary>Evicts any remaining domain objects or plugin <c>MonoScript</c>s holding a
+        /// type from <paramref name="oldContext"/> that were cached directly in <c>s_Objects</c>
+        /// without an entry in <c>s_Files</c> (for example plugin-DLL script sub-assets loaded via
+        /// <see cref="Load"/>), so they neither pin the collectible load context nor return stale
+        /// old-domain types after reload.</summary>
+        internal static void EvictStrayDomainObjectsForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_Objects.Count == 0) return;
+            List<(string Guid, long FileId)> keys = null;
+            List<Object> objs = null;
+            foreach (var pair in s_Objects)
+            {
+                var obj = pair.Value;
+                if (obj is null) continue;
+                if (GameDomain.BelongsTo(obj.GetType(), oldContext)
+                    || EditorHooks.Current.MonoScriptHoldsDomainType(obj, oldContext))
+                {
+                    (keys ??= new List<(string, long)>()).Add(pair.Key);
+                    (objs ??= new List<Object>()).Add(obj);
+                }
+            }
+            if (keys == null) return;
+            for (int i = 0; i < keys.Count; i++)
+            {
+                var key = keys[i];
+                var obj = objs[i];
+                RemoveCachedObject(key);
+                if (s_Files.TryGetValue(key.Guid, out var file) && file != null)
+                {
+                    file.Objects.Remove(key.FileId);
+                    file.SourceObjects?.Remove(obj);
+                    if (ReferenceEquals(file.MainObject, obj)) file.MainObject = null;
+                }
+            }
+            for (int i = 0; i < objs.Count; i++)
+            {
+                var obj = objs[i];
+                EditorHooks.Current.ClearDirty(obj);
+                obj.m_Destroyed = true;
+                ObjectDispatch.Destroyed(obj);
+                ObjectRegistry.Unregister(obj);
+            }
+        }
+
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
         /// that load is an import of this session. When <paramref name="invalidateArtifactCache"/>
         /// is true (explicit reimports, overwrites, deletions), also clears any persisted scripted

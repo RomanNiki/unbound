@@ -592,6 +592,24 @@ namespace Unbound.UIElements
             else bubbleUp = list;
         }
 
+        internal void RemoveDomainCallbacks(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            RemoveDomainFromList(trickleDown, oldContext);
+            RemoveDomainFromList(bubbleUp, oldContext);
+        }
+
+        static void RemoveDomainFromList(List<Entry> list, System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                var entry = list[i];
+                if (Unbound.Runtime.GameDomain.BelongsTo(entry.Original, oldContext)
+                    || Unbound.Runtime.GameDomain.BelongsTo(entry.Invoke, oldContext))
+                    list.RemoveAt(i);
+            }
+        }
+
         internal bool Unregister(long typeId, Delegate original, TrickleDown phase)
         {
             var list = ListFor(phase);

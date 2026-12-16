@@ -3172,6 +3172,307 @@ public class GuiBridgeProbeEditor : Editor
             }
         }
 
+        [Fact]
+        public void ReloadInProcess_Collects_AfterToolbarWindowBackendImguiHandlerAdded()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-alc-toolbar-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                Directory.CreateDirectory(ProjectInfo.UnboundDirectoryPath);
+                MainView.Open();
+                Assert.NotNull(Toolbar.get);
+
+                string asmName = "AlcToolbarProbe_" + Guid.NewGuid().ToString("N");
+                string dllPath = Path.Combine(tempDir, asmName + ".dll");
+                byte[] bytes = CompileCollectibleAssembly(asmName, @"
+using System;
+using UnityEngine.UIElements;
+
+public static class ToolbarExtenderProbe
+{
+    public static int Calls;
+    public static void Attach(IMGUIContainer rootContainer)
+    {
+        rootContainer.onGUIHandler += OnGui;
+        rootContainer.RegisterCallback<MouseDownEvent>(OnMouseDown);
+    }
+    static void OnGui() { Calls++; }
+    static void OnMouseDown(MouseDownEvent e) { Calls++; }
+}
+");
+                File.WriteAllBytes(dllPath, bytes);
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/ToolbarExtenderProbe.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/ToolbarExtenderProbe.cs" },
+                };
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                AttachToolbarWindowBackendProbe(asmName);
+
+                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true);
+                Assert.True(collected, "Collectible game domain must unload cleanly after a domain script appends to Toolbar.windowBackend's root IMGUIContainer.onGUIHandler.");
+
+                // Control: the backend's built-in root IMGUIContainer stays attached with its engine handler intact.
+                var backend = Assert.IsType<UnityEditor.UIElements.DefaultWindowBackend>(Toolbar.get.ExistingWindowBackend);
+                Assert.NotNull(backend.RootImguiContainer);
+                Assert.NotNull(backend.RootImguiContainer.hierarchy.parent);
+                Assert.NotNull(backend.RootImguiContainer.onGUIHandler);
+            }
+            finally
+            {
+                GameDomain.UnloadCurrent();
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void AttachToolbarWindowBackendProbe(string asmName)
+        {
+            var vt = Assert.IsAssignableFrom<UnityEngine.UIElements.VisualElement>(Toolbar.get.windowBackend.visualTree);
+            Assert.True(vt.hierarchy.childCount > 0);
+            var rootImgui = Assert.IsType<UnityEngine.UIElements.IMGUIContainer>(vt.hierarchy[0]);
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var probeType = asm.GetType("ToolbarExtenderProbe", throwOnError: true);
+            probeType.GetMethod("Attach", BindingFlags.Public | BindingFlags.Static)!.Invoke(null, new object[] { rootImgui });
+        }
+
+        [Fact]
+        public void ReloadAfterScriptPathChange_ReusesUnchangedPluginResolvedCache()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-cache-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                Directory.CreateDirectory(ProjectInfo.UnboundDirectoryPath);
+
+                string pluginName = "UnchangedPlugin_" + Guid.NewGuid().ToString("N");
+                string pluginDll = Path.Combine(tempDir, pluginName + ".dll");
+                File.WriteAllBytes(pluginDll, CompileCollectibleAssembly(pluginName, "public static class PluginMarker { public static int Value => 7; }"));
+
+                string scriptName = "RebuiltScript_" + Guid.NewGuid().ToString("N");
+                string scriptDllV1 = Path.Combine(tempDir, scriptName + "_v1.dll");
+                string scriptDllV2 = Path.Combine(tempDir, scriptName + "_v2.dll");
+                File.WriteAllBytes(scriptDllV1, CompileCollectibleAssembly(scriptName, "public static class ScriptMarker { public static int Version => 1; }"));
+                File.WriteAllBytes(scriptDllV2, CompileCollectibleAssembly(scriptName, "public static class ScriptMarker { public static int Version => 2; }"));
+
+                var v1List = new List<GameAssembly>
+                {
+                    new GameAssembly { Name = pluginName, Dll = pluginDll, PluginGuid = "11111111111111111111111111111111", SourcePath = "Assets/Plugins/UnchangedPlugin.dll" },
+                    new GameAssembly { Name = scriptName, Dll = scriptDllV1, SourcePath = "Assets/ScriptMarker.cs", Sources = new[] { "Assets/ScriptMarker.cs" } },
+                };
+                GameDomain.Load(v1List, facadeDir: null, collectible: true);
+                var layoutField = typeof(GameDomain).GetField("s_LastLoadLayoutHash", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.NotNull(layoutField);
+                string layoutV1 = (string)layoutField!.GetValue(null);
+                Assert.False(string.IsNullOrEmpty(layoutV1));
+
+                // Incremental script edit moves the compiled script DLL to a new content-hashed path.
+                var v2List = new List<GameAssembly>
+                {
+                    new GameAssembly { Name = pluginName, Dll = pluginDll, PluginGuid = "11111111111111111111111111111111", SourcePath = "Assets/Plugins/UnchangedPlugin.dll" },
+                    new GameAssembly { Name = scriptName, Dll = scriptDllV2, SourcePath = "Assets/ScriptMarker.cs", Sources = new[] { "Assets/ScriptMarker.cs" } },
+                };
+                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true, v2List);
+                Assert.True(collected);
+                string layoutV2 = (string)layoutField.GetValue(null);
+                Assert.Equal(layoutV1, layoutV2);
+                var reloadedScript = GameDomain.Find(scriptName);
+                Assert.NotNull(reloadedScript);
+                int ver = (int)reloadedScript.GetType("ScriptMarker", throwOnError: true)!.GetProperty("Version")!.GetValue(null)!;
+                Assert.Equal(2, ver);
+
+                // Control: adding a new script assembly changes the layout hash so plugin caches re-validate.
+                string extraName = "ExtraScript_" + Guid.NewGuid().ToString("N");
+                string extraDll = Path.Combine(tempDir, extraName + ".dll");
+                File.WriteAllBytes(extraDll, CompileCollectibleAssembly(extraName, "public static class ExtraMarker { }"));
+                var v3List = new List<GameAssembly>(v2List)
+                {
+                    new GameAssembly { Name = extraName, Dll = extraDll, SourcePath = "Assets/ExtraMarker.cs", Sources = new[] { "Assets/ExtraMarker.cs" } },
+                };
+                EditStartupDomainReload.ReloadInProcess(collectible: true, v3List);
+                string layoutV3 = (string)layoutField.GetValue(null);
+                Assert.NotEqual(layoutV2, layoutV3);
+            }
+            finally
+            {
+                GameDomain.UnloadCurrent();
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ReloadInProcess_Collects_AfterPluginMonoScriptCachedInAssetDatabaseObjects()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-alc-plugin-ms-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            const string pluginGuid = "44444444444444444444444444444444";
+            const long scriptFileId = 11500000;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                Directory.CreateDirectory(ProjectInfo.UnboundDirectoryPath);
+
+                string asmName = "AlcPluginMonoScript_" + Guid.NewGuid().ToString("N");
+                string dllPath = Path.Combine(tempDir, asmName + ".dll");
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using UnityEngine;
+public class PluginScriptProbe : MonoBehaviour { }
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    PluginGuid = pluginGuid,
+                    SourcePath = "Assets/Plugins/PluginScriptProbe.dll",
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedPluginMonoScriptInObjectCache(asmName, pluginGuid, scriptFileId);
+
+                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true);
+                Assert.True(collected, "Collectible game domain must unload cleanly when a plugin MonoScript was cached directly in AssetDatabaseRuntime.s_Objects without a LoadedFile.");
+            }
+            finally
+            {
+                GameDomain.UnloadCurrent();
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedPluginMonoScriptInObjectCache(string asmName, string pluginGuid, long scriptFileId)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var probeType = asm.GetType("PluginScriptProbe", throwOnError: true);
+            var ms = MonoScript.ForPluginClass(probeType, pluginGuid, scriptFileId);
+            Assert.NotNull(ms);
+            Assert.Same(probeType, ms.GetClass());
+            AssetDatabaseRuntime.SetCachedObjectForTests(pluginGuid, scriptFileId, ms);
+        }
+
+        [Fact]
+        public void ReloadInProcess_Collects_AfterBclWrappedCallbackPostedToDomainSynchronizationContext()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-sync-ctx-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevSync = System.Threading.SynchronizationContext.Current;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                Directory.CreateDirectory(ProjectInfo.UnboundDirectoryPath);
+                string asmName = "DomainSyncCtxProbe_" + Guid.NewGuid().ToString("N");
+                string dllPath = Path.Combine(tempDir, asmName + ".dll");
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+public sealed class SyncCtxProbeTarget
+{
+    public static int Invocations;
+    public void OnDone(object sender, EventArgs e) => Invocations++;
+}
+"));
+
+                GameDomain.Load(new List<GameAssembly>
+                {
+                    new GameAssembly { Name = asmName, Dll = dllPath },
+                }, facadeDir: null, collectible: true);
+
+                MainThreadContext.Instance.InstallCurrentDomainContext(force: true);
+                var capturedDomain1Sync = System.Threading.SynchronizationContext.Current;
+                Assert.NotNull(capturedDomain1Sync);
+                Assert.NotSame(MainThreadContext.Instance, capturedDomain1Sync);
+
+                int hostRuns = 0;
+                MainThreadContext.Instance.Post(_ => hostRuns++, null);
+
+                int bclWrapperRuns = 0;
+                PostBclWrappedDomainCallback(asmName, capturedDomain1Sync, () => bclWrapperRuns++);
+
+                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true);
+                Assert.True(collected, "Collectible game domain must unload cleanly when a BCL wrapper (such as WebClient/AsyncOperation) queued a callback via the domain SynchronizationContext.");
+
+                // A late post to the disposed Domain 1 SynchronizationContext must be dropped.
+                int lateRuns = 0;
+                capturedDomain1Sync.Post(_ => lateRuns++, null);
+
+                // The reloaded domain gets a fresh SynchronizationContext and engine-internal
+                // generation-0 posts on MainThreadContext.Instance still execute.
+                var domain2Sync = System.Threading.SynchronizationContext.Current;
+                Assert.NotNull(domain2Sync);
+                Assert.NotSame(capturedDomain1Sync, domain2Sync);
+                int domain2Runs = 0;
+                domain2Sync.Post(_ => domain2Runs++, null);
+
+                MainThreadContext.Instance.RunPending();
+                Assert.Equal(1, hostRuns);
+                Assert.Equal(0, bclWrapperRuns);
+                Assert.Equal(0, lateRuns);
+                Assert.Equal(1, domain2Runs);
+            }
+            finally
+            {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(prevSync);
+                GameDomain.UnloadCurrent();
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        sealed class HostAsyncWrapper
+        {
+            public event EventHandler Completed;
+            readonly Action m_OnDispatch;
+            public HostAsyncWrapper(Action onDispatch) => m_OnDispatch = onDispatch;
+            public void Dispatch(object state)
+            {
+                m_OnDispatch?.Invoke();
+                Completed?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void PostBclWrappedDomainCallback(string asmName, System.Threading.SynchronizationContext domainSync, Action onDispatch)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var targetType = asm.GetType("SyncCtxProbeTarget", throwOnError: true);
+            var target = Activator.CreateInstance(targetType);
+            var handler = (EventHandler)Delegate.CreateDelegate(
+                typeof(EventHandler), target, targetType.GetMethod("OnDone", BindingFlags.Public | BindingFlags.Instance));
+            var wrapper = new HostAsyncWrapper(onDispatch);
+            wrapper.Completed += handler;
+            // SendOrPostCallback targets HostAsyncWrapper (non-domain type), matching
+            // System.Net.WebClient / AsyncOperation posting its own completion method while
+            // transitively holding a domain event handler.
+            domainSync.Post(wrapper.Dispatch, null);
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void SeedEditorGuiBridgeCustomEditor(string asmName)
         {

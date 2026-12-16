@@ -248,7 +248,7 @@ namespace UnityEngine
         }
 
         public static MainThreadAwaitable MainThreadAsync() =>
-            new MainThreadAwaitable(MainThreadContext.Instance, PlayerLoopDriver.MainThreadId);
+            new MainThreadAwaitable(MainThreadContext.Instance.GetCurrentDomainContext(), PlayerLoopDriver.MainThreadId);
 
         public static BackgroundThreadAwaitable BackgroundThreadAsync() =>
             new BackgroundThreadAwaitable(MainThreadContext.Instance, PlayerLoopDriver.MainThreadId);

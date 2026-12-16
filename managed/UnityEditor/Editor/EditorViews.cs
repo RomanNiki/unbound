@@ -338,6 +338,8 @@ namespace UnityEditor
             }
         }
 
+        internal IWindowBackend ExistingWindowBackend => m_WindowBackend;
+
         internal IWindowBackend windowBackend
         {
             [Unbound.ImplementedIn("6000.0")]
@@ -1256,6 +1258,8 @@ namespace UnityEditor.UIElements
         public object visualTree => m_Panel?.visualTree;
 
         internal Panel panel => m_Panel;
+
+        internal IMGUIContainer RootImguiContainer => imguiContainer;
 
         public virtual void OnCreate(IWindowModel model)
         {

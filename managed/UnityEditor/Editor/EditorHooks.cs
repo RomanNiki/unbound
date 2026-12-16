@@ -71,36 +71,73 @@ namespace UnityEditor
         {
             if (oldContext == null) return;
             s_SubToolbars.RemoveAll(t => t != null && Unbound.Runtime.GameDomain.BelongsTo(t.GetType(), oldContext));
-            if (get != null && get.m_Root != null)
-                StripDomainVisualTree(get.m_Root, oldContext);
+            if (get != null)
+            {
+                var backend = get.ExistingWindowBackend;
+                var protectedRootImgui = (backend as UnityEditor.UIElements.DefaultWindowBackend)?.RootImguiContainer;
+                var visualTree = backend?.visualTree as UnityEngine.UIElements.VisualElement;
+                if (visualTree != null)
+                    StripDomainVisualTree(visualTree, oldContext, protectedRootImgui);
+                if (get.m_Root != null && (visualTree == null || get.m_Root.hierarchy.parent == null))
+                    StripDomainVisualTree(get.m_Root, oldContext, null);
+            }
         }
 
-        static void StripDomainVisualTree(UnityEngine.UIElements.VisualElement root, System.Runtime.Loader.AssemblyLoadContext oldContext)
+        static T StripDomainDelegate<T>(T current, System.Runtime.Loader.AssemblyLoadContext oldContext, out bool removedAny) where T : Delegate
+        {
+            removedAny = false;
+            if (current == null) return null;
+            Delegate kept = null;
+            foreach (var item in current.GetInvocationList())
+            {
+                if (Unbound.Runtime.GameDomain.BelongsTo(item, oldContext))
+                {
+                    removedAny = true;
+                    continue;
+                }
+                kept = Delegate.Combine(kept, item);
+            }
+            return removedAny ? (T)kept : current;
+        }
+
+        static void StripDomainVisualTree(
+            UnityEngine.UIElements.VisualElement root,
+            System.Runtime.Loader.AssemblyLoadContext oldContext,
+            UnityEngine.UIElements.IMGUIContainer protectedRootImgui)
         {
             if (root == null) return;
+            StripElementDomainState(root, oldContext);
             for (int i = root.hierarchy.childCount - 1; i >= 0; i--)
             {
                 var child = root.hierarchy[i];
                 if (child == null) continue;
-                bool isDomain = Unbound.Runtime.GameDomain.BelongsTo(child.GetType(), oldContext);
-                if (!isDomain && child is UnityEngine.UIElements.IMGUIContainer ic
-                    && ic.m_OnGUIHandler != null
-                    && Unbound.Runtime.GameDomain.BelongsTo(ic.m_OnGUIHandler, oldContext))
+                bool removeChild = Unbound.Runtime.GameDomain.BelongsTo(child.GetType(), oldContext);
+                if (!removeChild && child is UnityEngine.UIElements.IMGUIContainer ic)
                 {
-                    ic.m_OnGUIHandler = null;
-                    isDomain = true;
+                    ic.m_OnGUIHandler = StripDomainDelegate(ic.m_OnGUIHandler, oldContext, out bool removedGui);
+                    if (removedGui && ic.m_OnGUIHandler == null && !ReferenceEquals(ic, protectedRootImgui))
+                        removeChild = true;
                 }
-                if (isDomain)
+                if (removeChild)
                 {
                     child.RemoveFromHierarchy();
                     continue;
                 }
-                if (child.userData != null && Unbound.Runtime.GameDomain.BelongsTo(child.userData.GetType(), oldContext))
-                    child.userData = null;
-                if (child.generateVisualContent != null && Unbound.Runtime.GameDomain.BelongsTo(child.generateVisualContent, oldContext))
-                    child.generateVisualContent = null;
-                StripDomainVisualTree(child, oldContext);
+                StripDomainVisualTree(child, oldContext, protectedRootImgui);
             }
+        }
+
+        static void StripElementDomainState(
+            UnityEngine.UIElements.VisualElement element,
+            System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (element is UnityEngine.UIElements.IMGUIContainer ic && ic.m_OnGUIHandler != null)
+                ic.m_OnGUIHandler = StripDomainDelegate(ic.m_OnGUIHandler, oldContext, out _);
+            if (element.userData != null && Unbound.Runtime.GameDomain.BelongsTo(element.userData.GetType(), oldContext))
+                element.userData = null;
+            if (element.generateVisualContent != null)
+                element.generateVisualContent = StripDomainDelegate(element.generateVisualContent, oldContext, out _);
+            element.m_UaCallbacks?.RemoveDomainCallbacks(oldContext);
         }
 
         [Unbound.EditorFaithful("repaints the main toolbar; Unbound draws no toolbar")]
