@@ -217,12 +217,13 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                     let err_total = state.console_counts.errors + state.console_counts.exceptions;
                     let mut err_buf = [0u8; 16];
-                    let err_text = format_prefixed_count("Err ", err_total, &mut err_buf);
-                    if widgets::pill_badge(
+                    let err_text = format_prefixed_count("", err_total, &mut err_buf);
+                    if widgets::icon_badge(
                         ui,
                         theme.sem_err_bg,
                         theme.sem_err,
                         theme.sem_err,
+                        Some(IconKind::Error),
                         err_text,
                         state.console_show_err,
                     )
@@ -233,16 +234,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     }
 
                     let mut warn_buf = [0u8; 16];
-                    let warn_text = format_prefixed_count(
-                        "Warn ",
-                        state.console_counts.warnings,
-                        &mut warn_buf,
-                    );
-                    if widgets::pill_badge(
+                    let warn_text =
+                        format_prefixed_count("", state.console_counts.warnings, &mut warn_buf);
+                    if widgets::icon_badge(
                         ui,
                         theme.sem_warn_bg,
                         theme.sem_warn,
                         theme.sem_warn,
+                        Some(IconKind::Warning),
                         warn_text,
                         state.console_show_warn,
                     )
@@ -254,12 +253,13 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                     let mut info_buf = [0u8; 16];
                     let info_text =
-                        format_prefixed_count("Info ", state.console_counts.logs, &mut info_buf);
-                    if widgets::pill_badge(
+                        format_prefixed_count("", state.console_counts.logs, &mut info_buf);
+                    if widgets::icon_badge(
                         ui,
                         theme.selected,
                         theme.text_2,
                         theme.border_strong,
+                        Some(IconKind::Info),
                         info_text,
                         state.console_show_info,
                     )

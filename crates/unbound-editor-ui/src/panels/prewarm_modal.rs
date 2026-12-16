@@ -207,7 +207,7 @@ impl PrewarmModalState {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(theme.elevated)
+                    .fill(theme.panel_alt)
                     .stroke(Stroke::new(1.0, theme.border_strong))
                     .corner_radius(CornerRadius::same(8))
                     .shadow(Shadow {
@@ -220,12 +220,16 @@ impl PrewarmModalState {
                     .show(ui, |ui| {
                         ui.set_width(modal_w);
 
-                        // Header row: title + elapsed time.
                         ui.horizontal(|ui| {
+                            crate::widgets::icon_widget(
+                                ui,
+                                20.,
+                                crate::widgets::IconKind::Download,
+                                theme.sem_prefab,
+                            );
                             ui.label(
-                                RichText::new("Importing Assets")
-                                    .font(FontId::proportional(15.0))
-                                    .strong()
+                                crate::theme::heading("Importing Assets")
+                                    .size(19.)
                                     .color(theme.text),
                             );
                             ui.with_layout(
@@ -288,7 +292,7 @@ impl PrewarmModalState {
                         };
                         ui.label(
                             RichText::new(asset_line)
-                                .font(FontId::monospace(11.0))
+                                .font(FontId::monospace(12.0))
                                 .color(theme.text_3),
                         );
 
@@ -300,7 +304,7 @@ impl PrewarmModalState {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Skipped assets load on demand.")
-                                    .font(FontId::proportional(11.0))
+                                    .font(FontId::proportional(12.0))
                                     .color(theme.text_3),
                             );
                             ui.with_layout(
@@ -345,7 +349,7 @@ fn paint_progress_bar(
     elapsed_ms: u64,
 ) {
     let width = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
     let radius = CornerRadius::same(5);
     let painter = ui.painter();
 

@@ -86,7 +86,7 @@ pub fn show_modal(ctx: &Context, state: &mut EditorState, bridge: &EditorBridge)
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_black_alpha(if theme.dark_mode { 135 } else { 70 }),
+                Color32::from_black_alpha(if theme.dark_mode { 165 } else { 70 }),
             );
             if resp.clicked() {
                 close_requested = true;
@@ -98,10 +98,10 @@ pub fn show_modal(ctx: &Context, state: &mut EditorState, bridge: &EditorBridge)
 
     egui::Area::new(Id::NULL.with("quick_search_modal"))
         .order(Order::Tooltip)
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 68.0))
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             egui::Frame::NONE
-                .fill(theme.elevated)
+                .fill(theme.panel_alt)
                 .stroke(Stroke::new(1.0, theme.border_strong))
                 .corner_radius(CornerRadius::same(8))
                 .shadow(Shadow {
@@ -187,11 +187,7 @@ fn render_search_body(
             } else {
                 format!("{} results", results.len())
             };
-            ui.label(
-                egui::RichText::new(count_txt)
-                    .size(10.5)
-                    .color(theme.text_3),
-            );
+            ui.label(egui::RichText::new(count_txt).size(12.).color(theme.text_3));
         });
     });
 
@@ -291,11 +287,7 @@ fn render_search_body(
         } else {
             "Up/Down Navigate  |  Enter Open"
         };
-        ui.label(
-            egui::RichText::new(hint_text)
-                .size(10.0)
-                .color(theme.text_3),
-        );
+        ui.label(egui::RichText::new(hint_text).size(12.).color(theme.text_3));
     });
 
     if let Some(idx) = execute_idx
