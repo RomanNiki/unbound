@@ -750,7 +750,7 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
         });
     });
 
-    let needle = search.trim().to_ascii_lowercase();
+    let needle = search.trim();
 
     egui::ScrollArea::both()
         .id_salt("light_explorer_table")
@@ -758,10 +758,10 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
             egui::Frame::NONE
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| match tab_idx {
-                    0 => show_light_explorer_lights(ui, &theme, state, bridge, &needle),
-                    1 => show_light_explorer_refl_probes(ui, &theme, state, bridge, &needle),
-                    2 => show_light_explorer_light_probes(ui, &theme, state, bridge, &needle),
-                    _ => show_light_explorer_emissives(ui, &theme, state, bridge, &needle),
+                    0 => show_light_explorer_lights(ui, &theme, state, bridge, needle),
+                    1 => show_light_explorer_refl_probes(ui, &theme, state, bridge, needle),
+                    2 => show_light_explorer_light_probes(ui, &theme, state, bridge, needle),
+                    _ => show_light_explorer_emissives(ui, &theme, state, bridge, needle),
                 });
         });
 
@@ -771,6 +771,14 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
     });
 }
 
+fn contains_name(text: &str, needle: &str) -> bool {
+    needle.is_empty()
+        || text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn show_light_explorer_lights(
     ui: &mut Ui,
     theme: &Theme,
@@ -778,21 +786,13 @@ fn show_light_explorer_lights(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let mut lights = state.light_explorer.lights.clone();
-    let mut dirty = false;
-
-    let matching_indices: Vec<usize> = lights
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            needle.is_empty()
-                || r.go_name.to_ascii_lowercase().contains(needle)
-                || r.go_path.to_ascii_lowercase().contains(needle)
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    if matching_indices.is_empty() {
+    let mut matching = state
+        .light_explorer
+        .lights
+        .iter_mut()
+        .filter(|r| contains_name(&r.go_name, needle) || contains_name(&r.go_path, needle))
+        .peekable();
+    if matching.peek().is_none() {
         ui.label(
             RichText::new("No Light components found in open scenes.")
                 .size(11.5)
@@ -822,10 +822,8 @@ fn show_light_explorer_lights(
             }
             ui.end_row();
 
-            for idx in matching_indices {
-                let row = &mut lights[idx];
+            for row in matching {
                 if ui.checkbox(&mut row.enabled, "").changed() {
-                    dirty = true;
                     bridge.send_command(
                         NativeGuiCommand::ComponentSetEnabled {
                             id: row.comp_id.clone(),
@@ -874,7 +872,6 @@ fn show_light_explorer_lights(
                         for (val, name) in [(1, "Directional"), (2, "Point"), (0, "Spot")] {
                             if ui.selectable_label(row.light_type == name, name).clicked() {
                                 row.light_type = name.into();
-                                dirty = true;
                                 bridge.send_command(
                                     NativeGuiCommand::PropertySet {
                                         target_id: row.comp_id.clone(),
@@ -896,7 +893,6 @@ fn show_light_explorer_lights(
                         for (val, name) in [(4, "Realtime"), (1, "Mixed"), (2, "Baked")] {
                             if ui.selectable_label(row.light_mode == name, name).clicked() {
                                 row.light_mode = name.into();
-                                dirty = true;
                                 bridge.send_command(
                                     NativeGuiCommand::PropertySet {
                                         target_id: row.comp_id.clone(),
@@ -913,7 +909,6 @@ fn show_light_explorer_lights(
 
                 let col_resp = ui.color_edit_button_rgba_unmultiplied(&mut row.color);
                 if col_resp.changed() {
-                    dirty = true;
                     bridge.coalesce_command(
                         format!("le_col::{}", row.comp_id),
                         NativeGuiCommand::PropertySet {
@@ -948,7 +943,6 @@ fn show_light_explorer_lights(
                     );
                 }
                 if int_resp.changed() {
-                    dirty = true;
                     let single_edit = !int_resp.dragged();
                     bridge.coalesce_command(
                         format!("le_int::{}", row.comp_id),
@@ -990,7 +984,6 @@ fn show_light_explorer_lights(
                         );
                     }
                     if rng_resp.changed() {
-                        dirty = true;
                         let single_edit = !rng_resp.dragged();
                         bridge.coalesce_command(
                             format!("le_rng::{}", row.comp_id),
@@ -1021,7 +1014,6 @@ fn show_light_explorer_lights(
                         for (val, name) in [(0, "None"), (1, "Hard"), (2, "Soft")] {
                             if ui.selectable_label(row.shadows == name, name).clicked() {
                                 row.shadows = name.into();
-                                dirty = true;
                                 bridge.send_command(
                                     NativeGuiCommand::PropertySet {
                                         target_id: row.comp_id.clone(),
@@ -1048,10 +1040,6 @@ fn show_light_explorer_lights(
                 ui.end_row();
             }
         });
-
-    if dirty {
-        state.light_explorer.lights = lights;
-    }
 }
 
 fn show_light_explorer_refl_probes(
@@ -1061,12 +1049,8 @@ fn show_light_explorer_refl_probes(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let mut probes = state.light_explorer.reflection_probes.clone();
-    let mut dirty = false;
-    if !probes
-        .iter()
-        .any(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
-    {
+    let probes = &mut state.light_explorer.reflection_probes;
+    if !probes.iter().any(|r| contains_name(&r.go_name, needle)) {
         ui.label(
             RichText::new("No ReflectionProbe components found in open scenes.")
                 .size(11.5)
@@ -1084,11 +1068,10 @@ fn show_light_explorer_refl_probes(
             }
             ui.end_row();
             for row in probes.iter_mut() {
-                if !needle.is_empty() && !row.go_name.to_ascii_lowercase().contains(needle) {
+                if !contains_name(&row.go_name, needle) {
                     continue;
                 }
                 if ui.checkbox(&mut row.enabled, "").changed() {
-                    dirty = true;
                     bridge.send_command(
                         NativeGuiCommand::ComponentSetEnabled {
                             id: row.comp_id.clone(),
@@ -1128,9 +1111,6 @@ fn show_light_explorer_refl_probes(
                 ui.end_row();
             }
         });
-    if dirty {
-        state.light_explorer.reflection_probes = probes;
-    }
 }
 
 fn show_light_explorer_light_probes(
@@ -1140,12 +1120,8 @@ fn show_light_explorer_light_probes(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let mut groups = state.light_explorer.light_probes.clone();
-    let mut dirty = false;
-    if !groups
-        .iter()
-        .any(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
-    {
+    let groups = &mut state.light_explorer.light_probes;
+    if !groups.iter().any(|r| contains_name(&r.go_name, needle)) {
         ui.label(
             RichText::new("No LightProbeGroup components found in open scenes.")
                 .size(11.5)
@@ -1163,11 +1139,10 @@ fn show_light_explorer_light_probes(
             }
             ui.end_row();
             for row in groups.iter_mut() {
-                if !needle.is_empty() && !row.go_name.to_ascii_lowercase().contains(needle) {
+                if !contains_name(&row.go_name, needle) {
                     continue;
                 }
                 if ui.checkbox(&mut row.enabled, "").changed() {
-                    dirty = true;
                     bridge.send_command(
                         NativeGuiCommand::ComponentSetEnabled {
                             id: row.comp_id.clone(),
@@ -1210,9 +1185,6 @@ fn show_light_explorer_light_probes(
                 ui.end_row();
             }
         });
-    if dirty {
-        state.light_explorer.light_probes = groups;
-    }
 }
 
 fn show_light_explorer_emissives(
@@ -1222,12 +1194,13 @@ fn show_light_explorer_emissives(
     bridge: &EditorBridge,
     needle: &str,
 ) {
-    let rows = state.light_explorer.emissives.clone();
-    let filtered: Vec<_> = rows
+    let mut filtered = state
+        .light_explorer
+        .emissives
         .iter()
-        .filter(|r| needle.is_empty() || r.go_name.to_ascii_lowercase().contains(needle))
-        .collect();
-    if filtered.is_empty() {
+        .filter(|r| contains_name(&r.go_name, needle))
+        .peekable();
+    if filtered.peek().is_none() {
         ui.label(
             RichText::new("No Static Emissive MeshRenderers found in open scenes.")
                 .size(11.5)
@@ -1396,7 +1369,7 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
         }
     });
 
-    let snap = state.frame_debugger_snapshot.clone();
+    let snap = state.frame_debugger_snapshot.as_ref();
     let (draw_calls, executed_draws, set_pass, pass_count, triangles, vertices) =
         if let Some(ref s) = snap {
             (
@@ -1504,11 +1477,13 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                             .id_salt(("fd_pass", pass.pass_index))
                             .default_open(true)
                             .show(ui, |ui| {
-                                let pass_events: Vec<&frame_debugger::FrameDebugDrawEvent> = snap
-                                    .events
-                                    .iter()
-                                    .filter(|e| e.pass_index == pass.pass_index)
-                                    .collect();
+                                // Capture events are ordered by pass. Use its contiguous range
+                                // even when the step limit skipped rendering some draws.
+                                let start = pass.first_event.saturating_sub(1) as usize;
+                                let end = start
+                                    .saturating_add(pass.draw_count as usize)
+                                    .min(snap.events.len());
+                                let pass_events = snap.events.get(start..end).unwrap_or_default();
                                 if pass_events.is_empty() {
                                     ui.label(
                                         RichText::new("(Clear / no draw calls)")
