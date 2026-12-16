@@ -751,7 +751,7 @@ pub(crate) fn preferences_panel(
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.bg)
+                    .fill(theme.panel_alt)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
@@ -819,7 +819,7 @@ pub(crate) fn preferences_panel(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    ui.set_max_width(ui.available_width().min(780.0));
+                    ui.set_max_width(ui.available_width().min(960.0));
 
                     // Header bar
                     ui.horizontal(|ui| {
@@ -827,9 +827,8 @@ pub(crate) fn preferences_panel(
                         widgets::icon_widget(ui, 18.0, section.icon(), theme.sem_prefab);
                         if wide {
                             ui.label(
-                                RichText::new(section.display_name())
-                                    .size(16.0)
-                                    .strong()
+                                crate::theme::heading(section.display_name())
+                                    .size(19.)
                                     .color(theme.text),
                             );
                         } else {
@@ -916,7 +915,7 @@ fn show_general_section(ui: &mut Ui, state: &mut EditorState, theme: &Theme) -> 
         widgets::property_row(ui, theme, "Auto Refresh", false, |ui| {
             let prev = state.preferences.general.auto_refresh;
             egui::ComboBox::from_id_salt("pref_auto_refresh")
-                .width(230.0)
+                .width(ui.available_width().max(60.))
                 .icon(widgets::combo_arrow)
                 .selected_text(prev.display_name())
                 .show_ui(ui, |ui| {
@@ -934,7 +933,7 @@ fn show_general_section(ui: &mut Ui, state: &mut EditorState, theme: &Theme) -> 
         widgets::property_row(ui, theme, "Script Changes While Playing", false, |ui| {
             let prev = state.preferences.general.script_changes_while_playing;
             egui::ComboBox::from_id_salt("pref_script_changes_play")
-                .width(230.0)
+                .width(ui.available_width().max(60.))
                 .icon(widgets::combo_arrow)
                 .selected_text(prev.display_name())
                 .show_ui(ui, |ui| {
@@ -983,7 +982,7 @@ fn show_general_section(ui: &mut Ui, state: &mut EditorState, theme: &Theme) -> 
         widgets::property_row(ui, theme, "Interaction Mode", false, |ui| {
             let prev = state.preferences.general.interaction_mode;
             egui::ComboBox::from_id_salt("pref_interaction_mode")
-                .width(230.0)
+                .width(ui.available_width().max(60.))
                 .icon(widgets::combo_arrow)
                 .selected_text(prev.display_name())
                 .show_ui(ui, |ui| {
@@ -2748,10 +2747,10 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
     // Total width units: 15.0u main block + 0.5u gap + 3.0u nav/arrow cluster = 18.5u
     let total_units = 18.5f32;
     let gap_px = 3.0f32;
-    let avail_w = ui.available_width().clamp(666.0, 1120.0);
+    let avail_w = ui.available_width().clamp(666.0, 1440.0);
     let unit_w = (avail_w + gap_px) / total_units - gap_px;
-    let key_h = (unit_w * 0.72).clamp(22.0, 34.0);
-    let row_gap = 3.5f32;
+    let key_h = (unit_w * 0.72).clamp(22.0, 39.0);
+    let row_gap = 5.0f32;
     let total_h = 6.0 * key_h + 5.0 * row_gap + 4.0;
     let board_w = total_units * (unit_w + gap_px) - gap_px;
 
@@ -2953,21 +2952,21 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
                     .unwrap_or(KeyVisualStatus::Unbound);
                 let sel = selected_key == Some(sk);
                 let (bg, text_c, stroke_c) = match status {
-                    KeyVisualStatus::Unbound => (theme.elevated, theme.text_2, theme.border),
+                    KeyVisualStatus::Unbound => (theme.chrome, theme.text_2, theme.border_strong),
                     KeyVisualStatus::Global => (
                         blend_color(theme.panel, KEY_COLOR_GLOBAL, 0.27),
-                        theme.text,
-                        KEY_COLOR_GLOBAL,
+                        theme.sem_prefab,
+                        blend_color(theme.border, theme.sem_prefab, 0.38),
                     ),
                     KeyVisualStatus::Contextual => (
                         blend_color(theme.panel, KEY_COLOR_CONTEXTUAL, 0.27),
-                        theme.text,
-                        KEY_COLOR_CONTEXTUAL,
+                        theme.sem_ok,
+                        blend_color(theme.border, theme.sem_ok, 0.38),
                     ),
                     KeyVisualStatus::Conflict => (
                         blend_color(theme.panel, KEY_COLOR_CONFLICT, 0.27),
-                        theme.text,
-                        KEY_COLOR_CONFLICT,
+                        theme.sem_warn,
+                        blend_color(theme.border, theme.sem_warn, 0.38),
                     ),
                 };
                 let bg = if resp.hovered() {
@@ -3062,7 +3061,14 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
             stroke,
             egui::StrokeKind::Inside,
         );
-        let font_size = if label.len() > 3 && w < 44. { 10. } else { 12. };
+        if !is_selected {
+            ui.painter().hline(
+                rect.left() + 3.0..=rect.right() - 3.,
+                rect.bottom() - 2.,
+                Stroke::new(2., border),
+            );
+        }
+        let font_size = if label.len() > 3 && w < 44. { 10. } else { 13. };
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,

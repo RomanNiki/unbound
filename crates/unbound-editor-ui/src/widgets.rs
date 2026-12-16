@@ -455,6 +455,21 @@ pub fn icon_menu(
 }
 
 /// Toolbar text toggle button (e.g. `Pivot` / `Center`, `Local` / `Global`).
+/// Reserve a separate row for commands so long forms can scroll independently.
+pub(crate) fn action_footer(ui: &mut Ui, theme: &Theme, id: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Panel::bottom(ui.scope_id().with(id))
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme.chrome)
+                .inner_margin(egui::Margin::symmetric(12, 7)),
+        )
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 27.;
+            ui.horizontal_wrapped(body);
+        });
+}
+
 pub fn toolbar_text_btn(
     ui: &mut Ui,
     theme: &Theme,
@@ -1981,6 +1996,18 @@ pub fn pill_badge(
     text: &str,
     active: bool,
 ) -> Response {
+    icon_badge(ui, bg, fg, border, None, text, active)
+}
+
+pub(crate) fn icon_badge(
+    ui: &mut Ui,
+    bg: Color32,
+    fg: Color32,
+    border: Color32,
+    icon: Option<IconKind>,
+    text: &str,
+    active: bool,
+) -> Response {
     let eff_bg = if active { bg } else { Color32::TRANSPARENT };
     let eff_fg = if active {
         fg
@@ -1990,7 +2017,9 @@ pub fn pill_badge(
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), FontId::monospace(11.), eff_fg);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 20.0), Sense::click());
+    let extra = if icon.is_some() { 18. } else { 0. };
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(galley.size().x + 14.0 + extra, 22.0), Sense::click());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(
             rect,
@@ -2006,11 +2035,19 @@ pub fn pill_badge(
             ),
             egui::StrokeKind::Inside,
         );
+        if let Some(kind) = icon {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.left_center() + vec2(13., 0.), vec2(14., 14.)),
+                kind,
+                eff_fg,
+            );
+        }
         ui.painter().text(
-            rect.center(),
+            rect.center() + vec2(extra * 0.5, 0.),
             Align2::CENTER_CENTER,
             text,
-            FontId::monospace(10.5),
+            FontId::monospace(11.),
             eff_fg,
         );
     }

@@ -294,9 +294,20 @@ fn show_physics_collision_matrix(
     egui::Frame::NONE
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.physics_debug.matrix_is_2d, false, "3D Physics");
-                ui.selectable_value(&mut state.physics_debug.matrix_is_2d, true, "2D Physics");
+            ui.horizontal_wrapped(|ui| {
+                for (two_d, label) in [(false, "3D Physics"), (true, "2D Physics")] {
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        theme,
+                        state.physics_debug.matrix_is_2d == two_d,
+                        label,
+                        label,
+                    )
+                    .clicked()
+                    {
+                        state.physics_debug.matrix_is_2d = two_d;
+                    }
+                }
             });
             let key = if state.physics_debug.matrix_is_2d {
                 "physics2d"
@@ -369,6 +380,37 @@ pub fn show_occlusion_culling(ui: &mut Ui, state: &mut EditorState, bridge: &Edi
         });
     });
 
+    if state.occlusion_state.active_tab == 1 {
+        widgets::action_footer(ui, &theme, "occlusion_actions", |ui| {
+            if ui.button("Clear").clicked() {
+                bridge.send_command(
+                    NativeGuiCommand::OcclusionClear,
+                    "Clear Occlusion Culling",
+                    RefreshFlags::NONE,
+                );
+                state.toast("Occlusion Culling data cleared");
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
+                        .fill(theme.sem_play)
+                        .corner_radius(theme.small_radius()),
+                )
+                .clicked()
+            {
+                bridge.send_command(
+                    NativeGuiCommand::OcclusionBake {
+                        smallest_occluder: state.occlusion_state.smallest_occluder,
+                        smallest_hole: state.occlusion_state.smallest_hole,
+                        backface_threshold: state.occlusion_state.backface_threshold,
+                    },
+                    "Bake Occlusion Culling",
+                    RefreshFlags::NONE,
+                );
+                state.toast("Baking Occlusion Culling...");
+            }
+        });
+    }
     egui::ScrollArea::vertical()
         .id_salt("occlusion_culling_scroll")
         .show(ui, |ui| {
@@ -378,7 +420,7 @@ pub fn show_occlusion_culling(ui: &mut Ui, state: &mut EditorState, bridge: &Edi
                     ui.spacing_mut().item_spacing.y = 8.0;
                     match state.occlusion_state.active_tab {
                         0 => show_occlusion_object_tab(ui, &theme, state, bridge),
-                        1 => show_occlusion_bake_tab(ui, &theme, state, bridge),
+                        1 => show_occlusion_bake_tab(ui, &theme, state),
                         _ => show_occlusion_visualization_tab(ui, &theme, state, bridge),
                     }
                 });
@@ -588,12 +630,7 @@ fn show_occlusion_object_tab(
     }
 }
 
-fn show_occlusion_bake_tab(
-    ui: &mut Ui,
-    theme: &Theme,
-    state: &mut EditorState,
-    bridge: &EditorBridge,
-) {
+fn show_occlusion_bake_tab(ui: &mut Ui, theme: &Theme, state: &mut EditorState) {
     ui.set_max_width(ui.available_width().min(640.));
     section_heading(ui, theme, "Bake Settings");
 
@@ -626,38 +663,6 @@ fn show_occlusion_bake_tab(
         state.occlusion_state.smallest_hole = 0.25;
         state.occlusion_state.backface_threshold = 100.0;
     }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button("Clear").clicked() {
-            bridge.send_command(
-                NativeGuiCommand::OcclusionClear,
-                "Clear Occlusion Culling",
-                RefreshFlags::NONE,
-            );
-            state.toast("Occlusion Culling data cleared");
-        }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
-                    .fill(theme.sem_play)
-                    .corner_radius(theme.small_radius()),
-            )
-            .clicked()
-        {
-            bridge.send_command(
-                NativeGuiCommand::OcclusionBake {
-                    smallest_occluder: state.occlusion_state.smallest_occluder,
-                    smallest_hole: state.occlusion_state.smallest_hole,
-                    backface_threshold: state.occlusion_state.backface_threshold,
-                },
-                "Bake Occlusion Culling",
-                RefreshFlags::NONE,
-            );
-            state.toast("Baking Occlusion Culling...");
-        }
-    });
 
     if !state.occlusion_state.has_baked_data {
         ui.weak("No baked data");

@@ -115,6 +115,24 @@ pub(super) fn show(
                     (r + c < n).then_some((r, c))
                 });
             let painter = ui.painter();
+            let top = rect.with_max_y(origin.y);
+            painter.rect_filled(top, 2, theme.chrome);
+            painter.text(
+                top.left_center() + vec2(6., 0.),
+                Align2::LEFT_CENTER,
+                "Layer",
+                FontId::proportional(12.),
+                theme.text_2,
+            );
+            painter.vline(origin.x - 1., rect.y_range(), Stroke::new(1., theme.border));
+            for r in 0..n {
+                let region = cell(r, 0);
+                painter.hline(
+                    rect.left()..=rect.right(),
+                    region.bottom() - 0.5,
+                    Stroke::new(1., theme.border_subtle),
+                );
+            }
             if let Some((r, c)) = hover {
                 let tile = cell(r, c);
                 painter.rect_filled(
@@ -173,7 +191,7 @@ pub(super) fn show(
                     let edge = if response.hovered() || response.has_focus() {
                         theme.text
                     } else if checked {
-                        theme.sem_prefab
+                        theme.sem_prefab.lerp_to_gamma(theme.selected, 0.65)
                     } else {
                         theme.border_strong
                     };
@@ -186,7 +204,7 @@ pub(super) fn show(
                     );
                     if checked {
                         let p = square.center();
-                        let stroke = Stroke::new(1.7, theme.text);
+                        let stroke = Stroke::new(1.5, theme.sem_prefab);
                         painter.line_segment([p + vec2(-4., 0.), p + vec2(-1., 3.)], stroke);
                         painter.line_segment([p + vec2(-1., 3.), p + vec2(4., -3.)], stroke);
                     }

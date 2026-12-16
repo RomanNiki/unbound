@@ -38,11 +38,12 @@ pub fn nav_item(ui: &mut Ui, t: &Theme, icon: Icon, name: &str, active: bool) ->
         egui::Sense::click(),
     );
     if active || r.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            t.small_radius(),
-            if active { t.selected_strong } else { t.hover },
-        );
+        ui.painter()
+            .rect_filled(rect, 2, if active { t.selected } else { t.hover });
+    }
+    if active {
+        ui.painter()
+            .rect_filled(rect.with_max_x(rect.left() + 3.), 0, t.sem_prefab);
     }
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     widgets::paint_icon(
@@ -68,7 +69,11 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
         egui::Panel::left("platforms")
             .exact_size(crate::theme::SETTINGS_RAIL)
             .resizable(false)
-            .frame(egui::Frame::NONE.fill(t.bg).inner_margin(Margin::same(8)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel_alt)
+                    .inner_margin(Margin::same(8)),
+            )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.;
                 ui.add_space(5.);
@@ -101,6 +106,12 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                 .inner_margin(Margin::same(12)),
         )
         .show(ui, |ui| {
+            let editable = matches!(s.status.phase, unbound_mcp::SessionPhase::Edit);
+            if matches!(s.build_selected_platform.as_str(), "Android" | "iOS") {
+                widgets::action_footer(ui, &t, "build_actions", |ui| {
+                    ui.add_enabled_ui(editable, |ui| build_actions(ui, &t, s, b));
+                });
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .id_salt("platform_settings")
@@ -116,7 +127,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                             .find(|(n, _)| *n == s.build_selected_platform)
                             .unwrap();
                         widgets::icon_widget(ui, 20., *icon, t.sem_prefab);
-                        ui.label(RichText::new(*name).size(16.).strong().color(t.text));
+                        ui.label(crate::theme::heading(name).size(19.).color(t.text));
                         if !wide
                             && ui
                                 .add(widgets::action_button(&t, "Player Settings"))
@@ -136,7 +147,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                             s.settings_dirty = true;
                         }
                     });
-                    let editable = matches!(s.status.phase, unbound_mcp::SessionPhase::Edit);
+
                     if !editable {
                         ui.colored_label(t.text_2, "Return to Edit mode to change build settings.");
                     }
@@ -145,7 +156,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                         settings_card(ui, &t, "Player Settings", |ui| {
                             platform_defines(ui, &t, s, b)
                         });
-                        settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s, b));
+                        settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s));
                     });
                     if s.build_job.is_some()
                         && ui
@@ -363,7 +374,7 @@ fn all_enabled_scenes_must_exist() {
     assert!(scene_error(&list).is_some());
 }
 
-fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
+fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState) {
     let o = &mut s.build_options;
     let platform = s.build_selected_platform.as_str();
     match platform {
@@ -402,7 +413,11 @@ fn build_options(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) 
         }
     }
     toggle(ui, t, "Debug Build", &mut o.debug);
-    ui.add_space(4.);
+}
+
+fn build_actions(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
+    let o = &mut s.build_options;
+    let platform = s.build_selected_platform.as_str();
     let running = s.build_job.as_ref().is_some_and(|j| j.result.is_none());
     let blocked = if running {
         Some("A build is already running.")

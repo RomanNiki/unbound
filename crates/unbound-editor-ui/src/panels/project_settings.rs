@@ -60,7 +60,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.bg)
+                    .fill(theme.panel_alt)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
@@ -108,7 +108,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.set_max_width(ui.available_width().min(780.));
+                    ui.set_max_width(ui.available_width().min(960.));
                     ui.horizontal(|ui| {
                         let section = state.settings_active_section;
                         widgets::icon_widget(ui, 18., category_icon(section), theme.sem_prefab);
@@ -1691,7 +1691,7 @@ pub(super) fn settings_card(ui: &mut Ui, theme: &Theme, title: &str, body: impl 
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(13.0).strong().color(theme.text));
+            ui.label(crate::theme::heading(title).size(14.).color(theme.text));
             ui.separator();
             ui.spacing_mut().item_spacing.y = 5.0;
             body(ui);

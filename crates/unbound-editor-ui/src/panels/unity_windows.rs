@@ -67,14 +67,51 @@ pub fn show_lighting(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                 state.lighting_state.active_tab = idx;
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Refresh").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false)
+                .clicked()
+            {
                 bridge.request_native(NativeGuiRequest::RenderSettings);
                 bridge.request_native(NativeGuiRequest::LightingState);
             }
         });
     });
 
+    if state.lighting_state.active_tab == 0 {
+        widgets::action_footer(ui, &theme, "lighting_actions", |ui| {
+            if ui.button("Clear Baked Data").clicked() {
+                bridge.send_command(
+                    NativeGuiCommand::LightingClear,
+                    "Clear Baked Lighting",
+                    RefreshFlags::NONE,
+                );
+                state.toast("Baked lighting cleared");
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Generate Lighting")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(theme.sem_play)
+                    .corner_radius(theme.small_radius()),
+                )
+                .clicked()
+            {
+                state.status_bg_progress.active = true;
+                state.status_bg_progress.determinate = false;
+                state.status_bg_progress.fraction = 0.5;
+                state.status_bg_progress.task_label = "Baking Lighting (GI)".into();
+                state.status_bg_progress.detail_label = "Running Lightmapping.Bake()...".into();
+                bridge.send_command(
+                    NativeGuiCommand::LightingBake,
+                    "Generate Lighting",
+                    RefreshFlags::NONE,
+                );
+            }
+        });
+    }
     egui::ScrollArea::vertical()
         .id_salt("lighting_scroll")
         .show(ui, |ui| {
@@ -264,42 +301,6 @@ fn show_lighting_scene_tab(
                     ambient_occlusion: Some(ao),
                 },
                 "Toggle Ambient Occlusion",
-                RefreshFlags::NONE,
-            );
-        }
-    });
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button("Clear Baked Data").clicked() {
-            bridge.send_command(
-                NativeGuiCommand::LightingClear,
-                "Clear Baked Lighting",
-                RefreshFlags::NONE,
-            );
-            state.toast("Baked lighting cleared");
-        }
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Generate Lighting")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(theme.sem_play)
-                .corner_radius(theme.small_radius()),
-            )
-            .clicked()
-        {
-            state.status_bg_progress.active = true;
-            state.status_bg_progress.determinate = false;
-            state.status_bg_progress.fraction = 0.5;
-            state.status_bg_progress.task_label = "Baking Lighting (GI)".into();
-            state.status_bg_progress.detail_label = "Running Lightmapping.Bake()...".into();
-            bridge.send_command(
-                NativeGuiCommand::LightingBake,
-                "Generate Lighting",
                 RefreshFlags::NONE,
             );
         }
@@ -657,7 +658,7 @@ fn show_lighting_baked_maps_tab(ui: &mut Ui, theme: &Theme, state: &EditorState)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 for hdr in ["Index", "Resolution", "Color", "Directional", "ShadowMask"] {
-                    ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
+                    ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
                 }
                 ui.end_row();
                 for lm in &state.lighting_state.lightmaps {
@@ -743,8 +744,10 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
         ui.allocate_ui(vec2(140.0, 22.0), |ui| {
             widgets::search_field(ui, &theme, &mut search, "Filter...");
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Refresh").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false)
+                .clicked()
+            {
                 bridge.request_native(NativeGuiRequest::LightExplorerState);
             }
         });
@@ -801,10 +804,11 @@ fn show_light_explorer_lights(
         return;
     }
 
+    let spacing = ((ui.available_width() - 760.) / 9.).clamp(12., 48.);
     egui::Grid::new("light_explorer_lights_grid")
         .num_columns(9)
         .striped(true)
-        .spacing([10.0, 4.0])
+        .spacing([spacing, 8.0])
         .min_col_width(34.0)
         .show(ui, |ui| {
             for hdr in [
@@ -818,7 +822,7 @@ fn show_light_explorer_lights(
                 "Shadows",
                 "Actions",
             ] {
-                ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
+                ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
             }
             ui.end_row();
 
@@ -1064,7 +1068,7 @@ fn show_light_explorer_refl_probes(
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for hdr in ["On", "Name", "Mode", "Resolution", "Intensity", "Actions"] {
-                ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
+                ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
             }
             ui.end_row();
             for row in probes.iter_mut() {
@@ -1135,7 +1139,7 @@ fn show_light_explorer_light_probes(
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for hdr in ["On", "Name", "Probes", "Actions"] {
-                ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
+                ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
             }
             ui.end_row();
             for row in groups.iter_mut() {
@@ -1214,7 +1218,7 @@ fn show_light_explorer_emissives(
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
             for hdr in ["GameObject", "Material", "Emission", "Actions"] {
-                ui.label(RichText::new(hdr).size(10.5).strong().color(theme.text_3));
+                ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
             }
             ui.end_row();
             for row in filtered {
@@ -2468,7 +2472,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                     ))
                                     .num_columns(4)
                                     .striped(true)
-                                    .spacing([10.0, 4.0])
+                                    .spacing([12.0, 6.0])
                                     .show(ui, |ui| {
                                         ui.label(RichText::new("#").size(10.5).color(theme.text_3));
                                         ui.label(
@@ -2693,6 +2697,87 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
         });
     });
 
+    let wide = ui.available_width() >= 930.;
+    let selected_id = ui.scope_id().with(("mixer_group", sel_idx));
+    let mut selected = ui.data(|d| d.get_temp::<usize>(selected_id)).unwrap_or(0);
+    if wide {
+        egui::Panel::left(ui.scope_id().with("mixers"))
+            .exact_size(198.)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.panel_alt)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("mixer_tree")
+                    .show(ui, |ui| {
+                        section_heading(ui, &theme, "Mixers");
+                        for (i, m) in state.audio_mixer_state.mixers.iter().enumerate() {
+                            if super::build_profiles::nav_item(
+                                ui,
+                                &theme,
+                                IconKind::Mixer,
+                                &m.name,
+                                i == sel_idx,
+                            ) {
+                                state.audio_mixer_state.selected_mixer_idx = i;
+                            }
+                        }
+                        if let Some(m) = state.audio_mixer_state.mixers.get(sel_idx) {
+                            section_heading(ui, &theme, "Groups");
+                            for (i, g) in m.groups.iter().enumerate() {
+                                if super::build_profiles::nav_item(
+                                    ui,
+                                    &theme,
+                                    IconKind::Audio,
+                                    &g.name,
+                                    i == selected,
+                                ) {
+                                    selected = i;
+                                    ui.data_mut(|d| d.insert_temp(selected_id, i));
+                                }
+                            }
+                        }
+                        mixer_snapshots(ui, &theme, state, bridge, sel_idx);
+                    });
+            });
+        if let Some(g) = state
+            .audio_mixer_state
+            .mixers
+            .get(sel_idx)
+            .and_then(|m| m.groups.get(selected))
+        {
+            egui::Panel::right(ui.scope_id().with("mixer_inspector"))
+                .exact_size(252.)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .inner_margin(Margin::same(10)),
+                )
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("group_info")
+                        .show(ui, |ui| {
+                            section_heading(ui, &theme, &g.name);
+                            ui.label(&g.path);
+                            kv_row(ui, &theme, "Volume", &format!("{:+.1} dB", g.volume_db));
+                            kv_row(ui, &theme, "Pitch", &format!("{:.2}", g.pitch));
+                            kv_row(ui, &theme, "Mute", if g.muted { "On" } else { "Off" });
+                            kv_row(ui, &theme, "Solo", if g.solo { "On" } else { "Off" });
+                            section_heading(ui, &theme, "Effects");
+                            kv_row(
+                                ui,
+                                &theme,
+                                "Bypass",
+                                if g.bypass_effects { "On" } else { "Off" },
+                            );
+                        });
+                });
+        }
+    }
     egui::ScrollArea::vertical()
         .id_salt("audio_mixer_scroll")
         .show(ui, |ui| {
@@ -2784,24 +2869,43 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                     let mixer_path = &mixer.path;
                                     let mixer_name = &mixer.name;
                                     let any_solo = mixer.groups.iter().any(|g| g.solo);
-                                    for group in &mut mixer.groups {
+                                    for (index, group) in mixer.groups.iter_mut().enumerate() {
                                         let effective_audible =
                                             !group.muted && (!any_solo || group.solo);
                                         let mut grp_changed = false;
                                         egui::Frame::NONE
-                                            .fill(theme.panel_alt)
+                                            .fill(if wide && index == selected {
+                                                theme.selected
+                                            } else {
+                                                theme.panel_alt
+                                            })
                                             .stroke(Stroke::new(1.0, theme.border))
                                             .corner_radius(theme.small_radius())
                                             .inner_margin(Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.set_width(110.);
                                                 ui.vertical_centered(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&group.name)
-                                                            .size(11.5)
-                                                            .strong()
-                                                            .color(theme.text),
-                                                    );
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                crate::theme::heading(&group.name)
+                                                                    .color(theme.text),
+                                                            )
+                                                            .truncate()
+                                                            .sense(if wide {
+                                                                Sense::click()
+                                                            } else {
+                                                                Sense::hover()
+                                                            }),
+                                                        )
+                                                        .on_hover_text(&group.path)
+                                                        .clicked()
+                                                    {
+                                                        selected = index;
+                                                        ui.data_mut(|d| {
+                                                            d.insert_temp(selected_id, index)
+                                                        });
+                                                    }
                                                     ui.add_space(4.0);
                                                     ui.horizontal(|ui| {
                                                         if vertical_db_fader(
@@ -2923,36 +3027,8 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                             });
                         });
 
-                    // Snapshots row (when a mixer asset has snapshots)
-                    if let Some(mixer) = state.audio_mixer_state.mixers.get(sel_idx)
-                        && !mixer.snapshots.is_empty()
-                    {
-                        ui.add_space(10.0);
-                        section_heading(ui, &theme, "Snapshots");
-                        ui.horizontal_wrapped(|ui| {
-                            for snap in &mixer.snapshots {
-                                if widgets::toolbar_text_btn(
-                                    ui,
-                                    &theme,
-                                    snap.active,
-                                    &snap.name,
-                                    "Transition immediately to this snapshot",
-                                )
-                                .clicked()
-                                {
-                                    bridge.send_command(
-                                        NativeGuiCommand::AudioMixerSnapshotSet {
-                                            mixer_path: mixer.path.clone(),
-                                            mixer_name: mixer.name.clone(),
-                                            snapshot: snap.name.clone(),
-                                            time: 0.2,
-                                        },
-                                        format!("Transition Snapshot {}", snap.name),
-                                        RefreshFlags::NONE,
-                                    );
-                                }
-                            }
-                        });
+                    if !wide {
+                        mixer_snapshots(ui, &theme, state, bridge, sel_idx);
                     }
 
                     // Live Scene AudioSources table
@@ -2969,7 +3045,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                         egui::Grid::new("audio_sources_grid")
                             .num_columns(7)
                             .striped(true)
-                            .spacing([10.0, 4.0])
+                            .spacing([12.0, 6.0])
                             .show(ui, |ui| {
                                 for hdr in [
                                     "On",
@@ -2981,7 +3057,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                     "Actions",
                                 ] {
                                     ui.label(
-                                        RichText::new(hdr).size(10.5).strong().color(theme.text_3),
+                                        crate::theme::heading(hdr).size(12.).color(theme.text_3),
                                     );
                                 }
                                 ui.end_row();
@@ -3061,6 +3137,46 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
         });
 }
 
+fn mixer_snapshots(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &EditorState,
+    bridge: &EditorBridge,
+    sel_idx: usize,
+) {
+    // Snapshots row (when a mixer asset has snapshots)
+    if let Some(mixer) = state.audio_mixer_state.mixers.get(sel_idx)
+        && !mixer.snapshots.is_empty()
+    {
+        ui.add_space(10.0);
+        section_heading(ui, &theme, "Snapshots");
+        ui.horizontal_wrapped(|ui| {
+            for snap in &mixer.snapshots {
+                if widgets::toolbar_text_btn(
+                    ui,
+                    &theme,
+                    snap.active,
+                    &snap.name,
+                    "Transition immediately to this snapshot",
+                )
+                .clicked()
+                {
+                    bridge.send_command(
+                        NativeGuiCommand::AudioMixerSnapshotSet {
+                            mixer_path: mixer.path.clone(),
+                            mixer_name: mixer.name.clone(),
+                            snapshot: snap.name.clone(),
+                            time: 0.2,
+                        },
+                        format!("Transition Snapshot {}", snap.name),
+                        RefreshFlags::NONE,
+                    );
+                }
+            }
+        });
+    }
+}
+
 const METER_HEIGHT: f32 = 184.;
 fn db_fraction(db: f32) -> f32 {
     ((db + 80.) / 86.).clamp(0., 1.)
@@ -3123,7 +3239,7 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
         );
 
         let thumb_y = track.bottom() - fill_h;
-        let thumb = Rect::from_center_size(pos2(rect.center().x, thumb_y), vec2(22.0, 8.0));
+        let thumb = Rect::from_center_size(pos2(rect.center().x, thumb_y), vec2(22.0, 10.0));
         painter.rect(
             thumb,
             CornerRadius::same(3),
@@ -3134,6 +3250,11 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
             },
             Stroke::new(1.0, theme.border_strong),
             egui::StrokeKind::Inside,
+        );
+        painter.hline(
+            thumb.left() + 3.0..=thumb.right() - 3.,
+            thumb.center().y,
+            Stroke::new(1., theme.text_3),
         );
     }
     resp.on_hover_text("Drag to adjust volume (-80..+6 dB). Double-click to reset to 0 dB.");
@@ -3182,14 +3303,18 @@ fn stereo_vu_meter(ui: &mut Ui, theme: &Theme, peak_l: f32, peak_r: f32) {
             } else {
                 theme.sem_ok
             };
-            painter.rect_filled(
-                Rect::from_min_max(
-                    pos2(x0, inner.bottom() - h),
-                    pos2(x0 + bar_w, inner.bottom()),
-                ),
-                CornerRadius::same(1),
-                col,
-            );
+            let mut y = inner.bottom();
+            while y > inner.bottom() - h {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(x0, (y - 4.).max(inner.bottom() - h)),
+                        pos2(x0 + bar_w, y),
+                    ),
+                    0,
+                    col,
+                );
+                y -= 5.;
+            }
         }
     }
 }
@@ -3239,8 +3364,10 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
                 RefreshFlags::NONE,
             );
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Refresh").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false)
+                .clicked()
+            {
                 bridge.request_native(NativeGuiRequest::NavMeshState);
             }
             let badge = if state.nav_state.has_data {
@@ -3255,6 +3382,51 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
         });
     });
 
+    if state.navigation_state.active_tab == 0 {
+        widgets::action_footer(ui, &theme, "navigation_actions", |ui| {
+            if ui.button("Clear").clicked() {
+                bridge.send_command(
+                    NativeGuiCommand::NavMeshClear,
+                    "Clear NavMesh",
+                    RefreshFlags::NONE,
+                );
+                state.toast("NavMesh cleared");
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
+                        .fill(theme.sem_play)
+                        .corner_radius(theme.small_radius()),
+                )
+                .clicked()
+            {
+                state.nav_state.show_overlay = true;
+                bridge.send_command(
+                    NativeGuiCommand::EditorCameraSet {
+                        patch: Box::new(EditorCameraPatch {
+                            show_navmesh: Some(true),
+                            ..Default::default()
+                        }),
+                    },
+                    "Show NavMesh Overlay",
+                    RefreshFlags::NONE,
+                );
+                bridge.send_command(
+                    NativeGuiCommand::NavMeshBake {
+                        agent_radius: state.nav_agent_radius,
+                        agent_height: state.nav_agent_height,
+                        agent_slope: state.nav_max_slope,
+                        agent_climb: state.nav_step_height,
+                        static_only: state.nav_state.static_only,
+                        collect_geometry: state.nav_state.collect_geometry,
+                    },
+                    "Bake NavMesh",
+                    RefreshFlags::NONE,
+                );
+                state.toast("Baking NavMesh...");
+            }
+        });
+    }
     egui::ScrollArea::vertical()
         .id_salt("navigation_scroll")
         .show(ui, |ui| {
@@ -3263,7 +3435,7 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     match state.nav_state.active_tab {
-                        0 => show_navigation_bake_tab(ui, &theme, state, bridge),
+                        0 => show_navigation_bake_tab(ui, &theme, state),
                         1 => show_navigation_object_tab(ui, &theme, state, bridge),
                         _ => show_navigation_areas_tab(ui, &theme, state, bridge),
                     }
@@ -3271,12 +3443,7 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
         });
 }
 
-fn show_navigation_bake_tab(
-    ui: &mut Ui,
-    theme: &Theme,
-    state: &mut EditorState,
-    bridge: &EditorBridge,
-) {
+fn show_navigation_bake_tab(ui: &mut Ui, theme: &Theme, state: &mut EditorState) {
     ui.set_max_width(ui.available_width().min(680.));
     section_heading(ui, theme, "Baked Agent Size");
 
@@ -3345,52 +3512,6 @@ fn show_navigation_bake_tab(
 
     widgets::property_row(ui, theme, "Navigation Static Only", false, |ui| {
         ui.checkbox(&mut state.nav_state.static_only, "");
-    });
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button("Clear").clicked() {
-            bridge.send_command(
-                NativeGuiCommand::NavMeshClear,
-                "Clear NavMesh",
-                RefreshFlags::NONE,
-            );
-            state.toast("NavMesh cleared");
-        }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
-                    .fill(theme.sem_play)
-                    .corner_radius(theme.small_radius()),
-            )
-            .clicked()
-        {
-            state.nav_state.show_overlay = true;
-            bridge.send_command(
-                NativeGuiCommand::EditorCameraSet {
-                    patch: Box::new(EditorCameraPatch {
-                        show_navmesh: Some(true),
-                        ..Default::default()
-                    }),
-                },
-                "Show NavMesh Overlay",
-                RefreshFlags::NONE,
-            );
-            bridge.send_command(
-                NativeGuiCommand::NavMeshBake {
-                    agent_radius: state.nav_agent_radius,
-                    agent_height: state.nav_agent_height,
-                    agent_slope: state.nav_max_slope,
-                    agent_climb: state.nav_step_height,
-                    static_only: state.nav_state.static_only,
-                    collect_geometry: state.nav_state.collect_geometry,
-                },
-                "Bake NavMesh",
-                RefreshFlags::NONE,
-            );
-            state.toast("Baking NavMesh...");
-        }
     });
 
     if state.nav_state.has_data {
@@ -3688,14 +3809,26 @@ pub use super::profiler::show_profiler;
 pub(crate) fn panel_header(ui: &mut Ui, theme: &Theme, title: &str, content: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(theme.chrome)
-        .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(24.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(title).size(13.).strong().color(theme.text));
+                ui.spacing_mut().item_spacing.x = 4.;
+                let icon = match title {
+                    "Lighting" => IconKind::Light,
+                    "Light Explorer" => IconKind::Bulb,
+                    "Frame Debugger" => IconKind::Camera,
+                    "Animation" => IconKind::Animation,
+                    "Audio Mixer" => IconKind::Mixer,
+                    "Navigation" => IconKind::Navigation,
+                    "Physics Debugger" => IconKind::Gizmo,
+                    "Occlusion Culling" => IconKind::ViewTool,
+                    _ => IconKind::Layout,
+                };
+                ui.horizontal(|ui| {
+                    widgets::icon_widget(ui, 16., icon, theme.sem_prefab);
+                    ui.label(crate::theme::heading(title).color(theme.text));
+                });
                 ui.separator();
                 content(ui);
             });
@@ -3703,8 +3836,13 @@ pub(crate) fn panel_header(ui: &mut Ui, theme: &Theme, title: &str, content: imp
 }
 
 pub(crate) fn section_heading(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text).size(13.).strong().color(theme.text));
-    ui.separator();
+    egui::Frame::NONE
+        .fill(theme.chrome)
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(crate::theme::heading(text).color(theme.text));
+        });
 }
 
 pub(crate) fn kv_row(ui: &mut Ui, theme: &Theme, k: &str, v: &str) {
