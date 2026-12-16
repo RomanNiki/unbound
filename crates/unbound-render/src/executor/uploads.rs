@@ -948,10 +948,16 @@ impl UnityRenderer {
         if self.batch.pending_gles_uploads.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut self.batch.pending_gles_uploads);
+        let mut queued = std::mem::take(&mut self.batch.pending_gles_uploads);
         self.batch.pending_gles_upload_bytes = 0;
-        for upload in queued {
+        for upload in queued.drain(..) {
             self.apply_inner(upload);
+        }
+        if self.batch.pending_gles_uploads.is_empty() {
+            if queued.capacity() > Self::MAX_PENDING_GLES_UPLOADS {
+                queued.shrink_to(Self::MAX_PENDING_GLES_UPLOADS);
+            }
+            self.batch.pending_gles_uploads = queued;
         }
     }
 

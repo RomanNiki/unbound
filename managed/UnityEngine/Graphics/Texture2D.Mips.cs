@@ -573,9 +573,13 @@ namespace UnityEngine
             // answers an unreadable compressed import's too: tests/projects/texturecompression
             // SmoothUnreadable.raw).
             if (SourceCrunch) return CrunchArchive().ToArray();
-            if (SourceBlocks) return (byte[])CurrentBlocks().Clone();
+            if (SourceBlocks)
+            {
+                var blocks = CurrentBlocks();
+                if (blocks != null) return (byte[])blocks.Clone();
+            }
             if (m_SourceRaw != null) return (byte[])m_SourceRaw.Clone();
-            if (!m_IsReadable)
+            if (!m_IsReadable && KeepUnreadableCpuCopy)
             {
                 if (m_UnreadableRaw != null) return (byte[])m_UnreadableRaw.Clone();
                 if (m_AssetGuid != null)
@@ -583,9 +587,10 @@ namespace UnityEngine
                     FetchImportedPixels();
                     if (m_Pixels != null || m_Hdr != null)
                     {
-                        m_UnreadableRaw = EncodeMipChain();
+                        var encoded = EncodeMipChain();
+                        m_UnreadableRaw = encoded;
                         DropIfNotReadable();
-                        return (byte[])m_UnreadableRaw.Clone();
+                        return (byte[])encoded.Clone();
                     }
                 }
             }

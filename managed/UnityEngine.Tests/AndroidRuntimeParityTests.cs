@@ -765,5 +765,73 @@ public static class HashShimProbe
             Assert.Equal(new[] { 0, 2, 1 }, mesh.GetIndices(0));
             UnityEngine.Object.DestroyImmediate(mesh);
         }
+
+        [Fact]
+        public void Texture2D_StandaloneNonReadable_GetRawThrowsUnityException_CopyBlocksFallsBackToGpu_AndReadableClonesRawBytes()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                // 1. Standalone non-readable uncompressed texture: GetRawTextureData throws UnityException (not NRE).
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+                var standaloneUncomp = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+                standaloneUncomp.Apply(false, makeNoLongerReadable: true);
+                Assert.Throws<UnityException>(() => standaloneUncomp.GetRawTextureData());
+                UnityEngine.Object.DestroyImmediate(standaloneUncomp);
+
+                // 2. Standalone non-readable block-compressed texture whose GPU handle exists:
+                //    CPU blocks dropped -> GetRawTextureData throws UnityException, CopyBlocks falls back to gpuCopy.
+                var src = new Texture2D(4, 4, TextureFormat.DXT1, false);
+                var dst = new Texture2D(4, 4, TextureFormat.DXT1, false);
+                src.LoadRawTextureData(new byte[8]);
+                dst.LoadRawTextureData(new byte[8]);
+                src.m_NativeHandle = 1001;
+                dst.m_NativeHandle = 1002;
+                src.Apply(false, makeNoLongerReadable: true);
+                dst.Apply(false, makeNoLongerReadable: true);
+                Assert.Throws<UnityException>(() => src.GetRawTextureData());
+                bool gpuCopied = false;
+                Texture2D.CopyBlocks(src, 0, 0, 0, -1, -1, dst, 0, 0, 0, () => gpuCopied = true, allLevels: true);
+                Assert.True(gpuCopied);
+                src.m_NativeHandle = 0;
+                dst.m_NativeHandle = 0;
+                UnityEngine.Object.DestroyImmediate(src);
+                UnityEngine.Object.DestroyImmediate(dst);
+
+                // 3. Readable Texture2D loaded from YNode.RawBytes does not alias the cached node buffer.
+                var cachedBytes = new byte[4 * 4 * 4];
+                cachedBytes[0] = 0x11;
+                cachedBytes[1] = 0x22;
+                cachedBytes[2] = 0x33;
+                cachedBytes[3] = 0xFF;
+                var texBody = Map(
+                    ("m_Name", Scalar("ReadableTex")),
+                    ("m_Width", Scalar("4")),
+                    ("m_Height", Scalar("4")),
+                    ("m_TextureFormat", Scalar(((int)TextureFormat.RGBA32).ToString())),
+                    ("m_MipCount", Scalar("1")),
+                    ("m_IsReadable", Scalar("1")),
+                    ("_typelessdata", new YNode { Kind = YKind.Scalar, RawBytes = cachedBytes }));
+                var readable = new Texture2D(1, 1);
+                readable.ReadSerialized(texBody, null);
+                readable.LoadRawTextureData(new byte[4 * 4 * 4]);
+                Assert.Equal(0x11, cachedBytes[0]);
+                Assert.Equal(0x22, cachedBytes[1]);
+                Assert.Equal(0x33, cachedBytes[2]);
+                UnityEngine.Object.DestroyImmediate(readable);
+
+                // 4. BuiltinReaders.HexArray decodes pre-decoded YNode.RawBytes directly.
+                var rawU16 = new byte[] { 0x01, 0x00, 0x02, 0x01 };
+                var decoded = (ushort[])BuiltinReaders.HexArray(rawU16, typeof(ushort));
+                Assert.Equal(new ushort[] { 1, 258 }, decoded);
+            }
+            finally
+            {
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

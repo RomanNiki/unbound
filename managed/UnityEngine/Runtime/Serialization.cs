@@ -1191,9 +1191,12 @@ namespace Unbound.Runtime
             if (node.Kind == YKind.Scalar && hexElement)
             {
                 // Arrays of primitives and enums may be written as one hex string of their
-                // little-endian bytes. Avoid allocating `T[]` via `Array.CreateInstance` when
-                // deserializing `List<T>` so NativeAOT builds without `TEnum[]` metadata succeed.
-                var values = BuiltinReaders.HexArray(node.Scalar, elementType, typedArray: collectionType.IsArray);
+                // little-endian bytes (or pre-decoded directly into RawBytes by YBinary). Avoid
+                // allocating `T[]` via `Array.CreateInstance` when deserializing `List<T>` so
+                // NativeAOT builds without `TEnum[]` metadata succeed.
+                var values = node.RawBytes != null
+                    ? BuiltinReaders.HexArray(node.RawBytes, elementType, typedArray: collectionType.IsArray)
+                    : BuiltinReaders.HexArray(node.AsString(), elementType, typedArray: collectionType.IsArray);
                 if (collectionType.IsArray)
                     return values;
                 count = values.Count;
@@ -2315,6 +2318,28 @@ namespace Unbound.Runtime
             var bytes = new byte[count * size];
             for (int i = 0; i < bytes.Length; i++)
                 bytes[i] = byte.Parse(hex.AsSpan(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            return HexArrayFromBytes(bytes, elementType, stored, code, size, typedArray);
+        }
+
+        internal static Array HexArray(byte[] rawBytes, Type elementType, bool typedArray = true)
+        {
+            var stored = elementType.IsEnum ? Enum.GetUnderlyingType(elementType) : elementType;
+            var code = Type.GetTypeCode(stored);
+            int size = code switch
+            {
+                TypeCode.Boolean or TypeCode.Byte or TypeCode.SByte => 1,
+                TypeCode.Char or TypeCode.Int16 or TypeCode.UInt16 => 2,
+                TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Single => 4,
+                TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double => 8,
+                _ => System.Runtime.InteropServices.Marshal.SizeOf(stored),
+            };
+            return HexArrayFromBytes(rawBytes ?? Array.Empty<byte>(), elementType, stored, code, size, typedArray);
+        }
+
+        static Array HexArrayFromBytes(byte[] bytes, Type elementType, Type stored, TypeCode code, int size, bool typedArray)
+        {
+            int count = size > 0 ? bytes.Length / size : 0;
+            int byteCount = count * size;
             if (!typedArray)
             {
                 var boxed = new object[count];
@@ -2349,12 +2374,12 @@ namespace Unbound.Runtime
             else if (elementType.IsEnum)
             {
                 var raw = Array.CreateInstance(stored, count);
-                Buffer.BlockCopy(bytes, 0, raw, 0, bytes.Length);
+                Buffer.BlockCopy(bytes, 0, raw, 0, byteCount);
                 for (int i = 0; i < count; i++) array.SetValue(Enum.ToObject(elementType, raw.GetValue(i)), i);
             }
             else
             {
-                Buffer.BlockCopy(bytes, 0, array, 0, bytes.Length);
+                Buffer.BlockCopy(bytes, 0, array, 0, byteCount);
             }
             return array;
         }

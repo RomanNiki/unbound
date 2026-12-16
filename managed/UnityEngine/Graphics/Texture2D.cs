@@ -1554,8 +1554,8 @@ namespace UnityEngine
             var sourceBytes = body.HexBytes("m_SourceTextureData");
             ResetCrunch();
             m_BlockCellsDirty = false;
-            m_SourceRaw = sourceBytes.Length > 0 ? sourceBytes : null;
             m_IsReadable = body.Bool("m_IsReadable");
+            m_SourceRaw = sourceBytes.Length > 0 ? (m_IsReadable ? (byte[])sourceBytes.Clone() : sourceBytes) : null;
             m_FrozenMipmapLimit = -1;
             // Files written before the setting's rename keep its former name.
             m_IgnoreMipmapLimit = body.Bool("m_IgnoreMipmapLimit", body.Bool("m_IgnoreMasterTextureLimit"));
@@ -1590,7 +1590,7 @@ namespace UnityEngine
                 int levelSize = Texture2DTexels.Size(m_Format, m_Width, m_Height);
                 if (levelSize > 0 && bytes.Length >= levelSize)
                 {
-                    m_Raw = bytes;
+                    m_Raw = m_IsReadable ? (byte[])bytes.Clone() : bytes;
                 }
                 else if (!ReadSerializedBlocks(bytes))
                 {
@@ -1628,7 +1628,9 @@ namespace UnityEngine
                 return false;
             }
             m_Format = format == TextureFormat.BC6H || BlockFormats.IsAstcHdr(format) ? TextureFormat.RGBAHalf : TextureFormat.RGBA32;
-            m_SourceRaw = bytes.Length == total ? bytes : bytes[..total];
+            m_SourceRaw = bytes.Length == total
+                ? (m_IsReadable ? (byte[])bytes.Clone() : bytes)
+                : bytes[..total];
             // The pixels are decoded when first read.
             m_BlockCellsDirty = m_IsReadable;
             return true;

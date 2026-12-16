@@ -30,6 +30,7 @@ pub struct SurfacePresenter {
     overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
     surface_dirty: bool,
+    is_gles: bool,
     last_presented_frame: Option<u64>,
     pipeline_cache: Option<Arc<VulkanPipelineCache>>,
     pipelines: Pipelines,
@@ -75,6 +76,7 @@ impl SurfacePresenter {
             ..Default::default()
         });
         let pipelines = Pipelines::new(&resources.device, resources.pipeline_cache.clone());
+        let is_gles = resources.adapter.get_info().backend == wgpu::Backend::Gl;
         Ok(Self {
             adapter: resources.adapter.clone(),
             device: resources.device.clone(),
@@ -85,6 +87,7 @@ impl SurfacePresenter {
             overlay_format,
             present_mode,
             surface_dirty: false,
+            is_gles,
             last_presented_frame: None,
             pipeline_cache: resources.pipeline_cache.clone(),
             pipelines,
@@ -273,7 +276,7 @@ impl SurfacePresenter {
             }
             self.queue.submit([encoder.finish()]);
         };
-        if self.adapter.get_info().backend == wgpu::Backend::Gl {
+        if self.is_gles {
             device.with_gles_context_pinned(do_submit);
         } else {
             do_submit();

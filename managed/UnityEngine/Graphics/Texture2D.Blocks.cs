@@ -529,7 +529,14 @@ namespace UnityEngine
             }
             if (!ValidateBlockCopy(src, srcMip, srcX, srcY, srcWidth, srcHeight, dst, dstMip, dstX, dstY)) return;
             if (srcWidth >= 0) { gpuCopy(); return; }
-            if (!CopyBlockData(src, srcMip, dst, dstMip, allLevels)) return;
+            if (!CopyBlockData(src, srcMip, dst, dstMip, allLevels))
+            {
+                // Standalone players drop CPU-side block bytes for non-readable textures after
+                // GPU upload; fall back to GPU-to-GPU CopyTexture instead of silently skipping.
+                if (src.CurrentBlocks() == null || dst.CurrentBlocks() == null)
+                    gpuCopy();
+                return;
+            }
             // The renderer's copy follows the blocks.
             dst.m_PixelsDirty = true;
             dst.Upload();
