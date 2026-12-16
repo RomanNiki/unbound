@@ -1840,27 +1840,59 @@ pub unsafe extern "C" fn unbound_android_call(
                 width: u32,
                 height: u32,
                 data: String,
+                #[serde(default)]
+                floats: bool,
+                #[serde(default)]
+                eac16: bool,
             }
-            let decoded: anyhow::Result<Vec<u8>> =
-                serde_json::from_str::<DecodeBlocksReq>(&req_str)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| {
-                        let blocks = crate::bundles::decode_base64(&r.data)?;
-                        unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+            let decoded: anyhow::Result<Vec<u8>> = serde_json::from_str::<DecodeBlocksReq>(
+                &req_str,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|r| {
+                let blocks = crate::bundles::decode_base64(&r.data)?;
+                if r.floats {
+                    anyhow::bail!(
+                        "unsupported Android float block texture decode for format {} ({}x{})",
+                        r.format,
+                        r.width,
+                        r.height
+                    );
+                }
+                if r.eac16 {
+                    let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
+                    unbound_bundle::bundle::decode_eac_norm_rgba_f32(
+                        r.format,
+                        &blocks,
+                        r.width as usize,
+                        r.height as usize,
+                        measured,
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed decoding eac16 block format {} ({}x{})",
                             r.format,
-                            &blocks,
-                            r.width as usize,
-                            r.height as usize,
+                            r.width,
+                            r.height
                         )
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "failed decoding block format {} ({}x{})",
-                                r.format,
-                                r.width,
-                                r.height
-                            )
-                        })
-                    });
+                    })
+                } else {
+                    unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+                        r.format,
+                        &blocks,
+                        r.width as usize,
+                        r.height as usize,
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed decoding block format {} ({}x{})",
+                            r.format,
+                            r.width,
+                            r.height
+                        )
+                    })
+                }
+            });
             match decoded {
                 Ok(rgba) => {
                     let reply = serde_json::json!({
@@ -2187,8 +2219,12 @@ pub unsafe extern "C" fn unbound_android_call_binary(
     }
 }
 
-/// Decodes a Unity block-compressed texture level (BC/ETC2/ASTC/DXT) to RGBA8 via direct binary
-/// FFI without Base64-in-JSON overhead.
+/// Tracks whether the active project's compat profile selects the measured runtime EAC16 encoder.
+static MEASURED_RUNTIME_ENCODER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Decodes a Unity block-compressed texture level (BC/ETC2/ASTC/DXT) to RGBA8 — or unsigned EAC
+/// (`flags == 0x2`, `eac16`) to normalized RGBA `f32` — via direct binary FFI without JSON overhead.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
     format: i32,
@@ -2208,20 +2244,33 @@ pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
         unsafe { *out_buf = NativeBuffer::from_vec(msg) };
         return 1;
     }
-    if flags != 0 {
-        let msg = format!(
-            "unsupported Android block texture decode flags 0x{flags:x} for format {format} ({width}x{height})"
-        );
-        unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
-        return 1;
-    }
     let slice = unsafe { std::slice::from_raw_parts(blocks, blocks_len as usize) };
-    match unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
-        format,
-        slice,
-        width as usize,
-        height as usize,
-    ) {
+    let decoded = match flags {
+        0 => unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+            format,
+            slice,
+            width as usize,
+            height as usize,
+        ),
+        2 => {
+            let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
+            unbound_bundle::bundle::decode_eac_norm_rgba_f32(
+                format,
+                slice,
+                width as usize,
+                height as usize,
+                measured,
+            )
+        }
+        _ => {
+            let msg = format!(
+                "unsupported Android block texture decode flags 0x{flags:x} for format {format} ({width}x{height})"
+            );
+            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+            return 1;
+        }
+    };
+    match decoded {
         Some(rgba) => {
             unsafe { *out_buf = NativeBuffer::from_vec(rgba) };
             0
@@ -3397,6 +3446,13 @@ mod android_coreclr {
                 .map(|s| s.unity_path.clone())
                 .unwrap_or_default();
 
+            let parsed_ver = manifest
+                .unity_version
+                .parse::<unbound_compat::UnityVersion>()
+                .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
+            let measured_eac = unbound_compat::TextureCompressionRules::for_version(parsed_ver)
+                .measured_runtime_encoder;
+            super::MEASURED_RUNTIME_ENCODER.store(measured_eac, Ordering::Relaxed);
             set_android_display_size(screen_width.max(1) as i32, screen_height.max(1) as i32);
             let cfg = BootConfigJson {
                 data_dir: data_dir.to_string_lossy().into_owned(),
@@ -4423,7 +4479,30 @@ mod tests {
         assert_eq!(out.length, 4 * 4 * 4);
         unsafe { unbound_android_free_buffer(out) };
 
-        // Non-zero flags (float/eac16) must fail loudly instead of returning RGBA8 bytes.
+        // eac16 (flags = 2) on EAC_R (format 41) decodes normalized RGBA f32 (16 bytes/texel).
+        let eac_r = [128u8, 13, 255, 255, 255, 255, 255, 255];
+        let mut eac_out = NativeBuffer::empty();
+        let rc_eac = unsafe {
+            unbound_android_texture_decode_blocks(
+                41,
+                4,
+                4,
+                2,
+                eac_r.as_ptr(),
+                eac_r.len() as i64,
+                &mut eac_out,
+            )
+        };
+        assert_eq!(rc_eac, 0, "expected EAC_R eac16 4x4 decode to succeed");
+        assert_eq!(eac_out.length, 4 * 4 * 16);
+        let first_r = unsafe {
+            let bytes = std::slice::from_raw_parts(eac_out.data, 4);
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        };
+        assert!((first_r - 33200.0 / 65535.0).abs() < 1e-6);
+        unsafe { unbound_android_free_buffer(eac_out) };
+
+        // Unsupported float flag (flags = 1) must still fail loudly.
         let mut err_out = NativeBuffer::empty();
         let rc_flags = unsafe {
             unbound_android_texture_decode_blocks(

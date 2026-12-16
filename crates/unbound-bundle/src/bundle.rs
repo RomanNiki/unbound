@@ -1755,6 +1755,100 @@ pub fn decode_unity_blocks_to_rgba8(
     Some(out)
 }
 
+/// Decodes one unsigned EAC (`EAC_R` = 41 or `EAC_RG` = 43) level into normalized RGBA `f32`
+/// little-endian bytes (`[r, g, 0.0, 1.0]` per texel), matching `unbound-assets::texture::etc`'s
+/// 11-bit EAC GPU upload precision.
+pub fn decode_eac_norm_rgba_f32(
+    format: i32,
+    blocks: &[u8],
+    width: usize,
+    height: usize,
+    measured: bool,
+) -> Option<Vec<u8>> {
+    const EAC_TABLES: [[i32; 4]; 16] = [
+        [-3, -6, -9, -15],
+        [-3, -7, -10, -13],
+        [-2, -5, -8, -13],
+        [-2, -4, -6, -13],
+        [-3, -6, -8, -12],
+        [-3, -7, -9, -11],
+        [-4, -7, -8, -11],
+        [-3, -5, -8, -11],
+        [-2, -6, -8, -10],
+        [-2, -5, -8, -10],
+        [-2, -4, -8, -10],
+        [-2, -5, -7, -10],
+        [-3, -4, -7, -10],
+        [-1, -2, -3, -10],
+        [-4, -6, -8, -9],
+        [-3, -5, -7, -9],
+    ];
+    let channels = match format {
+        41 => 1usize, // TextureFormat.EAC_R
+        43 => 2usize, // TextureFormat.EAC_RG
+        _ => return None,
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let block_bytes = channels * 8;
+    let columns = width.div_ceil(4);
+    let rows = height.div_ceil(4);
+    if blocks.len() < columns.checked_mul(rows)?.checked_mul(block_bytes)? {
+        return None;
+    }
+    let eac_11 = |block: &[u8], x: usize, y: usize| -> u16 {
+        let table = usize::from(block[1] & 0x0f);
+        let multiplier = i32::from(block[1] >> 4);
+        let bits = u64::from_be_bytes([
+            0, 0, block[2], block[3], block[4], block[5], block[6], block[7],
+        ]);
+        let index = ((bits >> ((15 - (x * 4 + y)) * 3)) & 7) as usize;
+        let neg = EAC_TABLES[table];
+        let modifier = if index < 4 {
+            neg[index]
+        } else {
+            -neg[index - 4] - 1
+        };
+        let base = i32::from(block[0]);
+        let raw = (base * 8 + 4 + modifier * if multiplier == 0 { 1 } else { multiplier * 8 })
+            .clamp(0, 2047) as u32;
+        if measured {
+            const SCALE_NUMERATOR: u32 = 65567;
+            const SCALE_DENOMINATOR: u32 = 2048;
+            ((raw * SCALE_NUMERATOR + SCALE_DENOMINATOR / 2) / SCALE_DENOMINATOR) as u16
+        } else {
+            ((raw * 65535 + 1023) / 2047) as u16
+        }
+    };
+
+    let pixel_count = width.checked_mul(height)?;
+    let mut out = vec![0u8; pixel_count.checked_mul(16)?];
+    for (i, block) in blocks.chunks_exact(block_bytes).enumerate() {
+        let bx = (i % columns) * 4;
+        let by = (i / columns) * 4;
+        if by >= height {
+            break;
+        }
+        for y in 0..4.min(height - by) {
+            for x in 0..4.min(width - bx) {
+                let red = f32::from(eac_11(&block[0..8], x, y)) / 65535.0;
+                let green = if channels == 2 {
+                    f32::from(eac_11(&block[8..16], x, y)) / 65535.0
+                } else {
+                    0.0
+                };
+                let at = ((by + y) * width + bx + x) * 16;
+                out[at..at + 4].copy_from_slice(&red.to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&green.to_le_bytes());
+                out[at + 8..at + 12].copy_from_slice(&0.0f32.to_le_bytes());
+                out[at + 12..at + 16].copy_from_slice(&1.0f32.to_le_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
 fn decode_texture(format: i32, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
     decode_unity_blocks_to_rgba8(format, data, width, height)
 }
