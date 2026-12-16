@@ -4338,6 +4338,31 @@ pub fn compress_astc_4x4(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     astc::compress(rgba, width, height, bcn::BlockFormat::Astc4x4)
 }
 
+/// Compresses one RGBA8 2D mip level into the requested LDR mobile block format
+/// (LDR ASTC 4×4..12×12, ETC1, ETC2 RGB/RGBA1/RGBA8, or EAC R/RG).
+/// Returns `None` for non-LDR or desktop BC formats or if `rgba` is too short.
+pub fn compress_ldr_block_level(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: BlockFormat,
+    quality: i32,
+) -> Option<Vec<u8>> {
+    let expected = width.max(1) as usize * height.max(1) as usize * 4;
+    if rgba.len() < expected {
+        return None;
+    }
+    if format.is_astc() && !format.is_astc_hdr() {
+        return Some(
+            astc::Encoder::new(format, quality.clamp(0, 100), 0).compress(rgba, width, height),
+        );
+    }
+    if format.is_etc() {
+        return Some(etc::compress_level(rgba, width, height, format));
+    }
+    None
+}
+
 /// sRGB-encoded byte to linear float.
 fn srgb_to_linear_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();

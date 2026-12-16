@@ -729,18 +729,262 @@ fn build_monoscript_doc(path_id: i64, meta: &ScriptMetaInput) -> Document {
     }
 }
 
-fn synthesize_texture_and_sprites(
+const BUILD_TARGET_IOS: i32 = 9;
+const BUILD_TARGET_ANDROID: i32 = 13;
+
+fn texture_importer_for_target(
     s: &RuntimeState,
+    target_platform: i32,
+) -> unbound_assets::texture::TextureImporter {
+    let mut importer = s.current_texture_importer();
+    // SBP bundle serialization writes the target platform's own GPU block format directly;
+    // avoid generating a redundant desktop BC7 fallback during bundle builds.
+    importer.compress = false;
+    match target_platform {
+        BUILD_TARGET_ANDROID => {
+            importer.build_target = "Android".to_string();
+            importer.normal_maps_xyz = true;
+            importer.mobile_compression_bypass =
+                Some(unbound_assets::texture::MobileCompressionBypass::NONE);
+        }
+        BUILD_TARGET_IOS => {
+            importer.build_target = "iPhone".to_string();
+            importer.normal_maps_xyz = true;
+            importer.mobile_compression_bypass =
+                Some(unbound_assets::texture::MobileCompressionBypass::NONE);
+        }
+        2 | 5 | 19 | 24 => {
+            importer.build_target = "Standalone".to_string();
+            importer.normal_maps_xyz = false;
+        }
+        _ => {}
+    }
+    importer
+}
+
+fn is_bundle_decodable_ldr_block_format(format: unbound_assets::texture::BlockFormat) -> bool {
+    use unbound_assets::texture::BlockFormat;
+    !format.is_astc_hdr() && format != BlockFormat::Bc6h
+}
+
+fn block_format_fits_2d_dimensions(
+    format: unbound_assets::texture::BlockFormat,
+    width: u32,
+    height: u32,
+    mip_count: usize,
+) -> bool {
+    if width == 0 || height == 0 || mip_count == 0 {
+        return false;
+    }
+    let full_chain = (u32::BITS - width.max(height).leading_zeros()) as usize;
+    if mip_count > full_chain {
+        return false;
+    }
+    let is_pot = width.is_power_of_two() && height.is_power_of_two();
+    if format.is_astc() {
+        return mip_count == 1 || is_pot;
+    }
+    if format == unbound_assets::texture::BlockFormat::Etc1 {
+        return width % 4 == 0 && height % 4 == 0 && is_pot;
+    }
+    width % 4 == 0 && height % 4 == 0 && (mip_count == 1 || is_pot)
+}
+
+fn expected_compressed_mip_bytes(
+    format: unbound_assets::texture::BlockFormat,
+    width: u32,
+    height: u32,
+) -> usize {
+    let block = format.footprint() as usize;
+    let bytes = format.block_bytes();
+    (width as usize).div_ceil(block).max(1) * (height as usize).div_ceil(block).max(1) * bytes
+}
+
+fn select_fallback_mobile_block_format(
+    imported: &unbound_assets::texture::ImportedTexture,
+    target_platform: i32,
+    mip_count: usize,
+) -> Option<unbound_assets::texture::BlockFormat> {
+    use unbound_assets::texture::BlockFormat;
+    let s = &imported.settings;
+    if imported.format != unbound_assets::texture::TextureFormat::Rgba8
+        || s.shape != unbound_assets::texture::TextureShape::Texture2D
+        || imported.layers.max(1) != 1
+        || (s.uncompressed && s.explicit_format.is_none())
+    {
+        return None;
+    }
+
+    match target_platform {
+        BUILD_TARGET_IOS => {
+            if let Some(explicit) = s.explicit_format {
+                let fmt = BlockFormat::from_unity_format(explicit as i32)?;
+                if (fmt.is_astc() || fmt.is_etc())
+                    && is_bundle_decodable_ldr_block_format(fmt)
+                    && block_format_fits_2d_dimensions(
+                        fmt,
+                        imported.width,
+                        imported.height,
+                        mip_count,
+                    )
+                {
+                    return Some(fmt);
+                }
+                return None;
+            }
+            if imported.width < 4 || imported.height < 4 {
+                return None;
+            }
+            let fmt = match s.compression {
+                2 => BlockFormat::Astc4x4,
+                3 => BlockFormat::Astc8x8,
+                _ => BlockFormat::Astc6x6,
+            };
+            block_format_fits_2d_dimensions(fmt, imported.width, imported.height, mip_count)
+                .then_some(fmt)
+        }
+        BUILD_TARGET_ANDROID => {
+            // `TextureImporter` already encodes every measured Android format into
+            // `imported.blocks`. When default Android compression is ETC1 on an opaque mipless
+            // NPOT multiple-of-4 texture, fall back to ETC2_RGB / ETC2_RGBA8 so bundles do not
+            // balloon to uncompressed RGBA32.
+            if s.explicit_format.is_some() || imported.width < 4 || imported.height < 4 {
+                return None;
+            }
+            let fmt = if imported.has_alpha
+                && s.texture_type != unbound_assets::texture::TextureType::NormalMap
+            {
+                BlockFormat::Etc2Rgba8
+            } else {
+                BlockFormat::Etc2Rgb
+            };
+            block_format_fits_2d_dimensions(fmt, imported.width, imported.height, mip_count)
+                .then_some(fmt)
+        }
+        _ => None,
+    }
+}
+
+fn encode_bundle_texture_payload(
+    imports: &unbound_assets::AssetCache,
+    imported: &mut unbound_assets::texture::ImportedTexture,
+    file: &Path,
+    target_platform: i32,
+) -> Result<(i32, usize, Vec<u8>)> {
+    let image_count = imported.layers.max(1);
+    let is_2d_single = imported.settings.shape == unbound_assets::texture::TextureShape::Texture2D
+        && image_count == 1;
+
+    // Fast path: reuse target-compressed GPU blocks already computed & cached by TextureImporter.
+    if is_2d_single
+        && !imported.blocks_top_down
+        && imported.format == unbound_assets::texture::TextureFormat::Rgba8
+        && let Some(ref blocks) = imported.blocks
+        && is_bundle_decodable_ldr_block_format(blocks.format)
+        && block_format_fits_2d_dimensions(
+            blocks.format,
+            imported.width,
+            imported.height,
+            blocks.mips.len(),
+        )
+    {
+        let mut sizes_valid = true;
+        let mut total_bytes = 0usize;
+        for (mip_idx, mip_bytes) in blocks.mips.iter().enumerate() {
+            let mw = (imported.width >> mip_idx).max(1);
+            let mh = (imported.height >> mip_idx).max(1);
+            let expected = expected_compressed_mip_bytes(blocks.format, mw, mh);
+            if mip_bytes.len() != expected {
+                sizes_valid = false;
+                break;
+            }
+            total_bytes += mip_bytes.len();
+        }
+        if sizes_valid {
+            let mut buf = Vec::with_capacity(total_bytes);
+            for mip_bytes in &blocks.mips {
+                buf.extend_from_slice(mip_bytes);
+            }
+            return Ok((blocks.format.unity_format(), blocks.mips.len(), buf));
+        }
+    }
+
+    imported.ensure_mips(imports)?;
+    if imported.mips.is_empty() && imported.width > 0 && imported.height > 0 {
+        bail!(
+            "imported texture '{}' produced no CPU mip data after ensure_mips",
+            file.display()
+        );
+    }
+    let mip_count = (imported.mips.len() / image_count as usize).max(1);
+
+    // Fallback mobile compression path (iOS ASTC/ETC and Android NPOT ETC2).
+    if is_2d_single
+        && let Some(fmt) = select_fallback_mobile_block_format(imported, target_platform, mip_count)
+    {
+        let quality = imported.settings.compression_quality.clamp(0, 100);
+        let mut buf = Vec::new();
+        let mut all_ok = true;
+        for mip in &imported.mips {
+            if let Some(encoded) = unbound_assets::texture::compress_ldr_block_level(
+                &mip.data,
+                mip.width.max(1),
+                mip.height.max(1),
+                fmt,
+                quality,
+            ) {
+                buf.extend_from_slice(&encoded);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return Ok((fmt.unity_format(), mip_count, buf));
+        }
+    }
+
+    // Uncompressed fallback: use RGB24 (3) for opaque 2D LDR textures unless RGBA32 was
+    // explicitly required, otherwise RGBA32 (4) or RGBAFloat (20).
+    let use_rgb24 = is_2d_single
+        && imported.format == unbound_assets::texture::TextureFormat::Rgba8
+        && !imported.has_alpha
+        && imported.settings.format_alpha != Some(true)
+        && imported.settings.explicit_format != Some(4);
+    if use_rgb24 {
+        let total_px: usize = imported.mips.iter().map(|m| m.data.len() / 4).sum();
+        let mut buf = Vec::with_capacity(total_px * 3);
+        for mip in &imported.mips {
+            for px in mip.data.chunks_exact(4) {
+                buf.extend_from_slice(&px[..3]);
+            }
+        }
+        return Ok((3, mip_count, buf));
+    }
+
+    let texture_format = match imported.format {
+        unbound_assets::texture::TextureFormat::Rgba8 => 4, // RGBA32
+        unbound_assets::texture::TextureFormat::Rgba32F => 20, // RGBAFloat
+    };
+    let total_bytes: usize = imported.mips.iter().map(|m| m.data.len()).sum();
+    let mut buf = Vec::with_capacity(total_bytes);
+    for mip in &imported.mips {
+        buf.extend_from_slice(&mip.data);
+    }
+    Ok((texture_format, mip_count, buf))
+}
+
+fn synthesize_texture_and_sprites(
+    imports: &unbound_assets::AssetCache,
+    importer: &unbound_assets::texture::TextureImporter,
+    target_platform: i32,
     file: &Path,
     res_s_name: &str,
-    res_s_buf: &mut Vec<u8>,
-) -> Result<Vec<Document>> {
+) -> Result<(Vec<Document>, Vec<u8>)> {
     let meta = PathBuf::from(format!("{}.meta", file.display()));
-    let importer = s.current_texture_importer();
-    let imported = s.imports.get_or_import(&importer, file, &meta)?;
+    let imported = imports.get_or_import_shallow(importer, file, &meta)?;
     let mut imported =
         std::sync::Arc::try_unwrap(imported).unwrap_or_else(|shared| (*shared).clone());
-    imported.ensure_mips(&s.imports)?;
     let mut docs = Vec::new();
 
     let (class_id, type_name, file_id, tex_dim) = match imported.settings.shape {
@@ -759,25 +1003,10 @@ fn synthesize_texture_and_sprites(
             );
         }
     };
-    let texture_format = match imported.format {
-        unbound_assets::texture::TextureFormat::Rgba8 => 4, // RGBA32
-        unbound_assets::texture::TextureFormat::Rgba32F => 20, // RGBAFloat
-    };
     let image_count = imported.layers.max(1);
-    if imported.mips.is_empty() && imported.width > 0 && imported.height > 0 {
-        bail!(
-            "imported texture '{}' produced no CPU mip data after ensure_mips",
-            file.display()
-        );
-    }
-
-    // Concatenate mip pixel data into the bundle's `.resS` stream.
-    let offset = res_s_buf.len();
-    for mip in &imported.mips {
-        res_s_buf.extend_from_slice(&mip.data);
-    }
-    let size = res_s_buf.len() - offset;
-    let mip_count = (imported.mips.len() / image_count as usize).max(1);
+    let (texture_format, mip_count, payload) =
+        encode_bundle_texture_payload(imports, &mut imported, file, target_platform)?;
+    let size = payload.len();
 
     let wrap_mode = |m: unbound_assets::texture::WrapMode| -> i32 {
         match m {
@@ -822,7 +1051,7 @@ fn synthesize_texture_and_sprites(
         (
             "m_StreamData".to_string(),
             Value::Map(Map::from(vec![
-                ("offset".to_string(), scalar(offset)),
+                ("offset".to_string(), scalar(0usize)),
                 ("size".to_string(), scalar(size)),
                 ("path".to_string(), scalar(format!("archive:/{res_s_name}"))),
             ])),
@@ -1048,7 +1277,16 @@ fn synthesize_texture_and_sprites(
         });
     }
 
-    Ok(docs)
+    Ok((docs, payload))
+}
+
+fn patch_stream_offset(doc: &mut Document, offset: usize) {
+    if let Value::Map(map) = &mut doc.body
+        && let Some((_, Value::Map(stream))) = map.0.iter_mut().find(|(k, _)| k == "m_StreamData")
+        && let Some((_, v)) = stream.0.iter_mut().find(|(k, _)| k == "offset")
+    {
+        *v = scalar(offset);
+    }
 }
 
 fn synthesize_audio_doc(
@@ -1429,6 +1667,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         .map(|o| o.guid.to_ascii_lowercase())
         .filter(|g| !g.is_empty())
         .collect();
+
+    // Prepare texture compression jobs in parallel across CPU cores while preserving exact
+    // deterministic GUID order when appending payloads into `res_s_buf`.
+    let mut texture_jobs: Vec<(String, PathBuf)> = Vec::new();
+    let mut resolved_non_tex: Vec<(String, PathBuf, String)> = Vec::new();
     for guid in unique_guids {
         if let Some(meta) = req.scripts.get(&guid) {
             let mut by_id = HashMap::new();
@@ -1444,12 +1687,49 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
+        if is_texture_ext(&ext) {
+            texture_jobs.push((guid, file));
+        } else {
+            resolved_non_tex.push((guid, file, ext));
+        }
+    }
+
+    if !texture_jobs.is_empty() {
+        use rayon::prelude::*;
+        let tex_importer = texture_importer_for_target(s, req.target_platform);
+        let tex_results: Vec<Result<(String, Vec<Document>, Vec<u8>)>> = texture_jobs
+            .into_par_iter()
+            .map(|(guid, file)| {
+                let (docs, payload) = synthesize_texture_and_sprites(
+                    &s.imports,
+                    &tex_importer,
+                    req.target_platform,
+                    &file,
+                    &res_s_internal,
+                )
+                .with_context(|| format!("synthesizing texture {}", file.display()))?;
+                Ok((guid, docs, payload))
+            })
+            .collect();
+        for res in tex_results {
+            let (guid, mut docs, payload) = res?;
+            let offset = res_s_buf.len();
+            res_s_buf.extend_from_slice(&payload);
+            if let Some(tex_doc) = docs.first_mut() {
+                patch_stream_offset(tex_doc, offset);
+            }
+            let mut by_id = HashMap::with_capacity(docs.len());
+            for d in docs {
+                by_id.insert(d.file_id, d);
+            }
+            loaded_assets.insert(guid, by_id);
+        }
+    }
+
+    for (guid, file, ext) in resolved_non_tex {
         let docs: Vec<Document> = if is_serialized_asset_ext(&ext) {
             load_yaml_or_binary_docs(s, &file)
                 .with_context(|| format!("loading serialized asset {}", file.display()))?
-        } else if is_texture_ext(&ext) {
-            synthesize_texture_and_sprites(s, &file, &res_s_internal, &mut res_s_buf)
-                .with_context(|| format!("synthesizing texture {}", file.display()))?
         } else if is_audio_ext(&ext) {
             vec![
                 synthesize_audio_doc(s, &file, &resource_internal, &mut resource_buf)
@@ -1710,4 +1990,408 @@ pub fn archive_bundle(request: &str) -> Result<String> {
         bail!("failed to serialize UnityFS bundle {}", out_path.display());
     }
     Ok(serde_json::to_string(&ArchiveBundleResponse { crc })?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_tga(path: &Path, width: u32, height: u32, with_alpha: bool) {
+        let mut out = Vec::with_capacity(18 + (width * height * 4) as usize);
+        out.extend_from_slice(&[
+            0, 0, 2, // uncompressed true-color
+            0, 0, 0, 0, 0, // no color map
+            0, 0, 0, 0, // origin (0, 0)
+        ]);
+        out.extend_from_slice(&(width as u16).to_le_bytes());
+        out.extend_from_slice(&(height as u16).to_le_bytes());
+        out.push(32); // 32 bpp BGRA
+        out.push(0x28); // top-left origin (bit 5) + 8 alpha bits
+        for y in 0..height {
+            for x in 0..width {
+                let top = y < height / 2;
+                let left = x < width / 2;
+                let [r, g, b, a] = match (top, left) {
+                    (true, true) => [220, 40, 40, 255],
+                    (true, false) => [40, 220, 40, if with_alpha { 180 } else { 255 }],
+                    (false, true) => [40, 40, 220, if with_alpha { 100 } else { 255 }],
+                    (false, false) => [220, 220, 40, 255],
+                };
+                out.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn write_texture_meta(
+        path: &Path,
+        guid: &str,
+        compression: i32,
+        platform_override: Option<(&str, i32, i32)>,
+    ) {
+        let mut platforms = format!(
+            "  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: {compression}\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n"
+        );
+        if let Some((target, max_size, fmt)) = platform_override {
+            platforms.push_str(&format!(
+                "  - serializedVersion: 4\n    buildTarget: {target}\n    maxTextureSize: {max_size}\n    resizeAlgorithm: 0\n    textureFormat: {fmt}\n    textureCompression: {compression}\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 1\n"
+            ));
+        }
+        let meta = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n  textureType: 8\n  textureShape: 1\n  npotScale: 0\n  isReadable: 0\n  sRGBTexture: 1\n  alphaSource: 1\n  alphaIsTransparency: 1\n  platformSettings:\n{platforms}"
+        );
+        fs::write(PathBuf::from(format!("{}.meta", path.display())), meta).unwrap();
+    }
+
+    fn round_trip_bundle_texture(
+        tex_doc: Document,
+        payload: Vec<u8>,
+        res_s_alias: &str,
+        target_platform: i32,
+    ) -> Document {
+        let written =
+            write_serialized_file("6000.0.71f1", target_platform, &[tex_doc], &[]).unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![
+                BundleFile {
+                    path: "CAB-test".to_string(),
+                    flags: NODE_SERIALIZED,
+                    data: written.bytes,
+                },
+                BundleFile {
+                    path: res_s_alias.to_string(),
+                    flags: 0,
+                    data: payload,
+                },
+            ],
+        };
+        let (archive_bytes, _crc) = bundle.write_with_compression(3, false).unwrap();
+        let reopened = Bundle::parse(&archive_bytes).unwrap();
+        let ser = reopened.serialized_files().next().unwrap();
+        let docs = reopened.documents(&ser.path).unwrap();
+        docs.into_iter()
+            .find(|d| d.class_id == 28)
+            .expect("Texture2D document in reopened bundle")
+    }
+
+    fn decode_hex_rgba(doc: &Document) -> Vec<u8> {
+        let hex = doc
+            .body
+            .get("image data")
+            .and_then(Value::as_str)
+            .expect("image data scalar");
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        for pair in bytes.chunks_exact(2) {
+            let s = std::str::from_utf8(pair).unwrap();
+            out.push(u8::from_str_radix(s, 16).unwrap());
+        }
+        out
+    }
+
+    fn sample_rgba(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * width + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    fn test_importer(build_target: &str) -> unbound_assets::texture::TextureImporter {
+        let mut imp = unbound_assets::texture::TextureImporter {
+            build_target: build_target.to_string(),
+            compress: false,
+            gamma: true,
+            normal_maps_xyz: matches!(build_target, "Android" | "iPhone"),
+            mobile_compression_bypass: Some(unbound_assets::texture::MobileCompressionBypass::NONE),
+            ..Default::default()
+        };
+        imp.project.encoders = unbound_compat::TextureCompressionRules::for_version(
+            unbound_compat::UnityVersion::new(6000, 0, 71),
+        );
+        imp
+    }
+
+    #[test]
+    fn sbp_texture_android_compresses_etc2_astc_and_round_trips_bundle() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_sbp_tex_android_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = unbound_assets::AssetCache::new(dir.join("cache"));
+        let imp = test_importer("Android");
+
+        // 1. Alpha 64x64 sprite -> ETC2_RGBA8 (47), 4x smaller than RGBA32.
+        let alpha_png = dir.join("alpha64.tga");
+        write_test_tga(&alpha_png, 64, 64, true);
+        write_texture_meta(&alpha_png, "11111111111111111111111111111111", 1, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_ANDROID,
+            &alpha_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("47")
+        );
+        assert_eq!(payload.len(), 64 * 64); // 1 byte/px vs 4 bytes/px RGBA32
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_ANDROID);
+        assert_eq!(
+            reopened.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("47")
+        );
+        let rgba = decode_hex_rgba(&reopened);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        // Unity Texture2D rows are bottom-up: y=48 is image top (red left, green right w/ alpha ~180),
+        // y=16 is image bottom (blue left w/ alpha ~100, yellow right).
+        let top_left = sample_rgba(&rgba, 64, 16, 48);
+        let top_right = sample_rgba(&rgba, 64, 48, 48);
+        let bot_left = sample_rgba(&rgba, 64, 16, 16);
+        let bot_right = sample_rgba(&rgba, 64, 48, 16);
+        assert!(
+            top_left[0] > 200 && top_left[1] < 60 && top_left[3] > 240,
+            "top_left={top_left:?}"
+        );
+        assert!(
+            top_right[1] > 200 && top_right[0] < 60 && (160..=200).contains(&top_right[3]),
+            "top_right={top_right:?}"
+        );
+        assert!(
+            bot_left[2] > 200 && bot_left[0] < 60 && (80..=120).contains(&bot_left[3]),
+            "bot_left={bot_left:?}"
+        );
+        assert!(
+            bot_right[0] > 200 && bot_right[1] > 200 && bot_right[2] < 60,
+            "bot_right={bot_right:?}"
+        );
+
+        // 2. Opaque NPOT multiple-of-4 60x40 mipless sprite -> ETC2_RGB (45), 8x smaller than RGBA32.
+        let npot_png = dir.join("opaque_npot.tga");
+        write_test_tga(&npot_png, 60, 40, false);
+        write_texture_meta(&npot_png, "22222222222222222222222222222222", 1, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_ANDROID,
+            &npot_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("45")
+        );
+        assert_eq!(payload.len(), (60 / 4) * (40 / 4) * 8);
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_ANDROID);
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("45")
+        );
+        assert_eq!(decode_hex_rgba(&reopened).len(), 60 * 40 * 4);
+
+        // 3. Explicit Android ASTC_6x6 override with maxTextureSize=32 clamp.
+        let astc_png = dir.join("astc64.tga");
+        write_test_tga(&astc_png, 64, 64, true);
+        write_texture_meta(
+            &astc_png,
+            "33333333333333333333333333333333",
+            1,
+            Some(("Android", 32, 50)),
+        );
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_ANDROID,
+            &astc_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_Width").and_then(Value::as_str),
+            Some("32")
+        );
+        assert_eq!(
+            tex_doc.body.get("m_Height").and_then(Value::as_str),
+            Some("32")
+        );
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("50")
+        );
+        assert_eq!(
+            payload.len(),
+            32usize.div_ceil(6) * 32usize.div_ceil(6) * 16
+        );
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_ANDROID);
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("50")
+        );
+        assert_eq!(decode_hex_rgba(&reopened).len(), 32 * 32 * 4);
+
+        // 4. Control: uncompressed texture stays uncompressed (RGBA32 when alpha).
+        let uncomp_png = dir.join("uncomp.tga");
+        write_test_tga(&uncomp_png, 32, 32, true);
+        write_texture_meta(&uncomp_png, "44444444444444444444444444444444", 0, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_ANDROID,
+            &uncomp_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4")
+        );
+        assert_eq!(payload.len(), 32 * 32 * 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbp_texture_ios_compresses_astc_and_round_trips_bundle() {
+        let dir = std::env::temp_dir().join(format!("unbound_sbp_tex_ios_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = unbound_assets::AssetCache::new(dir.join("cache"));
+        let imp = test_importer("iPhone");
+
+        // 1. Default compressed 64x64 alpha sprite -> ASTC_6x6 (50), ~9x smaller than RGBA32.
+        let alpha_png = dir.join("ios_alpha64.tga");
+        write_test_tga(&alpha_png, 64, 64, true);
+        write_texture_meta(&alpha_png, "55555555555555555555555555555555", 1, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_IOS,
+            &alpha_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("50")
+        );
+        assert_eq!(
+            payload.len(),
+            64usize.div_ceil(6) * 64usize.div_ceil(6) * 16
+        );
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_IOS);
+        assert_eq!(
+            reopened.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("50")
+        );
+        let rgba = decode_hex_rgba(&reopened);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        let top_left = sample_rgba(&rgba, 64, 16, 48);
+        let top_right = sample_rgba(&rgba, 64, 48, 48);
+        let bot_left = sample_rgba(&rgba, 64, 16, 16);
+        let bot_right = sample_rgba(&rgba, 64, 48, 16);
+        assert!(
+            top_left[0] > 190 && top_left[1] < 70 && top_left[3] > 235,
+            "top_left={top_left:?}"
+        );
+        assert!(
+            top_right[1] > 190 && top_right[0] < 70 && (155..=205).contains(&top_right[3]),
+            "top_right={top_right:?}"
+        );
+        assert!(
+            bot_left[2] > 190 && bot_left[0] < 70 && (75..=125).contains(&bot_left[3]),
+            "bot_left={bot_left:?}"
+        );
+        assert!(
+            bot_right[0] > 190 && bot_right[1] > 190 && bot_right[2] < 70,
+            "bot_right={bot_right:?}"
+        );
+
+        // 2. Explicit iOS ASTC_5x5 on non-multiple-of-4 35x27 sprite.
+        let odd_png = dir.join("ios_odd.tga");
+        write_test_tga(&odd_png, 35, 27, true);
+        write_texture_meta(
+            &odd_png,
+            "66666666666666666666666666666666",
+            1,
+            Some(("iPhone", 2048, 49)),
+        );
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_IOS,
+            &odd_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("49")
+        );
+        assert_eq!(
+            payload.len(),
+            35usize.div_ceil(5) * 27usize.div_ceil(5) * 16
+        );
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_IOS);
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("49")
+        );
+        assert_eq!(decode_hex_rgba(&reopened).len(), 35 * 27 * 4);
+
+        // 3. Control: uncompressed opaque texture emits RGB24 (3), 25% smaller than RGBA32.
+        let uncomp_opaque = dir.join("ios_uncomp_opaque.tga");
+        write_test_tga(&uncomp_opaque, 32, 32, false);
+        write_texture_meta(&uncomp_opaque, "77777777777777777777777777777777", 0, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_IOS,
+            &uncomp_opaque,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("3")
+        );
+        assert_eq!(payload.len(), 32 * 32 * 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
