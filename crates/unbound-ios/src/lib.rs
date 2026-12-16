@@ -216,7 +216,13 @@ pub extern "C" fn unbound_ios_resize(width: u32, height: u32) {
 /// Returns `0` on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_render_frame() -> i32 {
-    let dispatched = messages::dispatch_pending_unity_messages();
+    let mut dispatched = messages::dispatch_pending_unity_messages();
+    if dispatched == 0 && managed::has_send_message_hook() {
+        for msg in messages::drain_unity_messages() {
+            let _ = managed::dispatch_send_message(&msg.game_object, &msg.method, &msg.message);
+            dispatched += 1;
+        }
+    }
     for ev in messages::drain_lifecycle_events() {
         ios_log_info(&format!("lifecycle {ev:?}"));
         let (code, payload) = ev.to_code_and_payload();
@@ -1052,5 +1058,94 @@ mod tests {
         unbound_ios_set_target_frame_rate(-1);
         assert_eq!(unbound_ios_target_frame_rate(), -1);
         assert_eq!(unbound_ios_effective_target_frame_rate(), 30);
+    }
+
+    static RECORDED_MESSAGES: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_send_message(
+        obj: *const c_char,
+        method: *const c_char,
+        msg: *const c_char,
+    ) -> i32 {
+        let read = |p: *const c_char| -> String {
+            if p.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            }
+        };
+        RECORDED_MESSAGES
+            .lock()
+            .unwrap()
+            .push((read(obj), read(method), read(msg)));
+        1
+    }
+
+    #[test]
+    fn render_frame_dispatches_unity_send_message_to_managed_hook_in_fifo_order() {
+        let _mg = managed::TEST_LOCK.lock().unwrap();
+        let _lg = messages::LIFECYCLE_TEST_LOCK.lock().unwrap();
+        messages::set_message_sink(None);
+        let _ = messages::drain_unity_messages();
+        let _ = messages::drain_lifecycle_events();
+        RECORDED_MESSAGES.lock().unwrap().clear();
+
+        // Messages queued before managed boot must stay buffered across frames until boot finishes.
+        unsafe {
+            UnitySendMessage(
+                c"Usercentrics".as_ptr(),
+                c"HandleInitSuccess".as_ptr(),
+                c"{\"ready\":true}".as_ptr(),
+            );
+        }
+        assert_eq!(unbound_ios_render_frame(), 0);
+        assert!(
+            RECORDED_MESSAGES.lock().unwrap().is_empty(),
+            "messages must not be dropped before managed runtime boots"
+        );
+
+        managed::register_hooks(managed::IosManagedHooks {
+            boot: Some(fake_boot),
+            tick: None,
+            send_message: Some(record_send_message),
+            lifecycle: None,
+            shutdown: Some(fake_shutdown),
+        });
+        unsafe {
+            assert_eq!(
+                managed::boot_managed(
+                    c"/tmp/Data".as_ptr(),
+                    c"/tmp/Docs".as_ptr(),
+                    c"/tmp/Cache".as_ptr(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+            UnitySendMessage(
+                c"UnityFacebookSDKPlugin".as_ptr(),
+                c"OnInitComplete".as_ptr(),
+                c"{}".as_ptr(),
+            );
+        }
+
+        assert_eq!(unbound_ios_render_frame(), 0);
+        assert_eq!(
+            *RECORDED_MESSAGES.lock().unwrap(),
+            vec![
+                (
+                    "Usercentrics".to_string(),
+                    "HandleInitSuccess".to_string(),
+                    "{\"ready\":true}".to_string(),
+                ),
+                (
+                    "UnityFacebookSDKPlugin".to_string(),
+                    "OnInitComplete".to_string(),
+                    "{}".to_string(),
+                ),
+            ]
+        );
+        assert!(messages::drain_unity_messages().is_empty());
+
+        managed::shutdown_managed();
     }
 }

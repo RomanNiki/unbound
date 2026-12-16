@@ -554,6 +554,14 @@ pub fn tick_managed(delta_time: f64) -> i32 {
     unsafe { tick(delta_time, &frame) }
 }
 
+/// Returns `true` when the managed runtime is booted and has a `send_message` hook installed.
+pub fn has_send_message_hook() -> bool {
+    let state = bridge()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.booted && state.hooks.send_message.is_some()
+}
+
 /// Dispatches a `UnitySendMessage(obj, method, msg)` item into the managed runtime.
 pub fn dispatch_send_message(obj: &str, method: &str, msg: &str) -> bool {
     let send_fn = {
