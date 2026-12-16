@@ -306,8 +306,6 @@ namespace UnityEngine
             public int[] Triangles { get; set; }
         }
 
-        static readonly System.Text.Json.JsonSerializerOptions s_Json = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
-
         /// <summary>The texels a trace of <paramref name="rect"/> reads: an imported texture whose
         /// texels are still the import's by its GUID, else the texture's CPU texels within the rect
         /// (widened to whole texels): also those a script wrote but did not apply yet, and those of
@@ -359,18 +357,112 @@ namespace UnityEngine
 
         GeometryJson TraceRequest(Dictionary<string, object> request, bool tight, bool physics)
         {
-            request["rect"] = new[] { m_Rect.x, m_Rect.y, m_Rect.width, m_Rect.height };
-            request["pivot"] = NormalizedPivot();
-            request["pixelsPerUnit"] = m_PixelsPerUnit;
-            request["extrude"] = m_Extrude;
-            request["tight"] = tight;
-            request["physics"] = physics;
-            try { return System.Text.Json.JsonSerializer.Deserialize<GeometryJson>(Native.Call("sprite-geometry", System.Text.Json.JsonSerializer.Serialize(request)), s_Json); }
+            try
+            {
+                string reqJson = SerializeTraceRequest(request, m_Rect, NormalizedPivot(), m_PixelsPerUnit, m_Extrude, tight, physics);
+                string respJson = Native.Call("sprite-geometry", reqJson);
+                return ParseGeometryJson(respJson);
+            }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound: the texture of sprite {m_Name} could not be traced: {e.Message}");
                 return null;
             }
+        }
+
+        static string SerializeTraceRequest(
+            Dictionary<string, object> source, Rect rect, float[] pivot, float pixelsPerUnit, uint extrude, bool tight, bool physics)
+        {
+            using var ms = new System.IO.MemoryStream();
+            using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                if (source.TryGetValue("guid", out var guidObj) && guidObj is string guid)
+                    w.WriteString("guid", guid);
+                if (source.TryGetValue("rgba", out var rgbaObj) && rgbaObj is string rgba)
+                    w.WriteString("rgba", rgba);
+                if (source.TryGetValue("width", out var widthObj) && widthObj is int width)
+                    w.WriteNumber("width", width);
+                if (source.TryGetValue("height", out var heightObj) && heightObj is int height)
+                    w.WriteNumber("height", height);
+                if (source.TryGetValue("window", out var winObj) && winObj is int[] win)
+                {
+                    w.WriteStartArray("window");
+                    for (int i = 0; i < win.Length; i++) w.WriteNumberValue(win[i]);
+                    w.WriteEndArray();
+                }
+                w.WriteStartArray("rect");
+                w.WriteNumberValue(rect.x);
+                w.WriteNumberValue(rect.y);
+                w.WriteNumberValue(rect.width);
+                w.WriteNumberValue(rect.height);
+                w.WriteEndArray();
+                w.WriteStartArray("pivot");
+                w.WriteNumberValue(pivot[0]);
+                w.WriteNumberValue(pivot[1]);
+                w.WriteEndArray();
+                w.WriteNumber("pixelsPerUnit", pixelsPerUnit);
+                w.WriteNumber("extrude", extrude);
+                w.WriteBoolean("tight", tight);
+                w.WriteBoolean("physics", physics);
+                w.WriteEndObject();
+            }
+            return System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+
+        static GeometryJson ParseGeometryJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+            var res = new GeometryJson();
+            if (root.TryGetProperty("mesh", out var meshEl) && meshEl.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                var mesh = new SpriteMeshJson();
+                if (meshEl.TryGetProperty("vertices", out var vertsEl) && vertsEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    mesh.Vertices = ReadFloat2Array(vertsEl);
+                if (meshEl.TryGetProperty("uv", out var uvEl) && uvEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    mesh.Uv = ReadFloat2Array(uvEl);
+                if (meshEl.TryGetProperty("triangles", out var trisEl) && trisEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    var tris = new int[trisEl.GetArrayLength()];
+                    int idx = 0;
+                    foreach (var t in trisEl.EnumerateArray()) tris[idx++] = t.GetInt32();
+                    mesh.Triangles = tris;
+                }
+                res.Mesh = mesh;
+            }
+            if (root.TryGetProperty("textureRect", out var trEl) && trEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                var tr = new float[trEl.GetArrayLength()];
+                int idx = 0;
+                foreach (var v in trEl.EnumerateArray()) tr[idx++] = v.GetSingle();
+                res.TextureRect = tr;
+            }
+            if (root.TryGetProperty("physics", out var physEl) && physEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                var paths = new float[physEl.GetArrayLength()][][];
+                int pi = 0;
+                foreach (var pathEl in physEl.EnumerateArray())
+                    paths[pi++] = ReadFloat2Array(pathEl);
+                res.Physics = paths;
+            }
+            return res;
+        }
+
+        static float[][] ReadFloat2Array(System.Text.Json.JsonElement arrEl)
+        {
+            var result = new float[arrEl.GetArrayLength()][];
+            int i = 0;
+            foreach (var item in arrEl.EnumerateArray())
+            {
+                var pair = new float[item.GetArrayLength()];
+                int j = 0;
+                foreach (var n in item.EnumerateArray()) pair[j++] = n.GetSingle();
+                result[i++] = pair;
+            }
+            return result;
         }
 
         static Vector2[][] Paths(float[][][] paths)

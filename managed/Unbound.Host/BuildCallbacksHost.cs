@@ -1606,8 +1606,36 @@ public static class BuildCallbacksHost
                 output.Add(closedRdName);
         }
 
+        // Preserve Odin PrimitiveArrayFormatter<T> for all CLR primitive types whenever Sirenix
+        // defines it so Odin-serialized int[]/float[]/byte[] arrays never fail under NativeAOT.
+        if (sirenixDefinedTypes.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1"))
+        {
+            foreach (string prim in new[]
+            {
+                "System.Boolean", "System.Byte", "System.SByte",
+                "System.Int16", "System.UInt16", "System.Int32", "System.UInt32",
+                "System.Int64", "System.UInt64", "System.Single", "System.Double",
+                "System.Char", "System.Decimal",
+            })
+            {
+                EmitIfDefined("Sirenix.Serialization.PrimitiveArrayFormatter`1",
+                    $"Sirenix.Serialization.PrimitiveArrayFormatter`1[[{prim}, System.Private.CoreLib]]");
+            }
+        }
+
+        var reachableTypes = new Queue<string>();
+        var visitedTypes = new HashSet<string>(StringComparer.Ordinal);
+        void EnqueueType(OdinDecodedType? t)
+        {
+            if (t == null || string.IsNullOrEmpty(t.FullName) || IsSystemOrUnityEngineAssembly(t.Assembly))
+                return;
+            if (t.Assembly.Equals(currentAsmName, StringComparison.OrdinalIgnoreCase) && visitedTypes.Add(t.FullName))
+                reachableTypes.Enqueue(t.FullName);
+        }
+
         void EmitValueTypeHelpers(OdinDecodedType t)
         {
+            EnqueueType(t);
             if (t.IsEnum)
             {
                 EmitIfDefined("Sirenix.Serialization.EnumSerializer`1",
@@ -1736,26 +1764,47 @@ public static class BuildCallbacksHost
             }
         }
 
+        var fieldsByType = new Dictionary<string, List<OdinDecodedType>>(StringComparer.Ordinal);
         foreach (var tdHandle in reader.TypeDefinitions)
         {
             var td = reader.GetTypeDefinition(tdHandle);
             string fullName = GetFullTypeName(reader, tdHandle);
             if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                 continue;
-            bool isOdinUnityType = odinUnityBaseTypes.Contains(fullName);
+            bool isSeed = odinUnityBaseTypes.Contains(fullName)
+                || (td.Attributes & TypeAttributes.Serializable) != 0;
+            if (isSeed && visitedTypes.Add(fullName))
+                reachableTypes.Enqueue(fullName);
+            List<OdinDecodedType>? typeFields = null;
             foreach (var fieldHandle in td.GetFields())
             {
                 try
                 {
                     var decoded = reader.GetFieldDefinition(fieldHandle).DecodeSignature(provider, null);
-                    if (isOdinUnityType && decoded != null)
-                        EmitValueTypeHelpers(decoded);
+                    if (decoded != null)
+                    {
+                        typeFields ??= new List<OdinDecodedType>();
+                        typeFields.Add(decoded);
+                    }
                 }
                 catch
                 {
                     // Ignore unsupported or malformed field signatures.
                 }
             }
+            if (typeFields != null)
+                fieldsByType[fullName] = typeFields;
+        }
+
+        // Transitively emit value-type formatters for nested user structs/enums referenced by
+        // Odin Unity types, [Serializable] types, and generic collection arguments.
+        while (reachableTypes.Count > 0)
+        {
+            string typeName = reachableTypes.Dequeue();
+            if (!fieldsByType.TryGetValue(typeName, out var fieldTypes))
+                continue;
+            foreach (var fieldType in fieldTypes)
+                EmitValueTypeHelpers(fieldType);
         }
     }
 

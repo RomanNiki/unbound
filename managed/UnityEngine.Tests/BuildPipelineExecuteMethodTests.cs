@@ -1105,6 +1105,7 @@ namespace UnityEngine.Tests
                         public class ComplexTypeSerializer<T> { }
                         public class ReflectionFormatter<T> { }
                         public class SerializableFormatter<T> { }
+                        public class PrimitiveArrayFormatter<T> { }
                     }
                     """);
 
@@ -1116,7 +1117,8 @@ namespace UnityEngine.Tests
                         public enum ModeKind { Normal, Hard }
                         public enum UnusedKind { A, B }
                         public struct RewardEntry { public int Count; }
-                        public class AssetRef { }
+                        public struct NestedAnchor { public float X; public float Y; }
+                        public class AssetRef { public NestedAnchor Anchor; }
                         public class Catalog
                         {
                             public Dictionary<ModeKind, AssetRef> Modes;
@@ -1147,6 +1149,8 @@ namespace UnityEngine.Tests
                 Assert.Contains("Sirenix.Serialization.ListFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.NestedAnchor, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1[[System.Int32, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
             }
             finally
             {
