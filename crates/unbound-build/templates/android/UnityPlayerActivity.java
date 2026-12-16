@@ -68,6 +68,13 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
 
     static {
         System.loadLibrary("unbound");
+        try {
+            // Initialize .NET Android CoreCLR native crypto/TLS JNI bindings on the app classloader
+            // (where net.dot.android.crypto.* classes reside) before libcoreclr.so boots.
+            System.loadLibrary("System.Security.Cryptography.Native.Android");
+        } catch (UnsatisfiedLinkError ignored) {
+            // 32-bit MonoVM ABIs ship OpenSSL instead of Native.Android crypto.
+        }
         UnityPlayer.markNativeLoaded();
     }
 

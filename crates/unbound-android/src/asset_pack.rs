@@ -175,6 +175,8 @@ pub struct PackedScriptEntry {
     pub guid: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default)]
+    pub execution_order: i32,
 }
 
 impl Default for AndroidPackManifest {
@@ -341,6 +343,7 @@ mod tests {
                     class_name: Some("Spinner".into()),
                     guid: "0123456789abcdef0123456789abcdef".into(),
                     namespace: None,
+                    execution_order: -100,
                 }],
             }],
             native_plugins: vec!["libcustom.so".into()],

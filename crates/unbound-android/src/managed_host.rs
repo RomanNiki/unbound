@@ -2241,6 +2241,7 @@ mod android_coreclr {
         class_name: Option<&'a str>,
         guid: &'a str,
         namespace: Option<&'a str>,
+        execution_order: i32,
     }
 
     /// Reads an Android system property via Bionic's `__system_property_get`.
@@ -2606,11 +2607,21 @@ mod android_coreclr {
         ) -> Result<Self> {
             prepare_thread();
             crate::jni_bridge::ensure_looper_prepared();
-            configure_mono_explicit_null_checks();
             configure_android_tls_certs();
             let data_dir = extract_apk_payload(app, manifest)?;
             let managed_dir = data_dir.join("managed");
             let facade_dir = data_dir.join("facades");
+
+            let cache_dir = data_dir.join("cache");
+            let _ = fs::create_dir_all(&cache_dir);
+            if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
+                }
+            }
+            unsafe {
+                libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
+            }
 
             let corelib = managed_dir.join("System.Private.CoreLib.dll");
             if !corelib.is_file() {
@@ -2643,6 +2654,11 @@ mod android_coreclr {
                     p.to_string_lossy().into_owned()
                 })
                 .unwrap_or_default();
+            let is_coreclr =
+                !native_dir.is_empty() && Path::new(&native_dir).join("libclrjit.so").is_file();
+            if !is_coreclr {
+                configure_mono_explicit_null_checks();
+            }
             preload_android_openssl(&native_dir);
             preload_android_physx(&native_dir);
             let native_search = if native_dir.is_empty() {
@@ -2663,7 +2679,8 @@ mod android_coreclr {
             };
 
             crate::android_log_info(&format!(
-                "Unbound: loading CoreCLR runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
+                "Unbound: loading {} runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
+                if is_coreclr { "CoreCLR" } else { "MonoVM" },
                 tpa_paths.len()
             ));
 
@@ -2824,6 +2841,7 @@ mod android_coreclr {
                                 class_name: sc.class_name.as_deref(),
                                 guid: &sc.guid,
                                 namespace: sc.namespace.as_deref(),
+                                execution_order: sc.execution_order,
                             })
                             .collect(),
                     })

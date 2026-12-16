@@ -92,6 +92,7 @@ internal sealed class AndroidScriptEntry
     public string? ClassName { get; set; }
     public string Guid { get; set; } = "";
     public string? Namespace { get; set; }
+    public int ExecutionOrder { get; set; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -706,6 +707,7 @@ public static unsafe class AndroidEntry
             }
 
             var gameAssemblies = new List<GameAssembly>();
+            Dictionary<string, int>? executionOrders = null;
             foreach (var a in cfg.Assemblies)
             {
                 if (string.IsNullOrEmpty(a.Dll) || !File.Exists(a.Dll)) continue;
@@ -717,9 +719,19 @@ public static unsafe class AndroidEntry
                     Editor = false,
                 };
                 foreach (var sc in a.Scripts)
+                {
                     ga.Scripts.Add((sc.ClassName ?? sc.FileName, sc.Guid, sc.Namespace, sc.FileName));
+                    if (sc.ExecutionOrder != 0 && !string.IsNullOrEmpty(sc.Guid))
+                    {
+                        executionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        executionOrders[sc.Guid] = sc.ExecutionOrder;
+                    }
+                }
                 gameAssemblies.Add(ga);
             }
+
+            if (executionOrders != null)
+                GameDomain.SetExecutionOrders(executionOrders);
 
             string facadeDir = Directory.Exists(cfg.FacadeDir) ? cfg.FacadeDir : cfg.ManagedDir;
             Unbound.MonoTypeNames.FacadeDir = facadeDir;
@@ -1204,6 +1216,7 @@ public static unsafe class AndroidEntry
                             ClassName = OptStr(sc, "className"),
                             Guid = Str(sc, "guid"),
                             Namespace = OptStr(sc, "namespace"),
+                            ExecutionOrder = Int(sc, "executionOrder", 0),
                         });
                     }
                 }

@@ -2097,7 +2097,19 @@ namespace Unbound.Runtime
             {
                 if (ProjectInfo.IsAndroidPlayer && ImageFilter == null)
                 {
-                    var direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb);
+                    Assembly direct;
+                    try
+                    {
+                        direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb);
+                    }
+                    catch (Exception ex) when (ex is BadImageFormatException or FileLoadException)
+                    {
+                        var raw = File.ReadAllBytes(game.Dll);
+                        var portable = PeImage.MakePortable(raw);
+                        if (ReferenceEquals(portable, raw)) throw;
+                        using var ms = new MemoryStream(portable, writable: false);
+                        direct = LoadFromStream(ms);
+                    }
                     if (ShownFileOf(game, game.Dll) is string shownDirect) Show(direct, shownDirect);
                     return direct;
                 }

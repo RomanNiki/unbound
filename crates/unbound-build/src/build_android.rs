@@ -119,10 +119,16 @@ impl AndroidAbi {
 
     pub fn dotnet_rid(self) -> &'static str {
         match self {
-            Self::Arm64V8a => "linux-bionic-arm64",
-            Self::X86_64 => "linux-bionic-x64",
+            Self::Arm64V8a => "android-arm64",
+            Self::X86_64 => "android-x64",
             Self::ArmeabiV7a => "linux-bionic-arm",
         }
+    }
+
+    /// Whether this ABI uses .NET 10 CoreCLR (`android-arm64` / `android-x64`, RyuJIT + Tiered
+    /// PGO + Crossgen2 ReadyToRun) instead of 32-bit MonoVM (`linux-bionic-arm`).
+    pub fn uses_coreclr(self) -> bool {
+        matches!(self, Self::Arm64V8a | Self::X86_64)
     }
 
     pub fn openssl_target(self) -> &'static str {
@@ -603,12 +609,18 @@ struct PackedAssembly {
     scripts: Vec<PackedScript>,
 }
 
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize)]
 struct PackedScript {
     file_name: String,
     class_name: Option<String>,
     guid: String,
     namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    execution_order: i32,
 }
 
 /// Entry point for `unbound build android`.
@@ -802,10 +814,13 @@ pub(crate) fn build_android_with_runtime(
     fs::create_dir_all(&unbound_assets)?;
     fs::create_dir_all(&lib_stage)?;
 
-    // 1. Cross-compile libunbound.so and publish trimmed .NET 10 Android runtime for each ABI.
+    // 1. Cross-compile libunbound.so and publish .NET 10 Android runtime for each ABI.
+    let enable_r2r = validate_android_abi_combination(&abis)?;
     let workspace_root = find_workspace_root()?;
     let mut native_sizes: BTreeMap<String, u64> = BTreeMap::new();
     let mut managed_runtime_dlls: Vec<String> = Vec::new();
+    let mut runtime_jars: Vec<PathBuf> = Vec::new();
+    let runtime_jars_dir = stage.join("runtime-jars");
     for (idx, &abi) in abis.iter().enumerate() {
         let so_path =
             build_unbound_android_so(&workspace_root, &toolchain, abi, min_sdk, args.release)?;
@@ -817,17 +832,22 @@ pub(crate) fn build_android_with_runtime(
         let raw_bytes = fs::metadata(&dest)?.len();
         native_sizes.insert(abi.android_name().to_string(), raw_bytes);
 
-        let dlls = publish_android_managed_runtime(
+        let (dlls, jars) = publish_android_managed_runtime(
             &workspace_root,
             abi,
             &abi_dir,
             &unbound_assets.join("managed"),
+            &runtime_jars_dir,
             idx == 0,
+            enable_r2r,
         )?;
         if idx == 0 {
             managed_runtime_dlls = dlls;
+            runtime_jars = jars;
         }
-        stage_android_openssl(&toolchain, abi, min_sdk, &abi_dir)?;
+        if !abi.uses_coreclr() {
+            stage_android_openssl(&toolchain, abi, min_sdk, &abi_dir)?;
+        }
         stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
     }
 
@@ -874,14 +894,30 @@ pub(crate) fn build_android_with_runtime(
                 }
             }
         }
+        let single_abi_machine = match abis.as_slice() {
+            [AndroidAbi::Arm64V8a] => Some(0xAA64),
+            [AndroidAbi::X86_64] => Some(0x8664),
+            _ => None,
+        };
+        let normalized_dlls =
+            normalize_staged_game_dlls(&unbound_assets.join("game"), single_abi_machine)?;
+        if normalized_dlls > 0 {
+            eprintln!(
+                "unbound build android: normalized PE headers on {normalized_dlls} IL-only game/plugin assembly(ies) for 64-bit CoreCLR"
+            );
+        }
         (assemblies, facades)
     };
 
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
     //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
     let aar_extract_root = stage.join("aar-extracted");
-    let plugins =
+    let mut plugins =
         build_android_gradle::collect_android_sdk_plugins(&project, &abis, &aar_extract_root)?;
+    for jar in &runtime_jars {
+        plugins.jars.push(jar.clone());
+        plugins.direct_jars.push(jar.clone());
+    }
 
     // Stage direct `.so` libraries into `lib_stage` (Gradle merges `.aar`/`.androidlib` `.so`s itself).
     let mut plugin_so_names = BTreeSet::new();
@@ -1585,22 +1621,50 @@ fn stage_ndk_cpp_shared_if_needed(
     Ok(())
 }
 
-/// Native libraries from the .NET 10 `linux-bionic-*` runtime pack that are NOT needed when
-/// `libunbound.so` hosts `libcoreclr.so` directly via `coreclr_initialize` (omitting them saves
-/// ~615 KB compressed in every APK).
-const SKIPPED_DOTNET_NATIVE_LIBS: &[&str] = &["libhostfxr.so", "libhostpolicy.so"];
+/// Native libraries from the .NET 10 Android runtime pack that are NOT needed when
+/// `libunbound.so` hosts `libcoreclr.so` directly via `coreclr_initialize` (omitting apphost and
+/// debugger-only libraries saves ~5 MB raw in every APK).
+const SKIPPED_DOTNET_NATIVE_LIBS: &[&str] = &[
+    "libhostfxr.so",
+    "libhostpolicy.so",
+    "libmscordaccore.so",
+    "libmscordbi.so",
+];
 
-/// Publishes `managed/Unbound.AndroidHost` for `abi`'s .NET `linux-bionic-*` RID with ILLink
-/// trimming, copies the native runtime `.so`s into `abi_lib_dir`, and (when `copy_managed_dlls`
-/// is true) copies the trimmed BCL + `UnityEngine.CoreModule.dll` + `Unbound.AndroidHost.dll`
-/// into `managed_out_dir`.
+/// Validates that the requested Android ABI set can share one `assets/unbound/managed/` payload
+/// and returns whether Crossgen2 ReadyToRun should be enabled.
+///
+/// 64-bit ABIs (`arm64-v8a`, `x86_64`) run CoreCLR while 32-bit `armeabi-v7a` runs MonoVM, whose
+/// `System.Private.CoreLib.dll` binaries are incompatible. Multi-ABI 64-bit packages disable
+/// ReadyToRun so the shared managed BCL remains pure IL across both architectures.
+fn validate_android_abi_combination(abis: &[AndroidAbi]) -> Result<bool> {
+    let any_coreclr = abis.iter().any(|a| a.uses_coreclr());
+    let any_mono = abis.iter().any(|a| !a.uses_coreclr());
+    if any_coreclr && any_mono {
+        bail!(
+            "cannot combine 64-bit CoreCLR ABIs (arm64-v8a/x86_64) with 32-bit MonoVM (armeabi-v7a) \
+             in a single Android package because they require different System.Private.CoreLib.dll \
+             runtimes; build separate APKs per ABI family"
+        );
+    }
+    Ok(abis.len() == 1 && any_coreclr)
+}
+
+/// Publishes `managed/Unbound.AndroidHost` for `abi`'s .NET Android RID (CoreCLR on
+/// `arm64-v8a` / `x86_64`, with ReadyToRun on single-ABI builds; MonoVM on 32-bit `armeabi-v7a`),
+/// copies the native runtime `.so`s into `abi_lib_dir`, copies any companion Java helper `.jar`s
+/// (e.g. `libSystem.Security.Cryptography.Native.Android.jar`) into `runtime_jars_dir`, and (when
+/// `copy_managed_dlls` is true) copies the BCL + `UnityEngine.CoreModule.dll` +
+/// `Unbound.AndroidHost.dll` into `managed_out_dir`.
 fn publish_android_managed_runtime(
     workspace_root: &Path,
     abi: AndroidAbi,
     abi_lib_dir: &Path,
     managed_out_dir: &Path,
+    runtime_jars_dir: &Path,
     copy_managed_dlls: bool,
-) -> Result<Vec<String>> {
+    enable_r2r: bool,
+) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let csproj = workspace_root.join("managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj");
     if !csproj.is_file() {
         bail!(
@@ -1624,7 +1688,16 @@ fn publish_android_managed_runtime(
         .map(|root| root.join(exe("dotnet")))
         .unwrap_or_else(|_| PathBuf::from(exe("dotnet")));
 
-    println!("Publishing trimmed .NET 10 Android runtime ({rid})...");
+    let runtime_kind = if abi.uses_coreclr() {
+        if enable_r2r {
+            "CoreCLR + ReadyToRun"
+        } else {
+            "CoreCLR (IL-only, multi-ABI)"
+        }
+    } else {
+        "MonoVM"
+    };
+    println!("Publishing .NET 10 Android runtime ({rid}, {runtime_kind})...");
     let mut cmd = Command::new(&dotnet);
     cmd.current_dir(workspace_root)
         .env("DOTNET_HOST_PATH", &dotnet)
@@ -1643,9 +1716,18 @@ fn publish_android_managed_runtime(
             "-v",
             "minimal",
         ]);
+    if abi.uses_coreclr() {
+        cmd.arg("-p:UseMonoRuntime=false");
+        cmd.arg(if enable_r2r {
+            "-p:PublishReadyToRun=true"
+        } else {
+            "-p:PublishReadyToRun=false"
+        });
+    }
     run_checked(&mut cmd, "dotnet publish Unbound.AndroidHost")?;
 
     let mut packed_dlls = Vec::new();
+    let mut runtime_jars = Vec::new();
     if copy_managed_dlls {
         fs::create_dir_all(managed_out_dir)?;
     }
@@ -1667,6 +1749,11 @@ fn publish_android_managed_runtime(
         } else if copy_managed_dlls && name.ends_with(".dll") {
             fs::copy(&path, managed_out_dir.join(name))?;
             packed_dlls.push(format!("managed/{name}"));
+        } else if copy_managed_dlls && name.ends_with(".jar") {
+            fs::create_dir_all(runtime_jars_dir)?;
+            let dest = runtime_jars_dir.join(name);
+            fs::copy(&path, &dest)?;
+            runtime_jars.push(dest);
         }
     }
 
@@ -1678,7 +1765,8 @@ fn publish_android_managed_runtime(
     }
 
     packed_dlls.sort();
-    Ok(packed_dlls)
+    runtime_jars.sort();
+    Ok((packed_dlls, runtime_jars))
 }
 
 const ANDROID_OPENSSL_VERSION: &str = "3.4.1";
@@ -2468,12 +2556,20 @@ fn compile_android_scripts_and_facades(
                                 continue;
                             };
                             let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-                            let Some(guid) = fs::read_to_string(&meta_path)
-                                .ok()
-                                .and_then(|t| parse_meta_guid(&t))
-                            else {
+                            let meta_text = fs::read_to_string(&meta_path).ok();
+                            let Some(guid) = meta_text.as_deref().and_then(parse_meta_guid) else {
                                 continue;
                             };
+                            let execution_order = meta_text
+                                .as_deref()
+                                .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+                                .and_then(|v| {
+                                    v.get("MonoImporter")
+                                        .and_then(|m| m.get("executionOrder"))
+                                        .and_then(|x| x.as_str())
+                                        .and_then(|s| s.parse::<i32>().ok())
+                                })
+                                .unwrap_or(0);
                             let class = fs::read_to_string(&src.file).ok().and_then(|text| {
                                 unbound_project::script_class::script_class(&text, stem)
                             });
@@ -2486,6 +2582,7 @@ fn compile_android_scripts_and_facades(
                                 class_name: Some(class_name),
                                 guid: guid.to_string(),
                                 namespace,
+                                execution_order,
                             });
                         }
                     }
@@ -2556,6 +2653,121 @@ fn compile_android_scripts_and_facades(
         facade_cache_dir,
         plugin_dll_names,
     ))
+}
+
+/// Normalize IL-only managed PE images in `game_dir` so 64-bit CoreCLR can load them directly
+/// from disk without rejecting 32-bit-flagged or other-architecture IL-only plugin DLLs.
+fn normalize_staged_game_dlls(game_dir: &Path, target_machine: Option<u16>) -> Result<usize> {
+    if !game_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut normalized = 0usize;
+    for entry in fs::read_dir(game_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        {
+            continue;
+        }
+        let mut bytes = fs::read(&path)?;
+        if normalize_il_only_pe_bytes(&mut bytes, target_machine) {
+            fs::write(&path, &bytes)?;
+            normalized += 1;
+        }
+    }
+    Ok(normalized)
+}
+
+/// Clear 32-bit CLR flags (and optionally rewrite non-R2R PE32+ machine) on an IL-only PE image.
+/// Returns `true` if `image` was modified.
+fn normalize_il_only_pe_bytes(image: &mut [u8], target_machine: Option<u16>) -> bool {
+    const MACHINE_AMD64: u16 = 0x8664;
+    const MACHINE_ARM64: u16 = 0xAA64;
+    const COMIMAGE_FLAGS_ILONLY: u32 = 0x1;
+    const COMIMAGE_FLAGS_32BITREQUIRED: u32 = 0x2;
+    const COMIMAGE_FLAGS_32BITPREFERRED: u32 = 0x20000;
+
+    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+    };
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    };
+
+    let Some(pe) = read_u32(image, 0x3c).map(|v| v as usize) else {
+        return false;
+    };
+    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return false;
+    }
+    let optional = pe + 24;
+    let Some(magic) = read_u16(image, optional) else {
+        return false;
+    };
+    let data_dirs = match magic {
+        0x10b => optional + 96,
+        0x20b => optional + 112,
+        _ => return false,
+    };
+    let Some(cli_rva) = read_u32(image, data_dirs + 14 * 8) else {
+        return false;
+    };
+    if cli_rva == 0 {
+        return false;
+    }
+    let Some(sections) = read_u16(image, pe + 6).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(optional_size) = read_u16(image, pe + 20).map(|v| v as usize) else {
+        return false;
+    };
+    let table = optional + optional_size;
+    let mut cli_offset = None;
+    for i in 0..sections {
+        let s = table + i * 40;
+        let (Some(virt_size), Some(virt_addr), Some(raw_size), Some(raw_ptr)) = (
+            read_u32(image, s + 8),
+            read_u32(image, s + 12),
+            read_u32(image, s + 16),
+            read_u32(image, s + 20),
+        ) else {
+            return false;
+        };
+        let span = virt_size.max(raw_size);
+        if cli_rva >= virt_addr && cli_rva.saturating_sub(virt_addr) < span {
+            cli_offset = Some((cli_rva - virt_addr).saturating_add(raw_ptr) as usize);
+            break;
+        }
+    }
+    let Some(cli_off) = cli_offset else {
+        return false;
+    };
+    let Some(flags) = read_u32(image, cli_off + 16) else {
+        return false;
+    };
+    if (flags & COMIMAGE_FLAGS_ILONLY) == 0 {
+        return false;
+    }
+    let cleared = flags & !(COMIMAGE_FLAGS_32BITREQUIRED | COMIMAGE_FLAGS_32BITPREFERRED);
+    let Some(machine) = read_u16(image, pe + 4) else {
+        return false;
+    };
+    let ready_to_run = read_u32(image, cli_off + 64).unwrap_or(0) != 0;
+    let wanted_machine =
+        if magic == 0x20b && !ready_to_run && matches!(machine, MACHINE_AMD64 | MACHINE_ARM64) {
+            target_machine.unwrap_or(machine)
+        } else {
+            machine
+        };
+    if cleared == flags && wanted_machine == machine {
+        return false;
+    }
+    image[cli_off + 16..cli_off + 20].copy_from_slice(&cleared.to_le_bytes());
+    image[pe + 4..pe + 6].copy_from_slice(&wanted_machine.to_le_bytes());
+    true
 }
 
 fn pack_reachable_scenes_and_assets(
@@ -4405,7 +4617,10 @@ fn print_size_report(
                 .unwrap_or("");
             if fname == "libunbound.so" {
                 unbound_so_compressed += entry.compressed_size();
-            } else if fname == "libcoreclr.so" || fname.starts_with("libSystem.") {
+            } else if fname == "libcoreclr.so"
+                || fname == "libclrjit.so"
+                || fname.starts_with("libSystem.")
+            {
                 coreclr_so_compressed += entry.compressed_size();
                 coreclr_so_raw += entry.size();
             } else {
@@ -5365,5 +5580,88 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_abi_selects_coreclr_for_64bit_and_mono_for_32bit() {
+        assert_eq!(AndroidAbi::Arm64V8a.dotnet_rid(), "android-arm64");
+        assert!(AndroidAbi::Arm64V8a.uses_coreclr());
+        assert_eq!(AndroidAbi::X86_64.dotnet_rid(), "android-x64");
+        assert!(AndroidAbi::X86_64.uses_coreclr());
+        assert_eq!(AndroidAbi::ArmeabiV7a.dotnet_rid(), "linux-bionic-arm");
+        assert!(!AndroidAbi::ArmeabiV7a.uses_coreclr());
+        assert!(validate_android_abi_combination(&[AndroidAbi::Arm64V8a]).unwrap());
+        assert!(validate_android_abi_combination(&[AndroidAbi::X86_64]).unwrap());
+        assert!(!validate_android_abi_combination(&[AndroidAbi::ArmeabiV7a]).unwrap());
+        assert!(
+            !validate_android_abi_combination(&[AndroidAbi::Arm64V8a, AndroidAbi::X86_64]).unwrap()
+        );
+        assert!(
+            validate_android_abi_combination(&[AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_il_only_pe_clears_32bit_flags_and_updates_pe32plus_machine() {
+        fn synth_pe(magic: u16, machine: u16, cli_flags: u32, r2r_rva: u32) -> Vec<u8> {
+            let mut img = vec![0u8; 0x400];
+            let pe = 0x80usize;
+            img[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+            img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+            img[pe + 4..pe + 6].copy_from_slice(&machine.to_le_bytes());
+            img[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            let opt_size: u16 = if magic == 0x20b { 240 } else { 224 };
+            img[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
+            let opt = pe + 24;
+            img[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
+            let data_dirs = opt + if magic == 0x20b { 112 } else { 96 };
+            // CLI header RVA = 0x2000 -> mapped to file offset 0x300
+            img[data_dirs + 14 * 8..data_dirs + 14 * 8 + 4]
+                .copy_from_slice(&0x2000u32.to_le_bytes());
+            let sec = opt + opt_size as usize;
+            img[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes()); // VirtualSize
+            img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualAddress
+            img[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes()); // RawSize
+            img[sec + 20..sec + 24].copy_from_slice(&0x300u32.to_le_bytes()); // RawPointer
+            let cli = 0x300usize;
+            img[cli + 16..cli + 20].copy_from_slice(&cli_flags.to_le_bytes());
+            img[cli + 64..cli + 68].copy_from_slice(&r2r_rva.to_le_bytes());
+            img
+        }
+
+        // PE32 with ILONLY | 32BITREQUIRED -> clears 32BITREQUIRED, keeps machine 0x014c
+        let mut pe32 = synth_pe(0x10b, 0x014c, 0x3, 0);
+        assert!(normalize_il_only_pe_bytes(&mut pe32, Some(0xAA64)));
+        assert_eq!(
+            u32::from_le_bytes(pe32[0x310..0x314].try_into().unwrap()),
+            0x1
+        );
+        assert_eq!(
+            u16::from_le_bytes(pe32[0x84..0x86].try_into().unwrap()),
+            0x014c
+        );
+        // Second call is a no-op
+        assert!(!normalize_il_only_pe_bytes(&mut pe32, Some(0xAA64)));
+
+        // Non-R2R PE32+ x64 IL-only -> retargets to arm64
+        let mut pe64 = synth_pe(0x20b, 0x8664, 0x1, 0);
+        assert!(normalize_il_only_pe_bytes(&mut pe64, Some(0xAA64)));
+        assert_eq!(
+            u16::from_le_bytes(pe64[0x84..0x86].try_into().unwrap()),
+            0xAA64
+        );
+
+        // ReadyToRun PE32+ x64 keeps its machine
+        let mut r2r = synth_pe(0x20b, 0x8664, 0x1, 0x2040);
+        assert!(!normalize_il_only_pe_bytes(&mut r2r, Some(0xAA64)));
+        assert_eq!(
+            u16::from_le_bytes(r2r[0x84..0x86].try_into().unwrap()),
+            0x8664
+        );
+
+        // Mixed-mode (non-ILONLY) is untouched
+        let mut mixed = synth_pe(0x10b, 0x014c, 0x2, 0);
+        assert!(!normalize_il_only_pe_bytes(&mut mixed, Some(0xAA64)));
     }
 }
