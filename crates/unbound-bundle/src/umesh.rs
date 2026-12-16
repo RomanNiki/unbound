@@ -12,18 +12,22 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-pub const UMESH_FORMAT_VERSION: u16 = 1;
+pub const UMESH_FORMAT_VERSION: u16 = 2;
 const HEADER_LEN: usize = 24;
 /// Upper bound on a single decompressed `model-mesh` JSON payload to prevent OOM aborts on
 /// corrupted `.umesh` files.
 const MAX_DECOMPRESSED_MESH_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound on a decompressed `.umesh` `UYB2` document blob to prevent OOM aborts on
+/// corrupted `.umesh` files.
+const MAX_DECOMPRESSED_DOCS_BYTES: usize = 128 * 1024 * 1024;
 
 /// Encodes a model's binary document blob and per-mesh JSON payloads into a `.umesh` buffer.
 pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let docs_len: u32 = docs_blob
+    let compressed_docs = lz4_flex::compress_prepend_size(docs_blob);
+    let docs_len: u32 = compressed_docs
         .len()
         .try_into()
-        .context("umesh docs blob exceeds 4 GiB")?;
+        .context("umesh compressed docs blob exceeds 4 GiB")?;
     let mesh_count: u32 = mesh_jsons
         .len()
         .try_into()
@@ -35,7 +39,7 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
         .collect();
 
     let dir_offset = HEADER_LEN
-        .checked_add(docs_blob.len())
+        .checked_add(compressed_docs.len())
         .context("umesh directory offset overflow")?;
     let dir_bytes = compressed
         .len()
@@ -58,7 +62,7 @@ pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Re
     out.extend_from_slice(&main_file_id.to_le_bytes());
     out.extend_from_slice(&docs_len.to_le_bytes());
     out.extend_from_slice(&mesh_count.to_le_bytes());
-    out.extend_from_slice(docs_blob);
+    out.extend_from_slice(&compressed_docs);
 
     let mut cursor = payload_start;
     for chunk in &compressed {
@@ -142,6 +146,20 @@ fn decompress_mesh_chunk(compressed: &[u8], index: usize) -> Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("decompressing .umesh mesh {index}: {e}"))
 }
 
+fn decompress_docs_blob(compressed: &[u8]) -> Result<Vec<u8>> {
+    if compressed.len() < 4 {
+        bail!("truncated .umesh compressed docs blob");
+    }
+    let uncompressed_len = u32::from_le_bytes(compressed[..4].try_into()?) as usize;
+    if uncompressed_len > MAX_DECOMPRESSED_DOCS_BYTES {
+        bail!(
+            ".umesh docs blob uncompressed size {uncompressed_len} exceeds limit {MAX_DECOMPRESSED_DOCS_BYTES}"
+        );
+    }
+    lz4_flex::decompress_size_prepended(compressed)
+        .map_err(|e| anyhow::anyhow!("decompressing .umesh docs blob: {e}"))
+}
+
 /// Reads the main sub-asset `fileID` recorded in the `.umesh` header.
 pub fn read_main_file_id(bytes: &[u8]) -> Result<i64> {
     Ok(parse_header(bytes)?.main_file_id)
@@ -156,13 +174,13 @@ pub fn read_main_file_id_from_file(path: &Path) -> Result<i64> {
     Ok(parse_header_bytes(&header, total_len)?.main_file_id)
 }
 
-/// Reads the pre-encoded `unbound_scene` document blob from a `.umesh` buffer.
-pub fn read_docs_blob(bytes: &[u8]) -> Result<&[u8]> {
+/// Reads and decompresses the pre-encoded `unbound_scene` document blob from a `.umesh` buffer.
+pub fn read_docs_blob(bytes: &[u8]) -> Result<Vec<u8>> {
     let h = parse_header(bytes)?;
-    Ok(&bytes[HEADER_LEN..HEADER_LEN + h.docs_len])
+    decompress_docs_blob(&bytes[HEADER_LEN..HEADER_LEN + h.docs_len])
 }
 
-/// Reads only the header and document blob from a `.umesh` file on disk.
+/// Reads and decompresses only the header and document blob from a `.umesh` file on disk.
 pub fn read_docs_blob_from_file(path: &Path) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let total_len = file.metadata()?.len();
@@ -171,7 +189,7 @@ pub fn read_docs_blob_from_file(path: &Path) -> Result<Vec<u8>> {
     let h = parse_header_bytes(&header, total_len)?;
     let mut docs = vec![0u8; h.docs_len];
     file.read_exact(&mut docs)?;
-    Ok(docs)
+    decompress_docs_blob(&docs)
 }
 
 /// Decompresses and returns the `model-mesh` JSON bytes for mesh `index`.
@@ -258,12 +276,37 @@ mod tests {
         bad[4] = 99;
         assert!(read_docs_blob(&bad).is_err());
 
-        // Corrupt prepended LZ4 uncompressed size to exceed MAX_DECOMPRESSED_MESH_BYTES.
+        // Corrupt prepended LZ4 uncompressed size for docs blob to exceed MAX_DECOMPRESSED_DOCS_BYTES.
+        let mut huge_docs = encode(1, b"x", &[b"{}".to_vec()]).unwrap();
+        huge_docs[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_docs_blob(&huge_docs).is_err());
+
+        // Corrupt prepended LZ4 uncompressed size for mesh payload to exceed MAX_DECOMPRESSED_MESH_BYTES.
         let mut huge = encode(1, b"x", &[b"{}".to_vec()]).unwrap();
-        let off =
-            u32::from_le_bytes(huge[HEADER_LEN + 1..HEADER_LEN + 5].try_into().unwrap()) as usize;
+        let docs_len = u32::from_le_bytes(huge[16..20].try_into().unwrap()) as usize;
+        let off = u32::from_le_bytes(
+            huge[HEADER_LEN + docs_len..HEADER_LEN + docs_len + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         huge[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_mesh_json(&huge, 0).is_err());
+    }
+
+    #[test]
+    fn umesh_compresses_repetitive_docs_blob() {
+        let mut docs = b"UYB2".to_vec();
+        for _ in 0..512 {
+            docs.extend_from_slice(b"AnimationClip\0m_RotationCurves\0m_PositionCurves\0");
+        }
+        let encoded = encode(100000, &docs, &[]).unwrap();
+        assert!(
+            encoded.len() < docs.len() / 4,
+            "expected >4x docs compression in .umesh v2, got {} -> {}",
+            docs.len(),
+            encoded.len()
+        );
+        assert_eq!(read_docs_blob(&encoded).unwrap(), docs);
     }
 
     #[test]
