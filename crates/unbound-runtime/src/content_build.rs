@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use unbound_assets::bundle::{Bundle, BundleFile, NODE_SERIALIZED};
-use unbound_assets::serialized::{External, write_serialized_file};
+use unbound_assets::serialized::{External, SerializedFile, write_serialized_file};
 use unbound_yaml::{Document, Guid, Map, Value};
 
 use crate::state::RuntimeState;
@@ -1556,6 +1556,66 @@ fn declared_shadergraph_name(file: &Path, text: &str) -> String {
     format!("{prefix}/{stem}")
 }
 
+fn build_shader_doc(file_id: i64, shader_name: &str) -> Document {
+    Document {
+        class_id: 48,
+        file_id,
+        stripped: false,
+        type_name: "Shader".to_string(),
+        body: Value::Map(Map::from(vec![
+            ("m_Name".to_string(), scalar(shader_name)),
+            (
+                "m_ParsedForm".to_string(),
+                Value::Map(Map::from(vec![("m_Name".to_string(), scalar(shader_name))])),
+            ),
+        ])),
+    }
+}
+
+fn load_builtin_shader_docs(
+    unity_data: &Path,
+    guid: &str,
+    needed_ids: &HashSet<i64>,
+) -> HashMap<i64, Document> {
+    let mut out = HashMap::new();
+    if needed_ids.is_empty() {
+        return out;
+    }
+    let rel = if guid.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID) {
+        "Resources/unity_builtin_extra"
+    } else if guid.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID) {
+        "Resources/unity default resources"
+    } else {
+        return out;
+    };
+    let path = unity_data.join(rel);
+    let Ok(bytes) = fs::read(&path) else {
+        return out;
+    };
+    let Ok(file) = SerializedFile::parse(&bytes) else {
+        return out;
+    };
+    for object in file
+        .objects
+        .iter()
+        .filter(|o| o.class_id == 48 && needed_ids.contains(&o.path_id))
+    {
+        let Ok(shader) = file.read(object.path_id) else {
+            continue;
+        };
+        let name = shader
+            .get("m_ParsedForm")
+            .and_then(|p| p.get("m_Name"))
+            .and_then(Value::as_str)
+            .or_else(|| shader.get("m_Name").and_then(Value::as_str))
+            .unwrap_or("");
+        if !name.is_empty() {
+            out.insert(object.path_id, build_shader_doc(object.path_id, name));
+        }
+    }
+    out
+}
+
 fn synthesize_shader_doc(file: &Path, is_shadergraph: bool) -> Result<Document> {
     let bytes = fs::read(file).with_context(|| format!("reading shader {}", file.display()))?;
     let text = String::from_utf8_lossy(&bytes);
@@ -1572,26 +1632,12 @@ fn synthesize_shader_doc(file: &Path, is_shadergraph: bool) -> Result<Document> 
             .unwrap_or(stem)
             .to_string()
     };
-    Ok(Document {
-        class_id: 48,
-        file_id: if is_shadergraph {
-            SHADERGRAPH_MAIN_FILE_ID
-        } else {
-            4_800_000
-        },
-        stripped: false,
-        type_name: "Shader".to_string(),
-        body: Value::Map(Map::from(vec![
-            ("m_Name".to_string(), scalar(&shader_name)),
-            (
-                "m_ParsedForm".to_string(),
-                Value::Map(Map::from(vec![(
-                    "m_Name".to_string(),
-                    scalar(&shader_name),
-                )])),
-            ),
-        ])),
-    })
+    let file_id = if is_shadergraph {
+        SHADERGRAPH_MAIN_FILE_ID
+    } else {
+        4_800_000
+    };
+    Ok(build_shader_doc(file_id, &shader_name))
 }
 
 fn synthesize_text_doc(file: &Path, class_id: i32, type_name: &str) -> Result<Document> {
@@ -1981,6 +2027,19 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             let mut by_id = HashMap::new();
             by_id.insert(11500000, build_monoscript_doc(11500000, meta));
             loaded_assets.insert(guid, by_id);
+            continue;
+        }
+        if guid == BUILTIN_EXTRA_GUID || guid == BUILTIN_DEFAULT_GUID {
+            let needed_ids: HashSet<i64> = req
+                .serialize_objects
+                .iter()
+                .filter(|o| o.guid.eq_ignore_ascii_case(&guid))
+                .map(|o| o.local_id)
+                .collect();
+            let by_id = load_builtin_shader_docs(&s.unity_data, &guid, &needed_ids);
+            if !by_id.is_empty() {
+                loaded_assets.insert(guid, by_id);
+            }
             continue;
         }
         let Some((_, file)) = resolve_asset_file(s, &guid, "", "") else {
@@ -3174,5 +3233,101 @@ mod tests {
                 .and_then(Value::as_str),
             Some(vert_hex.as_str())
         );
+    }
+
+    #[test]
+    fn load_builtin_shader_docs_reads_shader_names_from_unity_builtin_extra() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_content_build_builtin_shaders_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let resources_dir = dir.join("Resources");
+        fs::create_dir_all(&resources_dir).unwrap();
+
+        let std_doc = build_shader_doc(46, "Standard");
+        let cutout_doc = build_shader_doc(10752, "Unlit/Transparent Cutout");
+        let unrequested_shader = build_shader_doc(103, "Skybox/Cubemap");
+        let mat_doc = Document {
+            class_id: 21,
+            file_id: 10303,
+            stripped: false,
+            type_name: "Material".to_string(),
+            body: Value::Map(Map::from(vec![(
+                "m_Name".to_string(),
+                scalar("Default-Material"),
+            )])),
+        };
+        let written = write_serialized_file(
+            "6000.0.71f1",
+            BUILD_TARGET_ANDROID,
+            &[std_doc, cutout_doc, unrequested_shader, mat_doc],
+            &[],
+        )
+        .unwrap();
+        fs::write(resources_dir.join("unity_builtin_extra"), &written.bytes).unwrap();
+
+        let needed: HashSet<i64> = [46, 10752, 10303, 99999].into_iter().collect();
+        let loaded = load_builtin_shader_docs(&dir, BUILTIN_EXTRA_GUID, &needed);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[&46].class_id, 48);
+        assert_eq!(
+            loaded[&46].body.get("m_Name").and_then(Value::as_str),
+            Some("Standard")
+        );
+        assert_eq!(loaded[&10752].class_id, 48);
+        assert_eq!(
+            loaded[&10752]
+                .body
+                .get("m_ParsedForm")
+                .and_then(|v| v.get("m_Name"))
+                .and_then(Value::as_str),
+            Some("Unlit/Transparent Cutout")
+        );
+        assert!(!loaded.contains_key(&103));
+        assert!(!loaded.contains_key(&10303));
+
+        // Round-trip through UnityFS bundle to verify slim_shader preserves built-in shader names.
+        let mut remapped_std = loaded[&46].clone();
+        remapped_std.file_id = 1;
+        let mut remapped_cutout = loaded[&10752].clone();
+        remapped_cutout.file_id = 2;
+        let bundled_sf = write_serialized_file(
+            "6000.0.71f1",
+            BUILD_TARGET_ANDROID,
+            &[remapped_std, remapped_cutout],
+            &[],
+        )
+        .unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![BundleFile {
+                path: "CAB-builtin-shaders".to_string(),
+                flags: NODE_SERIALIZED,
+                data: bundled_sf.bytes,
+            }],
+        };
+        let (packed, crc) = bundle.write_with_compression(2, false).unwrap();
+        let archive = unbound_assets::bundle::Archive::open_slice(&packed, crc).unwrap();
+        let decoded = archive.documents("CAB-builtin-shaders").unwrap();
+        let names: Vec<(i32, i64, Option<&str>)> = decoded
+            .iter()
+            .map(|d| {
+                (
+                    d.class_id,
+                    d.file_id,
+                    d.body.get("m_Name").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (48, 1, Some("Standard")),
+                (48, 2, Some("Unlit/Transparent Cutout")),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

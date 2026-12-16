@@ -1235,7 +1235,15 @@ namespace UnityEditor.Build.Content
             if (string.Equals(guid, BuiltinExtraGuid, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(guid, BuiltinDefaultGuid, StringComparison.OrdinalIgnoreCase))
             {
-                // Built-in shader/material/sprite resources.
+                var classes = string.Equals(guid, BuiltinExtraGuid, StringComparison.OrdinalIgnoreCase)
+                    ? BuiltinObjects.ExtraClasses
+                    : BuiltinObjects.DefaultClasses;
+                if (classes.TryGetValue(objectID.m_LocalIdentifierInFile, out var classId))
+                {
+                    var builtinType = EngineTypes.ForClassId(classId, "", warn: false);
+                    if (builtinType != null) return builtinType;
+                }
+                // Fallback when built-in resource tables are not populated (e.g. isolated tests).
                 if (objectID.m_LocalIdentifierInFile < 1000) return typeof(Shader);
                 if (objectID.m_LocalIdentifierInFile >= 10000 && objectID.m_LocalIdentifierInFile < 11000) return typeof(Material);
                 return typeof(Object);
