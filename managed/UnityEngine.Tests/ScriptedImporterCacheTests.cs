@@ -626,10 +626,33 @@ namespace UnityEngine.Tests
             var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = text };
             srcFile.Objects[1] = text;
 
-            // Recorded import error skips writing cache entry.
+            // Completed import with LogImportError caches its artifact + missing dependency manifest
+            // so warm reopen does not re-import/re-log unchanged broken graphs, and invalidates as soon
+            // as the missing dependency appears.
+            const string missingSubGraphGuid = "f0957049f98e4c940b626db68bc97031";
+            const string missingSubGraphPath = "Assets/MissingSubGraph.siactest";
             using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
             {
+                ScriptedImporterArtifactCache.RecordSourcePath(missingSubGraphPath);
                 ScriptedImporterArtifactCache.RecordImportError();
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+            }
+            Assert.Equal(1, ScriptedImporterArtifactCache.Saves);
+            Assert.True(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var errCached));
+            TrackAll(errCached);
+
+            // Control: creating the previously missing dependency invalidates the cached error entry.
+            var createdDep = CreateAssetOnDisk(missingSubGraphPath, missingSubGraphGuid, "subgraph");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            File.Delete(createdDep.File);
+            File.Delete(createdDep.File + ".meta");
+            ScriptedImporterArtifactCache.InvalidateAsset(guid);
+
+            // Unhandled exception skips writing cache entry.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+            {
+                ScriptedImporterArtifactCache.RecordUnhandledException();
                 ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             }
             Assert.Equal(1, ScriptedImporterArtifactCache.Skips);
@@ -657,7 +680,7 @@ namespace UnityEngine.Tests
             Assert.Equal(3, ScriptedImporterArtifactCache.Skips);
             Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
 
-            // Write a valid entry, then verify subsequent skip on error deletes the stale cache file!
+            // Write a valid entry, then verify subsequent skip on unhandled exception deletes the stale cache file!
             using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
                 ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             var cachePath = ScriptedImporterArtifactCache.CacheFilePath(guid);
@@ -665,7 +688,7 @@ namespace UnityEngine.Tests
 
             using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
             {
-                ScriptedImporterArtifactCache.RecordImportError();
+                ScriptedImporterArtifactCache.RecordUnhandledException();
                 ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             }
             Assert.False(File.Exists(cachePath));
@@ -1236,10 +1259,10 @@ namespace UnityEngine.Tests
                 // Transitive dependent B MUST also miss while A's stale file remains un-overwritten.
                 Assert.False(ScriptedImporterArtifactCache.TryLoad(infoB, typeof(TestImporterV1), out _));
 
-                // A TrySave that skips on import error while delete still fails MUST keep the guard active.
+                // A TrySave that skips on an unhandled importer exception while delete still fails MUST keep the guard active.
                 using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidA, infoA.Path))
                 {
-                    ScriptedImporterArtifactCache.RecordImportError();
+                    ScriptedImporterArtifactCache.RecordUnhandledException();
                     ScriptedImporterArtifactCache.TrySave(infoA, typeof(CountingScriptedImporter), impA, fileB, scope.Recorder);
                 }
                 Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));

@@ -24,7 +24,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ScriptedImporterArtifactCache
     {
-        internal const int FormatVersion = 3;
+        internal const int FormatVersion = 4;
         const uint FileMagic = 0x43414953; // "SIAC"
         const string CacheFolderName = "ScriptedImporterCache";
         internal const string UnreadableSentinel = "<unreadable>";
@@ -86,6 +86,7 @@ namespace Unbound.Runtime
             internal readonly HashSet<string> OutputFiles = new HashSet<string>(StringComparer.Ordinal);
             internal readonly List<(string Message, Object Context)> Warnings = new List<(string, Object)>();
             internal bool HasError;
+            internal bool HasUnhandledException;
 
             internal DependencyRecorder(string selfGuid, string selfPath)
             {
@@ -173,6 +174,12 @@ namespace Unbound.Runtime
         {
             if (!IsRecording) return;
             s_Recorders.Peek().HasError = true;
+        }
+
+        internal static void RecordUnhandledException()
+        {
+            if (!IsRecording) return;
+            s_Recorders.Peek().HasUnhandledException = true;
         }
 
         internal static void RecordImportWarning(string msg, Object obj)
@@ -405,7 +412,7 @@ namespace Unbound.Runtime
                 return;
             var cachePath = CacheFilePath(info.Guid);
             if (string.IsNullOrEmpty(cachePath)) return;
-            if (recorded.HasError)
+            if (recorded.HasUnhandledException)
             {
                 InvalidateAsset(info.Guid);
                 Skips++;

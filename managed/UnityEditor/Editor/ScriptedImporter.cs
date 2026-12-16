@@ -1123,7 +1123,16 @@ namespace Unbound.Runtime
                             if (fieldsBefore != importer.SnapshotCustomFields() || userDataBefore != importer.userData)
                                 mutatedByPreprocess = true;
                         }
-                        importer.OnImportAsset(ctx);
+                        try
+                        {
+                            importer.OnImportAsset(ctx);
+                        }
+                        catch
+                        {
+                            ScriptedImporterArtifactCache.RecordUnhandledException();
+                            ScriptedImporterArtifactCache.InvalidateAsset(info.Guid);
+                            throw;
+                        }
                     }
                 }
             }
