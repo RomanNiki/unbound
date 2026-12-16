@@ -298,8 +298,8 @@ pub fn documents(key: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("bundle {id} is not loaded"))?;
     let docs = match mode {
         Mode::Header => bundle.header_documents(file)?,
-        Mode::Ids(ids) => bundle.documents_for_ids(file, &ids)?,
-        Mode::Full => bundle.documents(file)?,
+        Mode::Ids(ids) => bundle.documents_for_ids_compact(file, &ids)?,
+        Mode::Full => bundle.documents_compact(file)?,
     };
     Ok(unbound_scene::encode_documents(&docs))
 }

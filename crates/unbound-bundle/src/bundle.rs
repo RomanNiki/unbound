@@ -1136,9 +1136,25 @@ impl Archive {
 
     /// A serialized file's objects as documents, with texture/mesh/shader conversions applied.
     pub fn documents(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_with_texture_mode(path, false)
+    }
+
+    /// Like [`documents`](Self::documents), but keeps plain block-compressed textures (DXT/BC/ETC/ASTC)
+    /// as their compressed blocks in `image data` instead of expanding every mip to RGBA32 and
+    /// duplicating `m_SourceTextureData`. Cuts peak memory by ~8-10x on mobile standalone builds
+    /// whose `Texture2D.ReadSerializedBlocks` uploads compressed blocks directly to the GPU.
+    pub fn documents_compact(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_with_texture_mode(path, true)
+    }
+
+    fn documents_with_texture_mode(
+        &self,
+        path: &str,
+        keep_compressed_blocks: bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
         let data = self.file_bytes(path)?;
         let mut docs = crate::serialized::documents_with(&data, external_reference)?;
-        prepare_documents_with(self, &mut docs)?;
+        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
         Ok(docs)
     }
 
@@ -1159,6 +1175,25 @@ impl Archive {
         path: &str,
         ids: &[i64],
     ) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_for_ids_with_texture_mode(path, ids, false)
+    }
+
+    /// Like [`documents_for_ids`](Self::documents_for_ids), keeping plain block-compressed
+    /// textures in their compressed block representation for direct GPU block upload.
+    pub fn documents_for_ids_compact(
+        &self,
+        path: &str,
+        ids: &[i64],
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_for_ids_with_texture_mode(path, ids, true)
+    }
+
+    fn documents_for_ids_with_texture_mode(
+        &self,
+        path: &str,
+        ids: &[i64],
+        keep_compressed_blocks: bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1169,7 +1204,7 @@ impl Archive {
             external_reference,
             |_, path_id| wanted.contains(&path_id),
         )?;
-        prepare_documents_with(self, &mut docs)?;
+        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
         Ok(docs)
     }
 }
@@ -1434,9 +1469,17 @@ fn prepare_documents_with(
     source: &impl StreamSource,
     docs: &mut [unbound_yaml::Document],
 ) -> Result<()> {
+    prepare_documents_with_mode(source, docs, false)
+}
+
+fn prepare_documents_with_mode(
+    source: &impl StreamSource,
+    docs: &mut [unbound_yaml::Document],
+    keep_compressed_blocks: bool,
+) -> Result<()> {
     for doc in docs {
         if doc.class_id == 28 {
-            inline_texture(source, &mut doc.body)
+            inline_texture_with_mode(source, &mut doc.body, keep_compressed_blocks)
                 .with_context(|| format!("texture {}", doc.file_id))?;
         }
         if doc.class_id == 43 {
@@ -1516,7 +1559,16 @@ fn unhex(text: &str) -> Vec<u8> {
 
 /// A texture's pixels from its stream (a `.resS` file) into `image data`; every block-compressed mip
 /// decoded to RGBA32 (`m_TextureFormat` 4; `m_SourceTextureFormat` keeps the bundle's).
+#[cfg(test)]
 fn inline_texture(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
+    inline_texture_with_mode(bundle, body, false)
+}
+
+fn inline_texture_with_mode(
+    bundle: &impl StreamSource,
+    body: &mut Value,
+    keep_compressed_blocks: bool,
+) -> Result<()> {
     let Value::Map(map) = body else { return Ok(()) };
     let streamed = match map.get("m_StreamData") {
         Some(Value::Map(stream)) => {
@@ -1553,7 +1605,13 @@ fn inline_texture(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
     let width = scalar_i64(map, "m_Width").unwrap_or(0).max(0) as usize;
     let height = scalar_i64(map, "m_Height").unwrap_or(0).max(0) as usize;
     let mips = scalar_i64(map, "m_MipCount").unwrap_or(1).max(1) as usize;
-    if let Some(decoded) = decode_texture_mips(format, &pixels, width, height, mips)? {
+    if keep_compressed_blocks {
+        if let Some(total) = compressed_mip_chain_len(format, &pixels, width, height, mips)? {
+            pixels.truncate(total);
+            set(map, "m_TextureFormat", Value::Scalar(format.to_string()));
+            set(map, "m_MipCount", Value::Scalar(mips.to_string()));
+        }
+    } else if let Some(decoded) = decode_texture_mips(format, &pixels, width, height, mips)? {
         // CPU raw-data queries expose the encoded bytes, even though the renderer uses RGBA.
         set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
         pixels = decoded;
@@ -1568,6 +1626,39 @@ fn inline_texture(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
     }
     set(map, "image data", Value::Scalar(hex(&pixels)));
     Ok(())
+}
+
+/// Validates a plain block-compressed mip chain and returns its total byte length, or `None` when
+/// `format` is not a plain block-compressed format handled by [`compressed_mip_size`].
+fn compressed_mip_chain_len(
+    format: i32,
+    data: &[u8],
+    width: usize,
+    height: usize,
+    mips: usize,
+) -> Result<Option<usize>> {
+    if compressed_mip_size(format, width, height).is_none() {
+        return Ok(None);
+    }
+    let full_chain = usize::BITS - width.max(height).leading_zeros();
+    anyhow::ensure!(
+        width > 0 && height > 0 && mips > 0 && mips <= full_chain as usize,
+        "compressed texture format {format}: invalid {width}x{height} / {mips} mip levels"
+    );
+    let mut offset = 0usize;
+    for mip in 0..mips {
+        let w = (width >> mip).max(1);
+        let h = (height >> mip).max(1);
+        let size = compressed_mip_size(format, w, h).unwrap();
+        anyhow::ensure!(
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= data.len()),
+            "compressed texture format {format}: missing data for mip {mip} ({w}x{h})"
+        );
+        offset += size;
+    }
+    Ok(Some(offset))
 }
 
 /// The compressed size of a mip, including the padding of sub-block levels.
@@ -1867,6 +1958,56 @@ mod texture_mip_tests {
         };
         assert_eq!(data.len(), 172 * 2);
         assert!(data.ends_with("ffffffff"));
+    }
+
+    #[test]
+    fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
+        let raw = chain();
+        let mut padded = raw.clone();
+        padded.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut body = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            ("m_TextureFormat".into(), Value::Scalar("10".into())),
+            ("m_MipCount".into(), Value::Scalar("4".into())),
+            ("image data".into(), Value::Scalar(hex(&padded))),
+        ]));
+        inline_texture_with_mode(
+            &Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: Vec::new(),
+            },
+            &mut body,
+            true,
+        )
+        .unwrap();
+        let Value::Map(map) = body else {
+            panic!("texture map")
+        };
+        assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(10));
+        assert_eq!(scalar_i64(&map, "m_MipCount"), Some(4));
+        assert!(map.get("m_SourceTextureFormat").is_none());
+        assert!(map.get("m_SourceTextureData").is_none());
+        assert_eq!(map.get("image data"), Some(&Value::Scalar(hex(&raw))));
+
+        // Truncated mip chain still fails loudly in compact mode.
+        let mut truncated = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            ("m_TextureFormat".into(), Value::Scalar("10".into())),
+            ("m_MipCount".into(), Value::Scalar("4".into())),
+            ("image data".into(), Value::Scalar(hex(&raw[..39]))),
+        ]));
+        let err = inline_texture_with_mode(
+            &Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: Vec::new(),
+            },
+            &mut truncated,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mip 3"));
     }
 }
 
