@@ -1753,4 +1753,50 @@ namespace Unbound
             return result != null ? result.ToArray() : constraints;
         }
     }
+
+    /// <summary>
+    /// Mono-compatible <see cref="System.Globalization.CultureInfo.GetCultures(System.Globalization.CultureTypes)"/>.
+    /// On .NET Core / ICU, <see cref="System.Globalization.CultureInfo.GetCultures"/> includes
+    /// ICU-only cultures assigned custom placeholder LCIDs (<c>0x1000</c>
+    /// <c>LOCALE_CUSTOM_UNSPECIFIED</c>, <c>0x0C00</c> <c>LOCALE_CUSTOM_DEFAULT</c>,
+    /// <c>0x1400</c> <c>LOCALE_CUSTOM_UI_DEFAULT</c>) that throw <see cref="ArgumentException"/>
+    /// when passed to <c>new RegionInfo(culture.LCID)</c>. Unity 6000.0.71f1's Mono runtime only
+    /// enumerates cultures with valid non-custom LCIDs so iterating
+    /// <see cref="System.Globalization.CultureInfo.GetCultures"/> and constructing
+    /// <see cref="System.Globalization.RegionInfo"/> by <see cref="System.Globalization.CultureInfo.LCID"/>
+    /// succeeds without throwing. Assemblies calling <c>CultureInfo.GetCultures</c> are redirected
+    /// here when they load or are prepared for standalone player builds (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoCultureInfo
+    {
+        const int LocaleCustomDefault = 0x0C00;
+        const int LocaleCustomUnspecified = 0x1000;
+        const int LocaleCustomUiDefault = 0x1400;
+
+        static bool IsCustomPlaceholderLcid(int lcid) =>
+            lcid == LocaleCustomUnspecified || lcid == LocaleCustomDefault || lcid == LocaleCustomUiDefault;
+
+        public static System.Globalization.CultureInfo[] GetCultures(System.Globalization.CultureTypes types)
+        {
+            var raw = System.Globalization.CultureInfo.GetCultures(types);
+            int count = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (!IsCustomPlaceholderLcid(raw[i].LCID))
+                    count++;
+            }
+            if (count == raw.Length)
+                return raw;
+            if (count == 0)
+                return Array.Empty<System.Globalization.CultureInfo>();
+            var filtered = new System.Globalization.CultureInfo[count];
+            int dst = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (!IsCustomPlaceholderLcid(raw[i].LCID))
+                    filtered[dst++] = raw[i];
+            }
+            return filtered;
+        }
+    }
 }

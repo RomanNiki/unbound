@@ -2574,5 +2574,120 @@ public static class LoadFileProbe
                 Object.DestroyImmediate(holder);
             }
         }
+
+        [Fact]
+        public void CultureInfoGetCultures_ExcludesCustomPlaceholderLcids_AndSupportsRegionInfoByLcid()
+        {
+            const string probeSource = @"
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+
+public static class CultureProbe
+{
+    public static int CountSpecificWithRegionInfo(CultureTypes types)
+    {
+        var list = CultureInfo.GetCultures(types);
+        int count = 0;
+        foreach (var c in list)
+        {
+            if (Equals(c, CultureInfo.InvariantCulture) || c.IsNeutralCulture)
+                continue;
+            var region = new RegionInfo(c.LCID);
+            if (!string.IsNullOrEmpty(region.ISOCurrencySymbol))
+                count++;
+        }
+        return count;
+    }
+
+    public static bool HasCustomPlaceholderLcid(CultureTypes types)
+    {
+        return CultureInfo.GetCultures(types).Any(c => c.LCID == 0x1000 || c.LCID == 0x0C00 || c.LCID == 0x1400);
+    }
+
+    public static bool ViaDelegateHasCustomPlaceholderLcid(CultureTypes types)
+    {
+        Func<CultureTypes, CultureInfo[]> getter = CultureInfo.GetCultures;
+        return getter(types).Any(c => c.LCID == 0x1000 || c.LCID == 0x0C00 || c.LCID == 0x1400);
+    }
+
+    public static bool ContainsName(CultureTypes types, string name)
+    {
+        return CultureInfo.GetCultures(types).Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static RegionInfo DirectRegionInfo(int lcid) => new RegionInfo(lcid);
+}
+";
+            byte[] raw = Compile(probeSource);
+
+            // Control without FrameworkShims.Redirect: under CoreCLR ICU (non-invariant),
+            // raw CultureInfo.GetCultures(SpecificCultures) includes LCID 0x1000 entries and
+            // new RegionInfo(c.LCID) throws ArgumentException.
+            bool hostHasCustomIcuCultures = System.Globalization.CultureInfo
+                .GetCultures(System.Globalization.CultureTypes.SpecificCultures)
+                .Any(c => c.LCID == 0x1000);
+            Assert.True(hostHasCustomIcuCultures, "Expected non-invariant CoreCLR ICU host to expose LCID 4096 cultures");
+
+            CollectibleContexts.Use("CultureProbeRaw", context =>
+            {
+                var loaded = context.LoadFromStream(new MemoryStream(raw));
+                var t = loaded.GetType("CultureProbe");
+                Assert.True((bool)t.GetMethod("HasCustomPlaceholderLcid").Invoke(null, new object[] { System.Globalization.CultureTypes.SpecificCultures }));
+                var tie = Assert.Throws<TargetInvocationException>(() =>
+                    t.GetMethod("CountSpecificWithRegionInfo").Invoke(null, new object[] { System.Globalization.CultureTypes.AllCultures }));
+                Assert.IsType<ArgumentException>(tie.InnerException);
+            });
+
+            // Both Editor/Desktop (Redirect) and Mobile/Standalone (RedirectForPlayer) must redirect
+            // CultureInfo.GetCultures (direct call and ldftn delegate) cleanly.
+            foreach (var (label, image) in new[]
+            {
+                ("EditorRedirect", FrameworkShims.Redirect(raw)),
+                ("PlayerRedirect", FrameworkShims.RedirectForPlayer(raw)),
+            })
+            {
+                Assert.NotSame(raw, image);
+                CollectibleContexts.Use("CultureProbe_" + label, context =>
+                {
+                    var loaded = context.LoadFromStream(new MemoryStream(image));
+                    var t = loaded.GetType("CultureProbe");
+
+                    foreach (var ct in new[]
+                    {
+                        System.Globalization.CultureTypes.AllCultures,
+                        System.Globalization.CultureTypes.SpecificCultures,
+                        System.Globalization.CultureTypes.NeutralCultures,
+                    })
+                    {
+                        Assert.False((bool)t.GetMethod("HasCustomPlaceholderLcid").Invoke(null, new object[] { ct }));
+                        Assert.False((bool)t.GetMethod("ViaDelegateHasCustomPlaceholderLcid").Invoke(null, new object[] { ct }));
+                    }
+
+                    int allCount = (int)t.GetMethod("CountSpecificWithRegionInfo").Invoke(null, new object[] { System.Globalization.CultureTypes.AllCultures });
+                    int specCount = (int)t.GetMethod("CountSpecificWithRegionInfo").Invoke(null, new object[] { System.Globalization.CultureTypes.SpecificCultures });
+                    Assert.True(allCount > 100, $"Expected >100 specific cultures with valid RegionInfo, got {allCount}");
+                    Assert.Equal(allCount, specCount);
+
+                    Assert.True((bool)t.GetMethod("ContainsName").Invoke(null, new object[] { System.Globalization.CultureTypes.SpecificCultures, "en-US" }));
+                    Assert.True((bool)t.GetMethod("ContainsName").Invoke(null, new object[] { System.Globalization.CultureTypes.SpecificCultures, "en-IE" }));
+                    Assert.True((bool)t.GetMethod("ContainsName").Invoke(null, new object[] { System.Globalization.CultureTypes.AllCultures, "" }));
+
+                    // Direct new RegionInfo(lcid) still throws for invalid/neutral/custom LCIDs.
+                    foreach (int badLcid in new[] { -1, 0, 9, 127, 4096 })
+                    {
+                        var tie = Assert.Throws<TargetInvocationException>(() =>
+                            t.GetMethod("DirectRegionInfo").Invoke(null, new object[] { badLcid }));
+                        Assert.IsAssignableFrom<ArgumentException>(tie.InnerException);
+                    }
+                    var us = (System.Globalization.RegionInfo)t.GetMethod("DirectRegionInfo").Invoke(null, new object[] { 1033 });
+                    Assert.Equal("USD", us.ISOCurrencySymbol);
+                });
+            }
+
+            // Invalid CultureTypes argument still throws ArgumentOutOfRangeException.
+            Assert.Throws<ArgumentOutOfRangeException>(() => Unbound.MonoCultureInfo.GetCultures((System.Globalization.CultureTypes)(-1)));
+        }
     }
 }

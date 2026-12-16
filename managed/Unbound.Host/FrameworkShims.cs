@@ -133,6 +133,10 @@ static class FrameworkShims
             typeof(Unbound.MonoBinaryFormatter).GetMethods().Where(m => m.Name == nameof(Unbound.MonoBinaryFormatter.Serialize)).ToArray(),
         [("System.Runtime.Serialization.IFormatter", "Serialize")] =
             typeof(Unbound.MonoBinaryFormatter).GetMethods().Where(m => m.Name == nameof(Unbound.MonoBinaryFormatter.Serialize)).ToArray(),
+        // Unity Mono's CultureInfo.GetCultures excludes custom-placeholder LCIDs (0x1000/0x0C00/0x1400)
+        // that throw ArgumentException in new RegionInfo(culture.LCID) under .NET Core ICU.
+        [("System.Globalization.CultureInfo", "GetCultures")] =
+            new[] { typeof(Unbound.MonoCultureInfo).GetMethod(nameof(Unbound.MonoCultureInfo.GetCultures), new[] { typeof(System.Globalization.CultureTypes) })! },
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
