@@ -57,6 +57,7 @@ pub(crate) struct PackageBrowser {
     category: Category,
     counts: [usize; 5],
     search: String,
+    descending: bool,
 }
 
 impl PackageBrowser {
@@ -89,25 +90,42 @@ impl PackageBrowser {
             .extend(self.rows.iter().enumerate().filter_map(|(i, r)| {
                 (self.category.matches(r) && r.keywords.contains(&query)).then_some(i)
             }));
+        self.filtered.sort_unstable_by(|&a, &b| {
+            let cmp = self.rows[a]
+                .display_name
+                .cmp(&self.rows[b].display_name)
+                .then_with(|| self.rows[a].name.cmp(&self.rows[b].name));
+            if self.descending { cmp.reverse() } else { cmp }
+        });
         if !self.selected.is_some_and(|i| self.filtered.contains(&i)) {
             self.selected = self.filtered.first().copied();
         }
     }
 
-    fn categories(&mut self, ui: &mut Ui, rail: bool) {
+    fn categories(&mut self, ui: &mut Ui, theme: &Theme, rail: bool) {
         for cat in Category::ALL {
             let n = self.counts[cat as usize];
-            if n == 0 && cat != Category::Project {
-                continue;
-            }
             if rail && cat == Category::Direct && !self.rows.is_empty() {
                 ui.add_space(10.);
                 ui.weak("Dependencies");
             }
-            if ui
-                .selectable_value(&mut self.category, cat, format!("{}   {n}", cat.label()))
-                .changed()
-            {
+            if n == 0 && cat != Category::Project {
+                continue;
+            }
+            let label = format!("{}   {n}", cat.label());
+            let icon = match cat {
+                Category::Project => IconKind::Package,
+                Category::Direct => IconKind::Cube,
+                Category::Indirect => IconKind::Layers,
+                Category::Local => IconKind::Folder,
+                Category::Git => IconKind::Hierarchy,
+            };
+            if if rail {
+                super::build_profiles::nav_item(ui, theme, icon, &label, self.category == cat)
+            } else {
+                ui.selectable_label(self.category == cat, label).clicked()
+            } {
+                self.category = cat;
                 self.filter();
             }
         }
@@ -119,20 +137,29 @@ impl PackageBrowser {
         egui::ScrollArea::vertical()
             .id_salt("package_details")
             .show(ui, |ui| {
-                ui.heading(&row.display_name);
+                ui.horizontal_wrapped(|ui| {
+                    widgets::icon_widget(ui, 24., IconKind::Package, theme.sem_prefab);
+                    ui.heading(&row.display_name);
+                });
                 ui.monospace(&row.name);
                 ui.add_space(8.);
                 ui.separator();
-                for (label, value) in [("Version", &row.version), ("Source", &row.source)] {
+                for (label, value) in [
+                    ("Version", row.version.as_str()),
+                    ("Source", row.source.as_str()),
+                    ("Dependency", if row.direct { "Direct" } else { "Indirect" }),
+                ] {
                     ui.horizontal_top(|ui| {
                         ui.add_sized(
-                            [72., 22.],
+                            [96., 24.],
                             egui::Label::new(RichText::new(label).color(theme.text_3)),
                         );
                         ui.monospace(value);
                     });
                 }
                 ui.add_space(8.);
+                ui.label(crate::theme::heading("Description"));
+                ui.separator();
                 ui.label(&row.description);
             });
     }
@@ -148,29 +175,56 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Refresh").clicked() {
+                if widgets::toolbar_label(
+                    ui,
+                    theme,
+                    false,
+                    Some(IconKind::Refresh),
+                    "Refresh",
+                    "Refresh project packages",
+                )
+                .clicked()
+                {
                     bridge.request_native(NativeGuiRequest::PackagesList);
+                }
+                if split
+                    && widgets::toolbar_label(
+                        ui,
+                        theme,
+                        false,
+                        Some(if model.descending {
+                            IconKind::ArrowDown
+                        } else {
+                            IconKind::ArrowUp
+                        }),
+                        "Name",
+                        "Reverse package name order",
+                    )
+                    .clicked()
+                {
+                    model.descending = !model.descending;
+                    model.filter();
                 }
                 if widgets::search_field(ui, theme, &mut model.search, "Search in project") {
                     model.filter();
                 }
             });
             if !rail {
-                ui.horizontal_wrapped(|ui| model.categories(ui, false));
+                ui.horizontal_wrapped(|ui| model.categories(ui, theme, false));
             }
         });
     if rail {
         egui::Panel::left("package_sources")
-            .exact_size(166.)
+            .exact_size(210.)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.bg)
+                    .fill(theme.panel_alt)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                    model.categories(ui, true)
+                    model.categories(ui, theme, true)
                 });
             });
     }
@@ -187,14 +241,41 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
     }
     let list = |ui: &mut Ui, model: &mut PackageBrowser| {
         ui.spacing_mut().item_spacing.y = 0.;
+        let full = ui.available_width() >= 350.;
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(head, 0, theme.chrome);
+        p.text(
+            head.left_center() + vec2(12., 0.),
+            egui::Align2::LEFT_CENTER,
+            "Package",
+            egui::FontId::proportional(12.),
+            theme.text_2,
+        );
+        p.text(
+            head.right_center() - vec2(if full { 110. } else { 10. }, 0.),
+            egui::Align2::RIGHT_CENTER,
+            "Version",
+            egui::FontId::proportional(12.),
+            theme.text_2,
+        );
+        if full {
+            p.text(
+                head.right_center() - vec2(15., 0.),
+                egui::Align2::RIGHT_CENTER,
+                "Source",
+                egui::FontId::proportional(12.),
+                theme.text_2,
+            );
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("package_list")
-            .show_rows(ui, 36., model.filtered.len(), |ui, range| {
+            .show_rows(ui, 32., model.filtered.len(), |ui, range| {
                 for &i in &model.filtered[range] {
                     let row = &model.rows[i];
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
                     if response.clicked() {
                         model.selected = Some(i);
                     }
@@ -210,7 +291,45 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                         );
                     }
                     let mut content = rect.shrink2(vec2(10., 3.));
-                    if content.width() > 220. && row.version.len() <= 12 {
+                    let p = ui.painter();
+                    if model.selected == Some(i) {
+                        p.rect_filled(rect.with_max_x(rect.left() + 3.), 0, theme.sem_prefab);
+                    }
+                    p.hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        Stroke::new(1., theme.border_subtle),
+                    );
+                    widgets::paint_icon(
+                        p,
+                        egui::Rect::from_center_size(
+                            content.left_center() + vec2(8., 0.),
+                            vec2(15., 15.),
+                        ),
+                        IconKind::Package,
+                        if model.selected == Some(i) {
+                            theme.sem_prefab
+                        } else {
+                            theme.text_3
+                        },
+                    );
+                    content.min.x += 23.;
+                    if full {
+                        let badge = egui::Rect::from_min_size(
+                            content.right_center() - vec2(88., 10.),
+                            vec2(88., 20.),
+                        );
+                        p.rect_filled(badge, 3, theme.chrome);
+                        p.with_clip_rect(badge).text(
+                            badge.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &row.source,
+                            egui::FontId::proportional(12.),
+                            theme.text_2,
+                        );
+                        content.max.x -= 100.;
+                    }
+                    if content.width() > 160. && row.version.len() <= 12 {
                         ui.painter().text(
                             content.right_center(),
                             egui::Align2::RIGHT_CENTER,
@@ -233,7 +352,7 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
     };
     if split {
         egui::Panel::left("packages")
-            .exact_size((ui.available_width() * 0.43).clamp(230., 440.))
+            .exact_size((ui.available_width() * 0.43).clamp(230., 540.))
             .resizable(false)
             .frame(egui::Frame::NONE.fill(theme.panel))
             .show(ui, |ui| list(ui, model));
@@ -245,8 +364,12 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         ui.separator();
     }
     egui::Frame::NONE
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| model.details(ui, theme));
+        .fill(theme.panel_alt)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            model.details(ui, theme)
+        });
 }
 
 // ── Scene Validator ──────────────────────────────────────────────────────────────────────────────
