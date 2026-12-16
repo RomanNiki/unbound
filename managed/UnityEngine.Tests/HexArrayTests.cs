@@ -41,6 +41,59 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { Small.X, Small.Y }, small);
         }
 
+        [Serializable]
+        class GenericEnumMap<TKey, TValue> : ISerializationCallbackReceiver
+        {
+            [SerializeField] private List<TKey> keysList = new List<TKey>();
+            [SerializeField] private List<TValue> valuesList = new List<TValue>();
+            public Dictionary<TKey, TValue> Map = new Dictionary<TKey, TValue>();
+            public void OnBeforeSerialize() { }
+            public void OnAfterDeserialize()
+            {
+                Map = new Dictionary<TKey, TValue>();
+                for (int i = 0; i < keysList.Count && i < valuesList.Count; i++)
+                    Map[keysList[i]] = valuesList[i];
+            }
+        }
+
+        [Serializable]
+        class CellNameMap : GenericEnumMap<Cell, string> { }
+
+        class EnumMapHolder : MonoBehaviour
+        {
+            [SerializeField] public CellNameMap settings;
+        }
+
+        [Fact]
+        public void UntypedHexArrayDecodesEnumsIntoObjectArrayWithoutAllocatingEnumArray()
+        {
+            var boxed = BuiltinReaders.HexArray("010000000500000002000000", typeof(Cell), typedArray: false);
+            Assert.IsType<object[]>(boxed);
+            Assert.Equal(new object[] { Cell.A, Cell.C, Cell.B }, (object[])boxed);
+
+            var smallBoxed = BuiltinReaders.HexArray("0107", typeof(Small), typedArray: false);
+            Assert.IsType<object[]>(smallBoxed);
+            Assert.Equal(new object[] { Small.X, Small.Y }, (object[])smallBoxed);
+
+            var go = new GameObject("MapHost");
+            try
+            {
+                var holder = go.AddComponent<EnumMapHolder>();
+                var body = Map(
+                    ("settings", Map(
+                        ("keysList", Scalar("0100000005000000")),
+                        ("valuesList", Seq(Scalar("first"), Scalar("fifth"))))));
+                new YamlReader(new NullResolver()).ReadScriptObject(holder, body);
+                Assert.NotNull(holder.settings);
+                Assert.Equal("first", holder.settings.Map[Cell.A]);
+                Assert.Equal("fifth", holder.settings.Map[Cell.C]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [Fact]
         public void CharsAreTwoBytes()
         {

@@ -1191,8 +1191,11 @@ namespace Unbound.Runtime
             if (node.Kind == YKind.Scalar && hexElement)
             {
                 // Arrays of primitives and enums may be written as one hex string of their
-                // little-endian bytes.
-                var values = BuiltinReaders.HexArray(node.Scalar, elementType);
+                // little-endian bytes. Avoid allocating `T[]` via `Array.CreateInstance` when
+                // deserializing `List<T>` so NativeAOT builds without `TEnum[]` metadata succeed.
+                var values = BuiltinReaders.HexArray(node.Scalar, elementType, typedArray: collectionType.IsArray);
+                if (collectionType.IsArray)
+                    return values;
                 count = values.Count;
                 items = values;
             }
@@ -2294,10 +2297,11 @@ namespace Unbound.Runtime
             return g;
         }
 
-        internal static IList HexArray(string hex, Type elementType)
+        internal static IList HexArray(string hex, Type elementType, bool typedArray = true)
         {
             var stored = elementType.IsEnum ? Enum.GetUnderlyingType(elementType) : elementType;
-            int size = Type.GetTypeCode(stored) switch
+            var code = Type.GetTypeCode(stored);
+            int size = code switch
             {
                 TypeCode.Boolean or TypeCode.Byte or TypeCode.SByte => 1,
                 TypeCode.Char or TypeCode.Int16 or TypeCode.UInt16 => 2,
@@ -2309,6 +2313,32 @@ namespace Unbound.Runtime
             var bytes = new byte[count * size];
             for (int i = 0; i < bytes.Length; i++)
                 bytes[i] = byte.Parse(hex.AsSpan(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            if (!typedArray)
+            {
+                var boxed = new object[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var span = bytes.AsSpan(i * size, size);
+                    object raw = code switch
+                    {
+                        TypeCode.Boolean => span[0] != 0,
+                        TypeCode.Byte => span[0],
+                        TypeCode.SByte => unchecked((sbyte)span[0]),
+                        TypeCode.Char => (char)System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span),
+                        TypeCode.Int16 => System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(span),
+                        TypeCode.UInt16 => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(span),
+                        TypeCode.Int32 => System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(span),
+                        TypeCode.UInt32 => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span),
+                        TypeCode.Single => System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(span),
+                        TypeCode.Int64 => System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(span),
+                        TypeCode.UInt64 => System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(span),
+                        TypeCode.Double => System.Buffers.Binary.BinaryPrimitives.ReadDoubleLittleEndian(span),
+                        _ => throw new NotSupportedException($"Unsupported hex array element type {elementType}"),
+                    };
+                    boxed[i] = elementType.IsEnum ? Enum.ToObject(elementType, raw) : raw;
+                }
+                return boxed;
+            }
             var array = Array.CreateInstance(elementType, count);
             if (stored == typeof(bool))
             {
@@ -2336,10 +2366,12 @@ namespace Unbound.Runtime
         internal static IList HexArrayWithOps(YNode node, Type elementType, Func<YNode, object> readElement)
         {
             var baseHex = node.Str("__unbound_hex");
-            var baseArray = HexArray(baseHex, elementType);
+            var baseArray = HexArray(baseHex, elementType, typedArray: false);
             var list = new List<object>(baseArray.Count);
             for (int i = 0; i < baseArray.Count; i++) list.Add(baseArray[i]);
-            object defaultValue = elementType.IsValueType ? Activator.CreateInstance(elementType) : null;
+            object defaultValue = elementType.IsValueType
+                ? (elementType.IsEnum ? Enum.ToObject(elementType, 0) : Activator.CreateInstance(elementType))
+                : null;
             var ops = node.Get("ops");
             if (ops != null)
             {

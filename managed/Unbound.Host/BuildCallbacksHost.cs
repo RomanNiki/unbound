@@ -1190,21 +1190,23 @@ public static class BuildCallbacksHost
                         }
                     }
 #pragma warning disable SYSLIB0050 // Detecting [Serializable] metadata for Unity/BinaryFormatter parity.
-                    else if (scanSerializableInAsm
+                    if (scanSerializableInAsm
                         && !isInterface
                         && (td.Attributes & TypeAttributes.Serializable) != 0
-                        && !fullName.Contains('`')
                         && !IsExcludedSerializableBase(directBase))
 #pragma warning restore SYSLIB0050
                     {
                         if (!fromPluginDll)
                         {
-                            // Compiled player [Serializable] types are already rooted by source
-                            // scanning or primary-assembly roots; record their base classes so any
-                            // [Serializable] base DTO in a precompiled plugin DLL (holding
-                            // serialized base fields) is also preserved without bloating UPM DLLs.
+                            // Compiled player [Serializable] types are rooted by source scanning or
+                            // primary-assembly roots; record their base classes so any [Serializable]
+                            // base DTO (including generic/abstract bases like SerializableDictionary<K,V>
+                            // in helper asmdefs or precompiled plugin DLLs) retains its serialized
+                            // field metadata under NativeAOT.
                             if (!string.IsNullOrEmpty(directBase))
                                 pendingSerializableBases.Enqueue(directBase);
+                            if (fullName.Contains('`') || (td.Attributes & TypeAttributes.Abstract) != 0)
+                                pluginSerializableByFullName.TryAdd(fullName, (asmName, fullName, directBase));
                         }
                         else
                         {

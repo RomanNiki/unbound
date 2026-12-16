@@ -4479,18 +4479,6 @@ pub(crate) fn generate_ios_xcode_project(
     };
     dedup_baked_ios_scenes(&unbound_data_dir, &mut packed_scenes);
 
-    // Remove redundant raw `.unity` scene copies whenever the binary `.udoc` scene was emitted,
-    // avoiding shipping duplicate multi-hundred-MiB YAML text scenes in the iOS app bundle.
-    for scene_rel in &mut packed_scenes {
-        if let Some(stem) = scene_rel.strip_suffix(".unity") {
-            let udoc_rel = format!("{stem}.udoc");
-            if unbound_data_dir.join(&udoc_rel).is_file() {
-                let _ = fs::remove_file(unbound_data_dir.join(&*scene_rel));
-                *scene_rel = udoc_rel;
-            }
-        }
-    }
-
     let manifest = IosRuntimeManifest {
         product_name: product_name.clone(),
         bundle_identifier: bundle_id.clone(),
@@ -6010,28 +5998,43 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
             && !prefix.contains('"')
             && !prefix.contains("where ")
         {
-            let is_non_instantiable = prefix
-                .split_whitespace()
-                .any(|tok| tok == "abstract" || tok == "static");
-            let name_tok = after
-                .split([':', '{', ';', ' ', '\t'])
+            let is_static = prefix.split_whitespace().any(|tok| tok == "static");
+            let header = after.trim_start();
+            let raw_ident = header
+                .split(['<', ':', '{', ';', ' ', '\t'])
                 .next()
                 .unwrap_or("")
                 .trim();
-            if !name_tok.is_empty()
-                && !name_tok.contains('<')
-                && name_tok
+            let generic_arity = if let Some(rest) = header.strip_prefix(raw_ident) {
+                let rest_trimmed = rest.trim_start();
+                if let Some(after_lt) = rest_trimmed.strip_prefix('<') {
+                    after_lt.find('>').map(|end| {
+                        let params = &after_lt[..end];
+                        params.split(',').filter(|p| !p.trim().is_empty()).count()
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let il_name = match generic_arity {
+                Some(arity) if arity > 0 => format!("{raw_ident}`{arity}"),
+                _ => raw_ident.to_string(),
+            };
+            if !raw_ident.is_empty()
+                && raw_ident
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
                 let qual_type = if let Some((parent, _)) = type_stack.last() {
-                    format!("{parent}+{name_tok}")
+                    format!("{parent}+{il_name}")
                 } else if namespace.is_empty() {
-                    name_tok.to_string()
+                    il_name
                 } else {
-                    format!("{namespace}.{name_tok}")
+                    format!("{namespace}.{il_name}")
                 };
-                if pending_serializable && !is_non_instantiable {
+                if pending_serializable && !is_static {
                     out.push(qual_type.clone());
                 }
                 pending_serializable = false;
@@ -11013,6 +11016,16 @@ PluginImporter:
             vec![
                 "Example.Cfg.CombinedAttrConfig".to_string(),
                 "Example.Cfg.CombinedAttrStruct".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_serializable_type_names(
+                "[Serializable]\npublic class SerializableDictionary<TKey, TValue> : ISerializationCallbackReceiver {}\n[Serializable]\npublic abstract class BasePayload {}\n[Serializable]\npublic static class NotSerializableStatic {}",
+                "Example.Collections"
+            ),
+            vec![
+                "Example.Collections.SerializableDictionary`2".to_string(),
+                "Example.Collections.BasePayload".to_string(),
             ]
         );
 
