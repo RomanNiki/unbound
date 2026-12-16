@@ -533,7 +533,7 @@ fn show_audio_waveform_canvas(
     {
         let bins = wf.mins.len();
         let step = rect.width() / bins as f32;
-        let wave_col = Color32::from_rgb(245, 166, 35);
+        let wave_col = theme.sem_prefab;
         for i in 0..bins {
             let x = rect.min.x + (i as f32 + 0.5) * step;
             let lo = wf.mins[i].clamp(-1.0, 1.0);

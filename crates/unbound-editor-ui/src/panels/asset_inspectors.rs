@@ -364,31 +364,35 @@ pub(crate) fn show_revert_apply_bar(
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        dirty,
-                        widgets::action_button(theme, "Apply").fill(theme.selected_strong),
-                    )
-                    .clicked()
-                {
-                    apply_importer_draft(state, bridge, ImporterApplyAction::Apply);
-                }
-                if ui
-                    .add_enabled(dirty, widgets::action_button(theme, "Revert"))
-                    .clicked()
-                {
-                    revert_importer_draft(state);
-                    state.toast("Reverted import settings");
-                }
-                if ui.available_width() > 92. {
-                    ui.label(
-                        RichText::new(if dirty { "Modified" } else { "Up to date" })
-                            .size(12.)
-                            .color(if dirty { theme.sem_warn } else { theme.text_3 }),
-                    );
-                }
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), crate::theme::FIELD_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            dirty,
+                            widgets::action_button(theme, "Apply").fill(theme.selected_strong),
+                        )
+                        .clicked()
+                    {
+                        apply_importer_draft(state, bridge, ImporterApplyAction::Apply);
+                    }
+                    if ui
+                        .add_enabled(dirty, widgets::action_button(theme, "Revert"))
+                        .clicked()
+                    {
+                        revert_importer_draft(state);
+                        state.toast("Reverted import settings");
+                    }
+                    if ui.available_width() > 92. {
+                        ui.label(
+                            RichText::new(if dirty { "Modified" } else { "Up to date" })
+                                .size(12.)
+                                .color(if dirty { theme.sem_warn } else { theme.text_3 }),
+                        );
+                    }
+                },
+            );
         });
 }
 

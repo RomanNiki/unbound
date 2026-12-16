@@ -4334,10 +4334,18 @@ fn workspace_gallery() {
     use EditorTab::*;
     use egui_dock::{DockState, NodeIndex};
     use unbound_runtime::editor_gui_ubi1::{NativeImporterData, NativeImporterPayload as Payload};
-    let scene = std::env::var_os("UNBOUND_UI_SCENE").map(|path| {
-        let p = image::open(path).unwrap().into_rgba8();
-        ColorImage::from_rgba_unmultiplied([p.width() as usize, p.height() as usize], p.as_raw())
-    });
+    let image_from_env = |key: &str| {
+        std::env::var_os(key).map(|path| {
+            let p = image::open(path).unwrap().into_rgba8();
+            ColorImage::from_rgba_unmultiplied(
+                [p.width() as usize, p.height() as usize],
+                p.as_raw(),
+            )
+        })
+    };
+    let scene = image_from_env("UNBOUND_UI_SCENE");
+    let model = image_from_env("UNBOUND_UI_MODEL");
+    let plan = image_from_env("UNBOUND_UI_PLAN");
     for (name, tab) in [
         ("01-scene", Scene),
         ("02-preferences", Preferences),
@@ -4384,7 +4392,21 @@ fn workspace_gallery() {
             _ => fixture(),
         };
         seed_core_windows(&mut app);
-        let texture = scene.as_ref().map(|im| {
+        let view = if matches!(name, "08-occlusion" | "11-navigation" | "32-console") {
+            plan.as_ref().or(scene.as_ref())
+        } else {
+            scene.as_ref()
+        };
+        let preview = match name {
+            "21-asset" => model.as_ref(),
+            "27-texture" => plan.as_ref(),
+            _ => None,
+        }
+        .map(|im| {
+            app.ctx
+                .load_texture("asset", im.clone(), TextureOptions::LINEAR)
+        });
+        let texture = view.map(|im| {
             app.ctx
                 .load_texture("viewport", im.clone(), TextureOptions::LINEAR)
         });
@@ -4480,9 +4502,11 @@ fn workspace_gallery() {
                                 ..Default::default()
                             });
                     } else {
-                        s.asset_preview.egui_texture_id = s.scene_viewport_texture_id;
-                        s.asset_preview.info.width = 1440;
-                        s.asset_preview.info.height = 900;
+                        if let Some(image) = preview.as_ref() {
+                            s.asset_preview.egui_texture_id = Some(image.id());
+                            s.asset_preview.info.width = image.size()[0] as _;
+                            s.asset_preview.info.height = image.size()[1] as _;
+                        }
                     }
                 }
             }
