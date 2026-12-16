@@ -662,5 +662,37 @@ public static class HashShimProbe
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        [Fact]
+        public void Texture2D_StandaloneDropsNonReadableCpuCopiesWhileEditorKeepsThem()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                // Standalone Android player: Apply(makeNoLongerReadable: true) drops CPU pixel copies.
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+                var standaloneTex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+                standaloneTex.Apply(false, makeNoLongerReadable: true);
+                Assert.False(standaloneTex.isReadable);
+                Assert.Equal(0L, standaloneTex.RawBytes);
+                UnityEngine.Object.DestroyImmediate(standaloneTex);
+
+                // Control: Editor mode retains raw bytes for byte-array GetRawTextureData parity.
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                var editorTex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+                editorTex.Apply(false, makeNoLongerReadable: true);
+                Assert.False(editorTex.isReadable);
+                Assert.Equal(16L * 16L * 4L, editorTex.RawBytes);
+                UnityEngine.Object.DestroyImmediate(editorTex);
+            }
+            finally
+            {
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

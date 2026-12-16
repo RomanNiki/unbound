@@ -1141,5 +1141,81 @@ Font:
             Assert.Equal(-0.25, YNode.MakeScalar("-0.25").AsDouble(0.0));
             Assert.Equal(9.5, YNode.MakeScalar("bad").AsDouble(9.5));
         }
+
+        [Fact]
+        public unsafe void YBinaryDecodesLargeHexBlobsDirectlyIntoRawBytesWithoutUtf16String()
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                System.Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+                WriteU32(ms, (uint)utf8.Length);
+                ms.Write(utf8);
+            }
+
+            var expected = new byte[1024];
+            for (int i = 0; i < expected.Length; i++) expected[i] = (byte)((i * 37 + 13) & 0xFF);
+            string hexLower = System.Convert.ToHexString(expected).ToLowerInvariant();
+            string nonHex = new string('g', 2048);
+
+            byte[] uyb2;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write("UYB2"u8);
+                WriteU32(ms, 4);
+                WriteStr(ms, "Texture2D");
+                WriteStr(ms, "_typelessdata");
+                WriteStr(ms, "image data");
+                WriteStr(ms, "m_Name");
+                WriteU32(ms, 1);
+                WriteI32(ms, 28);
+                WriteI64(ms, 2800000);
+                ms.WriteByte(0);
+                WriteU32(ms, 0);
+                ms.WriteByte(3); // Map
+                WriteU32(ms, 3);
+                WriteU32(ms, 1); ms.WriteByte(4); WriteStr(ms, hexLower); // _typelessdata -> RawBytes
+                WriteU32(ms, 2); ms.WriteByte(4); WriteStr(ms, nonHex);   // image data with non-hex -> Scalar fallback
+                WriteU32(ms, 3); ms.WriteByte(4); WriteStr(ms, hexLower); // non-blob key -> stays Scalar
+                uyb2 = ms.ToArray();
+            }
+
+            List<YDocument> docs;
+            fixed (byte* ptr = uyb2) docs = YBinary.DecodeDocuments(ptr, uyb2.Length);
+            var body = docs[0].Body;
+            var rawNode = body.Get("_typelessdata");
+            Assert.NotNull(rawNode.RawBytes);
+            Assert.Null(rawNode.Scalar);
+            Assert.Equal(expected, body.HexBytes("_typelessdata"));
+            // Lazy string reconstruction preserves generic callers.
+            Assert.Equal(hexLower, body.Str("_typelessdata"));
+
+            // Control 1: non-hex data under a blob key falls back cleanly to Scalar.
+            var fallbackNode = body.Get("image data");
+            Assert.Null(fallbackNode.RawBytes);
+            Assert.Equal(nonHex, fallbackNode.Scalar);
+
+            // Control 2: non-blob key keeps its Scalar string representation directly.
+            var nameNode = body.Get("m_Name");
+            Assert.Null(nameNode.RawBytes);
+            Assert.Equal(hexLower, nameNode.Scalar);
+        }
     }
 }
