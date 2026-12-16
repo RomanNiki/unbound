@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn compact_binary_hex_blobs_halve_payload_and_round_trip() {
         let hex_blob = "0123456789abcdef".repeat(32); // 512 hex chars -> 256 raw bytes
-        let uppercase_hex = "0123456789ABCDEF".repeat(8); // uppercase must stay string to preserve case
+        let uppercase_hex = "0123456789ABCDEF".repeat(8); // uppercase under compact key must stay string
         let docs = vec![Document {
             class_id: 28,
             file_id: 2800000,
@@ -373,7 +373,7 @@ mod tests {
                 ("image data".into(), Value::Scalar("256".into())),
                 ("_typelessdata".into(), Value::Scalar(hex_blob.clone())),
                 ("m_IndexBuffer".into(), Value::Scalar(hex_blob.clone())),
-                ("m_UpperKeep".into(), Value::Scalar(uppercase_hex)),
+                ("m_SourceTextureData".into(), Value::Scalar(uppercase_hex)),
             ])),
         }];
         let encoded = encode_documents(&docs);

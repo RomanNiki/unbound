@@ -210,7 +210,10 @@ pub fn ensure_plugin_loaded_handle(so_name: &str) -> *mut c_void {
     let Ok(c_name) = std::ffi::CString::new(so_name) else {
         return std::ptr::null_mut();
     };
-    unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }
+    let handle = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    #[cfg(target_os = "android")]
+    crate::managed_host::restore_coreclr_signals_if_preempted();
+    handle
 }
 
 #[cfg(not(unix))]

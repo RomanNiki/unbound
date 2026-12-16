@@ -2500,7 +2500,7 @@ struct SavedSignalHandler {
     name: &'static str,
     action: libc::sigaction,
     active: bool,
-    last_preemptor: usize,
+    last_preemptor: Option<usize>,
 }
 
 #[cfg(unix)]
@@ -2532,7 +2532,7 @@ impl<const N: usize> CoreClrSignalGuard<N> {
             // SAFETY: `libc::sigaction` is a plain C struct initialized via `libc::sigaction`.
             action: unsafe { std::mem::zeroed() },
             active: false,
-            last_preemptor: 0,
+            last_preemptor: None,
         }; N];
         for (slot, (sig, name)) in entries.iter_mut().zip(signals) {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -2544,7 +2544,7 @@ impl<const N: usize> CoreClrSignalGuard<N> {
                 name,
                 action,
                 active,
-                last_preemptor: 0,
+                last_preemptor: None,
             };
         }
         Self { entries }
@@ -2581,8 +2581,8 @@ impl<const N: usize> CoreClrSignalGuard<N> {
             if current.sa_sigaction != entry.action.sa_sigaction {
                 if unsafe { libc::sigaction(entry.sig, &entry.action, std::ptr::null_mut()) } == 0 {
                     restored += 1;
-                    if current.sa_sigaction != entry.last_preemptor {
-                        entry.last_preemptor = current.sa_sigaction;
+                    if entry.last_preemptor != Some(current.sa_sigaction) {
+                        entry.last_preemptor = Some(current.sa_sigaction);
                         on_restore(entry.name, current.sa_sigaction, entry.action.sa_sigaction);
                     }
                 }

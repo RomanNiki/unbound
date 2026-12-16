@@ -85,7 +85,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>> {
             .is_none_or(|&e| ALPHA_EXTRA_SAMPLES.iter().any(|&a| u64::from(a) == e));
     let planar = first(&mut decoder, Tag::PlanarConfiguration)?.unwrap_or(PLANAR_CHUNKY);
     let depths: Vec<u64> = values(&mut decoder, Tag::BitsPerSample)?.unwrap_or_else(|| vec![1]);
-    let depth = depths[0];
+    let Some(&depth) = depths.first() else {
+        bail!("{what}: empty BitsPerSample tag");
+    };
     let formats: Vec<u64> = values(&mut decoder, Tag::SampleFormat)?.unwrap_or_else(|| vec![1]);
     let strips: Option<Vec<u64>> = values(&mut decoder, Tag::StripOffsets)?;
     let compression = first(&mut decoder, Tag::Compression)?.unwrap_or(COMPRESSION_NONE);
@@ -154,7 +156,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>> {
         let target = &mut raw[first_row * row_len..(first_row + rows) * row_len];
         inflate(compression, source, target).with_context(|| format!("{what}: strip {strip}"))?;
     }
-    if predictor == PREDICTOR_HORIZONTAL {
+    if predictor == PREDICTOR_HORIZONTAL && row_len > 0 {
         for row in raw.chunks_exact_mut(row_len) {
             undo_horizontal_differencing(row, samples, bytes_per_sample, big_endian);
         }
