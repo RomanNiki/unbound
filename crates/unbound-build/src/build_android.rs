@@ -619,7 +619,7 @@ struct PackedScript {
     class_name: Option<String>,
     guid: String,
     namespace: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "is_zero_i32")]
     execution_order: i32,
 }
 
@@ -894,17 +894,19 @@ pub(crate) fn build_android_with_runtime(
                 }
             }
         }
-        let single_abi_machine = match abis.as_slice() {
-            [AndroidAbi::Arm64V8a] => Some(0xAA64),
-            [AndroidAbi::X86_64] => Some(0x8664),
-            _ => None,
-        };
-        let normalized_dlls =
-            normalize_staged_game_dlls(&unbound_assets.join("game"), single_abi_machine)?;
-        if normalized_dlls > 0 {
-            eprintln!(
-                "unbound build android: normalized PE headers on {normalized_dlls} IL-only game/plugin assembly(ies) for 64-bit CoreCLR"
-            );
+        if abis.iter().any(|a| a.uses_coreclr()) {
+            let single_abi_machine = match abis.as_slice() {
+                [AndroidAbi::Arm64V8a] => Some(0xAA64),
+                [AndroidAbi::X86_64] => Some(0x8664),
+                _ => None,
+            };
+            let normalized_dlls =
+                normalize_staged_game_dlls(&unbound_assets.join("game"), single_abi_machine)?;
+            if normalized_dlls > 0 {
+                eprintln!(
+                    "unbound build android: normalized PE headers on {normalized_dlls} IL-only game/plugin assembly(ies) for 64-bit CoreCLR"
+                );
+            }
         }
         (assemblies, facades)
     };
@@ -1634,9 +1636,10 @@ const SKIPPED_DOTNET_NATIVE_LIBS: &[&str] = &[
 /// Validates that the requested Android ABI set can share one `assets/unbound/managed/` payload
 /// and returns whether Crossgen2 ReadyToRun should be enabled.
 ///
-/// 64-bit ABIs (`arm64-v8a`, `x86_64`) run CoreCLR while 32-bit `armeabi-v7a` runs MonoVM, whose
-/// `System.Private.CoreLib.dll` binaries are incompatible. Multi-ABI 64-bit packages disable
-/// ReadyToRun so the shared managed BCL remains pure IL across both architectures.
+/// 64-bit ABIs (`arm64-v8a`, `x86_64`) run CoreCLR while 32-bit `armeabi-v7a` runs MonoVM.
+/// `.NET 10` CoreCLR Android runtime packs ship architecture-specific pre-compiled ReadyToRun
+/// BCL assemblies (including `System.Private.CoreLib.dll`), so any 64-bit CoreCLR ABI cannot
+/// share `assets/unbound/managed/` with another ABI in a single package.
 fn validate_android_abi_combination(abis: &[AndroidAbi]) -> Result<bool> {
     let any_coreclr = abis.iter().any(|a| a.uses_coreclr());
     let any_mono = abis.iter().any(|a| !a.uses_coreclr());
@@ -1644,7 +1647,15 @@ fn validate_android_abi_combination(abis: &[AndroidAbi]) -> Result<bool> {
         bail!(
             "cannot combine 64-bit CoreCLR ABIs (arm64-v8a/x86_64) with 32-bit MonoVM (armeabi-v7a) \
              in a single Android package because they require different System.Private.CoreLib.dll \
-             runtimes; build separate APKs per ABI family"
+             runtimes; build separate APKs per ABI"
+        );
+    }
+    if any_coreclr && abis.len() > 1 {
+        bail!(
+            "cannot combine multiple 64-bit CoreCLR ABIs (arm64-v8a + x86_64) in a single Android \
+             package because .NET 10 Android CoreCLR runtime packs ship architecture-specific \
+             pre-compiled ReadyToRun BCL assemblies (System.Private.CoreLib.dll) that cannot be \
+             shared in one assets/unbound/managed/ directory; build separate APKs per ABI"
         );
     }
     Ok(abis.len() == 1 && any_coreclr)
@@ -2566,8 +2577,8 @@ fn compile_android_scripts_and_facades(
                                 .and_then(|v| {
                                     v.get("MonoImporter")
                                         .and_then(|m| m.get("executionOrder"))
-                                        .and_then(|x| x.as_str())
-                                        .and_then(|s| s.parse::<i32>().ok())
+                                        .and_then(|x| x.as_i64())
+                                        .map(|n| n as i32)
                                 })
                                 .unwrap_or(0);
                             let class = fs::read_to_string(&src.file).ok().and_then(|text| {
@@ -2691,43 +2702,67 @@ fn normalize_il_only_pe_bytes(image: &mut [u8], target_machine: Option<u16>) -> 
     const COMIMAGE_FLAGS_32BITPREFERRED: u32 = 0x20000;
 
     let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
-        Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+        let end = off.checked_add(2)?;
+        Some(u16::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
     };
     let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+        let end = off.checked_add(4)?;
+        Some(u32::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
     };
 
+    if image.get(0..2) != Some(b"MZ") {
+        return false;
+    }
     let Some(pe) = read_u32(image, 0x3c).map(|v| v as usize) else {
         return false;
     };
-    if image.get(pe..pe + 4) != Some(b"PE\0\0") {
+    if pe.checked_add(4).and_then(|end| image.get(pe..end)) != Some(b"PE\0\0") {
         return false;
     }
-    let optional = pe + 24;
-    let Some(magic) = read_u16(image, optional) else {
+    let Some(optional) = pe.checked_add(24) else {
         return false;
     };
-    let data_dirs = match magic {
-        0x10b => optional + 96,
-        0x20b => optional + 112,
-        _ => return false,
-    };
-    let Some(cli_rva) = read_u32(image, data_dirs + 14 * 8) else {
-        return false;
-    };
-    if cli_rva == 0 {
-        return false;
-    }
     let Some(sections) = read_u16(image, pe + 6).map(|v| v as usize) else {
         return false;
     };
     let Some(optional_size) = read_u16(image, pe + 20).map(|v| v as usize) else {
         return false;
     };
-    let table = optional + optional_size;
+    let Some(magic) = read_u16(image, optional) else {
+        return false;
+    };
+    let data_dirs_rel = match magic {
+        0x10b => 96usize,
+        0x20b => 112usize,
+        _ => return false,
+    };
+    // CLI header is data directory index 14 (requires at least 15 entries inside the optional header).
+    if optional_size < data_dirs_rel + 15 * 8 {
+        return false;
+    }
+    let Some(data_dirs) = optional.checked_add(data_dirs_rel) else {
+        return false;
+    };
+    let Some(num_rva_and_sizes) = read_u32(image, data_dirs - 4) else {
+        return false;
+    };
+    if num_rva_and_sizes <= 14 {
+        return false;
+    }
+    let Some(cli_rva) = read_u32(image, data_dirs + 14 * 8) else {
+        return false;
+    };
+    if cli_rva == 0 {
+        return false;
+    }
+    let Some(table) = optional.checked_add(optional_size) else {
+        return false;
+    };
     let mut cli_offset = None;
     for i in 0..sections {
-        let s = table + i * 40;
+        let Some(s) = i.checked_mul(40).and_then(|off| table.checked_add(off)) else {
+            return false;
+        };
         let (Some(virt_size), Some(virt_addr), Some(raw_size), Some(raw_ptr)) = (
             read_u32(image, s + 8),
             read_u32(image, s + 12),
@@ -2745,6 +2780,10 @@ fn normalize_il_only_pe_bytes(image: &mut [u8], target_machine: Option<u16>) -> 
     let Some(cli_off) = cli_offset else {
         return false;
     };
+    // IMAGE_COR20_HEADER is 72 bytes (cb..ManagedNativeHeader).
+    if cli_off.checked_add(72).is_none_or(|end| end > image.len()) {
+        return false;
+    }
     let Some(flags) = read_u32(image, cli_off + 16) else {
         return false;
     };
@@ -2755,7 +2794,10 @@ fn normalize_il_only_pe_bytes(image: &mut [u8], target_machine: Option<u16>) -> 
     let Some(machine) = read_u16(image, pe + 4) else {
         return false;
     };
-    let ready_to_run = read_u32(image, cli_off + 64).unwrap_or(0) != 0;
+    let Some(r2r_rva) = read_u32(image, cli_off + 64) else {
+        return false;
+    };
+    let ready_to_run = r2r_rva != 0;
     let wanted_machine =
         if magic == 0x20b && !ready_to_run && matches!(machine, MACHINE_AMD64 | MACHINE_ARM64) {
             target_machine.unwrap_or(machine)
@@ -5594,7 +5636,7 @@ mod tests {
         assert!(validate_android_abi_combination(&[AndroidAbi::X86_64]).unwrap());
         assert!(!validate_android_abi_combination(&[AndroidAbi::ArmeabiV7a]).unwrap());
         assert!(
-            !validate_android_abi_combination(&[AndroidAbi::Arm64V8a, AndroidAbi::X86_64]).unwrap()
+            validate_android_abi_combination(&[AndroidAbi::Arm64V8a, AndroidAbi::X86_64]).is_err()
         );
         assert!(
             validate_android_abi_combination(&[AndroidAbi::Arm64V8a, AndroidAbi::ArmeabiV7a])
@@ -5606,6 +5648,7 @@ mod tests {
     fn normalize_il_only_pe_clears_32bit_flags_and_updates_pe32plus_machine() {
         fn synth_pe(magic: u16, machine: u16, cli_flags: u32, r2r_rva: u32) -> Vec<u8> {
             let mut img = vec![0u8; 0x400];
+            img[0..2].copy_from_slice(b"MZ");
             let pe = 0x80usize;
             img[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
             img[pe..pe + 4].copy_from_slice(b"PE\0\0");
@@ -5616,6 +5659,7 @@ mod tests {
             let opt = pe + 24;
             img[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
             let data_dirs = opt + if magic == 0x20b { 112 } else { 96 };
+            img[data_dirs - 4..data_dirs].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
             // CLI header RVA = 0x2000 -> mapped to file offset 0x300
             img[data_dirs + 14 * 8..data_dirs + 14 * 8 + 4]
                 .copy_from_slice(&0x2000u32.to_le_bytes());
@@ -5663,5 +5707,26 @@ mod tests {
         // Mixed-mode (non-ILONLY) is untouched
         let mut mixed = synth_pe(0x10b, 0x014c, 0x2, 0);
         assert!(!normalize_il_only_pe_bytes(&mut mixed, Some(0xAA64)));
+
+        // Missing MZ magic is rejected
+        let mut bad_mz = synth_pe(0x10b, 0x014c, 0x3, 0);
+        bad_mz[0..2].copy_from_slice(b"NO");
+        assert!(!normalize_il_only_pe_bytes(&mut bad_mz, Some(0xAA64)));
+
+        // NumberOfRvaAndSizes <= 14 is rejected
+        let mut small_dirs = synth_pe(0x10b, 0x014c, 0x3, 0);
+        let data_dirs = 0x80 + 24 + 96;
+        small_dirs[data_dirs - 4..data_dirs].copy_from_slice(&14u32.to_le_bytes());
+        assert!(!normalize_il_only_pe_bytes(&mut small_dirs, Some(0xAA64)));
+
+        // Truncated optional header (cannot hold data directory #14) is rejected
+        let mut short_opt = synth_pe(0x10b, 0x014c, 0x3, 0);
+        short_opt[0x80 + 20..0x80 + 22].copy_from_slice(&128u16.to_le_bytes());
+        assert!(!normalize_il_only_pe_bytes(&mut short_opt, Some(0xAA64)));
+
+        // Truncated CLI header (< 72 bytes) is rejected
+        let mut trunc_cli = synth_pe(0x20b, 0x8664, 0x1, 0);
+        trunc_cli.truncate(0x300 + 64);
+        assert!(!normalize_il_only_pe_bytes(&mut trunc_cli, Some(0xAA64)));
     }
 }

@@ -231,6 +231,12 @@ namespace Unbound.Runtime
         {
             var fullPath = Path.GetFullPath(path);
             using var pe = File.OpenRead(fullPath);
+            return LoadFromStreamWithPdb(context, pe, fullPath, pdbPath, pdbPreResolved, out foundPdbPath);
+        }
+
+        static Assembly LoadFromStreamWithPdb(AssemblyLoadContext context, Stream pe, string fullPath,
+            string pdbPath, bool pdbPreResolved, out string foundPdbPath)
+        {
             var resolvedPdb = pdbPreResolved
                 ? (!string.IsNullOrEmpty(pdbPath) && File.Exists(pdbPath) ? pdbPath : null)
                 : FindPortablePdb(pe, fullPath, pdbPath);
@@ -2108,7 +2114,8 @@ namespace Unbound.Runtime
                         var portable = PeImage.MakePortable(raw);
                         if (ReferenceEquals(portable, raw)) throw;
                         using var ms = new MemoryStream(portable, writable: false);
-                        direct = LoadFromStream(ms);
+                        direct = LoadFromStreamWithPdb(this, ms, Path.GetFullPath(game.Dll), game.Pdb,
+                            pdbPreResolved: false, out _);
                     }
                     if (ShownFileOf(game, game.Dll) is string shownDirect) Show(direct, shownDirect);
                     return direct;

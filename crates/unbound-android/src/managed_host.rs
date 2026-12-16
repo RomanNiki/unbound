@@ -772,6 +772,7 @@ fn is_runtime_or_system_lib(so_name: &str) -> bool {
         "libunbound.so"
             | "libunbound_physx.so"
             | "libcoreclr.so"
+            | "libclrjit.so"
             | "libcrypto.so"
             | "libssl.so"
             | "libc.so"
@@ -2654,8 +2655,15 @@ mod android_coreclr {
                     p.to_string_lossy().into_owned()
                 })
                 .unwrap_or_default();
-            let is_coreclr =
-                !native_dir.is_empty() && Path::new(&native_dir).join("libclrjit.so").is_file();
+            let has_extracted_coreclr =
+                !native_dir.is_empty() && Path::new(&native_dir).join("libcoreclr.so").is_file();
+            let is_coreclr = if has_extracted_coreclr {
+                Path::new(&native_dir).join("libclrjit.so").is_file()
+            } else {
+                // With extractNativeLibs="false", .so files live inside the APK rather than
+                // native_dir; 64-bit Android ABIs ship CoreCLR and 32-bit ABIs ship MonoVM.
+                cfg!(target_pointer_width = "64")
+            };
             if !is_coreclr {
                 configure_mono_explicit_null_checks();
             }
@@ -2667,9 +2675,7 @@ mod android_coreclr {
                 format!("{native_dir}:/system/lib64:/vendor/lib64")
             };
 
-            let coreclr_path = if !native_dir.is_empty()
-                && Path::new(&native_dir).join("libcoreclr.so").is_file()
-            {
+            let coreclr_path = if has_extracted_coreclr {
                 Path::new(&native_dir)
                     .join("libcoreclr.so")
                     .to_string_lossy()

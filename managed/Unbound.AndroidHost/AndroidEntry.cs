@@ -730,8 +730,7 @@ public static unsafe class AndroidEntry
                 gameAssemblies.Add(ga);
             }
 
-            if (executionOrders != null)
-                GameDomain.SetExecutionOrders(executionOrders);
+            GameDomain.SetExecutionOrders(executionOrders);
 
             string facadeDir = Directory.Exists(cfg.FacadeDir) ? cfg.FacadeDir : cfg.ManagedDir;
             Unbound.MonoTypeNames.FacadeDir = facadeDir;
