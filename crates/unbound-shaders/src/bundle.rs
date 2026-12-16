@@ -15,7 +15,7 @@ use std::{
 pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 
 /// Binary envelope format version. Bumped whenever the `shaders.ushader` envelope changes.
-pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+pub const BUNDLE_FORMAT_VERSION: u32 = 2;
 
 /// Line prefix injected into stripped ShaderLab program blocks to identify the precompiled pass.
 pub const PRECOMPILED_MARKER: &str = "// __UNBOUND_PRECOMPILED__:";
@@ -91,15 +91,27 @@ pub fn extract_precompiled_key(source: &str) -> Option<&str> {
     if key.is_empty() { None } else { Some(key) }
 }
 
+/// Qualifies a pass program content key with its normalized ShaderLab `LightMode` tag so
+/// synthesized multi-pass surface shaders (`ForwardBase`, `ForwardAdd`, `ShadowCaster`) that
+/// share identical source text never collide in the precompiled shader bundle.
+pub fn qualify_program_key(base_key: &str, light_mode: Option<&str>) -> String {
+    match light_mode.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(mode) => format!("{base_key}:{}", mode.to_ascii_lowercase()),
+        None => base_key.to_string(),
+    }
+}
+
 /// Resolves the bundle lookup key for `program`: uses its embedded [`PRECOMPILED_MARKER`] when
 /// present (stripped ShaderLab), otherwise hashes `(program.cg, program.source)` (e.g. synthesized
-/// fixed-function pass programs).
+/// fixed-function pass programs), qualified with `program.light_mode` so passes with distinct
+/// `LightMode` tags remain isolated.
 pub fn lookup_key_for_program(program: &Program) -> String {
-    if let Some(key) = extract_precompiled_key(&program.source) {
+    let base = if let Some(key) = extract_precompiled_key(&program.source) {
         key.to_string()
     } else {
         program_key(program.cg, &program.source)
-    }
+    };
+    qualify_program_key(&base, program.light_mode.as_deref())
 }
 
 /// Strips HLSL/CG program bodies from a `.shader` source while keeping all ShaderLab structure,
@@ -392,10 +404,17 @@ impl PrecompiledShaderIndex {
             return Some(hit.clone());
         }
 
-        let candidates = self
-            .by_program
-            .get(&program_key)
-            .or_else(|| self.by_shader_name.get(shader_name))?;
+        // Never cross-fallback an additive `ForwardAdd` or depth-only `ShadowCaster` pass to
+        // `by_shader_name` (which mixes `ForwardBase` variants and would blend unattenuated base
+        // lighting additively on top of every point/spot light).
+        let disallow_cross_pass_fallback = program.light_mode.as_deref().is_some_and(|m| {
+            m.eq_ignore_ascii_case("forwardadd") || m.eq_ignore_ascii_case("shadowcaster")
+        });
+        let candidates = match self.by_program.get(&program_key) {
+            Some(c) => c,
+            None if disallow_cross_pass_fallback => return None,
+            None => self.by_shader_name.get(shader_name)?,
+        };
         let best = pick_best_variant(candidates, &norm_kw, linear, &norm_uav)?;
 
         if self
@@ -534,11 +553,12 @@ mod tests {
         assert_eq!(orig.passes.len(), parsed_stripped.passes.len());
         let orig_prog = orig.passes[0].program.as_ref().unwrap();
         let stripped_prog = parsed_stripped.passes[0].program.as_ref().unwrap();
-        let expected_key = program_key(orig_prog.cg, &orig_prog.code);
+        let raw_key = program_key(orig_prog.cg, &orig_prog.code);
         assert_eq!(
             extract_precompiled_key(&stripped_prog.code),
-            Some(expected_key.as_str())
+            Some(raw_key.as_str())
         );
+        let expected_key = qualify_program_key(&raw_key, Some("ForwardBase"));
 
         let bundle = PrecompiledShaderBundle {
             device: "Metal".to_string(),
@@ -622,6 +642,23 @@ mod tests {
             .lookup_graphics("Test/Simple", &prog, &[], false, &[])
             .unwrap();
         assert_eq!(gamma_fb.vertex, "// vs base_linear");
+
+        // Control: a ForwardAdd pass sharing identical source text must NEVER fall back to
+        // ForwardBase variants (which would blend full directional+ambient lighting additively).
+        let add_prog = Program {
+            light_mode: Some("ForwardAdd".to_string()),
+            ..prog.clone()
+        };
+        assert_ne!(
+            lookup_key_for_program(&prog),
+            lookup_key_for_program(&add_prog)
+        );
+        assert!(
+            index
+                .lookup_graphics("Test/Simple", &add_prog, &["SPOT".into()], true, &[])
+                .is_none(),
+            "ForwardAdd pass must not cross-fallback to ForwardBase variants"
+        );
     }
 
     #[test]

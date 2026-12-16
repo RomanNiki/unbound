@@ -18,7 +18,7 @@ use unbound_shaders::{
     Program, Settings, ShaderCompiler,
     bundle::{
         BUNDLE_FORMAT_VERSION, PackedShaderEntry, PrecompiledShaderBundle, PrecompiledVariant,
-        program_key, strip_shaderlab_for_bundle,
+        program_key, qualify_program_key, strip_shaderlab_for_bundle,
     },
     shaderlab::{SelectionRules, ShaderIndex, ShaderLab},
 };
@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 10;
+const PRECOMPILE_CACHE_VERSION: u32 = 11;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -517,7 +517,7 @@ fn build_compile_jobs(
                         (true, generated, raw_light_mode)
                     }
                 };
-                let key = program_key(cg, &source);
+                let key = qualify_program_key(&program_key(cg, &source), light_mode.as_deref());
                 let candidates =
                     build_candidate_keyword_sets(name, light_mode.as_deref(), &mat_sets, has_urp);
                 let entry =
@@ -592,6 +592,8 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["DIRECTIONAL"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "FOG_LINEAR"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "SHADOWS_SCREEN", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
@@ -601,6 +603,9 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["POINT"]);
         dynamic_extras.push(&["SPOT"]);
         dynamic_extras.push(&["DIRECTIONAL"]);
+        dynamic_extras.push(&["POINT", "FOG_LINEAR"]);
+        dynamic_extras.push(&["SPOT", "FOG_LINEAR"]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
         dynamic_extras.push(&["POINT", "SHADOWS_CUBE"]);
         dynamic_extras.push(&["SPOT", "SHADOWS_DEPTH"]);
     }
@@ -1614,6 +1619,56 @@ SubShader {
         let generated = unbound_shaders::fixed::generate(&parsed.passes[0].states.fixed_function())
             .expect("fixed-function codegen should succeed");
         assert_eq!(program_key(true, &generated), job.program_key);
+    }
+
+    #[test]
+    fn surface_shader_forward_base_and_forward_add_get_distinct_compile_jobs() {
+        let surf_shader = r#"Shader "Test/SurfaceMultiPass" {
+            Properties { _MainTex ("Base", 2D) = "white" {} }
+            SubShader {
+                Tags { "RenderType"="Opaque" }
+                CGPROGRAM
+                #pragma surface surf Lambert
+                sampler2D _MainTex;
+                struct Input { float2 uv_MainTex; };
+                void surf(Input IN, inout SurfaceOutput o) {
+                    o.Albedo = tex2D(_MainTex, IN.uv_MainTex).rgb;
+                }
+                ENDCG
+            }
+        }"#;
+        let sources = vec![(
+            "Test/SurfaceMultiPass".to_string(),
+            PathBuf::from("Assets/Shaders/SurfaceMultiPass.shader"),
+            None,
+            surf_shader.to_string(),
+        )];
+        let (_entries, jobs) = build_bundle_entries_and_jobs(
+            &sources,
+            &HashMap::new(),
+            GraphicsDevice::Metal,
+            "",
+            false,
+            false,
+        );
+        let base_job = jobs
+            .iter()
+            .find(|j| j.program.light_mode.as_deref() == Some("ForwardBase"))
+            .expect("ForwardBase job must exist");
+        let add_job = jobs
+            .iter()
+            .find(|j| j.program.light_mode.as_deref() == Some("ForwardAdd"))
+            .expect("ForwardAdd job must exist separately from ForwardBase");
+        assert_ne!(
+            base_job.program_key, add_job.program_key,
+            "ForwardBase and ForwardAdd must not share one program_key"
+        );
+        assert!(add_job.program_key.ends_with(":forwardadd"));
+        assert!(
+            add_job
+                .candidate_keyword_sets
+                .contains(&vec!["FOG_LINEAR".to_string(), "SPOT".to_string()])
+        );
     }
 
     #[test]
