@@ -347,8 +347,18 @@ namespace UnityEngine
             light != null && GraphicsSettings.currentRenderPipeline == null
             && light.bakingOutput is { isBaked: true, lightmapBakeType: LightmapBakeType.Mixed, mixedLightingMode: MixedLightingMode.Shadowmask };
 
+        /// <summary>A mixed light baked in the Subtractive Lighting Mode: its direct light is already
+        /// baked into lightmaps, so lightmapped renderers do not receive realtime direct lighting from
+        /// it (receiving dynamic caster shadows via <c>LIGHTMAP_SHADOW_MIXING</c> when screen shadows
+        /// are active, or zero direct light otherwise).</summary>
+        internal static bool MixesSubtractive(Light light) =>
+            light != null && GraphicsSettings.currentRenderPipeline == null
+            && light.bakingOutput is { isBaked: true, lightmapBakeType: LightmapBakeType.Mixed, mixedLightingMode: MixedLightingMode.Subtractive };
+
         static bool Lightmapped(Renderer renderer) =>
             renderer != null && IsLightmapIndex(renderer.lightmapIndex) && LightmapSettings.Of(renderer.lightmapIndex)?.m_Light != null;
+
+        internal static bool IsLightmapped(Renderer renderer) => Lightmapped(renderer);
 
         internal const uint KeywordDynamicLightmapOn = 1u << 0;
         internal const uint KeywordLightmapOn = 1u << 1;
@@ -401,17 +411,31 @@ namespace UnityEngine
         /// pass without the lightmap (ForwardAdd) gets the renderer's shadow mask and lightmap scale
         /// and offset (tests/projects/shadowmaskmix forward_*).
         /// </summary>
-        internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, List<string> keywords)
+        internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, List<string> keywords, bool screenShadows = false)
         {
             bool owned = false;
             uint bits = 0;
-            properties = ApplyShadowmask(renderer, light, lightmaps, properties, ref owned, ref bits);
+            properties = ApplyShadowmask(renderer, light, lightmaps, properties, ref owned, ref bits, screenShadows);
             AppendKeywordBits(bits, keywords);
             return properties;
         }
 
-        internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits)
+        internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, bool screenShadows = false)
         {
+            if (MixesSubtractive(light))
+            {
+                if (lightmaps && Lightmapped(renderer))
+                {
+                    if (screenShadows)
+                        keywordBits |= KeywordLightmapShadowMixing;
+                    else
+                    {
+                        properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                        properties[s_LightColor0] = s_ZeroVector;
+                    }
+                }
+                return properties;
+            }
             if (!MixesShadowmask(light)) return properties;
             bool shadowmaskMode = QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
             if (Lightmapped(renderer))
@@ -504,9 +528,10 @@ namespace UnityEngine
             light != null && (FrameBuilder.InLightmap(light) || ShadowmaskLeavesOutLightmapped(light));
 
         /// <summary>Whether a renderer casts <paramref name="light"/>'s realtime shadows in the
-        /// built-in pipeline (<see cref="ShadowmaskLeavesOutLightmapped"/>).</summary>
+        /// built-in pipeline (<see cref="ShadowmaskLeavesOutLightmapped"/> and Subtractive mixed
+        /// lights whose direct lighting and shadows are already baked into lightmaps).</summary>
         internal static bool CastsRealtimeShadow(Light light, Renderer renderer) =>
-            !MixesShadowmask(light) || !ShadowmaskLeavesOutLightmapped(light) || !Lightmapped(renderer);
+            !((MixesSubtractive(light) || ShadowmaskLeavesOutLightmapped(light)) && Lightmapped(renderer));
 
         internal static int RealtimeContributors(JsonElement root)
         {

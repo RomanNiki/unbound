@@ -5224,9 +5224,9 @@ namespace Unbound.Runtime
                 }
             }
 
-            // Check Built-in ForwardLights eligibility (non-shadowed additional lights, no shadowmask mixing).
+            // Check Built-in ForwardLights eligibility (non-shadowed additional lights, no shadowmask/subtractive mixing).
             var main = ForwardLights.Main;
-            if (BakedLighting.MixesShadowmask(main)) return false;
+            if (BakedLighting.MixesShadowmask(main) || BakedLighting.MixesSubtractive(main)) return false;
             bool synthHeadlight = LightingGlobals.UseSceneHeadlight;
             bool synthStudioMain = !synthHeadlight && main == null && LightingGlobals.UsePrefabIsolationEnvironment;
             var extraLights = ForwardLights.Lights;
@@ -5257,7 +5257,7 @@ namespace Unbound.Runtime
             {
                 var l = extraLights[i];
                 if (l == null) continue;
-                if (l.shadows != LightShadows.None || BakedLighting.MixesShadowmask(l) || l.bakingOutput.occlusionMaskChannel >= 0) return false;
+                if (l.shadows != LightShadows.None || BakedLighting.MixesShadowmask(l) || BakedLighting.MixesSubtractive(l) || l.bakingOutput.occlusionMaskChannel >= 0) return false;
                 s_NativeBuiltinLightsScratch[builtCount++] = BuildNativeBuiltinLight(l, isMain: false, linear);
             }
             if (s_GammaImgui) GammaImgui(false);
@@ -6167,6 +6167,7 @@ namespace Unbound.Runtime
         /// <summary>The light of the built-in forward pass being drawn (the base pass's light, a
         /// ForwardAdd pass's), whose shadow mask mixing picks the pass's keywords; null otherwise.</summary>
         static Light s_ShadowmaskLight;
+        static bool s_ShadowmaskLightScreenShadows;
         static readonly int s_RenderingLayerId = Shader.PropertyToID("unity_RenderingLayer");
         /// <summary>The renderingLayerMask the renderer's draws get without one of their own: the
         /// native draw's unity_RenderingLayer default.</summary>
@@ -6254,7 +6255,7 @@ namespace Unbound.Runtime
                 if (lightmaps || probes)
                     properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps, probes, proxyVolumes);
                 if (s_ShadowmaskLight != null)
-                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, ref owned, ref keywordBits);
+                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, ref owned, ref keywordBits, s_ShadowmaskLightScreenShadows);
                 if (checkReflectionProbes)
                     properties = ReflectionProbe.Apply(renderer, properties, ref owned, srp);
                 if (checkWindTrees || renderer is TreeRenderer)
@@ -8572,7 +8573,21 @@ namespace Unbound.Runtime
             string shadowKeyword = s_ScreenShadows && !otherBase && meshLike && ReceivesShadows(item) ? "SHADOWS_SCREEN" : null;
             if (!lit)
             {
-                EmitForward(item, s_MaterialHandles[i], true, true, null, shadowKeyword, dispatch: dispatch);
+                bool mixedMain = meshLike && !otherBase && (BakedLighting.MixesShadowmask(main) || BakedLighting.MixesSubtractive(main));
+                if (mixedMain)
+                {
+                    s_ShadowmaskLight = main;
+                    s_ShadowmaskLightScreenShadows = shadowKeyword != null;
+                }
+                try { EmitForward(item, s_MaterialHandles[i], true, true, null, shadowKeyword, dispatch: dispatch); }
+                finally
+                {
+                    if (mixedMain)
+                    {
+                        s_ShadowmaskLight = null;
+                        s_ShadowmaskLightScreenShadows = false;
+                    }
+                }
                 return;
             }
             var bounds = BoundsOf(item);
@@ -8633,6 +8648,7 @@ namespace Unbound.Runtime
                 extra.SetVector(s_SHCId, c);
             }
             s_ShadowmaskLight = baseLight;
+            s_ShadowmaskLightScreenShadows = shadowKeyword != null;
             try
             {
                 if (vertexKind == VertexLitKind.MixedLitAlways && ShaderPassInfo.Of(item.Material.shader) is { } mixedInfo)
@@ -8660,16 +8676,19 @@ namespace Unbound.Runtime
             finally
             {
                 s_ShadowmaskLight = null;
+                s_ShadowmaskLightScreenShadows = false;
                 extra?.Clear();
             }
             if (s_ObjectLights.Pixel.Count == 0) return;
             int addPass = ForwardAddPass(item.Material.shader);
             if (addPass < 0 || item.Material.PassDisabled("ForwardAdd")) return;
             bool receives = ReceivesShadows(item);
+            bool itemLightmapped = BakedLighting.IsLightmapped(item.Renderer);
             var addProperties = s_ForwardAddExtra;
             for (int p = 0; p < s_ObjectLights.Pixel.Count; p++)
             {
                 var light = s_ObjectLights.Pixel[p];
+                if (itemLightmapped && BakedLighting.MixesSubtractive(light)) continue;
                 addProperties.Clear();
                 string lightKeyword = ForwardLights.AddPassProperties(light, s_ObjectLights.PixelScale(p), addProperties);
                 AddPassShadow(light, receives, addProperties, out var shadowDepth, out var shadowSoft);
@@ -8677,10 +8696,12 @@ namespace Unbound.Runtime
                 if (occlusion != 1f) addProperties.ScaleVector(s_LightColor0Id, occlusion);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawLight(light);
                 s_ShadowmaskLight = light;
+                s_ShadowmaskLightScreenShadows = false;
                 try { EmitDraw(item, s_MaterialHandles[i], addPass, false, false, addProperties, lightKeyword, shadowDepth, shadowSoft, dispatch); }
                 finally
                 {
                     s_ShadowmaskLight = null;
+                    s_ShadowmaskLightScreenShadows = false;
                     addProperties.Clear();
                 }
             }

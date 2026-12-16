@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 11;
+const PRECOMPILE_CACHE_VERSION: u32 = 12;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -594,6 +594,19 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "SHADOWS_SCREEN", "FOG_LINEAR"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
@@ -1664,6 +1677,16 @@ SubShader {
             "ForwardBase and ForwardAdd must not share one program_key"
         );
         assert!(add_job.program_key.ends_with(":forwardadd"));
+        assert!(
+            base_job.candidate_keyword_sets.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "FOG_LINEAR".to_string(),
+                "LIGHTMAP_ON".to_string(),
+                "LIGHTMAP_SHADOW_MIXING".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+            ]),
+            "ForwardBase must precompile Subtractive LIGHTMAP_SHADOW_MIXING variant"
+        );
         assert!(
             add_job
                 .candidate_keyword_sets

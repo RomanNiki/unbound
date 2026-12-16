@@ -1122,6 +1122,71 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void BakedLighting_SubtractiveMixedLightSetsShadowMixingOrZeroesDirectLightOnLightmappedRenderers()
+        {
+            var prevDefaultPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
+            var prevLightmaps = LightmapSettings.lightmaps;
+            GraphicsSettings.defaultRenderPipeline = null;
+            QualitySettings.renderPipeline = null;
+            var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmColor } };
+            var staticGo = Track(new GameObject("StaticRoad"));
+            var staticRenderer = staticGo.AddComponent<MeshRenderer>();
+            staticRenderer.lightmapIndex = 0;
+            var dynamicGo = Track(new GameObject("DynamicCar"));
+            var dynamicRenderer = dynamicGo.AddComponent<MeshRenderer>();
+            dynamicRenderer.lightmapIndex = -1;
+            var sun = Track(new GameObject("Sun")).AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.bakingOutput = new LightBakingOutput
+            {
+                isBaked = true,
+                lightmapBakeType = LightmapBakeType.Mixed,
+                mixedLightingMode = MixedLightingMode.Subtractive,
+            };
+            try
+            {
+                Assert.True(BakedLighting.MixesSubtractive(sun));
+                Assert.False(BakedLighting.CastsRealtimeShadow(sun, staticRenderer));
+                Assert.True(BakedLighting.CastsRealtimeShadow(sun, dynamicRenderer));
+
+                var keywords = new List<string>();
+                using (DrawPropertyPool.Begin())
+                {
+                    var props = BakedLighting.ApplyShadowmask(staticRenderer, sun, lightmaps: true, null, keywords, screenShadows: true);
+                    Assert.Equal(new[] { "LIGHTMAP_SHADOW_MIXING" }, keywords);
+                    Assert.Null(props);
+                }
+
+                // Without screen shadows, UnityGI_Base does not reset o_gi.light, so direct _LightColor0 is zeroed.
+                keywords.Clear();
+                using (DrawPropertyPool.Begin())
+                {
+                    var props = BakedLighting.ApplyShadowmask(staticRenderer, sun, lightmaps: true, null, keywords, screenShadows: false);
+                    Assert.Empty(keywords);
+                    Assert.NotNull(props);
+                    Assert.Equal(Vector4.zero, (Vector4)props[Shader.PropertyToID("_LightColor0")]);
+                }
+
+                // Control: dynamic (non-lightmapped) renderers still receive full realtime direct light.
+                keywords.Clear();
+                using (DrawPropertyPool.Begin())
+                {
+                    var props = BakedLighting.ApplyShadowmask(dynamicRenderer, sun, lightmaps: true, null, keywords, screenShadows: true);
+                    Assert.Empty(keywords);
+                    Assert.Null(props);
+                }
+            }
+            finally
+            {
+                LightmapSettings.lightmaps = prevLightmaps;
+                GraphicsSettings.defaultRenderPipeline = prevDefaultPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
+            }
+        }
+
+        [Fact]
         public void ReflectionProbe_ApplyBoundsReusesPooledVector4BoxesInsideDrawScope()
         {
             var cube = Track(new Cubemap(4, TextureFormat.RGBA32, false));
