@@ -1951,10 +1951,34 @@ namespace Unbound.Runtime
         /// <summary>A body's pose after a step goes to its transform (not counted as a transform change).</summary>
         static void WriteBack(Rigidbody rb, Vector3 position, Quaternion rotation)
         {
+            var t = rb.m_GameObject.m_Transform;
+            bool samePose = SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation);
+            if (rb.m_IsKinematic && samePose)
+            {
+                if (t.m_Version == rb.m_TransformVersion)
+                {
+                    rb.m_CurrentPosition = position;
+                    rb.m_CurrentRotation = rotation;
+                    return;
+                }
+                // A kinematic body did not move during the physics step, yet its Transform moved
+                // (for example, an ancestor dynamic Rigidbody was written back above it in
+                // parent-first order). Keep its inherited Transform pose instead of reverting to
+                // the pre-step physics pose, and sync the physics actor to match (verified in
+                // Unity 6000.0.71f1: child kinematic localPosition stays invariant and
+                // Rigidbody.position matches Transform.position after Simulate even when
+                // Physics.autoSyncTransforms is false).
+                var p = t.position;
+                var q = t.rotation;
+                B3.ua3_body_set_transform(rb.m_Body, p, q);
+                rb.m_SyncPosition = rb.m_CurrentPosition = p;
+                rb.m_SyncRotation = rb.m_CurrentRotation = q;
+                rb.m_TransformVersion = t.m_Version;
+                return;
+            }
             rb.m_CurrentPosition = position;
             rb.m_CurrentRotation = rotation;
-            if (rb.m_GameObject.m_Transform.m_Version == rb.m_TransformVersion
-                && SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation)) return;
+            if (t.m_Version == rb.m_TransformVersion && samePose) return;
             // Native leaves a teleported body's Transform unpublished if Sleep preceded
             // simulation. Its actual physics pose remains readable through Rigidbody.
             if (B3.ua3_body_is_awake(rb.m_Body) == 0) return;

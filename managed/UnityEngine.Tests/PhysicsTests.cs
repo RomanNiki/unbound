@@ -1269,5 +1269,62 @@ namespace UnityEngine.Tests
             Assert.Same(ab, child.GetComponent<BoxCollider>().attachedArticulationBody);
             Assert.True(probe.Enters > 0, $"expected OnCollisionEnter on ArticulationBody parent, got {probe.Enters}");
         }
+
+        [Fact]
+        public void ChildKinematicRigidbodyFollowsMovingDynamicParentWithoutDetaching()
+        {
+            Physics.autoSyncTransforms = false;
+            Physics.gravity = Vector3.zero;
+
+            var parent = Make("vehicle-root", Vector3.zero);
+            var parentRb = parent.AddComponent<Rigidbody>();
+            parentRb.useGravity = false;
+            parentRb.linearDamping = 0f;
+            parentRb.linearVelocity = new Vector3(0f, 0f, 10f);
+
+            var childKin = Make("rider-kinematic", Vector3.zero);
+            childKin.transform.SetParent(parent.transform, false);
+            var expectedLocal = new Vector3(0f, 2f, -1f);
+            childKin.transform.localPosition = expectedLocal;
+            var childKinRb = childKin.AddComponent<Rigidbody>();
+            childKinRb.isKinematic = true;
+
+            // Control: dynamic child Rigidbody stays at its simulated world pose (localPosition drifts).
+            var childDyn = Make("loose-dynamic", Vector3.zero);
+            childDyn.transform.SetParent(parent.transform, false);
+            childDyn.transform.localPosition = new Vector3(1f, 2f, -1f);
+            var childDynRb = childDyn.AddComponent<Rigidbody>();
+            childDynRb.useGravity = false;
+
+            for (int step = 0; step < 5; step++)
+            {
+                Physics.Simulate(Dt);
+                Assert.True((childKin.transform.localPosition - expectedLocal).sqrMagnitude < 1e-6f,
+                    $"step {step}: child kinematic localPosition drifted to {childKin.transform.localPosition}");
+                Assert.True((childKinRb.position - childKin.transform.position).sqrMagnitude < 1e-6f,
+                    $"step {step}: child kinematic rb.position {childKinRb.position} != transform.position {childKin.transform.position}");
+            }
+            Assert.True(parent.transform.position.z > 0.9f, $"expected parent to move, got {parent.transform.position}");
+            Assert.True(childDyn.transform.localPosition.z < -1.5f,
+                $"expected dynamic child control localPosition.z to drift behind parent, got {childDyn.transform.localPosition}");
+
+            // Script-driven parent transform edits + Simulate also preserve child kinematic local offset.
+            for (int step = 0; step < 3; step++)
+            {
+                parent.transform.position += new Vector3(0f, 0f, 0.5f);
+                Physics.Simulate(Dt);
+                Assert.True((childKin.transform.localPosition - expectedLocal).sqrMagnitude < 1e-6f,
+                    $"edit step {step}: child kinematic localPosition drifted to {childKin.transform.localPosition}");
+                Assert.True((childKinRb.position - childKin.transform.position).sqrMagnitude < 1e-6f,
+                    $"edit step {step}: child kinematic rb.position {childKinRb.position} != transform.position {childKin.transform.position}");
+            }
+
+            // Control: explicit MovePosition on the kinematic child still moves it to the requested world pose.
+            var movedTarget = new Vector3(5f, 3f, 2f);
+            childKinRb.MovePosition(movedTarget);
+            Physics.Simulate(Dt);
+            Assert.True((childKin.transform.position - movedTarget).sqrMagnitude < 1e-5f,
+                $"expected MovePosition target {movedTarget}, got {childKin.transform.position}");
+        }
     }
 }
