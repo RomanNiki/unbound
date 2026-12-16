@@ -845,21 +845,33 @@ fn select_fallback_mobile_block_format(
         }
         BUILD_TARGET_ANDROID => {
             // `TextureImporter` already encodes every measured Android format into
-            // `imported.blocks`. When default Android compression is ETC1 on an opaque mipless
-            // NPOT multiple-of-4 texture, fall back to ETC2_RGB / ETC2_RGBA8 so bundles do not
-            // balloon to uncompressed RGBA32.
+            // `imported.blocks`. Handle two automatic compressed cases that `TextureImporter`
+            // leaves uncompressed: (a) opaque mipless NPOT multiple-of-4 textures under ETC
+            // default -> ETC2_RGB/ETC2_RGBA8; (b) mipless non-multiple-of-4 compressed textures
+            // that cannot use 4x4 ETC2 blocks -> LDR ASTC (clamping partial edge blocks).
             if s.explicit_format.is_some() || imported.width < 4 || imported.height < 4 {
                 return None;
             }
-            let fmt = if imported.has_alpha
-                && s.texture_type != unbound_assets::texture::TextureType::NormalMap
-            {
-                BlockFormat::Etc2Rgba8
+            if imported.width % 4 == 0 && imported.height % 4 == 0 {
+                let fmt = if imported.has_alpha
+                    && s.texture_type != unbound_assets::texture::TextureType::NormalMap
+                {
+                    BlockFormat::Etc2Rgba8
+                } else {
+                    BlockFormat::Etc2Rgb
+                };
+                block_format_fits_2d_dimensions(fmt, imported.width, imported.height, mip_count)
+                    .then_some(fmt)
+            } else if mip_count == 1 {
+                let fmt = match s.compression {
+                    2 => BlockFormat::Astc4x4,
+                    3 => BlockFormat::Astc8x8,
+                    _ => BlockFormat::Astc6x6,
+                };
+                Some(fmt)
             } else {
-                BlockFormat::Etc2Rgb
-            };
-            block_format_fits_2d_dimensions(fmt, imported.width, imported.height, mip_count)
-                .then_some(fmt)
+                None
+            }
         }
         _ => None,
     }
@@ -1289,20 +1301,51 @@ fn patch_stream_offset(doc: &mut Document, offset: usize) {
     }
 }
 
+fn audio_importer_for_target(
+    s: &RuntimeState,
+    target_platform: i32,
+) -> unbound_assets::audio::AudioImporter {
+    let mut importer = s.current_audio_importer();
+    match target_platform {
+        BUILD_TARGET_ANDROID => importer.build_target = "Android".to_string(),
+        BUILD_TARGET_IOS => importer.build_target = "iPhone".to_string(),
+        2 | 5 | 19 | 24 => importer.build_target = "Standalone".to_string(),
+        _ => {}
+    }
+    importer
+}
+
 fn synthesize_audio_doc(
     s: &RuntimeState,
+    target_platform: i32,
     file: &Path,
     resource_name: &str,
     resource_buf: &mut Vec<u8>,
 ) -> Result<Document> {
     let meta = PathBuf::from(format!("{}.meta", file.display()));
-    let importer = s.current_audio_importer();
+    let importer = audio_importer_for_target(s, target_platform);
     let imported = s.imports.get_or_import(&importer, file, &meta)?;
-    let fsb5 = unbound_assets::fsb5::encode_pcm16(
-        imported.channels as usize,
-        imported.sample_rate,
-        &imported.samples,
-    );
+    let use_adpcm =
+        imported.settings.sample.compression_format != 0 && !imported.samples.is_empty();
+    let (fsb5, compression_format) = if use_adpcm {
+        (
+            unbound_assets::fsb5::encode_ima_adpcm(
+                imported.channels as usize,
+                imported.sample_rate,
+                &imported.samples,
+            ),
+            2, // AudioCompressionFormat.ADPCM
+        )
+    } else {
+        (
+            unbound_assets::fsb5::encode_pcm16(
+                imported.channels as usize,
+                imported.sample_rate,
+                &imported.samples,
+            ),
+            0, // AudioCompressionFormat.PCM
+        )
+    };
     let offset = resource_buf.len();
     let size = fsb5.len();
     resource_buf.extend_from_slice(&fsb5);
@@ -1332,7 +1375,10 @@ fn synthesize_audio_doc(
             scalar(u8::from(imported.settings.ambisonic)),
         ),
         ("m_SubsoundIndex".to_string(), scalar(0)),
-        ("m_CompressionFormat".to_string(), scalar(0)),
+        (
+            "m_CompressionFormat".to_string(),
+            scalar(compression_format),
+        ),
         (
             "m_Resource".to_string(),
             Value::Map(Map::from(vec![
@@ -1732,8 +1778,14 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                 .with_context(|| format!("loading serialized asset {}", file.display()))?
         } else if is_audio_ext(&ext) {
             vec![
-                synthesize_audio_doc(s, &file, &resource_internal, &mut resource_buf)
-                    .with_context(|| format!("synthesizing audio {}", file.display()))?,
+                synthesize_audio_doc(
+                    s,
+                    req.target_platform,
+                    &file,
+                    &resource_internal,
+                    &mut resource_buf,
+                )
+                .with_context(|| format!("synthesizing audio {}", file.display()))?,
             ]
         } else if ext == "shader" {
             vec![
@@ -2249,7 +2301,39 @@ mod tests {
         );
         assert_eq!(decode_hex_rgba(&reopened).len(), 32 * 32 * 4);
 
-        // 4. Control: uncompressed texture stays uncompressed (RGBA32 when alpha).
+        // 4. Non-multiple-of-4 mipless compressed Android sprite -> ASTC_6x6 (50) fallback.
+        let non_mult4_png = dir.join("android_non_mult4.tga");
+        write_test_tga(&non_mult4_png, 35, 27, true);
+        write_texture_meta(&non_mult4_png, "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a", 1, None);
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &cache,
+            &imp,
+            BUILD_TARGET_ANDROID,
+            &non_mult4_png,
+            "CAB-test/CAB-test.resS",
+        )
+        .unwrap();
+        let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+        assert_eq!(
+            tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("50")
+        );
+        assert_eq!(
+            payload.len(),
+            35usize.div_ceil(6) * 27usize.div_ceil(6) * 16
+        );
+        let reopened =
+            round_trip_bundle_texture(tex_doc, payload, "CAB-test.resS", BUILD_TARGET_ANDROID);
+        assert_eq!(
+            reopened
+                .body
+                .get("m_SourceTextureFormat")
+                .and_then(Value::as_str),
+            Some("50")
+        );
+        assert_eq!(decode_hex_rgba(&reopened).len(), 35 * 27 * 4);
+
+        // 5. Control: uncompressed texture stays uncompressed (RGBA32 when alpha).
         let uncomp_png = dir.join("uncomp.tga");
         write_test_tga(&uncomp_png, 32, 32, true);
         write_texture_meta(&uncomp_png, "44444444444444444444444444444444", 0, None);

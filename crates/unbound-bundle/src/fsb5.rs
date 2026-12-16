@@ -189,11 +189,13 @@ pub fn decode(bytes: &[u8], index: usize) -> Result<Decoded> {
     })
 }
 
-/// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 PCM16 bank,
-/// readable by [`parse`] and [`decode`] (and Unity's `AudioClip` bundle `.resource` loader).
-pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
-    let channels = channels.clamp(1, 255);
-    let frames = samples.len() / channels;
+fn encode_fsb5_container(
+    channels: usize,
+    rate: u32,
+    frames: usize,
+    codec_id: u32,
+    data: &[u8],
+) -> Vec<u8> {
     let rate_idx = RATES.iter().position(|&r| r == rate);
     let ch_idx = match channels {
         1 => Some(0u64),
@@ -227,23 +229,134 @@ pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
     sample_headers.extend_from_slice(&mode.to_le_bytes());
     sample_headers.extend_from_slice(&chunks);
 
-    let data_size = frames * channels * 2;
-    let mut out = Vec::with_capacity(0x3C + sample_headers.len() + data_size);
+    let mut out = Vec::with_capacity(0x3C + sample_headers.len() + data.len());
     out.extend_from_slice(b"FSB5");
     out.extend_from_slice(&1u32.to_le_bytes()); // version 1 (0x3C header)
     out.extend_from_slice(&1u32.to_le_bytes()); // sound count
     out.extend_from_slice(&(sample_headers.len() as u32).to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // names size
-    out.extend_from_slice(&(data_size as u32).to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes()); // Codec::Pcm16
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&codec_id.to_le_bytes());
     out.resize(0x3C, 0); // zero remaining v1 header bytes (flags/hash)
     out.extend_from_slice(&sample_headers);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 PCM16 bank,
+/// readable by [`parse`] and [`decode`] (and Unity's `AudioClip` bundle `.resource` loader).
+pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
+    let channels = channels.clamp(1, 255);
+    let frames = samples.len() / channels;
+    let mut data = Vec::with_capacity(frames * channels * 2);
     for &s in &samples[..frames * channels] {
         let clamped = s.clamp(-1.0, 1.0);
         let q = (clamped * 32767.0).round() as i16;
-        out.extend_from_slice(&q.to_le_bytes());
+        data.extend_from_slice(&q.to_le_bytes());
     }
-    out
+    encode_fsb5_container(channels, rate, frames, 2, &data)
+}
+
+/// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 IMA ADPCM bank
+/// (FMOD's 36-byte/channel, 64-frame blocks; ~3.55x smaller than PCM16), readable by [`parse`]
+/// and [`decode`].
+pub fn encode_ima_adpcm(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
+    let channels = channels.clamp(1, 255);
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return encode_fsb5_container(channels, rate, 0, 7, &[]);
+    }
+    let blocks = frames.div_ceil(64);
+    let block_bytes = 36 * channels;
+    let mut data = vec![0u8; blocks * block_bytes];
+    let mut step_index = vec![0i32; channels];
+    for (c, idx_slot) in step_index.iter_mut().enumerate() {
+        if frames >= 2 {
+            let s0 = (samples[c].clamp(-1.0, 1.0) * 32767.0).round() as i32;
+            let s1 = (samples[channels + c].clamp(-1.0, 1.0) * 32767.0).round() as i32;
+            let d = (s1 - s0).abs();
+            let init = IMA_STEPS
+                .iter()
+                .position(|&step| step >= d)
+                .unwrap_or(IMA_STEPS.len() - 1);
+            *idx_slot = init as i32;
+        }
+    }
+
+    let sample_i16 = |frame_idx: usize, ch: usize| -> i32 {
+        if frame_idx < frames {
+            let clamped = samples[frame_idx * channels + ch].clamp(-1.0, 1.0);
+            (clamped * 32767.0).round() as i32
+        } else {
+            0
+        }
+    };
+
+    for b_idx in 0..blocks {
+        let base_frame = b_idx * 64;
+        let block = &mut data[b_idx * block_bytes..(b_idx + 1) * block_bytes];
+        for (c, idx_slot) in step_index.iter_mut().enumerate() {
+            let mut pred = sample_i16(base_frame, c).clamp(-32768, 32767);
+            let mut index = (*idx_slot).clamp(0, 88);
+            let header_sample = (pred as i16).to_le_bytes();
+            block[4 * c] = header_sample[0];
+            block[4 * c + 1] = header_sample[1];
+            block[4 * c + 2] = index as u8;
+            block[4 * c + 3] = 0;
+
+            let mut n = 1usize;
+            for g in 0..8 {
+                let at = 4 * channels + (g * channels + c) * 4;
+                for byte_slot in &mut block[at..at + 4] {
+                    let mut out_byte = 0u8;
+                    for shift in [0u8, 4u8] {
+                        if n >= 64 {
+                            break;
+                        }
+                        let target = sample_i16(base_frame + n, c);
+                        let delta = target - pred;
+                        let sign = if delta < 0 { 8u8 } else { 0u8 };
+                        let mut abs_delta = delta.abs();
+                        let step = IMA_STEPS[index as usize];
+                        let mut code = 0u8;
+                        if abs_delta >= step {
+                            code |= 4;
+                            abs_delta -= step;
+                        }
+                        if abs_delta >= (step >> 1) {
+                            code |= 2;
+                            abs_delta -= step >> 1;
+                        }
+                        if abs_delta >= (step >> 2) {
+                            code |= 1;
+                        }
+                        let nibble = code | sign;
+                        let mut diff = step >> 3;
+                        if code & 1 != 0 {
+                            diff += step >> 2;
+                        }
+                        if code & 2 != 0 {
+                            diff += step >> 1;
+                        }
+                        if code & 4 != 0 {
+                            diff += step;
+                        }
+                        if sign != 0 {
+                            diff = -diff;
+                        }
+                        pred = (pred + diff).clamp(-32768, 32767);
+                        index = (index + IMA_INDEX[(code & 7) as usize]).clamp(0, 88);
+                        out_byte |= nibble << shift;
+                        n += 1;
+                    }
+                    *byte_slot = out_byte;
+                }
+            }
+            *idx_slot = index;
+        }
+    }
+
+    encode_fsb5_container(channels, rate, frames, 7, &data)
 }
 
 const IMA_STEPS: [i32; 89] = [
@@ -600,5 +713,51 @@ mod tests {
         assert_eq!(decoded_quad.channels, 4);
         assert_eq!(decoded_quad.rate, 36_000);
         assert_eq!(decoded_quad.samples.len(), quad_in.len());
+    }
+
+    #[test]
+    fn encode_ima_adpcm_compresses_and_round_trips_stereo_and_mono() {
+        let frames = 1000usize;
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 44_100.0;
+            stereo.push((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.7);
+            stereo.push((2.0 * std::f32::consts::PI * 660.0 * t).cos() * 0.6);
+        }
+        let pcm = encode_pcm16(2, 44_100, &stereo);
+        let adpcm = encode_ima_adpcm(2, 44_100, &stereo);
+        assert!(
+            adpcm.len() * 3 < pcm.len(),
+            "expected >3x audio compression, pcm={} adpcm={}",
+            pcm.len(),
+            adpcm.len()
+        );
+        let sound = parse(&adpcm, 0).unwrap();
+        assert_eq!(sound.codec, Codec::ImaAdpcm);
+        assert_eq!(sound.channels, 2);
+        assert_eq!(sound.rate, 44_100);
+        assert_eq!(sound.frames, frames);
+
+        let decoded = decode(&adpcm, 0).unwrap();
+        assert_eq!(decoded.samples.len(), stereo.len());
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        for (&a, &b) in stereo.iter().zip(&decoded.samples) {
+            sig += (a as f64) * (a as f64);
+            let d = (a - b) as f64;
+            err += d * d;
+        }
+        let snr_db = 10.0 * (sig / err.max(1e-12)).log10();
+        assert!(
+            snr_db > 34.0,
+            "expected IMA ADPCM SNR > 34 dB, got {snr_db:.2} dB"
+        );
+
+        // Empty clip edge case.
+        let empty = encode_ima_adpcm(1, 22_050, &[]);
+        let dec_empty = decode(&empty, 0).unwrap();
+        assert_eq!(dec_empty.channels, 1);
+        assert_eq!(dec_empty.rate, 22_050);
+        assert!(dec_empty.samples.is_empty());
     }
 }
