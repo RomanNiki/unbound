@@ -325,7 +325,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     let mut ts_buf = [0u8; 16];
                     ui.label(
                         egui::RichText::new(format_timestamp_buf(entry.timestamp_ms, &mut ts_buf))
-                            .font(FontId::monospace(10.5))
+                            .font(FontId::monospace(11.))
                             .color(theme.text_3),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -435,7 +435,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                         .add(
                                             egui::Label::new(
                                                 egui::RichText::new(trimmed)
-                                                    .font(FontId::monospace(10.5))
+                                                    .font(FontId::monospace(11.))
                                                     .color(theme.sem_prefab)
                                                     .underline(),
                                             )
@@ -469,7 +469,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(trimmed)
-                                                .font(FontId::monospace(10.5))
+                                                .font(FontId::monospace(11.))
                                                 .color(theme.text_2),
                                         )
                                         .wrap(),
@@ -663,8 +663,7 @@ fn paint_log_row(
         // Timestamp
         let mut ts_buf = [0u8; 16];
         let ts = format_timestamp_buf(row.entry.timestamp_ms, &mut ts_buf);
-        let ts_galley =
-            painter.layout_no_wrap(ts.to_owned(), FontId::monospace(10.5), theme.text_3);
+        let ts_galley = painter.layout_no_wrap(ts.to_owned(), FontId::monospace(11.), theme.text_3);
         let ts_x = icon_rect.right() + 7.0;
         painter.galley(
             pos2(ts_x, rect.center().y - ts_galley.size().y * 0.5),
@@ -717,16 +716,10 @@ fn paint_log_row(
                 .next()
                 .unwrap_or(row.entry.message.as_str());
             let capped = truncate_str_bytes(first_line, 512);
-            let msg_col = match row.entry.level {
-                ConsoleLevel::Error | ConsoleLevel::Assert | ConsoleLevel::Exception => {
-                    theme.sem_err
-                }
-                ConsoleLevel::Warning => theme.sem_warn,
-                ConsoleLevel::Log => theme.text,
-            };
+            let msg_col = theme.text;
             let mut job = egui::text::LayoutJob::single_section(
                 capped.to_owned(),
-                egui::TextFormat::simple(FontId::proportional(11.5), msg_col),
+                egui::TextFormat::simple(FontId::proportional(12.5), msg_col),
             );
             job.wrap = egui::text::TextWrapping {
                 max_width: msg_w,

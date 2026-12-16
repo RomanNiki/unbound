@@ -196,7 +196,7 @@ impl PrewarmModalState {
                 );
             });
 
-        let modal_w = (screen.width() - 48.0).clamp(340.0, 480.0);
+        let modal_w = (screen.width() - 48.0).clamp(220., 560.);
         let mut cancel_clicked = false;
         if !cancelled && ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancel_clicked = true;
@@ -296,10 +296,10 @@ impl PrewarmModalState {
                         ui.separator();
                         ui.add_space(8.0);
 
-                        // Footer row: hint + Cancel / Skip button.
+                        // Footer row: hint + Skip remaining button.
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Skipped assets import on demand.")
+                                RichText::new("Skipped assets load on demand.")
                                     .font(FontId::proportional(11.0))
                                     .color(theme.text_3),
                             );
@@ -309,7 +309,7 @@ impl PrewarmModalState {
                                     let btn_label = if cancelled {
                                         "Cancelling..."
                                     } else {
-                                        "Cancel / Skip"
+                                        "Skip remaining"
                                     };
                                     let button = egui::Button::new(
                                         RichText::new(btn_label)
@@ -519,7 +519,7 @@ mod tests {
                 .any(|t| t.contains("Assets/Textures/HeroDiffuse.png")),
             "{texts:?}"
         );
-        assert!(texts.iter().any(|t| t == "Cancel / Skip"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Skip remaining"), "{texts:?}");
     }
 
     #[test]
@@ -541,7 +541,7 @@ mod tests {
         let (shown, out) = run_modal_frame(&ctx, &mut modal, &theme, vec![]);
         assert!(shown);
         let cancel_pos =
-            find_label_center(&out, "Cancel / Skip").expect("Cancel / Skip button should render");
+            find_label_center(&out, "Skip remaining").expect("Skip remaining button should render");
 
         assert!(!handle.is_cancelled());
         for pressed in [true, false] {
@@ -549,7 +549,7 @@ mod tests {
         }
         assert!(
             handle.is_cancelled(),
-            "clicking Cancel / Skip must set cancellation on PrewarmProgressHandle"
+            "clicking Skip remaining must set cancellation on PrewarmProgressHandle"
         );
     }
 

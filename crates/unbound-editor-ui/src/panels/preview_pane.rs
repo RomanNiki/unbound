@@ -129,7 +129,7 @@ pub fn show(
                     chevron,
                     theme.text_2,
                 );
-                ui.painter().galley(
+                ui.painter().with_clip_rect(toggle_rect).galley(
                     Pos2::new(
                         toggle_rect.left() + 17.0,
                         toggle_rect.center().y - text.size().y * 0.5,
@@ -144,6 +144,9 @@ pub fn show(
                     }
                 }
 
+                toggle_resp.on_hover_text(file_name);
+            });
+            if state.asset_preview.expanded {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !state.asset_preview.expanded {
                         return;
@@ -167,7 +170,7 @@ pub fn show(
                         ),
                     }
                 });
-            });
+            }
         });
 
     if !state.asset_preview.expanded {
@@ -216,20 +219,21 @@ pub fn show(
 
             // 4. Stats Footer Bar
             egui::Frame::NONE
-                .fill(Color32::from_rgb(24, 26, 30))
+                .fill(theme.chrome)
                 .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let footer = format_preview_footer(&state.asset_preview, kind);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(footer)
-                                    .size(10.0)
+                                RichText::new(&footer)
+                                    .size(11.5)
                                     .monospace()
                                     .color(theme.text_2),
                             )
                             .truncate(),
-                        );
+                        )
+                        .on_hover_text(footer);
                     });
                 });
         });

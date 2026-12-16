@@ -63,16 +63,12 @@ pub fn nav_item(ui: &mut Ui, t: &Theme, icon: Icon, name: &str, active: bool) ->
 
 pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
     let t = s.theme.clone();
-    let wide = ui.available_width() >= 540.;
+    let wide = ui.available_width() >= crate::theme::SETTINGS_BREAKPOINT;
     if wide {
         egui::Panel::left("platforms")
-            .exact_size(174.)
+            .exact_size(crate::theme::SETTINGS_RAIL)
             .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.panel_alt)
-                    .inner_margin(Margin::same(8)),
-            )
+            .frame(egui::Frame::NONE.fill(t.bg).inner_margin(Margin::same(8)))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.;
                 ui.add_space(5.);
@@ -233,7 +229,12 @@ fn scene_list(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
                     if exists { t.text_2 } else { t.sem_warn },
                 );
                 let name = path.strip_prefix("Assets/").unwrap_or(path);
-                let width = (ui.available_width() - 104.).max(24.);
+                let width = (ui.available_width() - 104.).max(40.);
+                let name = if width < 156. {
+                    name.rsplit('/').next().unwrap_or(name)
+                } else {
+                    name
+                };
                 ui.allocate_ui_with_layout(
                     vec2(width, 22.),
                     egui::Layout::left_to_right(egui::Align::Center),

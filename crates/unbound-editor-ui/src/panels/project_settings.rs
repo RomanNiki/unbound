@@ -53,14 +53,14 @@ fn matches_section(section: ProjectSettingsSection, query: &str) -> bool {
 
 pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
-    let wide = ui.available_width() >= 520.;
+    let wide = ui.available_width() >= crate::theme::SETTINGS_BREAKPOINT;
     if wide {
         egui::Panel::left("project_settings_sidebar")
-            .exact_size(204.)
+            .exact_size(crate::theme::SETTINGS_RAIL)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.panel_alt)
+                    .fill(theme.bg)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {

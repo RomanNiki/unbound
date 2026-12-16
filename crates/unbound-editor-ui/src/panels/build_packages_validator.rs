@@ -222,11 +222,12 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                         );
                         content.max.x -= 88.;
                     }
-                    ui.put(
-                        content,
-                        egui::Label::new(&row.display_name)
-                            .truncate()
-                            .selectable(false),
+                    ui.painter().with_clip_rect(content).text(
+                        content.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        &row.display_name,
+                        egui::FontId::proportional(13.),
+                        theme.text,
                     );
                     response.on_hover_text(&row.name);
                 }

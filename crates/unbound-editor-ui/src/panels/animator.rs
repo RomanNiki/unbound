@@ -725,7 +725,7 @@ impl Panel {
                         rect(source),
                         rect(target),
                         col,
-                        (5. * view.scale).min(7.),
+                        (6. * view.scale).clamp(3., 9.),
                     );
                 }
             }
@@ -759,11 +759,11 @@ impl Panel {
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            if view.scale < 0.25 {
+            if view.scale < 0.32 {
                 continue;
             }
             let text = painter.with_clip_rect(r.shrink(2.));
-            let font = (LABEL_FONT * view.scale).clamp(8., 20.);
+            let font = (LABEL_FONT * view.scale).clamp(10., 20.);
             if let Node::State(i) = node {
                 let (fg, sub) = if default == Some(node) {
                     (Color32::BLACK, Color32::from_black_alpha(190))
@@ -774,7 +774,7 @@ impl Panel {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("No Motion");
-                let split = r.height() >= 21.;
+                let split = r.height() >= font * 2.65 && r.width() >= 84.;
                 text.text(
                     r.center() - vec2(0., if split { r.height() * 0.18 } else { 0. }),
                     Align2::CENTER_CENTER,

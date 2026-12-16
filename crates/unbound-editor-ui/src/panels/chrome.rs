@@ -1295,11 +1295,28 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
     }
 
     let bg_active = state.status_bg_progress.active;
-    let right_reserve = if bg_active { 390.0 } else { 184.0 };
+    let counters = [
+        state.console_counts.errors + state.console_counts.exceptions,
+        state.console_counts.warnings,
+        state.console_counts.logs,
+    ];
+    let widths = counters.map(|count| {
+        let mut buf = [0; 8];
+        25. + format_status_count(count, &mut buf).len() as f32 * 7.5
+    });
+    let right_reserve = widths.iter().sum::<f32>()
+        + 24.
+        + if bg_active {
+            206.
+        } else if state.status.phase.is_busy() {
+            128.
+        } else {
+            0.
+        };
 
     egui::Panel::bottom("editor_statusbar")
         .show_separator_line(false)
-        .exact_size(crate::theme::FIELD_HEIGHT)
+        .exact_size(26.)
         .frame(
             egui::Frame::NONE
                 .fill(theme.panel)
@@ -1354,7 +1371,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                                 state.console_selected_seq = Some(entry_seq);
                                 layout.focus_or_open(EditorTab::Console);
                             }
-                            resp.on_hover_text("Click to open Console");
+                            resp.on_hover_text(&entry.message);
                         } else {
                             widgets::icon_widget(ui, 14., IconKind::Check, theme.sem_ok);
                             ui.add(
@@ -1375,20 +1392,28 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                 let log_count = state.console_counts.logs;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 7.;
-                    for (icon, count, color) in [
+                    for ((icon, count, color), width) in [
                         (IconKind::Error, err_count, theme.sem_err),
                         (IconKind::Warning, warn_count, theme.sem_warn),
                         (IconKind::Info, log_count, theme.text_2),
-                    ] {
+                    ]
+                    .into_iter()
+                    .zip(widths)
+                    {
                         let mut cnt_buf = [0u8; 8];
                         let cnt_text = format_status_count(count, &mut cnt_buf);
                         let resp = ui
                             .allocate_ui_with_layout(
-                                vec2(42., 20.),
+                                vec2(width, 20.),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.set_min_width(40.);
-                                    ui.label(RichText::new(cnt_text).size(12.).color(theme.text_2));
+                                    ui.set_width(width);
+                                    ui.label(
+                                        RichText::new(cnt_text)
+                                            .monospace()
+                                            .size(12.)
+                                            .color(theme.text_2),
+                                    );
                                     widgets::icon_widget(ui, 17., icon, color);
                                 },
                             )

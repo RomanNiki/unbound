@@ -733,16 +733,25 @@ pub fn format_bytes(bytes: u64) -> String {
 // ── Preferences Window Rendering ─────────────────────────────────────────────────────────────────
 
 pub fn show_preferences(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
+    preferences_panel(ui, state, bridge, EditorPreferences::save_default);
+}
+
+pub(crate) fn preferences_panel(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    save: impl FnOnce(&EditorPreferences) -> anyhow::Result<()>,
+) {
     let theme = state.theme.clone();
-    let wide = ui.available_width() >= 520.0;
+    let wide = ui.available_width() >= crate::theme::SETTINGS_BREAKPOINT;
 
     if wide {
         egui::Panel::left("preferences_sidebar")
-            .exact_size(214.0)
+            .exact_size(crate::theme::SETTINGS_RAIL)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.panel_alt)
+                    .fill(theme.bg)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
@@ -884,7 +893,7 @@ pub fn show_preferences(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
         state.preferences = state.preferences.clone().sanitized();
         let prefs = state.preferences.clone();
         prefs.apply_to_state(state);
-        if let Err(err) = state.preferences.save_default() {
+        if let Err(err) = save(&state.preferences) {
             state.toast(format!("Failed to save preferences: {err}"));
         }
     }
@@ -1798,6 +1807,14 @@ const KEY_COLOR_CONFLICT: Color32 = Color32::from_rgb(0xE0, 0x7A, 0x1F);
 /// profile selector, visual ANSI keyboard map with modifier toggle pills & color coding,
 /// category tree, search, live key-capture rebinding, and conflict resolution dialog.
 pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
+    shortcuts_panel(ui, state, |store| store.save_default());
+}
+
+pub(crate) fn shortcuts_panel(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    save: impl FnOnce(&shortcuts::ShortcutProfileStore) -> anyhow::Result<()>,
+) {
     let theme = state.theme.clone();
     let mut store_changed = false;
 
@@ -1995,12 +2012,16 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                     modifier_pill(ui, &theme, "Ctrl", &mut state.shortcuts_ui.mod_ctrl);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    legend_dot_rtl(ui, &theme, KEY_COLOR_CONFLICT, "Conflict");
-                    legend_dot_rtl(ui, &theme, KEY_COLOR_CONTEXTUAL, "Contextual");
-                    legend_dot_rtl(ui, &theme, KEY_COLOR_GLOBAL, "Global");
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(234., 22.),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        legend_dot_rtl(ui, &theme, KEY_COLOR_CONFLICT, "Conflict");
+                        legend_dot_rtl(ui, &theme, KEY_COLOR_CONTEXTUAL, "Contextual");
+                        legend_dot_rtl(ui, &theme, KEY_COLOR_GLOBAL, "Global");
+                    },
+                );
             });
         });
 
@@ -2013,7 +2034,11 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                 .inner_margin(Margin::symmetric(12, 8)),
         )
         .show(ui, |ui| {
-            paint_interactive_keyboard(ui, state, &theme);
+            egui::ScrollArea::horizontal()
+                .id_salt("keyboard")
+                .show(ui, |ui| {
+                    paint_interactive_keyboard(ui, state, &theme);
+                });
         });
 
     // ── Bottom Pane: Category Tree (Left) + Search & Binding Table (Right) ───────────────────────
@@ -2093,7 +2118,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
         )
         .show(ui, |ui| {
             // Search + active key filter bar
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 widgets::search_field(
                     ui,
                     &theme,
@@ -2155,10 +2180,11 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
 
             ui.add_space(6.0);
 
-            // Binding Table Header
-            let avail_w = (ui.available_width() - 16.0).max(360.0);
-            let col_action_w = 166.0f32.min(avail_w * 0.30);
-            let col_shortcut_w = 148.0f32.min(avail_w * 0.24);
+            egui::ScrollArea::horizontal().id_salt("shortcut_columns").show(ui,|ui|{
+            ui.set_width(ui.available_width().max(620.));
+            let avail_w = ui.available_width() - 16.;
+            let col_action_w = 94.;
+            let col_shortcut_w = 158.;
             let col_cat_w = 96.0f32.min(avail_w * 0.16);
             let col_cmd_w = (avail_w - col_action_w - col_shortcut_w - col_cat_w - 24.0).max(120.0);
 
@@ -2372,25 +2398,27 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                                                 default_chord: entry.default_chord,
                                             });
                                         }
+                                        ui.menu_button("...",|ui| {
                                         if entry.active_chord.is_some()
                                             && ui
-                                                .small_button("Remove")
+                                                .button("Remove")
                                                 .on_hover_text("Unbind shortcut")
                                                 .clicked()
                                         {
-                                            remove_cmd = Some((
+                                            ui.close();remove_cmd = Some((
                                                 entry.command_id.clone(),
                                                 entry.default_chord,
                                             ));
                                         }
                                         if entry.is_modified
                                             && ui
-                                                .small_button("Reset")
+                                                .button("Reset")
                                                 .on_hover_text("Reset to default binding")
                                                 .clicked()
                                         {
-                                            reset_cmd = Some(entry.command_id.clone());
+                                            ui.close();reset_cmd = Some(entry.command_id.clone());
                                         }
+                                        });
                                     });
                                 });
                             })
@@ -2431,6 +2459,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                 state.shortcuts_store.reset_binding(&cmd_id);
                 store_changed = true;
             }
+            });
         });
 
     // ── Conflict Resolution Dialog ───────────────────────────────────────────────────────────────
@@ -2442,7 +2471,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                ui.set_min_width(380.0);
+                ui.set_width((ui.ctx().content_rect().width() - 56.).clamp(200., 420.));
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(
                     RichText::new(format!(
@@ -2480,7 +2509,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
                     .size(12.0)
                     .color(theme.text_2),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(
                             egui::Button::new(
@@ -2576,7 +2605,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                ui.set_min_width(300.0);
+                ui.set_width((ui.ctx().content_rect().width() - 56.).clamp(200., 340.));
                 ui.label(RichText::new("Profile name:").size(12.0).color(theme.text));
                 let edit =
                     ui.add(egui::TextEdit::singleline(&mut name_buf).desired_width(f32::INFINITY));
@@ -2624,7 +2653,7 @@ pub fn show_shortcuts_manager(ui: &mut Ui, state: &mut EditorState) {
 
     if store_changed {
         state.recompile_shortcuts();
-        if let Err(err) = state.shortcuts_store.save_default() {
+        if let Err(err) = save(&state.shortcuts_store) {
             state.toast(format!("Failed to save shortcuts: {err}"));
         }
     }
@@ -2719,17 +2748,14 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
     // Total width units: 15.0u main block + 0.5u gap + 3.0u nav/arrow cluster = 18.5u
     let total_units = 18.5f32;
     let gap_px = 3.0f32;
-    let avail_w = ui.available_width().clamp(420.0, 1080.0);
-    let unit_w = ((avail_w - 20.0 * gap_px) / total_units).clamp(20.0, 52.0);
+    let avail_w = ui.available_width().clamp(666.0, 1120.0);
+    let unit_w = (avail_w + gap_px) / total_units - gap_px;
     let key_h = (unit_w * 0.72).clamp(22.0, 34.0);
     let row_gap = 3.5f32;
     let total_h = 6.0 * key_h + 5.0 * row_gap + 4.0;
-    let board_w = total_units * unit_w + 18.0 * gap_px;
+    let board_w = total_units * (unit_w + gap_px) - gap_px;
 
-    let (board_rect, _) = ui.allocate_exact_size(
-        vec2(board_w.min(ui.available_width()), total_h),
-        Sense::hover(),
-    );
+    let (board_rect, _) = ui.allocate_exact_size(vec2(board_w, total_h), Sense::hover());
     let origin = board_rect.min;
 
     let main_rows: [&[KeycapSpec]; 6] = [
@@ -2928,13 +2954,21 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
                 let sel = selected_key == Some(sk);
                 let (bg, text_c, stroke_c) = match status {
                     KeyVisualStatus::Unbound => (theme.elevated, theme.text_2, theme.border),
-                    KeyVisualStatus::Global => (KEY_COLOR_GLOBAL, Color32::WHITE, KEY_COLOR_GLOBAL),
-                    KeyVisualStatus::Contextual => {
-                        (KEY_COLOR_CONTEXTUAL, Color32::WHITE, KEY_COLOR_CONTEXTUAL)
-                    }
-                    KeyVisualStatus::Conflict => {
-                        (KEY_COLOR_CONFLICT, Color32::WHITE, KEY_COLOR_CONFLICT)
-                    }
+                    KeyVisualStatus::Global => (
+                        blend_color(theme.panel, KEY_COLOR_GLOBAL, 0.27),
+                        theme.text,
+                        KEY_COLOR_GLOBAL,
+                    ),
+                    KeyVisualStatus::Contextual => (
+                        blend_color(theme.panel, KEY_COLOR_CONTEXTUAL, 0.27),
+                        theme.text,
+                        KEY_COLOR_CONTEXTUAL,
+                    ),
+                    KeyVisualStatus::Conflict => (
+                        blend_color(theme.panel, KEY_COLOR_CONFLICT, 0.27),
+                        theme.text,
+                        KEY_COLOR_CONFLICT,
+                    ),
                 };
                 let bg = if resp.hovered() {
                     blend_color(bg, Color32::WHITE, 0.12)
@@ -3028,7 +3062,7 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
             stroke,
             egui::StrokeKind::Inside,
         );
-        let font_size = if label.len() > 3 { 9.5 } else { 11.0 };
+        let font_size = if label.len() > 3 && w < 44. { 10. } else { 12. };
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -3077,19 +3111,19 @@ fn paint_interactive_keyboard(ui: &mut Ui, state: &mut EditorState, theme: &Them
         let y = origin.y + row_idx as f32 * (key_h + row_gap);
         let mut x = origin.x;
         for (col_idx, &spec) in row_specs.iter().enumerate() {
-            let w = spec.units * unit_w + (spec.units - 1.0).max(0.0) * gap_px;
+            let w = spec.units * (unit_w + gap_px) - gap_px;
             draw_keycap(row_idx, col_idx, x, y, w, spec);
             x += w + gap_px;
         }
     }
 
     // Paint nav + arrow cluster to the right of the main block
-    let nav_origin_x = origin.x + 15.0 * unit_w + 14.0 * gap_px + 0.5 * unit_w;
+    let nav_origin_x = origin.x + 15.5 * (unit_w + gap_px);
     for &(row_idx, row_specs) in &nav_rows {
         let y = origin.y + row_idx as f32 * (key_h + row_gap);
         let mut x = nav_origin_x;
         for (col_idx, &spec) in row_specs.iter().enumerate() {
-            let w = spec.units * unit_w + (spec.units - 1.0).max(0.0) * gap_px;
+            let w = spec.units * (unit_w + gap_px) - gap_px;
             draw_keycap(row_idx, 100 + col_idx, x, y, w, spec);
             x += w + gap_px;
         }

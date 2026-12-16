@@ -298,11 +298,10 @@ fn card_frame(ui: &mut Ui, theme: &Theme, body: impl FnOnce(&mut Ui)) {
     let w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(theme.panel)
-        .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::symmetric(4, 6))
         .show(ui, |ui| {
-            let inner_w = (w - 22.0).max(100.0);
+            let inner_w = (w - 8.).max(100.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -423,7 +422,7 @@ fn platform_tab_bar(
             } else {
                 (*label).to_string()
             };
-            let btn = egui::Button::new(RichText::new(text).size(10.5).strong().color(if is_sel {
+            let btn = egui::Button::new(RichText::new(text).size(11.5).strong().color(if is_sel {
                 theme.text
             } else {
                 theme.text_2

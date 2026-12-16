@@ -1525,6 +1525,17 @@ pub fn rect_int_editor(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> bool {
     rect_int_editor_drag(ui, theme, r).changed
 }
 
+fn property_columns(width: f32) -> (f32, f32, f32) {
+    // Narrow transform inspectors still need room for all three numeric fields.
+    if width < 310. {
+        let label = (width * 0.32 + 4.).round().max(82.).min(width - 68.);
+        return (label, width - label - 2., 2.);
+    }
+    let gap = 8.;
+    let label = (width * 0.4).round().clamp(82., 224.).min(width - 76.);
+    (label, width - label - gap, gap)
+}
+
 /// Unity-style 2-column Inspector property row with optional Prefab Override blue bar, bold label,
 /// and custom hover tooltip (from Unity's `[Tooltip("...")]` attribute).
 pub fn property_row_with_tooltip(
@@ -1537,12 +1548,7 @@ pub fn property_row_with_tooltip(
 ) {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 2.;
-    let label_w = (avail_w * 0.32 + 4.)
-        .round()
-        .clamp(82.0, 149.0)
-        .min((avail_w - 68.0).max(40.0));
-    let val_w = (avail_w - label_w - gap).max(60.0);
+    let (label_w, val_w, gap) = property_columns(avail_w);
 
     let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
     let resp = ui.horizontal_top(|ui| {
@@ -1603,12 +1609,7 @@ pub fn property_row_scrub_f32(
 ) -> DragChange {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 2.;
-    let label_w = (avail_w * 0.32 + 4.)
-        .round()
-        .clamp(82.0, 149.0)
-        .min((avail_w - 68.0).max(40.0));
-    let val_w = (avail_w - label_w - gap).max(60.0);
+    let (label_w, val_w, gap) = property_columns(avail_w);
 
     let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
     let mut label_drag = DragChange::default();
@@ -1689,12 +1690,7 @@ pub fn property_row_scrub_i64(
 ) -> DragChange {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    let gap = 2.;
-    let label_w = (avail_w * 0.32 + 4.)
-        .round()
-        .clamp(82.0, 149.0)
-        .min((avail_w - 68.0).max(40.0));
-    let val_w = (avail_w - label_w - gap).max(60.0);
+    let (label_w, val_w, gap) = property_columns(avail_w);
 
     let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
     let mut label_drag = DragChange::default();
@@ -1989,11 +1985,11 @@ pub fn pill_badge(
     let eff_fg = if active {
         fg
     } else {
-        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 120)
+        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 188)
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), FontId::monospace(10.5), eff_fg);
+        .layout_no_wrap(text.to_string(), FontId::monospace(11.), eff_fg);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 20.0), Sense::click());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(

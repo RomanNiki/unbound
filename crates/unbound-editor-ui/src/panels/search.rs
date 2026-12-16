@@ -16,7 +16,7 @@ use egui::{
 
 const FILTER_CHIPS: &[&str] = &["All", "Hierarchy", "Assets", "Files", "Menus", "Windows"];
 const MAX_RESULTS: usize = 100;
-const RESULT_ROW_H: f32 = 34.0;
+const RESULT_ROW_H: f32 = 42.0;
 
 #[derive(Clone)]
 enum SearchTarget {
@@ -93,7 +93,7 @@ pub fn show_modal(ctx: &Context, state: &mut EditorState, bridge: &EditorBridge)
             }
         });
 
-    let modal_w = (screen.width() - 40.0).clamp(320.0, 580.0);
+    let modal_w = (screen.width() - 40.0).clamp(220., 680.);
     let input_id = Id::NULL.with("quick_search_modal_input");
 
     egui::Area::new(Id::NULL.with("quick_search_modal"))
@@ -378,7 +378,7 @@ fn paint_result_row(
         // Right category badge
         let cat_galley = painter.layout_no_wrap(
             item.category.to_string(),
-            FontId::proportional(9.5),
+            FontId::proportional(11.),
             theme.text_3,
         );
         let badge_w = cat_galley.size().x + 10.0;
@@ -409,9 +409,9 @@ fn paint_result_row(
             pos2(text_left, rect.top() + 2.0),
             pos2(text_right, rect.bottom() - 2.0),
         );
-        let title_col = if is_selected { theme.text } else { theme.text };
+        let title_col = theme.text;
         let title_galley =
-            painter.layout_no_wrap(item.title.clone(), FontId::proportional(11.5), title_col);
+            painter.layout_no_wrap(item.title.clone(), FontId::proportional(13.), title_col);
         painter.with_clip_rect(text_clip).galley(
             pos2(text_left, rect.top() + 3.0),
             title_galley,
@@ -420,16 +420,16 @@ fn paint_result_row(
 
         let sub_galley = painter.layout_no_wrap(
             item.subtitle.clone(),
-            FontId::proportional(10.0),
+            FontId::proportional(11.5),
             theme.text_3,
         );
         painter.with_clip_rect(text_clip).galley(
-            pos2(text_left, rect.top() + 18.0),
+            pos2(text_left, rect.top() + 22.0),
             sub_galley,
             theme.text_3,
         );
     }
-    resp
+    resp.on_hover_text(&item.subtitle)
 }
 
 fn build_results(state: &EditorState, theme: &Theme) -> Vec<SearchResult> {

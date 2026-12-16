@@ -16,6 +16,8 @@ pub const DIVIDER: f32 = 1.;
 pub const LABEL_FONT: f32 = 13.;
 pub const BAR_HEIGHT: f32 = 33.;
 pub const FIELD_HEIGHT: f32 = 22.;
+pub const SETTINGS_RAIL: f32 = 204.;
+pub const SETTINGS_BREAKPOINT: f32 = 590.;
 pub const FIELD_FONT: f32 = 12.;
 pub const PROPERTY_PITCH: f32 = 27.;
 
@@ -106,34 +108,34 @@ impl ThemeSpec {
                 name: "Noir".into(),
                 dark_mode: true,
                 radius: 6.0,
-                bg: "#070709".into(),
-                chrome: "#101013".into(),
-                panel: "#18191E".into(),
-                panel_alt: "#202127".into(),
-                elevated: "#24252C".into(),
-                input: "#101115".into(),
-                hover: "#FFFFFF0D".into(),
-                selected: "#213A57".into(),
+                bg: "#13161B".into(),
+                chrome: "#232830".into(),
+                panel: "#1B1F25".into(),
+                panel_alt: "#262C34".into(),
+                elevated: "#303741".into(),
+                input: "#14181E".into(),
+                hover: "#FFFFFF0F".into(),
+                selected: "#233F60".into(),
                 selected_strong: "#254972".into(),
-                border: "#32333A".into(),
-                border_subtle: "#202127".into(),
-                border_strong: "#32343C".into(),
-                text: "#DDE1E9".into(),
-                text_2: "#B6BBC8".into(),
-                text_3: "#9CA3B1".into(),
+                border: "#353C46".into(),
+                border_subtle: "#282E36".into(),
+                border_strong: "#424B58".into(),
+                text: "#E2E7EF".into(),
+                text_2: "#C2CBD7".into(),
+                text_3: "#A2ADBC".into(),
                 sem_x: "#E5484D".into(),
                 sem_y: "#30A46C".into(),
                 sem_z: "#3B82F6".into(),
-                sem_prefab: "#80B8FF".into(),
+                sem_prefab: "#83BAFF".into(),
                 sem_prefab_bg: "#63A4FF1A".into(),
                 sem_override: "#63A4FF".into(),
                 sem_play: "#3B82F6".into(),
                 sem_play_surface: "#3B82F626".into(),
-                sem_warn: "#F5A623".into(),
+                sem_warn: "#EDBD71".into(),
                 sem_warn_bg: "#F5A6231F".into(),
-                sem_err: "#E5484D".into(),
+                sem_err: "#FA9188".into(),
                 sem_err_bg: "#E5484D21".into(),
-                sem_ok: "#30A46C".into(),
+                sem_ok: "#72D5B3".into(),
                 sem_ok_bg: "#30A46C21".into(),
             },
             ThemePreset::Slate => Self {
@@ -597,15 +599,15 @@ impl Theme {
         s.separator.color_dragged = self.sem_prefab;
 
         s.tab_bar.bg_fill = self.chrome;
-        s.tab_bar.height = 30.0;
-        s.tab_bar.hline_color = self.chrome;
+        s.tab_bar.height = 34.0;
+        s.tab_bar.hline_color = self.border_subtle;
         s.tab_bar.inner_margin = Margin {
             right: 28,
             ..Margin::ZERO
         };
         let tab_r = CornerRadius::ZERO;
         s.tab.spacing = 5.;
-        s.tab.active.bg_fill = self.panel_alt;
+        s.tab.active.bg_fill = self.panel;
         s.tab.active.text_color = self.text;
         s.tab.active.outline_color = Color32::TRANSPARENT;
         s.tab.active.corner_radius = tab_r;
@@ -838,18 +840,18 @@ mod tests {
     #[test]
     fn noir_uses_distinct_dock_panel_field_and_selection_surfaces() {
         let noir = Theme::from_preset(ThemePreset::Noir);
-        assert_eq!(noir.bg, Color32::from_rgb(0x07, 0x07, 0x09));
-        assert_eq!(noir.chrome, Color32::from_rgb(0x10, 0x10, 0x13));
-        assert_eq!(noir.panel, Color32::from_rgb(0x18, 0x19, 0x1E));
-        assert_eq!(noir.panel_alt, Color32::from_rgb(0x20, 0x21, 0x27));
-        assert_eq!(noir.elevated, Color32::from_rgb(0x24, 0x25, 0x2C));
-        assert_eq!(noir.input, Color32::from_rgb(0x10, 0x11, 0x15));
+        assert_eq!(noir.bg, Color32::from_rgb(0x13, 0x16, 0x1B));
+        assert_eq!(noir.chrome, Color32::from_rgb(0x23, 0x28, 0x30));
+        assert_eq!(noir.panel, Color32::from_rgb(0x1B, 0x1F, 0x25));
+        assert_eq!(noir.panel_alt, Color32::from_rgb(0x26, 0x2C, 0x34));
+        assert_eq!(noir.elevated, Color32::from_rgb(0x30, 0x37, 0x41));
+        assert_eq!(noir.input, Color32::from_rgb(0x14, 0x18, 0x1E));
         assert_eq!(noir.selected_strong, Color32::from_rgb(0x25, 0x49, 0x72));
-        assert_eq!(noir.border, Color32::from_rgb(0x32, 0x33, 0x3A));
-        assert_eq!(noir.text, Color32::from_rgb(0xDD, 0xE1, 0xE9));
+        assert_eq!(noir.border, Color32::from_rgb(0x35, 0x3C, 0x46));
+        assert_eq!(noir.text, Color32::from_rgb(0xE2, 0xE7, 0xEF));
         assert_eq!(noir.sem_x, Color32::from_rgb(0xE5, 0x48, 0x4D));
         assert_eq!(noir.sem_y, Color32::from_rgb(0x30, 0xA4, 0x6C));
         assert_eq!(noir.sem_z, Color32::from_rgb(0x3B, 0x82, 0xF6));
-        assert_eq!(noir.sem_prefab, Color32::from_rgb(0x80, 0xB8, 0xFF));
+        assert_eq!(noir.sem_prefab, Color32::from_rgb(0x83, 0xBA, 0xFF));
     }
 }
