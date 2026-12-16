@@ -405,29 +405,55 @@ namespace Unbound.Runtime
             /// <c>.Array.size</c>/<c>.Array.data[i]</c> flatten and apply cleanly).</summary>
             internal bool ExpandHexArrays;
 
+            Object m_MissingOwner;
+            bool m_TrackMissing;
+            List<MissingPathSegment> m_MissingPath;
+
             internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
             {
-                var ownerObj = obj as Object;
-                foreach (var member in SerializationRules.Members(type, guiStatePayload))
+                bool isRoot = obj is Object;
+                Object prevOwner = m_MissingOwner;
+                bool prevTrack = m_TrackMissing;
+                List<MissingPathSegment> prevPath = m_MissingPath;
+                if (isRoot)
                 {
-                    var value = member.Field.GetValue(obj);
-                    if (member.Shape == Shape.ManagedReference)
+                    m_MissingOwner = (Object)obj;
+                    m_TrackMissing = MissingReferences.HasAny(m_MissingOwner);
+                    m_MissingPath = null;
+                }
+                try
+                {
+                    foreach (var member in SerializationRules.Members(type, guiStatePayload))
                     {
-                        Key(member.Name, level);
-                        Line(level + 1, "rid", Rid(value));
-                        continue;
-                    }
-                    if (member.Shape == Shape.UnityObject && ownerObj != null)
-                    {
-                        if (value is Object liveObj && liveObj != null)
-                            MissingReferences.Clear(ownerObj, member.Name);
-                        else if (MissingReferences.TryGet(ownerObj, member.Name, out var unresolved))
+                        var value = member.Field.GetValue(obj);
+                        if (member.Shape == Shape.ManagedReference)
                         {
-                            Line(level, member.Name, ReferenceText(unresolved));
+                            Key(member.Name, level);
+                            Line(level + 1, "rid", Rid(value));
                             continue;
                         }
+                        if (m_TrackMissing && member.Shape == Shape.UnityObject)
+                        {
+                            var path = MissingReferences.FormatPath(m_MissingPath, member.Name);
+                            if (value is Object liveObj && liveObj != null)
+                                MissingReferences.Clear(m_MissingOwner, path);
+                            else if (MissingReferences.TryGet(m_MissingOwner, path, out var unresolved))
+                            {
+                                Line(level, member.Name, ReferenceText(unresolved));
+                                continue;
+                            }
+                        }
+                        Member(member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
                     }
-                    Member(member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
+                }
+                finally
+                {
+                    if (isRoot)
+                    {
+                        m_MissingOwner = prevOwner;
+                        m_TrackMissing = prevTrack;
+                        m_MissingPath = prevPath;
+                    }
                 }
             }
 
@@ -500,7 +526,39 @@ namespace Unbound.Runtime
                     }
                     Indent(level);
                     m_Out.Append(name).Append(":\n");
-                    foreach (var item in list) Element(item, elementType, elementShape, level);
+                    bool trackList = m_TrackMissing && (elementShape == Shape.UnityObject || SerializationRules.IsComposite(elementShape));
+                    if (trackList) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = name, Index = -1 });
+                    try
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (trackList) m_MissingPath.Add(new MissingPathSegment { Name = null, Index = i });
+                            try
+                            {
+                                if (trackList && elementShape == Shape.UnityObject)
+                                {
+                                    var path = MissingReferences.FormatPath(m_MissingPath, null);
+                                    if (list[i] is Object liveEl && liveEl != null)
+                                        MissingReferences.Clear(m_MissingOwner, path);
+                                    else if (MissingReferences.TryGet(m_MissingOwner, path, out var unresolvedEl))
+                                    {
+                                        Indent(level);
+                                        m_Out.Append("- ").Append(ReferenceText(unresolvedEl)).Append('\n');
+                                        continue;
+                                    }
+                                }
+                                Element(list[i], elementType, elementShape, level);
+                            }
+                            finally
+                            {
+                                if (trackList) m_MissingPath.RemoveAt(m_MissingPath.Count - 1);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (trackList) m_MissingPath.RemoveAt(m_MissingPath.Count - 1);
+                    }
                     return;
                 }
                 if (SerializationRules.IsComposite(shape))
@@ -514,7 +572,9 @@ namespace Unbound.Runtime
                     Indent(level);
                     m_Out.Append(name).Append(":\n");
                     BeforeSerialize(composite);
-                    Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState);
+                    if (m_TrackMissing) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = name, Index = -1 });
+                    try { Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState); }
+                    finally { if (m_TrackMissing) m_MissingPath.RemoveAt(m_MissingPath.Count - 1); }
                     return;
                 }
                 if (shape == Shape.String)

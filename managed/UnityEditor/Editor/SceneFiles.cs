@@ -1959,10 +1959,13 @@ namespace Unbound.Runtime
             {
                 var data = state.Data;
                 var removed = new List<(long FileId, string Guid)>();
+                var liveGos = new List<GameObject>();
+                HashSet<(long FileId, string Guid)> presentAll = null;
                 HashSet<(long FileId, string Guid)> presentOnGo = null;
                 foreach (var o in PrefabInstances.ObjectsOf(data, state.Root))
                 {
                     if (o is not GameObject go || PrefabLinks.Source(go) is not GameObject sourceGo) continue;
+                    liveGos.Add(go);
                     if (presentOnGo == null) presentOnGo = new HashSet<(long, string)>();
                     else presentOnGo.Clear();
                     foreach (var c in go.m_Components)
@@ -1970,7 +1973,11 @@ namespace Unbound.Runtime
                         if (c == null || c.m_Destroyed) continue;
                         var cl = PrefabLinks.Of(c);
                         if (cl != null && ReferenceEquals(cl.Instance, data))
-                            presentOnGo.Add((cl.SourceFileId, (cl.SourceGuid ?? data.SourceGuid ?? "").ToLowerInvariant()));
+                        {
+                            var key = (cl.SourceFileId, (cl.SourceGuid ?? data.SourceGuid ?? "").ToLowerInvariant());
+                            presentOnGo.Add(key);
+                            (presentAll ??= new HashSet<(long, string)>()).Add(key);
+                        }
                     }
                     foreach (var sc in sourceGo.m_Components)
                     {
@@ -2001,9 +2008,15 @@ namespace Unbound.Runtime
                     foreach (var item in existingItems)
                     {
                         long id = ParseFileId(item);
-                        // An entry of a component Unbound does not load stays; a loaded one while it is removed.
-                        bool loaded = AssetDatabaseRuntime.Load(item.Get("guid")?.Text ?? data.SourceGuid, id, typeof(Component)) != null;
-                        if (loaded && !removedIds.Contains(id)) continue;
+                        var itemGuid = (item.Get("guid")?.Text ?? data.SourceGuid ?? "").ToLowerInvariant();
+                        // Keep an existing entry unless the loaded source component is actually present
+                        // on a live GameObject of this instance (e.g. restored). Entries for unloaded
+                        // components or components whose owning GameObject is also in m_RemovedGameObjects
+                        // stay preserved (matches the Unity 6000.0.71f1 Editor).
+                        var loaded = AssetDatabaseRuntime.Load(itemGuid, id, typeof(Component)) as Component;
+                        if (loaded != null && !removedIds.Contains(id)
+                            && IsSourceComponentPresentInInstance(data, liveGos, presentAll, loaded, id, itemGuid))
+                            continue;
                         list.Items.Add(item.Clone());
                         listed.Add(id);
                     }
@@ -2012,6 +2025,21 @@ namespace Unbound.Runtime
                     if (listed.Add(fileId)) list.Items.Add(FlowValue($"{{fileID: {fileId}, guid: {guid}, type: 3}}"));
                 list.Flow = list.Items.Count == 0;
                 modification.Set("m_RemovedComponents", list);
+            }
+
+            static bool IsSourceComponentPresentInInstance(
+                PrefabInstanceData data,
+                List<GameObject> liveGos,
+                HashSet<(long FileId, string Guid)> presentAll,
+                Component sourceComponent,
+                long fileId,
+                string guid)
+            {
+                if (presentAll != null && presentAll.Contains((fileId, guid))) return true;
+                for (int i = 0; i < liveGos.Count; i++)
+                    if (PrefabInstances.Counterpart(liveGos[i], sourceComponent, data) != null)
+                        return true;
+                return false;
             }
 
             /// <summary>The source GameObjects removed from the instance (loaded from disk or
@@ -2352,6 +2380,12 @@ namespace Unbound.Runtime
                             && !InstanceGone(d.FileId))
                             m_Out[d.FileId] = Clone(d);
                 }
+                HashSet<long> missingPrefabInstanceIds = null;
+                foreach (var d in m_Out.Values)
+                {
+                    if (d.ClassId == EngineTypes.PrefabInstanceId && IsMissingPrefabDocument(d))
+                        (missingPrefabInstanceIds ??= new HashSet<long>()).Add(d.FileId);
+                }
                 foreach (var d in m_Source.Values)
                 {
                     if (m_Out.ContainsKey(d.FileId)) continue;
@@ -2362,6 +2396,17 @@ namespace Unbound.Runtime
                         if (m_Out.TryGetValue(ParseFileId(d.Body.Get("m_PrefabInstance")), out var instance) && instance.ClassId == EngineTypes.PrefabInstanceId)
                             m_Out[d.FileId] = Clone(d);
                         continue;
+                    }
+                    // Non-stripped GameObject/Component documents belonging to a kept Missing Prefab
+                    // PrefabInstance stay verbatim (matches the Unity 6000.0.71f1 Editor).
+                    if (missingPrefabInstanceIds != null && d.Body.Get("m_PrefabInstance") is YText piRef)
+                    {
+                        long piId = ParseFileId(piRef);
+                        if (piId != 0 && missingPrefabInstanceIds.Contains(piId))
+                        {
+                            m_Out[d.FileId] = Clone(d);
+                            continue;
+                        }
                     }
                     if (m_KnownObjects.TryGetValue(d.FileId, out var known))
                     {
@@ -2401,6 +2446,16 @@ namespace Unbound.Runtime
                     }
                     StandDocument(o);
                 }
+            }
+
+            static bool IsMissingPrefabDocument(YTextDocument prefabInstanceDoc)
+            {
+                var sourceGuid = prefabInstanceDoc.Body.Get("m_SourcePrefab")?.Get("guid")?.Text;
+                if (string.IsNullOrEmpty(sourceGuid)) return true;
+                if (AssetDatabaseRuntime.LoadedOrNull(sourceGuid) != null) return false;
+                if (!Native.IsReady) return true;
+                try { return AssetDatabaseRuntime.Info(sourceGuid) == null; }
+                catch (InvalidOperationException) { return true; }
             }
 
             bool IsStrippedKept(long id) => m_Out.TryGetValue(id, out var d) && d.Stripped();

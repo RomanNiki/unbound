@@ -743,10 +743,23 @@ namespace Unbound.Runtime
         /// (tests/projects/objecterrors `unassigned.style_*`).</summary>
         string m_Script, m_Field;
         bool m_Nested, m_EngineOwned;
+        Object m_MissingOwner;
+        List<MissingPathSegment> m_MissingPath;
 
         /// <summary>The placeholder of an unassigned reference read now, or null.</summary>
         Object Unassigned(Type type) =>
             m_Script == null || m_EngineOwned ? null : Placeholders.Make(type, m_Nested ? "" : Placeholders.Unassigned(m_Field, m_Script));
+
+        void TrackMissingReference(string leafName, YNode node, Object resolved)
+        {
+            var owner = m_MissingOwner;
+            if (owner == null) return;
+            var reference = node.AsRef();
+            if (!reference.IsNull && (object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
+                MissingReferences.Record(owner, MissingReferences.FormatPath(m_MissingPath, leafName), reference);
+            else if (MissingReferences.HasAny(owner))
+                MissingReferences.Clear(owner, MissingReferences.FormatPath(m_MissingPath, leafName));
+        }
 
         internal void ReadFields(object target, Type type, YNode map, int depth, bool guiStatePayload = false, YNode modLayers = null)
         {
@@ -755,6 +768,13 @@ namespace Unbound.Runtime
             // rather than null reference fields).
             if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
+            Object prevOwner = m_MissingOwner;
+            List<MissingPathSegment> prevPath = m_MissingPath;
+            if (depth == 0)
+            {
+                m_MissingOwner = target as Object;
+                m_MissingPath = null;
+            }
             m_Nested = depth > 0;
             m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
             try { ReadMembers(target, type, map, depth, guiStatePayload, modLayers); }
@@ -762,6 +782,11 @@ namespace Unbound.Runtime
             {
                 m_Nested = wasNested;
                 m_EngineOwned = wasEngineOwned;
+                if (depth == 0)
+                {
+                    m_MissingOwner = prevOwner;
+                    m_MissingPath = prevPath;
+                }
             }
         }
 
@@ -884,18 +909,19 @@ namespace Unbound.Runtime
                     if (reference.IsNull)
                     {
                         resolved = Unassigned(fieldType);
-                        if (target is Object ownerObj) MissingReferences.Clear(ownerObj, member.Name);
+                        if (m_MissingOwner != null && MissingReferences.HasAny(m_MissingOwner))
+                            MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name));
                     }
                     else
                     {
                         var obj = m_Resolver.Resolve(reference, fieldType);
                         resolved = (object)obj != null && fieldType.IsInstanceOfType(obj) ? obj : null;
-                        if (target is Object ownerObj)
+                        if (m_MissingOwner != null)
                         {
                             if ((object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
-                                MissingReferences.Record(ownerObj, member.Name, reference);
-                            else
-                                MissingReferences.Clear(ownerObj, member.Name);
+                                MissingReferences.Record(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name), reference);
+                            else if (MissingReferences.HasAny(m_MissingOwner))
+                                MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name));
                         }
                     }
                     ((Action<object, object>)del)(target, resolved);
@@ -957,19 +983,23 @@ namespace Unbound.Runtime
                     if (TryReadAndSetFast(target, member, node))
                         continue;
                     var existing = NeedsExistingValue(member.Shape) ? member.Field.GetValue(target) : null;
-                    var value = member.Shape == Shape.ManagedReference
-                        ? ReadManagedReference(node)
-                        : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
-                            ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
-                            : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
-                    if (member.Shape == Shape.UnityObject && target is Object ownerObj)
+                    bool pushPath = m_MissingOwner != null && (SerializationRules.IsComposite(member.Shape) || member.Shape == Shape.Array || member.Shape == Shape.List);
+                    if (pushPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = member.Name, Index = -1 });
+                    object value;
+                    try
                     {
-                        var reference = node.AsRef();
-                        if (!reference.IsNull && (object)value == null && !string.IsNullOrEmpty(reference.Guid))
-                            MissingReferences.Record(ownerObj, member.Name, reference);
-                        else
-                            MissingReferences.Clear(ownerObj, member.Name);
+                        value = member.Shape == Shape.ManagedReference
+                            ? ReadManagedReference(node)
+                            : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
+                                ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
+                                : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
                     }
+                    finally
+                    {
+                        if (pushPath) m_MissingPath.RemoveAt(m_MissingPath.Count - 1);
+                    }
+                    if (member.Shape == Shape.UnityObject)
+                        TrackMissingReference(member.Name, node, value as Object);
                     if (GetFastSetter(member) is Action<object, object> objSetter)
                         objSetter(target, value);
                     else
@@ -1175,6 +1205,8 @@ namespace Unbound.Runtime
             IList result;
             if (collectionType.IsArray) result = Array.CreateInstance(elementType, count);
             else result = CreateListInstance(collectionType, count);
+            bool trackElementPath = m_MissingOwner != null && items == null
+                && (elementShape == Shape.UnityObject || SerializationRules.IsComposite(elementShape));
             for (int i = 0; i < count; i++)
             {
                 object value;
@@ -1183,7 +1215,17 @@ namespace Unbound.Runtime
                 else
                 {
                     var itemLayers = modLayers?.Kind == YKind.Seq && i < modLayers.Items.Length ? modLayers.Items[i] : null;
-                    value = ReadValue(node.Items[i], elementType, elementShape, null, Shape.Unsupported, null, depth + 1, itemLayers);
+                    if (trackElementPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = null, Index = i });
+                    try
+                    {
+                        value = ReadValue(node.Items[i], elementType, elementShape, null, Shape.Unsupported, null, depth + 1, itemLayers);
+                        if (trackElementPath && elementShape == Shape.UnityObject)
+                            TrackMissingReference(null, node.Items[i], value as Object);
+                    }
+                    finally
+                    {
+                        if (trackElementPath) m_MissingPath.RemoveAt(m_MissingPath.Count - 1);
+                    }
                 }
                 if (collectionType.IsArray) result[i] = value;
                 else result.Add(value);
@@ -2416,15 +2458,48 @@ namespace Unbound.Runtime
         }
     }
 
+    internal struct MissingPathSegment
+    {
+        internal string Name;
+        internal int Index;
+    }
+
     /// <summary>Remembers unresolved external asset <see cref="ObjectRef"/>s read onto
-    /// <see cref="UnityEngine.Object"/> fields so saving an unmodified scene or asset preserves
-    /// the original missing-asset GUID/fileID reference (matching Unity) instead of overwriting
-    /// it with <c>{fileID: 0}</c>. Uses <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/>
+    /// <see cref="UnityEngine.Object"/> fields (including nested serializable classes, structs,
+    /// and collections) so saving an unmodified scene or asset preserves the original
+    /// missing-asset GUID/fileID reference (matching Unity) instead of overwriting it with
+    /// <c>{fileID: 0}</c>. Uses <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/>
     /// so entries never retain domain objects or collectible load contexts.</summary>
     internal static class MissingReferences
     {
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>> s_Unresolved =
             new System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>>();
+
+        internal static string FormatPath(List<MissingPathSegment> prefix, string leafName)
+        {
+            if (prefix == null || prefix.Count == 0) return leafName ?? "";
+            var sb = new System.Text.StringBuilder(32);
+            for (int i = 0; i < prefix.Count; i++)
+            {
+                var seg = prefix[i];
+                if (seg.Index >= 0)
+                {
+                    if (sb.Length > 0) sb.Append('.');
+                    sb.Append("Array.data[").Append(seg.Index).Append(']');
+                }
+                else if (!string.IsNullOrEmpty(seg.Name))
+                {
+                    if (sb.Length > 0) sb.Append('.');
+                    sb.Append(seg.Name);
+                }
+            }
+            if (!string.IsNullOrEmpty(leafName))
+            {
+                if (sb.Length > 0) sb.Append('.');
+                sb.Append(leafName);
+            }
+            return sb.ToString();
+        }
         static volatile bool s_AnyRecorded;
 
         internal static void Record(Object owner, string fieldName, ObjectRef reference)

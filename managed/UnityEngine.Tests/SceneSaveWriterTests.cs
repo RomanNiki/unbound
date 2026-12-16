@@ -716,5 +716,237 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(go); }
         }
+
+        [Serializable]
+        sealed class NestedMissingFontHolder
+        {
+            public Font m_Font;
+            public int m_FontSize;
+        }
+
+        [Serializable]
+        struct NestedMissingStructHolder
+        {
+            public Texture2D m_Icon;
+        }
+
+        sealed class NestedMissingRefProbeBehaviour : MonoBehaviour
+        {
+            public NestedMissingFontHolder m_FontData = new NestedMissingFontHolder();
+            public NestedMissingStructHolder m_StructData;
+            public List<Texture2D> m_Textures = new List<Texture2D>();
+        }
+
+        [Fact]
+        public void MissingExternalAssetReference_NestedClassStructAndList_PreservedAndCleared()
+        {
+            var go = new GameObject("NestedMissingRefProbe");
+            try
+            {
+                var mb = go.AddComponent<NestedMissingRefProbeBehaviour>();
+                var doc = UnityYamlText.Parse(
+                    "--- !u!114 &1\nMonoBehaviour:\n"
+                    + "  m_FontData:\n"
+                    + "    m_Font: {fileID: 12800000, guid: 2761556540dbc3140ac251b9fd74d14b, type: 3}\n"
+                    + "    m_FontSize: 80\n"
+                    + "  m_StructData:\n"
+                    + "    m_Icon: {fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n"
+                    + "  m_Textures:\n"
+                    + "  - {fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n")[0];
+                var reader = new Unbound.Runtime.YamlReader(new NullRefResolver());
+                reader.ReadScriptObject(mb, doc.Body.ToNode());
+                Assert.True(mb.m_FontData.m_Font == null);
+                Assert.Equal(80, mb.m_FontData.m_FontSize);
+                Assert.True(mb.m_StructData.m_Icon == null);
+                Assert.Single(mb.m_Textures);
+                Assert.True(mb.m_Textures[0] == null);
+
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [go] = 1, [mb] = 2 };
+
+                // Unmodified nested class, struct, and list elements preserve their unresolved GUIDs.
+                var preserved = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                Assert.Equal(
+                    "{fileID: 12800000, guid: 2761556540dbc3140ac251b9fd74d14b, type: 3}",
+                    UnityYamlText.FlowText(preserved.Get("m_FontData").Get("m_Font")));
+                Assert.Equal(
+                    "{fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}",
+                    UnityYamlText.FlowText(preserved.Get("m_StructData").Get("m_Icon")));
+                Assert.Equal(
+                    "{fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}",
+                    UnityYamlText.FlowText(preserved.Get("m_Textures").Items[0]));
+
+                // Control 1: explicitly clearing via SerializedProperty clears only the nested path.
+                var so = new UnityEditor.SerializedObject(mb);
+                var fontProp = so.FindProperty("m_FontData.m_Font");
+                Assert.NotNull(fontProp);
+                fontProp.objectReferenceValue = null;
+                Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                var cleared = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(cleared.Get("m_FontData").Get("m_Font")));
+                Assert.Equal(
+                    "{fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}",
+                    UnityYamlText.FlowText(cleared.Get("m_StructData").Get("m_Icon")));
+
+                // Control 2: assigning a live object replaces the missing reference in a list element.
+                var liveTex = new Texture2D(1, 1);
+                try
+                {
+                    ids[liveTex] = 77;
+                    mb.m_Textures[0] = liveTex;
+                    var assigned = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                    Assert.Equal("{fileID: 77}", UnityYamlText.FlowText(assigned.Get("m_Textures").Items[0]));
+                }
+                finally { Object.DestroyImmediate(liveTex); }
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void SceneSave_PreservesRemovedComponentsOfRemovedPrefabGameObject_AndMissingPrefabDocuments()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-scenesave-prefab-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempDir, "Assets"));
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            string prefabGuid = "b522822e5751e414f9c1cba405de157c";
+            string missingGuid = "e3aaf018941d178489c2b42da01b72e7";
+            string sceneRel = "Assets/TestRoundTrip.unity";
+            string scenePath = System.IO.Path.Combine(tempDir, sceneRel);
+
+            var sourceRoot = new GameObject("RootPrefab");
+            var sourceChild = new GameObject("RemovedChild");
+            sourceChild.transform.SetParent(sourceRoot.transform, false);
+            var sourceMeshFilter = sourceChild.AddComponent<MeshFilter>();
+            var sourceMeshRenderer = sourceChild.AddComponent<MeshRenderer>();
+            var scene = SceneRegistry.Create("TestRoundTrip", sceneRel, -1);
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = System.IO.Path.Combine(tempDir, "Library", "Unbound");
+                System.IO.Directory.CreateDirectory(ProjectInfo.UnboundDirectoryPath);
+
+                // Register the source prefab in AssetDatabaseRuntime so AssetDatabaseRuntime.Load resolves its components.
+                var loadedPrefab = new Unbound.Runtime.LoadedFile
+                {
+                    Guid = prefabGuid,
+                    Path = "Assets/RootPrefab.prefab",
+                    MainFileId = 1000,
+                    MainObject = sourceRoot,
+                };
+                loadedPrefab.Objects[1000] = sourceRoot;
+                loadedPrefab.Objects[1001] = sourceRoot.transform;
+                loadedPrefab.Objects[2000] = sourceChild;
+                loadedPrefab.Objects[2001] = sourceChild.transform;
+                loadedPrefab.Objects[2002] = sourceMeshFilter;
+                loadedPrefab.Objects[2003] = sourceMeshRenderer;
+                AssetDatabaseRuntime.AddLoaded(loadedPrefab);
+
+                string originalYaml =
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+                    + "--- !u!1 &262575652\n"
+                    + "GameObject:\n"
+                    + "  m_ObjectHideFlags: 0\n"
+                    + "  m_CorrespondingSourceObject: {fileID: -927199367670048503, guid: " + missingGuid + ", type: 3}\n"
+                    + "  m_PrefabInstance: {fileID: 2045954001}\n"
+                    + "  m_PrefabAsset: {fileID: 0}\n"
+                    + "  serializedVersion: 6\n"
+                    + "  m_Component:\n"
+                    + "  - component: {fileID: 262575655}\n"
+                    + "  m_Layer: 0\n"
+                    + "  m_Name: MissingCube\n"
+                    + "  m_TagString: Untagged\n"
+                    + "  m_IsActive: 1\n"
+                    + "--- !u!4 &262575655\n"
+                    + "Transform:\n"
+                    + "  m_ObjectHideFlags: 0\n"
+                    + "  m_CorrespondingSourceObject: {fileID: -4216859302048453862, guid: " + missingGuid + ", type: 3}\n"
+                    + "  m_PrefabInstance: {fileID: 2045954001}\n"
+                    + "  m_PrefabAsset: {fileID: 0}\n"
+                    + "  m_GameObject: {fileID: 262575652}\n"
+                    + "  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n"
+                    + "  m_LocalPosition: {x: 0, y: 0, z: 0}\n"
+                    + "  m_LocalScale: {x: 1, y: 1, z: 1}\n"
+                    + "  m_Children: []\n"
+                    + "  m_Father: {fileID: 0}\n"
+                    + "--- !u!1001 &1465979062\n"
+                    + "PrefabInstance:\n"
+                    + "  m_ObjectHideFlags: 0\n"
+                    + "  serializedVersion: 2\n"
+                    + "  m_Modification:\n"
+                    + "    serializedVersion: 3\n"
+                    + "    m_TransformParent: {fileID: 0}\n"
+                    + "    m_Modifications: []\n"
+                    + "    m_RemovedComponents:\n"
+                    + "    - {fileID: 2002, guid: " + prefabGuid + ", type: 3}\n"
+                    + "    - {fileID: 2003, guid: " + prefabGuid + ", type: 3}\n"
+                    + "    m_RemovedGameObjects:\n"
+                    + "    - {fileID: 2000, guid: " + prefabGuid + ", type: 3}\n"
+                    + "    m_AddedGameObjects: []\n"
+                    + "    m_AddedComponents: []\n"
+                    + "  m_SourcePrefab: {fileID: 100100000, guid: " + prefabGuid + ", type: 3}\n"
+                    + "--- !u!1001 &2045954001\n"
+                    + "PrefabInstance:\n"
+                    + "  m_ObjectHideFlags: 0\n"
+                    + "  serializedVersion: 2\n"
+                    + "  m_Modification:\n"
+                    + "    serializedVersion: 3\n"
+                    + "    m_TransformParent: {fileID: 0}\n"
+                    + "    m_Modifications: []\n"
+                    + "    m_RemovedComponents: []\n"
+                    + "    m_RemovedGameObjects: []\n"
+                    + "    m_AddedGameObjects: []\n"
+                    + "    m_AddedComponents: []\n"
+                    + "  m_SourcePrefab: {fileID: 100100000, guid: " + missingGuid + ", type: 3}\n";
+                System.IO.File.WriteAllText(scenePath, originalYaml);
+
+                // Build live scene root for PrefabInstance 1465979062 (child 2000 removed, so only root 1000 is live).
+                var instData = new Unbound.Runtime.PrefabInstanceData
+                {
+                    FileId = 1465979062,
+                    SourceGuid = prefabGuid,
+                    Edited = true,
+                };
+                var liveRoot = new GameObject("RootPrefab");
+                scene.IsLoaded = true;
+                SceneRegistry.Loaded.Add(scene);
+                SceneRegistry.MoveToScene(liveRoot, scene);
+                Unbound.Runtime.PrefabLinks.Set(liveRoot, new Unbound.Runtime.PrefabLink { Instance = instData, SourceFileId = 1000, SourceGuid = prefabGuid });
+                Unbound.Runtime.PrefabLinks.Set(liveRoot.transform, new Unbound.Runtime.PrefabLink { Instance = instData, SourceFileId = 1001, SourceGuid = prefabGuid });
+                scene.FileIds[liveRoot] = 10000;
+                scene.FileIds[liveRoot.transform] = 10001;
+
+                string saved = SceneFiles.Write(scene);
+                Assert.NotNull(saved);
+                Assert.Contains("{fileID: 2002, guid: " + prefabGuid + ", type: 3}", saved);
+                Assert.Contains("{fileID: 2003, guid: " + prefabGuid + ", type: 3}", saved);
+                Assert.Contains("--- !u!1 &262575652", saved);
+                Assert.Contains("--- !u!4 &262575655", saved);
+                Assert.Contains("--- !u!1001 &2045954001", saved);
+
+                // Control 1: if RemovedChild + component 2002 are restored on the instance, 2002 is dropped from m_RemovedComponents while 2003 stays.
+                var restoredChild = new GameObject("RemovedChild");
+                restoredChild.transform.SetParent(liveRoot.transform, false);
+                var restoredMf = restoredChild.AddComponent<MeshFilter>();
+                Unbound.Runtime.PrefabLinks.Set(restoredChild, new Unbound.Runtime.PrefabLink { Instance = instData, SourceFileId = 2000, SourceGuid = prefabGuid });
+                Unbound.Runtime.PrefabLinks.Set(restoredChild.transform, new Unbound.Runtime.PrefabLink { Instance = instData, SourceFileId = 2001, SourceGuid = prefabGuid });
+                Unbound.Runtime.PrefabLinks.Set(restoredMf, new Unbound.Runtime.PrefabLink { Instance = instData, SourceFileId = 2002, SourceGuid = prefabGuid });
+                string savedAfterRestore = SceneFiles.Write(scene);
+                Assert.NotNull(savedAfterRestore);
+                Assert.DoesNotContain("{fileID: 2002, guid: " + prefabGuid + ", type: 3}", savedAfterRestore);
+                Assert.Contains("{fileID: 2003, guid: " + prefabGuid + ", type: 3}", savedAfterRestore);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReloadBatch(new HashSet<string> { prefabGuid });
+                foreach (var root in scene.Roots.ToArray())
+                    if (root != null) Object.DestroyImmediate(root);
+                SceneRegistry.Loaded.Remove(scene);
+                Object.DestroyImmediate(sourceRoot);
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }
