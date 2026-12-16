@@ -462,6 +462,225 @@ fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec
     None
 }
 
+/// Reads a `.umesh` document blob directly from disk (if extracted) or in-memory from the APK
+/// without copying the `.umesh` onto `/data`.
+fn read_umesh_docs_fast(pack_path: &str, local_file: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    if local_file.is_file() {
+        return unbound_bundle::umesh::read_docs_blob_from_file(local_file);
+    }
+    let bytes = read_asset_bytes(pack_path, local_file)
+        .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
+    unbound_bundle::umesh::read_docs_blob(&bytes)
+}
+
+/// Reads an indexed mesh JSON payload from a `.umesh` directly from disk (if extracted) or
+/// in-memory from the APK without copying the `.umesh` onto `/data`.
+fn read_umesh_json_fast(
+    pack_path: &str,
+    local_file: &std::path::Path,
+    index: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if local_file.is_file() {
+        return unbound_bundle::umesh::read_mesh_json_from_file(local_file, index);
+    }
+    let bytes = read_asset_bytes(pack_path, local_file)
+        .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
+    unbound_bundle::umesh::read_mesh_json(&bytes, index)
+}
+
+/// Converts a `.umesh` mesh JSON payload directly into an `unbound_render::protocol::owned::Mesh`
+/// matching `unbound_runtime::models::model_mesh_owned` (including UNorm8 vertex-color
+/// quantization and dropped mismatched channels).
+fn parse_umesh_json_to_owned_mesh(
+    json_bytes: &[u8],
+) -> anyhow::Result<unbound_render::protocol::owned::Mesh> {
+    use unbound_render::protocol::{SubMeshPacket, Vector3, Vector4, owned};
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UmeshMeshJson {
+        #[serde(default)]
+        positions: String,
+        #[serde(default)]
+        normals: String,
+        #[serde(default)]
+        tangents: String,
+        #[serde(default)]
+        colors: String,
+        #[serde(default)]
+        uvs: Vec<String>,
+        #[serde(default)]
+        submeshes: Vec<String>,
+    }
+
+    fn quantize_color_channel(v: f32) -> f32 {
+        let clamped = if v < 0.0 {
+            0.0
+        } else if v > 1.0 {
+            1.0
+        } else {
+            v
+        };
+        let byte = (f64::from(clamped * 255.0_f32).round_ties_even() as f32) as u8;
+        f32::from(byte) / 255.0_f32
+    }
+
+    fn decode_vec3(b64: &str) -> anyhow::Result<Vec<Vector3>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = crate::bundles::decode_base64(b64)?;
+        if raw.len() % 12 != 0 {
+            anyhow::bail!(
+                "umesh vec3 channel byte length {} not divisible by 12",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 12;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(12) {
+            out.push(Vector3 {
+                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            });
+        }
+        Ok(out)
+    }
+
+    fn decode_vec4(b64: &str, quantize: bool) -> anyhow::Result<Vec<Vector4>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = crate::bundles::decode_base64(b64)?;
+        if raw.len() % 16 != 0 {
+            anyhow::bail!(
+                "umesh vec4 channel byte length {} not divisible by 16",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 16;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(16) {
+            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            out.push(if quantize {
+                Vector4 {
+                    x: quantize_color_channel(x),
+                    y: quantize_color_channel(y),
+                    z: quantize_color_channel(z),
+                    w: quantize_color_channel(w),
+                }
+            } else {
+                Vector4 { x, y, z, w }
+            });
+        }
+        Ok(out)
+    }
+
+    fn decode_uv(b64: &str) -> anyhow::Result<Vec<Vector4>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = crate::bundles::decode_base64(b64)?;
+        if raw.len() % 8 != 0 {
+            anyhow::bail!(
+                "umesh uv channel byte length {} not divisible by 8",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 8;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(8) {
+            out.push(Vector4 {
+                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                z: 0.0,
+                w: 0.0,
+            });
+        }
+        Ok(out)
+    }
+
+    let parsed: UmeshMeshJson = serde_json::from_slice(json_bytes)?;
+    let positions = decode_vec3(&parsed.positions)?;
+    let n = positions.len();
+    let keep = |len: usize| n > 0 && len == n;
+
+    let normals = {
+        let v = decode_vec3(&parsed.normals)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let tangents = {
+        let v = decode_vec4(&parsed.tangents, false)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let colors = {
+        let v = decode_vec4(&parsed.colors, true)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let mut uv: [Vec<Vector4>; 8] = Default::default();
+    for (ch, slot) in uv.iter_mut().enumerate() {
+        if let Some(b64) = parsed.uvs.get(ch)
+            && !b64.is_empty()
+        {
+            let v = decode_uv(b64)?;
+            if keep(v.len()) {
+                *slot = v;
+            }
+        }
+    }
+
+    let mut indices = Vec::new();
+    let mut submeshes = Vec::with_capacity(parsed.submeshes.len().max(1));
+    if parsed.submeshes.is_empty() {
+        submeshes.push(SubMeshPacket {
+            index_start: 0,
+            index_count: 0,
+            topology: 0,
+            base_vertex: 0,
+        });
+    } else {
+        for b64 in &parsed.submeshes {
+            let start = indices.len() as i32;
+            let raw = if b64.is_empty() {
+                Vec::new()
+            } else {
+                crate::bundles::decode_base64(b64)?
+            };
+            if raw.len() % 4 != 0 {
+                anyhow::bail!(
+                    "umesh submesh index byte length {} not divisible by 4",
+                    raw.len()
+                );
+            }
+            let count = raw.len() / 4;
+            indices.reserve(count);
+            for chunk in raw.chunks_exact(4) {
+                indices.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            submeshes.push(SubMeshPacket {
+                index_start: start,
+                index_count: count as i32,
+                topology: 0,
+                base_vertex: 0,
+            });
+        }
+    }
+
+    Ok(owned::Mesh {
+        positions,
+        normals,
+        tangents,
+        colors,
+        uv,
+        indices,
+        submeshes,
+    })
+}
+
 /// Ensures `local_file` exists on disk, lazily extracting `"unbound/{pack_path}"` from the APK on
 /// first access when needed by path-based loaders (`DocumentLoader`, `AssetBundle`, `TextAsset`,
 /// FreeType fonts, audio decoding).
@@ -1509,17 +1728,13 @@ pub unsafe extern "C" fn unbound_android_call(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let index = req_json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let local = extracted_assets()
-                .lock()
-                .ok()
-                .and_then(|t| {
-                    t.by_guid
-                        .get(&guid)
-                        .map(|a| (a.pack_path.clone(), a.local_file.clone()))
-                })
-                .and_then(|(pack, local)| ensure_extracted_asset(&pack, &local));
-            match local {
-                Some(path) => match unbound_bundle::umesh::read_mesh_json_from_file(&path, index) {
+            let entry = extracted_assets().lock().ok().and_then(|t| {
+                t.by_guid
+                    .get(&guid)
+                    .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+            });
+            match entry {
+                Some((pack, local)) => match read_umesh_json_fast(&pack, &local, index) {
                     Ok(json_bytes) => {
                         unsafe { *out_buf = NativeBuffer::from_vec(json_bytes) };
                         0
@@ -1622,8 +1837,43 @@ pub unsafe extern "C" fn unbound_android_call(
             }
         }
         "upload-model-mesh" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"false".to_vec()) };
-            0
+            #[derive(serde::Deserialize)]
+            struct UploadModelMeshReq {
+                handle: u64,
+                guid: String,
+                #[serde(default)]
+                index: usize,
+            }
+            match serde_json::from_str::<UploadModelMeshReq>(&req_str)
+                .map_err(anyhow::Error::from)
+                .and_then(|r| {
+                    let guid = r.guid.to_ascii_lowercase();
+                    let (pack, local) = extracted_assets()
+                        .lock()
+                        .ok()
+                        .and_then(|t| {
+                            t.by_guid
+                                .get(&guid)
+                                .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+                        })
+                        .ok_or_else(|| anyhow::anyhow!("upload-model-mesh: no asset {guid}"))?;
+                    let json_bytes = read_umesh_json_fast(&pack, &local, r.index)?;
+                    let owned = parse_umesh_json_to_owned_mesh(&json_bytes)?;
+                    crate::unified_render::upload_imported_mesh(r.handle, owned);
+                    Ok(())
+                }) {
+                Ok(()) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
+                    0
+                }
+                Err(err) => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: upload-model-mesh fallback ({err:#})"
+                    ));
+                    unsafe { *out_buf = NativeBuffer::from_vec(b"false".to_vec()) };
+                    0
+                }
+            }
         }
         "model-messages" => {
             unsafe {
@@ -1973,30 +2223,48 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             }
         }
     }
-    // Fast path: if the resolved asset is a host-baked `.udoc` (`UYB2` binary), read its bytes
-    // directly from the APK (or disk) without extracting to `/data` or parsing YAML on device!
-    if let Some((pack_path, local_file)) = resolve_document_candidate(&req)
-        && local_file
+    // Fast path: if the resolved asset is a host-baked `.udoc` (`UYB2` binary) or `.umesh`,
+    // read its bytes directly from the APK (or disk) without extracting to `/data` or parsing YAML!
+    if let Some((pack_path, local_file)) = resolve_document_candidate(&req) {
+        if local_file
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
-    {
-        match read_asset_bytes(&pack_path, &local_file) {
-            Some(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+        {
+            match read_asset_bytes(&pack_path, &local_file) {
+                Some(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+                    Ok(decoded) => {
+                        unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
+                        return 0;
+                    }
+                    Err(e) => {
+                        let err = format!("invalid .udoc in {}: {e:#}", local_file.display());
+                        unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                        return 1;
+                    }
+                },
+                None => {
+                    let err = format!("failed reading .udoc {}", local_file.display());
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    return 1;
+                }
+            }
+        }
+        if local_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+        {
+            match read_umesh_docs_fast(&pack_path, &local_file) {
                 Ok(decoded) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
                     return 0;
                 }
                 Err(e) => {
-                    let err = format!("invalid .udoc in {}: {e:#}", local_file.display());
+                    let err = format!("failed loading .umesh {}: {e:#}", local_file.display());
                     unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
                     return 1;
                 }
-            },
-            None => {
-                let err = format!("failed reading .udoc {}", local_file.display());
-                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-                return 1;
             }
         }
     }
@@ -3832,5 +4100,59 @@ mod tests {
             unbound_android_free_buffer(out_json2);
             unbound_android_free_buffer(out_blob2);
         }
+    }
+
+    #[test]
+    fn parse_umesh_json_to_owned_mesh_quantizes_colors_drops_short_channels_and_builds_submeshes() {
+        fn b64_f32(vals: &[f32]) -> String {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            base64_encode(&bytes)
+        }
+        fn b64_u32(vals: &[u32]) -> String {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            base64_encode(&bytes)
+        }
+
+        let payload = serde_json::json!({
+            "name": "TestMesh",
+            "vertexCount": 3,
+            "positions": b64_f32(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            "normals": b64_f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+            // Intentionally short (2 verts instead of 3): must be dropped like model_mesh_owned.
+            "tangents": b64_f32(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]),
+            // Out-of-range and fractional colors: must clamp and UNorm8-quantize.
+            "colors": b64_f32(&[-0.5, 0.5, 1.5, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0]),
+            "uvs": [
+                b64_f32(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+                // Short UV1 (1 vert): must be dropped.
+                b64_f32(&[0.5, 0.5]),
+            ],
+            "submeshes": [b64_u32(&[0, 1, 2]), b64_u32(&[2, 1, 0])],
+        });
+        let mesh = parse_umesh_json_to_owned_mesh(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.normals.len(), 3);
+        assert!(
+            mesh.tangents.is_empty(),
+            "short tangent channel must be dropped"
+        );
+        assert_eq!(mesh.colors.len(), 3);
+        assert_eq!(mesh.colors[0].x, 0.0);
+        assert_eq!(mesh.colors[0].y, 128.0 / 255.0);
+        assert_eq!(mesh.colors[0].z, 1.0);
+        assert_eq!(mesh.uv[0].len(), 3);
+        assert!(mesh.uv[1].is_empty(), "short UV1 channel must be dropped");
+        assert_eq!(mesh.indices, vec![0, 1, 2, 2, 1, 0]);
+        assert_eq!(mesh.submeshes.len(), 2);
+        assert_eq!(mesh.submeshes[0].index_start, 0);
+        assert_eq!(mesh.submeshes[0].index_count, 3);
+        assert_eq!(mesh.submeshes[1].index_start, 3);
+        assert_eq!(mesh.submeshes[1].index_count, 3);
     }
 }

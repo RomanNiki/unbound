@@ -194,6 +194,21 @@ pub fn upload_imported_texture(handle: u64, texture: owned::Texture) {
     let _ = (handle, texture);
 }
 
+/// Uploads a model mesh directly into `GpuBackend` (called by Android's `upload-model-mesh` RPC
+/// to bypass C# JSON parsing and managed vertex/index array allocations for non-readable meshes).
+pub fn upload_imported_mesh(handle: u64, mesh: owned::Mesh) {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(mut sprite_cache) = unbound_world::sprite_batch::global_cache().write() {
+            sprite_cache.remove_mesh(handle);
+        }
+        let backend = backend_arc();
+        backend.upload_mesh(handle, mesh);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, mesh);
+}
+
 /// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `gpu-info`, `shader-warmup`,
 /// `graphics-fence`, `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
 pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
