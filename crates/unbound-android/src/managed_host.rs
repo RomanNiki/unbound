@@ -462,14 +462,43 @@ fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec
     None
 }
 
+/// Maximum byte size of a single `.umesh` file kept in the 1-entry MRU APK cache so multi-mesh
+/// models avoid re-reading and re-decompressing the same APK entry for every sub-mesh without
+/// retaining unbounded memory.
+const UMESH_MRU_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+static LAST_UMESH_BYTES: OnceLock<Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>> =
+    OnceLock::new();
+
+fn read_umesh_bytes_cached(
+    pack_path: &str,
+    local_file: &std::path::Path,
+) -> anyhow::Result<std::sync::Arc<Vec<u8>>> {
+    let cache = LAST_UMESH_BYTES.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, cached_bytes)) = guard.as_ref()
+        && cached_path == pack_path
+    {
+        return Ok(std::sync::Arc::clone(cached_bytes));
+    }
+    let bytes = read_asset_bytes(pack_path, local_file)
+        .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
+    let arc = std::sync::Arc::new(bytes);
+    if arc.len() <= UMESH_MRU_CACHE_MAX_BYTES
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = Some((pack_path.to_string(), std::sync::Arc::clone(&arc)));
+    }
+    Ok(arc)
+}
+
 /// Reads a `.umesh` document blob directly from disk (if extracted) or in-memory from the APK
 /// without copying the `.umesh` onto `/data`.
 fn read_umesh_docs_fast(pack_path: &str, local_file: &std::path::Path) -> anyhow::Result<Vec<u8>> {
     if local_file.is_file() {
         return unbound_bundle::umesh::read_docs_blob_from_file(local_file);
     }
-    let bytes = read_asset_bytes(pack_path, local_file)
-        .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
+    let bytes = read_umesh_bytes_cached(pack_path, local_file)?;
     unbound_bundle::umesh::read_docs_blob(&bytes)
 }
 
@@ -483,8 +512,7 @@ fn read_umesh_json_fast(
     if local_file.is_file() {
         return unbound_bundle::umesh::read_mesh_json_from_file(local_file, index);
     }
-    let bytes = read_asset_bytes(pack_path, local_file)
-        .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
+    let bytes = read_umesh_bytes_cached(pack_path, local_file)?;
     unbound_bundle::umesh::read_mesh_json(&bytes, index)
 }
 
@@ -2892,52 +2920,12 @@ mod android_coreclr {
             prepare_thread();
             crate::jni_bridge::ensure_looper_prepared();
             configure_android_tls_certs();
-            let data_dir = match prefetched_extract {
-                Some(handle) => match handle.join() {
-                    Ok(res) => res?,
-                    Err(_) => extract_apk_payload(app, manifest)?,
-                },
-                None => extract_apk_payload(app, manifest)?,
-            };
-            let managed_dir = data_dir.join("managed");
-            let facade_dir = data_dir.join("facades");
-
-            let cache_dir = data_dir.join("cache");
-            let _ = fs::create_dir_all(&cache_dir);
-            if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
-                unsafe {
-                    libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
-                }
-            }
             unsafe {
                 libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
             }
 
-            let corelib = managed_dir.join("System.Private.CoreLib.dll");
-            if !corelib.is_file() {
-                bail!(
-                    "managed runtime payload missing System.Private.CoreLib.dll in {}",
-                    managed_dir.display()
-                );
-            }
-
-            let mut tpa_paths: Vec<String> = Vec::new();
-            tpa_paths.push(corelib.to_string_lossy().into_owned());
-            let mut other_dlls: Vec<PathBuf> = fs::read_dir(&managed_dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension().and_then(|e| e.to_str()) == Some("dll")
-                        && p.file_name().and_then(|n| n.to_str())
-                            != Some("System.Private.CoreLib.dll")
-                })
-                .collect();
-            other_dlls.sort();
-            for p in other_dlls {
-                tpa_paths.push(p.to_string_lossy().into_owned());
-            }
-            let tpa_str = tpa_paths.join(":");
-
+            // Preload native shared libraries (OpenSSL, PhysX, CoreCLR) while the background
+            // APK payload extraction finishes, since native `.so` files live in `native_dir`.
             let native_dir = detect_native_lib_dir()
                 .map(|p| {
                     let _ = NATIVE_LIB_DIR.set(p.clone());
@@ -2973,12 +2961,6 @@ mod android_coreclr {
                 "libcoreclr.so".to_string()
             };
 
-            crate::android_log_info(&format!(
-                "Unbound: loading {} runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
-                if is_coreclr { "CoreCLR" } else { "MonoVM" },
-                tpa_paths.len()
-            ));
-
             // SAFETY: Loading libcoreclr.so packaged alongside libunbound.so in the APK's native lib dir.
             let lib = unsafe { Library::new(&coreclr_path) }
                 .with_context(|| format!("dlopen({coreclr_path}) failed"))?;
@@ -2991,6 +2973,55 @@ mod android_coreclr {
                     .ok()
                     .map(|s| *s)
             };
+
+            let data_dir = match prefetched_extract {
+                Some(handle) => match handle.join() {
+                    Ok(res) => res?,
+                    Err(_) => extract_apk_payload(app, manifest)?,
+                },
+                None => extract_apk_payload(app, manifest)?,
+            };
+            let managed_dir = data_dir.join("managed");
+            let facade_dir = data_dir.join("facades");
+
+            let cache_dir = data_dir.join("cache");
+            let _ = fs::create_dir_all(&cache_dir);
+            if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
+                }
+            }
+
+            let corelib = managed_dir.join("System.Private.CoreLib.dll");
+            if !corelib.is_file() {
+                bail!(
+                    "managed runtime payload missing System.Private.CoreLib.dll in {}",
+                    managed_dir.display()
+                );
+            }
+
+            let mut tpa_paths: Vec<String> = Vec::new();
+            tpa_paths.push(corelib.to_string_lossy().into_owned());
+            let mut other_dlls: Vec<PathBuf> = fs::read_dir(&managed_dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().and_then(|e| e.to_str()) == Some("dll")
+                        && p.file_name().and_then(|n| n.to_str())
+                            != Some("System.Private.CoreLib.dll")
+                })
+                .collect();
+            other_dlls.sort();
+            for p in other_dlls {
+                tpa_paths.push(p.to_string_lossy().into_owned());
+            }
+            let tpa_str = tpa_paths.join(":");
+
+            crate::android_log_info(&format!(
+                "Unbound: loading {} runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
+                if is_coreclr { "CoreCLR" } else { "MonoVM" },
+                tpa_paths.len()
+            ));
 
             let exe_path = CString::new(
                 managed_dir
@@ -3009,8 +3040,9 @@ mod android_coreclr {
                 CString::new("System.Globalization.Invariant")?,
                 CString::new("System.Globalization.PredefinedCulturesOnly")?,
                 // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
-                // release unused GC segments back to Android OS (`RetainVM=false`), and favor
-                // memory conservation (`ConserveMemory=9`) to keep PSS close to Unity IL2CPP.
+                // release unused GC segments back to Android OS (`RetainVM=false`), and use
+                // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
+                // triggering Gen2 compaction storms during allocation-heavy scene loads.
                 CString::new("System.GC.Server")?,
                 CString::new("System.GC.RetainVM")?,
                 CString::new("System.GC.ConserveMemory")?,
@@ -3025,7 +3057,7 @@ mod android_coreclr {
                 CString::new("false")?,
                 CString::new("false")?,
                 CString::new("false")?,
-                CString::new("9")?,
+                CString::new("5")?,
                 CString::new("1")?,
             ];
             let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
