@@ -1344,6 +1344,7 @@ public static unsafe class AndroidEntry
             int q = ShaderLab.Queue(header);
             if (q > 0) shader.m_RenderQueue = q;
             shader.m_PassState = ShaderLab.ParsePassState(header);
+            BuiltinShaders.ApplySource(shader, header);
         }
     }
 
@@ -1364,6 +1365,8 @@ public static unsafe class AndroidEntry
             foreach (var kv in shaderHeaders)
                 s_ShaderHeaders[kv.Key] = kv.Value;
         }
+        BuiltinShaders.PackedSourceLookup = name =>
+            !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
         // Register the packed shader importer before any shader lookup or scene load so
         // AssetDatabaseRuntime.Load resolves `.shader` / `.shadergraph` GUIDs cleanly.
         AssetImporters.EnsureRegistered();

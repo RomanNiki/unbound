@@ -1488,8 +1488,17 @@ namespace Unbound.Runtime
             shader.PropertiesChanged(layoutKnown);
         }
 
+        /// <summary>Optional packed ShaderLab header lookup used by standalone hosts (e.g. Android)
+        /// where full built-in shader source trees are not present on disk.</summary>
+        internal static Func<string, string> PackedSourceLookup;
+
         static string Source(string name)
         {
+            if (PackedSourceLookup != null && !string.IsNullOrEmpty(name))
+            {
+                var packed = PackedSourceLookup(name);
+                if (!string.IsNullOrEmpty(packed)) return packed;
+            }
             if (!Native.IsReady) return null;
             try
             {
