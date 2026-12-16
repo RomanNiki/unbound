@@ -710,7 +710,11 @@ mod android_impl {
             }
             env_fn!(env, DeleteLocalRef)(env, j_lib);
             env_fn!(env, DeleteLocalRef)(env, cls);
-            !threw && ok != 0
+            let loaded = !threw && ok != 0;
+            if loaded {
+                crate::managed_host::restore_coreclr_signals_if_preempted();
+            }
+            loaded
         }
     }
 

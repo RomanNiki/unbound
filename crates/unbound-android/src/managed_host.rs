@@ -2485,6 +2485,148 @@ pub(crate) fn merge_mono_debug_option(existing: Option<&str>, opt: &str) -> Stri
     parts.join(",")
 }
 
+/// CoreCLR relies on its POSIX hardware-exception signal handlers (`SIGSEGV`, `SIGBUS`, `SIGFPE`,
+/// `SIGILL`) running first to translate faults inside JIT/R2R managed frames into managed
+/// exceptions (for example, `NullReferenceException`). Third-party Android native crash SDKs
+/// loaded after `coreclr_initialize` (such as Firebase Crashlytics or AppMetrica) call
+/// `sigaction(SIGSEGV, ...)` and preempt CoreCLR, turning even caught managed
+/// `NullReferenceException`s into fatal native aborts. This guard snapshots CoreCLR's installed
+/// `sigaction` dispositions immediately after `coreclr_initialize` and restores them whenever a
+/// native SDK overwrites them.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct SavedSignalHandler {
+    sig: libc::c_int,
+    name: &'static str,
+    action: libc::sigaction,
+    active: bool,
+    last_preemptor: usize,
+}
+
+#[cfg(unix)]
+pub(crate) struct CoreClrSignalGuard<const N: usize> {
+    entries: [SavedSignalHandler; N],
+}
+
+#[cfg(unix)]
+const CORECLR_MANAGED_SIGNALS: [(libc::c_int, &'static str); 4] = [
+    (libc::SIGSEGV, "SIGSEGV"),
+    (libc::SIGBUS, "SIGBUS"),
+    (libc::SIGFPE, "SIGFPE"),
+    (libc::SIGILL, "SIGILL"),
+];
+
+#[cfg(unix)]
+impl CoreClrSignalGuard<4> {
+    pub(crate) fn capture_default() -> Self {
+        Self::capture_for(CORECLR_MANAGED_SIGNALS)
+    }
+}
+
+#[cfg(unix)]
+impl<const N: usize> CoreClrSignalGuard<N> {
+    pub(crate) fn capture_for(signals: [(libc::c_int, &'static str); N]) -> Self {
+        let mut entries = [SavedSignalHandler {
+            sig: 0,
+            name: "",
+            // SAFETY: `libc::sigaction` is a plain C struct initialized via `libc::sigaction`.
+            action: unsafe { std::mem::zeroed() },
+            active: false,
+            last_preemptor: 0,
+        }; N];
+        for (slot, (sig, name)) in entries.iter_mut().zip(signals) {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            let ok = unsafe { libc::sigaction(sig, std::ptr::null(), &mut action) == 0 };
+            let active =
+                ok && action.sa_sigaction != libc::SIG_DFL && action.sa_sigaction != libc::SIG_IGN;
+            *slot = SavedSignalHandler {
+                sig,
+                name,
+                action,
+                active,
+                last_preemptor: 0,
+            };
+        }
+        Self { entries }
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.active).count()
+    }
+
+    pub(crate) fn handler_addr(&self, sig: libc::c_int) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|e| e.active && e.sig == sig)
+            .map(|e| e.action.sa_sigaction)
+    }
+
+    /// Checks each captured signal disposition and restores CoreCLR's handler if another native
+    /// library overwrote it. Invokes `on_restore(sig_name, preemptor_addr, restored_addr)` once
+    /// per distinct preemptor address so steady-state frames perform zero allocations and avoid
+    /// log spam.
+    pub(crate) fn restore_if_preempted(
+        &mut self,
+        mut on_restore: impl FnMut(&'static str, usize, usize),
+    ) -> usize {
+        let mut restored = 0usize;
+        for entry in &mut self.entries {
+            if !entry.active {
+                continue;
+            }
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(entry.sig, std::ptr::null(), &mut current) } != 0 {
+                continue;
+            }
+            if current.sa_sigaction != entry.action.sa_sigaction {
+                if unsafe { libc::sigaction(entry.sig, &entry.action, std::ptr::null_mut()) } == 0 {
+                    restored += 1;
+                    if current.sa_sigaction != entry.last_preemptor {
+                        entry.last_preemptor = current.sa_sigaction;
+                        on_restore(entry.name, current.sa_sigaction, entry.action.sa_sigaction);
+                    }
+                }
+            }
+        }
+        restored
+    }
+}
+
+#[cfg(target_os = "android")]
+static CORECLR_SIGNAL_GUARD: OnceLock<Mutex<CoreClrSignalGuard<4>>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn describe_symbol_module(addr: usize) -> String {
+    if addr == 0 {
+        return "SIG_DFL".to_string();
+    }
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(addr as *const c_void, &mut info) != 0 && !info.dli_fname.is_null() {
+            let full = std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy();
+            let file = full.rsplit('/').next().unwrap_or(&full);
+            return file.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn restore_coreclr_signals_if_preempted() {
+    let Some(cell) = CORECLR_SIGNAL_GUARD.get() else {
+        return;
+    };
+    if let Ok(mut guard) = cell.lock() {
+        guard.restore_if_preempted(|sig_name, preemptor, restored| {
+            let preemptor_mod = describe_symbol_module(preemptor);
+            let restored_mod = describe_symbol_module(restored);
+            crate::android_log_info(&format!(
+                "Unbound: restored CoreCLR {sig_name} handler (0x{restored:x} {restored_mod}) preempted by 0x{preemptor:x} ({preemptor_mod})"
+            ));
+        });
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
@@ -3179,6 +3321,16 @@ mod android_coreclr {
             crate::android_log_info(&format!(
                 "Unbound: CoreCLR initialized (domain_id={domain_id})"
             ));
+            if is_coreclr {
+                let guard = super::CoreClrSignalGuard::capture_default();
+                let active = guard.active_count();
+                let segv_addr = guard.handler_addr(libc::SIGSEGV).unwrap_or(0);
+                let segv_mod = super::describe_symbol_module(segv_addr);
+                let _ = super::CORECLR_SIGNAL_GUARD.set(Mutex::new(guard));
+                crate::android_log_info(&format!(
+                    "Unbound: armed CoreCLR signal guard (active={active}, SIGSEGV=0x{segv_addr:x} {segv_mod})"
+                ));
+            }
 
             // Use `coreclr_create_delegate` rather than `coreclr_execute_assembly`: in .NET's
             // MonoVM Android runtime, returning from `coreclr_execute_assembly` marks the runtime
@@ -3207,6 +3359,7 @@ mod android_coreclr {
             let register_fn: ManagedRegisterCallbacksFn =
                 unsafe { std::mem::transmute(register_ptr) };
             let reg_status = unsafe { register_fn() };
+            super::restore_coreclr_signals_if_preempted();
             if reg_status != 0 {
                 bail!("Unbound.AndroidHost.AndroidEntry.RegisterCallbacks returned {reg_status}");
             }
@@ -3329,6 +3482,7 @@ mod android_coreclr {
             ));
             let t_init = std::time::Instant::now();
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
+            super::restore_coreclr_signals_if_preempted();
             crate::android_log_info(&format!(
                 "Unbound: AndroidEntry.Initialize returned status={status} in {}ms",
                 t_init.elapsed().as_millis()
@@ -3350,11 +3504,13 @@ mod android_coreclr {
 
         pub fn tick(&self, delta_time: f32, width: u32, height: u32) -> bool {
             prepare_thread();
+            super::restore_coreclr_signals_if_preempted();
             unsafe { (self.tick_fn)(delta_time, width.max(1) as i32, height.max(1) as i32) != 0 }
         }
 
         pub fn deliver_message(&self, game_object: &str, method: &str, message: &str) {
             prepare_thread();
+            super::restore_coreclr_signals_if_preempted();
             if let (Ok(go), Ok(m), Ok(msg)) = (
                 CString::new(game_object),
                 CString::new(method),
@@ -3994,6 +4150,138 @@ mod tests {
             ),
             "casts,explicit-null-checks,gdb"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coreclr_signal_guard_restores_preempted_handler_and_skips_default() {
+        extern "C" fn mock_coreclr_handler(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ctx: *mut libc::c_void,
+        ) {
+        }
+        extern "C" fn mock_sdk_handler(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ctx: *mut libc::c_void,
+        ) {
+        }
+
+        struct RestoreSig(libc::c_int, libc::sigaction);
+        impl Drop for RestoreSig {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(self.0, &self.1, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let mut prev_usr1: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut prev_usr2: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut prev_usr1) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut prev_usr2) },
+            0
+        );
+        let _restore1 = RestoreSig(libc::SIGUSR1, prev_usr1);
+        let _restore2 = RestoreSig(libc::SIGUSR2, prev_usr2);
+
+        // Install mock CoreCLR handler on SIGUSR1 and explicit SIG_DFL on SIGUSR2 (control).
+        let mut coreclr_act: libc::sigaction = unsafe { std::mem::zeroed() };
+        coreclr_act.sa_flags = libc::SA_SIGINFO;
+        coreclr_act.sa_sigaction = mock_coreclr_handler as *const () as usize;
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, &coreclr_act, std::ptr::null_mut()) },
+            0
+        );
+        let mut dfl_act: libc::sigaction = unsafe { std::mem::zeroed() };
+        dfl_act.sa_sigaction = libc::SIG_DFL;
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR2, &dfl_act, std::ptr::null_mut()) },
+            0
+        );
+
+        let mut guard = CoreClrSignalGuard::capture_for([
+            (libc::SIGUSR1, "SIGUSR1"),
+            (libc::SIGUSR2, "SIGUSR2"),
+        ]);
+        assert_eq!(guard.active_count(), 1);
+        assert_eq!(
+            guard.handler_addr(libc::SIGUSR1),
+            Some(mock_coreclr_handler as *const () as usize)
+        );
+        assert_eq!(guard.handler_addr(libc::SIGUSR2), None);
+
+        // Unpreempted: no restore and no callback.
+        let mut logged = Vec::new();
+        assert_eq!(
+            guard.restore_if_preempted(|n, p, r| logged.push((n, p, r))),
+            0
+        );
+        assert!(logged.is_empty());
+
+        // Simulate a native crash SDK overwriting SIGUSR1 and SIGUSR2.
+        let mut sdk_act: libc::sigaction = unsafe { std::mem::zeroed() };
+        sdk_act.sa_flags = libc::SA_SIGINFO;
+        sdk_act.sa_sigaction = mock_sdk_handler as *const () as usize;
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, &sdk_act, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR2, &sdk_act, std::ptr::null_mut()) },
+            0
+        );
+
+        assert_eq!(
+            guard.restore_if_preempted(|n, p, r| logged.push((n, p, r))),
+            1
+        );
+        assert_eq!(logged.len(), 1);
+        assert_eq!(
+            logged[0],
+            (
+                "SIGUSR1",
+                mock_sdk_handler as *const () as usize,
+                mock_coreclr_handler as *const () as usize,
+            )
+        );
+
+        // SIGUSR1 is restored to CoreCLR; SIGUSR2 control remains untouched at SDK handler.
+        let mut after1: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut after2: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut after1) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut after2) },
+            0
+        );
+        assert_eq!(
+            after1.sa_sigaction,
+            mock_coreclr_handler as *const () as usize
+        );
+        assert_eq!(after2.sa_sigaction, mock_sdk_handler as *const () as usize);
+
+        // Re-preemption by the same SDK restores again without duplicating the callback.
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, &sdk_act, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(
+            guard.restore_if_preempted(|n, p, r| logged.push((n, p, r))),
+            1
+        );
+        assert_eq!(logged.len(), 1);
+
+        // Read-only capture of the default CoreCLR signal set succeeds without mutating handlers.
+        let default_guard = CoreClrSignalGuard::capture_default();
+        assert!(default_guard.active_count() <= CORECLR_MANAGED_SIGNALS.len());
     }
 
     #[test]
