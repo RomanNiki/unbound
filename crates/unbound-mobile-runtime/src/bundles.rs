@@ -49,7 +49,7 @@ pub fn open(data: &[u8], crc: u32) -> Result<String> {
 
 /// Opens a UnityFS archive from owned bytes without copying when lazy chunked storage is selected.
 pub fn open_owned(data: Vec<u8>, crc: u32) -> Result<String> {
-    let archive = Archive::open_bytes(Arc::from(data), crc)?;
+    let archive = Archive::open_bytes(data, crc)?;
     Ok(register_archive(archive))
 }
 
