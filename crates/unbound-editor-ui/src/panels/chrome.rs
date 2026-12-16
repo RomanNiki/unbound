@@ -1887,3 +1887,70 @@ fn render_menu_tree(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_respects_edit_play_and_paused_state() {
+        let bridge = EditorBridge::new(Default::default());
+        let mut state = EditorState::new(Default::default());
+        toggle_pause(&mut state, &bridge);
+        assert!(bridge.pop_native_command().is_none());
+        toggle_play(&mut state, &bridge);
+        assert!(matches!(
+            bridge.pop_native_command().unwrap().command,
+            NativeGuiCommand::PlayEnter { .. }
+        ));
+        state.status.is_playing = true;
+        for (paused, expected) in [
+            (false, NativeGuiCommand::PlayPause),
+            (true, NativeGuiCommand::PlayResume),
+        ] {
+            state.status.is_paused = paused;
+            toggle_pause(&mut state, &bridge);
+            assert_eq!(bridge.pop_native_command().unwrap().command, expected);
+        }
+        toggle_play(&mut state, &bridge);
+        assert_eq!(
+            bridge.pop_native_command().unwrap().command,
+            NativeGuiCommand::PlayStop
+        );
+    }
+
+    #[test]
+    fn creation_helpers_keep_parent_component_and_light_type() {
+        let bridge = EditorBridge::new(Default::default());
+        add_component(&bridge, "Object", "Camera");
+        assert_eq!(
+            bridge.pop_native_command().unwrap().command,
+            NativeGuiCommand::ComponentAdd {
+                game_object_id: "Object".into(),
+                type_name: "Camera".into()
+            }
+        );
+        create_object_with_components(&bridge, "Source", &["AudioSource"], Some("Parent"));
+        create_light_object(&bridge, "Point Light", 2, None);
+        for (expected, parent, kind) in [
+            ("AudioSource", Some("Parent"), None),
+            ("Light", None, Some(2)),
+        ] {
+            let NativeGuiCommand::GameObjectCreate {
+                components,
+                parent_id,
+                light_type,
+                undo_group_name,
+                ..
+            } = bridge.pop_native_command().unwrap().command
+            else {
+                panic!()
+            };
+            assert_eq!(components, [expected]);
+            assert_eq!(parent_id.as_deref(), parent);
+            assert_eq!(light_type, kind);
+            assert!(undo_group_name.is_some());
+        }
+        assert!(bridge.pop_native_command().is_none());
+    }
+}
