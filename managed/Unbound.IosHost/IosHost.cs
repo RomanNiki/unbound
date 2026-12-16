@@ -443,7 +443,6 @@ namespace Unbound.IosHost
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.SubsystemRegistration);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSplashScreen);
-                IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSceneLoad);
 
                 LoadInitialScene();
 
@@ -819,10 +818,15 @@ namespace Unbound.IosHost
                 throw new InvalidOperationException("Unbound iOS: no packed .udoc build scene found in Data/unbound/resources.json.");
 
             var first = IosResourceLoader.Scenes[0];
+            // Run BeforeSceneLoad after UnloadForSingleLoad has made the initial scene active
+            // and loaded its inactive roots (matching Unity 6000.0 and PlayerLoopDriver), so
+            // non-DontDestroyOnLoad GameObjects created during BeforeSceneLoad belong to the
+            // initial scene instead of being destroyed when it loads.
             UnityEngine.SceneManagement.SceneManagerInternal.LoadPath(
                 first.Path,
                 playModeEntry: true,
-                playModeInitializers: false);
+                playModeInitializers: false,
+                beforeSceneLoad: () => IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSceneLoad));
         }
 
         static DeviceGeneration MapDeviceGeneration(string model)

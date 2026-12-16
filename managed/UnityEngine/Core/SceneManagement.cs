@@ -837,7 +837,7 @@ namespace UnityEngine.SceneManagement
         /// tests/projects/editorcallbacks, 4: a value LoadSceneMode does not name).</summary>
         internal const LoadSceneMode PlayModeEntry = (LoadSceneMode)4;
 
-        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null)
+        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null, Action beforeSceneLoad = null)
         {
             bool runPlayInitializers = playModeInitializers ?? (reported == PlayModeEntry);
             // Initial integration keeps the Editor's unsaved singleton roots outside the scene,
@@ -861,8 +861,9 @@ namespace UnityEngine.SceneManagement
                 {
                     Unbound.Runtime.EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(data);
                     Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                    beforeSceneLoad?.Invoke();
                 }
-                : null;
+                : beforeSceneLoad;
             if (prepared) SceneLoader.LoadPrepared(data, documents, beforeAwake);
             else SceneLoader.LoadInto(data, beforeAwake);
             // Play mode processes the loaded scene after its objects woke up (measured:
@@ -1049,7 +1050,8 @@ namespace UnityEngine.SceneManagement
         /// <summary>Loads a scene by path, also one outside the build settings (as the Editor can);
         /// <paramref name="playModeEntry"/>: the scene Play mode starts with.</summary>
         internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null, bool additive = false,
-            List<YDocument> documents = null, bool hasDocuments = false, LoadSceneMode? reportedMode = null, bool? playModeInitializers = null)
+            List<YDocument> documents = null, bool hasDocuments = false, LoadSceneMode? reportedMode = null, bool? playModeInitializers = null,
+            Action beforeSceneLoad = null)
         {
             int buildIndex = SceneUtility.GetBuildIndexByScenePath(path);
             var data = prepared != null && SceneRegistry.Get(prepared.Handle) == prepared
@@ -1058,7 +1060,8 @@ namespace UnityEngine.SceneManagement
             Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single),
                 reportedMode ?? (playModeEntry ? PlayModeEntry : (LoadSceneMode?)null),
                 documents: documents, prepared: hasDocuments,
-                playModeInitializers: playModeInitializers ?? playModeEntry);
+                playModeInitializers: playModeInitializers ?? playModeEntry,
+                beforeSceneLoad: beforeSceneLoad);
             return new Scene(data.Handle);
         }
 

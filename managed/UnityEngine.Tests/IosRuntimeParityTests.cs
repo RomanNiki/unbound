@@ -172,6 +172,44 @@ namespace UnityEngine.Tests
             }
         }
 
+        class BeforeSceneLoadProbe : MonoBehaviour
+        {
+            public bool Started;
+            public void Start() => Started = true;
+        }
+
+        [Fact]
+        public void LoadPathBeforeSceneLoadKeepsCreatedNonDontDestroyOnLoadObjectsInInitialScene()
+        {
+            Unbound.Runtime.SceneRegistry.ResetToUntitled();
+            try
+            {
+                BeforeSceneLoadProbe probe = null;
+                GameObject created = null;
+                var loaded = UnityEngine.SceneManagement.SceneManagerInternal.LoadPath(
+                    "Assets/Scenes/Initial.unity",
+                    playModeEntry: true,
+                    documents: new System.Collections.Generic.List<Unbound.Runtime.YDocument>(),
+                    hasDocuments: true,
+                    playModeInitializers: false,
+                    beforeSceneLoad: () =>
+                    {
+                        created = new GameObject("BeforeSceneLoadPlugin");
+                        probe = created.AddComponent<BeforeSceneLoadProbe>();
+                    });
+                Assert.NotNull(created);
+                Assert.NotNull(probe);
+                Assert.True(created != null);
+                Assert.Equal(loaded.handle, created.scene.handle);
+                Unbound.Runtime.Lifecycle.RunPendingStarts();
+                Assert.True(probe.Started);
+            }
+            finally
+            {
+                Unbound.Runtime.SceneRegistry.ResetToUntitled();
+            }
+        }
+
         [Fact]
         public void NativeAotSafeHexArrayAndStandaloneJobSystemWorkWithoutNativeApi()
         {
