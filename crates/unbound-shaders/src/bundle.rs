@@ -460,19 +460,75 @@ impl PrecompiledShaderIndex {
     }
 }
 
-fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32) {
+/// Unrequested keywords that fundamentally alter lighting, lightmap sampling, shadows, or fog
+/// and must not be preferred over default ForwardBase branch keywords (`DIRECTIONAL`,
+/// `LIGHTPROBE_SH`) when falling back to an approximate precompiled variant.
+fn is_incompatible_extra_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "LIGHTMAP_ON"
+            | "DYNAMICLIGHTMAP_ON"
+            | "DIRLIGHTMAP_COMBINED"
+            | "LIGHTMAP_SHADOW_MIXING"
+            | "SHADOWS_SHADOWMASK"
+            | "SHADOWS_SCREEN"
+            | "SHADOWS_DEPTH"
+            | "SHADOWS_CUBE"
+            | "SHADOWS_SOFT"
+            | "_MAIN_LIGHT_SHADOWS"
+            | "_MAIN_LIGHT_SHADOWS_CASCADE"
+            | "_MAIN_LIGHT_SHADOWS_SCREEN"
+            | "_ADDITIONAL_LIGHT_SHADOWS"
+            | "_SHADOWS_SOFT"
+            | "FOG_LINEAR"
+            | "FOG_EXP"
+            | "FOG_EXP2"
+            | "VERTEXLIGHT_ON"
+            | "POINT"
+            | "POINT_COOKIE"
+            | "SPOT"
+            | "DIRECTIONAL_COOKIE"
+    )
+}
+
+/// Default `multi_compile_fwdbase` branch keywords that `ShaderCompiler` enables automatically
+/// when no mutually exclusive branch (such as `LIGHTMAP_ON`) is requested.
+fn is_default_forward_keyword(kw: &str) -> bool {
+    matches!(kw, "DIRECTIONAL" | "LIGHTPROBE_SH")
+}
+
+fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32, i32) {
     let mut matched = 0i32;
     let mut extra = 0i32;
+    let mut incompatible_extra = 0i32;
+    let mut default_extra = 0i32;
     for k in candidate {
         if requested.binary_search(k).is_ok() {
             matched += 1;
         } else {
             extra += 1;
+            if is_incompatible_extra_keyword(k) {
+                incompatible_extra += 1;
+            } else if is_default_forward_keyword(k) {
+                default_extra += 1;
+            }
         }
     }
     let is_subset = i32::from(extra == 0);
-    // Prefer subset of requested keywords, then maximum matched keywords, then fewest extra.
-    (is_subset, matched - extra * 2, -(candidate.len() as i32))
+    let non_default_extra = extra - default_extra;
+    // Prefer:
+    // 1. Exact subset of requested keywords (no unrequested extras at all).
+    // 2. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON / SHADOWS
+    //    / FOG when not requested).
+    // 3. Most matched requested keywords, penalizing default ForwardBase keywords less than
+    //    unrelated material features.
+    // 4. Shortest candidate keyword list.
+    (
+        is_subset,
+        -incompatible_extra,
+        matched * 4 - non_default_extra * 8 - default_extra,
+        -(candidate.len() as i32),
+    )
 }
 
 fn pick_best_variant<'a>(
@@ -734,5 +790,142 @@ mod tests {
             precompiled.shader_guid("Shader Graphs/Example"),
             Some("deadbeef")
         );
+    }
+
+    #[test]
+    fn forward_base_fallback_prefers_lightprobe_sh_over_lightmap_on() {
+        let src = r#"Shader "Test/ForwardLit" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(src);
+        let parsed =
+            shaderlab::ShaderLab::parse_file(src, std::path::Path::new("ForwardLit.shader"))
+                .expect("parse");
+        let key = program_key(
+            parsed.passes[0].program.as_ref().unwrap().cg,
+            &parsed.passes[0].program.as_ref().unwrap().code,
+        );
+        // Place LIGHTMAP_ON AFTER LIGHTPROBE_SH (same insertion order as shader_precompile) so
+        // any tie-breaker that falls through to the last element would erroneously pick LIGHTMAP_ON.
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/ForwardLit".to_string(),
+                guid: None,
+                virtual_path: "precompiled/ForwardLit.shader".to_string(),
+                stripped_shaderlab: stripped,
+            }],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/ForwardLit".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec!["DIRECTIONAL".into(), "LIGHTPROBE_SH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("sh", &["DIRECTIONAL", "LIGHTPROBE_SH"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ForwardLit".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec!["DIRECTIONAL".into(), "LIGHTMAP_ON".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("lightmap", &["DIRECTIONAL", "LIGHTMAP_ON"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ForwardLit".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec![
+                        "DIRECTIONAL".into(),
+                        "LIGHTPROBE_SH".into(),
+                        "SHADOWS_SCREEN".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "sh_shadows",
+                        &["DIRECTIONAL", "LIGHTPROBE_SH", "SHADOWS_SCREEN"],
+                    ),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ForwardLit".to_string(),
+                    program_key: key,
+                    keywords: vec![
+                        "DIRECTIONAL".into(),
+                        "LIGHTMAP_ON".into(),
+                        "SHADOWS_SCREEN".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "lightmap_shadows",
+                        &["DIRECTIONAL", "LIGHTMAP_ON", "SHADOWS_SCREEN"],
+                    ),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+        let mut shader_idx =
+            bundle.build_shader_index(Some(shaderlab::SelectionRules::Unity6000_0));
+        let loaded = shader_idx.get("Test/ForwardLit").expect("loaded");
+        let prog = Program {
+            file: PathBuf::from("precompiled/ForwardLit.shader"),
+            source: loaded.passes[0].program.as_ref().unwrap().code.clone(),
+            cg: loaded.passes[0].program.as_ref().unwrap().cg,
+            light_mode: Some("ForwardBase".to_string()),
+        };
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+
+        // Unshadowed non-lightmapped draw: must select LIGHTPROBE_SH, never LIGHTMAP_ON.
+        let empty = index
+            .lookup_graphics("Test/ForwardLit", &prog, &[], false, &[])
+            .unwrap();
+        assert_eq!(empty.vertex, "// vs sh");
+
+        let dir_only = index
+            .lookup_graphics(
+                "Test/ForwardLit",
+                &prog,
+                &["DIRECTIONAL".into()],
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(dir_only.vertex, "// vs sh");
+
+        // Shadowed non-lightmapped draw: must select LIGHTPROBE_SH + SHADOWS_SCREEN.
+        let shadowed = index
+            .lookup_graphics(
+                "Test/ForwardLit",
+                &prog,
+                &["DIRECTIONAL".into(), "SHADOWS_SCREEN".into()],
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(shadowed.vertex, "// vs sh_shadows");
+
+        // Control: explicitly requesting LIGHTMAP_ON still selects the lightmapped variant.
+        let lm = index
+            .lookup_graphics(
+                "Test/ForwardLit",
+                &prog,
+                &["DIRECTIONAL".into(), "LIGHTMAP_ON".into()],
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(lm.vertex, "// vs lightmap");
     }
 }

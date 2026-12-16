@@ -159,7 +159,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 12;
+const PRECOMPILE_CACHE_VERSION: u32 = 13;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -642,6 +642,11 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE"]);
         dynamic_extras.push(&["SHADOWS_SPLIT_SPHERES"]);
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE", "SHADOWS_SPLIT_SPHERES"]);
+    }
+    if shader_name == "Skybox/Procedural" {
+        dynamic_extras.push(&["_SUNDISK_NONE"]);
+        dynamic_extras.push(&["_SUNDISK_SIMPLE"]);
+        dynamic_extras.push(&["_SUNDISK_HIGH_QUALITY"]);
     }
     if has_urp {
         if shader_name.contains("Blit")
@@ -1919,5 +1924,10 @@ GraphicsSettings:
             "FOG_EXP2".to_string(),
             "_MAIN_LIGHT_SHADOWS_CASCADE".to_string(),
         ]));
+
+        let skybox = build_candidate_keyword_sets("Skybox/Procedural", None, &[], false);
+        assert!(skybox.contains(&vec!["_SUNDISK_NONE".to_string()]));
+        assert!(skybox.contains(&vec!["_SUNDISK_SIMPLE".to_string()]));
+        assert!(skybox.contains(&vec!["_SUNDISK_HIGH_QUALITY".to_string()]));
     }
 }

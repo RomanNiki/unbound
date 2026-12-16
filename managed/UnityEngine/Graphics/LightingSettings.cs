@@ -77,6 +77,10 @@ namespace UnityEngine
             internal float AtrousSigmaIndirect;
             internal float AtrousSigmaAO;
             internal bool RespectSceneVisibility;
+            /// <summary>Legacy <c>m_GIWorkflowMode == 0</c> (auto-generate lighting from pre-Unity 6
+            /// inline/asset LightingSettings; Unity 6 upgrades such scenes to auto-bake environment
+            /// lighting when no LightingDataAsset is present).</summary>
+            internal bool LegacyAutoGenerate;
 
             internal static State Defaults => new State
             {
@@ -129,6 +133,7 @@ namespace UnityEngine
         internal Unbound.Runtime.ObjectRef DefaultLightmapParameters => m_State.LightmapParameters;
 
         internal bool LightmapSizeFixed => m_State.LightmapSizeFixed;
+        internal bool LegacyAutoGenerate => m_State.LegacyAutoGenerate;
 
         // The limits Unity 6000.0.71f1's setters apply (tests/projects/lightingassets).
         const int k_MinLightmapSize = 32, k_MaxLightmapSize = 4096;
@@ -361,6 +366,7 @@ namespace UnityEngine
             m_State.AtrousSigmaIndirect = body.Float("m_PVRFilteringAtrousPositionSigmaIndirect", m_State.AtrousSigmaIndirect);
             m_State.AtrousSigmaAO = body.Float("m_PVRFilteringAtrousPositionSigmaAO", m_State.AtrousSigmaAO);
             m_State.RespectSceneVisibility = body.Bool("m_RespectSceneVisibilityWhenBakingGI", m_State.RespectSceneVisibility);
+            m_State.LegacyAutoGenerate = body.Get("m_GIWorkflowMode") != null && body.Int("m_GIWorkflowMode", 1) == 0;
         }
 
         internal Object CloneObject() => new LightingSettings { m_State = m_State };

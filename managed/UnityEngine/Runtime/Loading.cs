@@ -1422,9 +1422,25 @@ namespace Unbound.Runtime
                 if (!scriptBaked || writtenBake.HasValue) references.Data = resolvedData;
                 if (references.Data.IsNull)
                     BakedLighting.ReadBuiltScene(doc.Body, resolver as LoadedFile, scene?.Handle.Value ?? 0, setMode: first);
+                var settingsRef = references.Settings;
+                var lightingSettings = settingsRef.IsNull || resolver == null
+                    ? null
+                    : resolver.Resolve(settingsRef, typeof(LightingSettings)) as LightingSettings;
                 bool loadedWritten = writtenBake.HasValue && !references.Data.IsNull;
                 bool bake = scene != null && ((scriptBaked && !loadedWritten) || (AsksForBake(doc.Body, references.Data)
                     && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
+                // Scenes with auto-bake requested (m_BakeOnSceneLoad != 0) or legacy pre-Unity 6
+                // auto-generate scenes carrying a LightingSettings asset (m_GIWorkflowMode == 0 on
+                // both LightmapSettings <= v12 and LightingSettings) auto-bake their skybox ambient
+                // probe on Editor scene open and in standalone players (measured in Unity 6000.0.71f1).
+                bool asksAutoEnvironment = references.Data.IsNull
+                    && (AsksForBake(doc.Body, references.Data)
+                        || (doc.Body.Int("serializedVersion", 13) <= 12
+                            && doc.Body.Int("m_GIWorkflowMode", 1) == 0
+                            && lightingSettings != null
+                            && lightingSettings.LegacyAutoGenerate));
+                if (asksAutoEnvironment && (!Application.isEditor || (scene != null && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path)))))
+                    RenderSettings.ScheduleAutoSkyboxProbe(resolver as LoadedFile);
                 // With the environment lighting that bake made of it (when not loaded from the written asset).
                 if (scriptBaked && !loadedWritten) RealtimeGI.ReapplyEnvironment(scene.Path, resolver);
                 if (scene != null)
@@ -1432,8 +1448,7 @@ namespace Unbound.Runtime
                     scene.LightingDataRef = references.Data;
                     if (loadedWritten) scene.LightingDataWritten = true;
                     scene.BakedOnOpen = bake;
-                    var settings = references.Settings;
-                    scene.LightingSettings = settings.IsNull || resolver == null ? null : resolver.Resolve(settings, typeof(LightingSettings)) as LightingSettings;
+                    scene.LightingSettings = lightingSettings;
                     var lmEditor = doc.Body.Get("m_LightmapEditorSettings");
                     scene.ReflectionCubemapCompression = lmEditor != null
                         ? (UnityEngine.Rendering.ReflectionCubemapCompression)lmEditor.Int("m_ReflectionCompression", (int)UnityEngine.Rendering.ReflectionCubemapCompression.Auto)

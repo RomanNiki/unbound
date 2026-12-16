@@ -386,6 +386,9 @@ namespace UnityEngine
             /// this scene's settings are.</summary>
             internal SphericalHarmonicsL2? BakedProbe;
             internal Cubemap BakedReflection;
+            /// <summary>Whether this scene requested automatic skybox ambient probe derivation when
+            /// loaded without lighting data (deferred until it becomes active and renders).</summary>
+            internal bool PendingAutoSkyboxProbe;
             /// <summary>Edit-mode baselines captured on load/first-activation (and refreshed on
             /// save for <see cref="BaselineSerialized"/>) so unmarked Edit-mode RenderSettings
             /// mutations prevent discarding edits on Play-mode scene reload.</summary>
@@ -407,7 +410,7 @@ namespace UnityEngine
             nameof(s_AmbientSky), nameof(s_AmbientEquator), nameof(s_AmbientGround), nameof(s_AmbientIntensity), nameof(s_AmbientMode),
             nameof(s_CustomProbe), nameof(s_AmbientSkybox), nameof(s_BakedProbe), nameof(s_EnvironmentProbe), nameof(s_BakedReflection), nameof(s_SubtractiveShadowColor), nameof(s_IndirectSpecular), nameof(s_IndirectSpecularSerialized), nameof(s_ReflectionIntensity),
             nameof(s_ReflectionBounces), nameof(s_DefaultReflectionMode), nameof(s_DefaultReflectionResolution), nameof(s_CustomReflection),
-            nameof(s_SerializedProbe), nameof(s_SerializedReflection), nameof(s_HaloStrength), nameof(s_FlareStrength),
+            nameof(s_SerializedProbe), nameof(s_SerializedReflection), nameof(s_PendingAutoSkyboxProbe), nameof(s_HaloStrength), nameof(s_FlareStrength),
             nameof(s_FlareFadeSpeed), nameof(s_HaloTexture), nameof(s_Skybox), nameof(s_Sun), nameof(s_PendingSun), nameof(s_SettingsOwner),
         }, n => typeof(RenderSettings).GetField(n, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic));
 
@@ -457,6 +460,7 @@ namespace UnityEngine
                 s_BakedProbe = next.BakedProbe;
                 s_BakedReflection = next.BakedReflection;
                 s_EnvironmentProbe = null;
+                s_PendingAutoSkyboxProbe = next.PendingAutoSkyboxProbe && CanAutoBakeSkyboxProbe();
                 (next.BaselineSerialized, next.BaselineExtra) = SnapshotDigests();
             }
             s_SettingsOwner = next;
@@ -486,6 +490,8 @@ namespace UnityEngine
                 s_SettingsScene = null;
                 s_SettingsOwner = null;
                 s_PendingSun = null;
+                s_PendingAutoSkyboxProbe = false;
+                s_AutoSkyboxProbeKey = null;
             }
             if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
             if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
@@ -796,6 +802,7 @@ namespace UnityEngine
                 s_CustomProbe = null;
                 s_SerializedProbe = null;
                 s_SerializedReflection = null;
+                s_PendingAutoSkyboxProbe = false;
             }
             var entry = new SceneSettings();
             if (!switchingFromOther && s_UnownedBaselines.TryGetValue(scene, out var baseline))
@@ -858,6 +865,7 @@ namespace UnityEngine
             s_AmbientIntensity = b.Float("m_AmbientIntensity", 1f);
             s_AmbientMode = (AmbientMode)b.Int("m_AmbientMode");
             s_CustomProbe = null;
+            s_PendingAutoSkyboxProbe = false;
             s_SubtractiveShadowColor = b.Color("m_SubtractiveShadowColor", s_SubtractiveShadowColor);
             s_IndirectSpecular = b.Color("m_IndirectSpecularColor", default);
             s_IndirectSpecularSerialized = b.Get("m_IndirectSpecularColor") != null;
@@ -928,6 +936,7 @@ namespace UnityEngine
         {
             s_EnvironmentProbe = probe;
             s_CustomProbe = null;
+            s_PendingAutoSkyboxProbe = false;
         }
 
         /// <summary>What the stored ambient probe, kept at ambient intensity 1, is scaled by in the
@@ -967,6 +976,89 @@ namespace UnityEngine
         /// <summary>A built scene's own ambient probe and skybox reflection (an AssetBundle's scene).</summary>
         internal static SphericalHarmonicsL2? s_SerializedProbe;
         internal static Cubemap s_SerializedReflection;
+        /// <summary>Whether the active scene requested automatic skybox ambient probe generation
+        /// (deferred until the first render or ambientProbe read once the graphics device is ready).</summary>
+        internal static bool s_PendingAutoSkyboxProbe;
+        static (int SkyId, int SkyVersion, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB, int SunI)? s_AutoSkyboxProbeKey;
+        static SphericalHarmonicsL2 s_AutoSkyboxProbeCached;
+
+        internal static bool HasPendingAutoSkyboxProbe => s_PendingAutoSkyboxProbe;
+
+        internal static void ScheduleAutoSkyboxProbe(LoadedFile file)
+        {
+            var owner = SettingsOf(file);
+            if (owner == null || owner == s_SettingsOwner)
+            {
+                if (CanAutoBakeSkyboxProbe()) s_PendingAutoSkyboxProbe = true;
+            }
+            else
+            {
+                owner.PendingAutoSkyboxProbe = true;
+            }
+        }
+
+        static bool CanAutoBakeSkyboxProbe() =>
+            s_AmbientMode == AmbientMode.Skybox
+            && s_AmbientSkybox
+            && s_Skybox != null
+            && !s_Skybox.m_Destroyed
+            && !s_BakedProbe.HasValue
+            && !s_SerializedProbe.HasValue
+            && !s_EnvironmentProbe.HasValue
+            && !s_CustomProbe.HasValue
+            && SupportedRenderingFeatures.active.ambientProbeBaking;
+
+        /// <summary>Derives and caches the skybox ambient probe when a scene loaded without
+        /// lighting data requested automatic environment lighting (e.g. legacy <c>m_GIWorkflowMode: 0</c>
+        /// with a <c>LightingSettings</c> asset, or <c>m_BakeOnSceneLoad</c>). Mirrors Unity 6000.0.71f1
+        /// Editor scene open and BuildPlayer automatic ambient probe baking.</summary>
+        internal static void ResolvePendingAutoSkyboxProbe()
+        {
+            if (!s_PendingAutoSkyboxProbe) return;
+            if (!Native.IsReady) return;
+            s_PendingAutoSkyboxProbe = false;
+            if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxProbe = false;
+            if (!CanAutoBakeSkyboxProbe()) return;
+            var sunLight = sun;
+            bool hasSun = sunLight != null && !sunLight.m_Destroyed
+                && sunLight.type == LightType.Directional && sunLight.enabled && sunLight.gameObject.activeInHierarchy;
+            var dir = hasSun ? -sunLight.transform.forward : Vector3.zero;
+            var col = hasSun ? sunLight.color : Color.black;
+            float intensity = hasSun ? sunLight.intensity : 0f;
+            var key = (
+                s_Skybox.GetInstanceID(),
+                s_Skybox.m_Version,
+                QualitySettings.activeColorSpace,
+                hasSun,
+                Mathf.RoundToInt(dir.x * 1000f),
+                Mathf.RoundToInt(dir.y * 1000f),
+                Mathf.RoundToInt(dir.z * 1000f),
+                Mathf.RoundToInt(col.r * 1000f),
+                Mathf.RoundToInt(col.g * 1000f),
+                Mathf.RoundToInt(col.b * 1000f),
+                Mathf.RoundToInt(intensity * 1000f)
+            );
+            SphericalHarmonicsL2? probe;
+            if (s_AutoSkyboxProbeKey.HasValue && s_AutoSkyboxProbeKey.Value == key)
+            {
+                probe = s_AutoSkyboxProbeCached;
+            }
+            else
+            {
+                if (!DynamicGI.SkyReadable()) return;
+                probe = DynamicGI.SkyboxProbe();
+                if (probe.HasValue)
+                {
+                    s_AutoSkyboxProbeKey = key;
+                    s_AutoSkyboxProbeCached = probe.Value;
+                }
+            }
+            if (probe.HasValue)
+            {
+                s_BakedProbe = probe;
+                if (s_SettingsOwner != null) s_SettingsOwner.BakedProbe = probe;
+            }
+        }
 
         /// <summary>Reads a scene's lighting data (LightmapSettings' m_LightingDataAsset): the
         /// ambient probe, the skybox's reflection and the baked lighting
@@ -1070,11 +1162,13 @@ namespace UnityEngine
             s_BakedProbe = null;
             s_BakedReflection = null;
             s_EnvironmentProbe = null;
+            s_PendingAutoSkyboxProbe = false;
             foreach (var entry in s_SceneSettings.Values)
             {
                 entry.BakedProbe = null;
                 entry.BakedReflection = null;
                 entry.BakedSkyboxDC = null;
+                entry.PendingAutoSkyboxProbe = false;
                 if (entry.Saved != null)
                 {
                     entry.Saved[s_IdxBakedProbe] = null;
@@ -1405,6 +1499,8 @@ namespace UnityEngine
         {
             get
             {
+                if (s_PendingAutoSkyboxProbe && !FrameBuilder.InDrawingFrame)
+                    ResolvePendingAutoSkyboxProbe();
                 var sh = new SphericalHarmonicsL2();
                 var sky = s_AmbientSky.linear;
                 // The lighting data's probe, the sky's or a given one: the latest.
@@ -1438,6 +1534,7 @@ namespace UnityEngine
             set
             {
                 s_CustomProbe = value;
+                s_PendingAutoSkyboxProbe = false;
                 AmbientChanged();
             }
         }

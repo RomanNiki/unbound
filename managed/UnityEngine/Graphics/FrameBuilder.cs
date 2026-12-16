@@ -1149,6 +1149,7 @@ namespace Unbound.Runtime
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
+                RenderSettings.ResolvePendingAutoSkyboxProbe();
                 ulong contextMask = 0UL, stageMask = 0UL;
                 bool wantsGreyedInContext = EditorHooks.IsEditorLoaded
                     && EditorHooks.Current.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
@@ -1302,6 +1303,7 @@ namespace Unbound.Runtime
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
+                RenderSettings.ResolvePendingAutoSkyboxProbe();
                 EmitLightingGlobals();
                 EmitFrameGlobals();
                 ReflectionProbe.UpdateRealtime();
@@ -1434,6 +1436,7 @@ namespace Unbound.Runtime
             {
                 GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
                 GfxStream.SyncDefaultRenderingLayer();
+                RenderSettings.ResolvePendingAutoSkyboxProbe();
 
                 bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);
                 ulong contextMask = 0UL, stageMask = 0UL;
@@ -1591,6 +1594,7 @@ namespace Unbound.Runtime
             }
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
             GfxStream.SyncDefaultRenderingLayer();
+            RenderSettings.ResolvePendingAutoSkyboxProbe();
             if (GraphicsSettings.currentRenderPipeline == null) EmitLightingGlobals();
             EmitFrameGlobals();
             ReflectionProbe.UpdateRealtime();

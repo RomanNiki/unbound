@@ -1,0 +1,149 @@
+using System;
+using Unbound.Runtime;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace Unbound.Tests
+{
+    /// <summary>Verifies automatic skybox ambient probe scheduling for scenes without
+    /// LightingDataAsset (legacy <c>m_GIWorkflowMode: 0</c> with a <c>LightingSettings</c>
+    /// asset or <c>m_BakeOnSceneLoad: 1</c>) and its negative controls.</summary>
+    public class AutoSkyboxAmbientProbeTests : IDisposable
+    {
+        readonly ColorSpace m_PrevColorSpace;
+        readonly Material m_PrevSkybox;
+        readonly AmbientMode m_PrevAmbientMode;
+        readonly bool m_PrevAndroidPlayer;
+        readonly bool m_PrevAmbientBaking;
+        readonly Material m_SkyMaterial;
+
+        public AutoSkyboxAmbientProbeTests()
+        {
+            m_PrevColorSpace = QualitySettings.s_ColorSpace;
+            m_PrevSkybox = RenderSettings.skybox;
+            m_PrevAmbientMode = RenderSettings.ambientMode;
+            m_PrevAndroidPlayer = ProjectInfo.IsAndroidPlayer;
+            m_PrevAmbientBaking = SupportedRenderingFeatures.active.ambientProbeBaking;
+            m_SkyMaterial = new Material();
+        }
+
+        public void Dispose()
+        {
+            QualitySettings.s_ColorSpace = m_PrevColorSpace;
+            ProjectInfo.IsAndroidPlayer = m_PrevAndroidPlayer;
+            SupportedRenderingFeatures.active.ambientProbeBaking = m_PrevAmbientBaking;
+            RenderSettings.skybox = m_PrevSkybox;
+            RenderSettings.ambientMode = m_PrevAmbientMode;
+            RenderSettings.ClearDomainState();
+            if (m_SkyMaterial != null) Object.DestroyImmediate(m_SkyMaterial);
+        }
+
+        void ApplySceneLighting(
+            SceneData scene,
+            AmbientMode ambientMode,
+            bool hasSkybox,
+            int lightmapSettingsVersion,
+            int lightmapGiWorkflowMode,
+            int bakeOnSceneLoad,
+            int? lightingSettingsGiWorkflowMode)
+        {
+            var file = new LoadedFile { Path = scene.Path };
+            const long skyFileId = 1001;
+            const long lsFileId = 2001;
+            if (hasSkybox) file.Objects[skyFileId] = m_SkyMaterial;
+
+            if (lightingSettingsGiWorkflowMode.HasValue)
+            {
+                var ls = new LightingSettings();
+                var lsDoc = UnityYaml.Parse(
+                    $"%YAML 1.1\n--- !u!850595691 &{lsFileId}\nLightingSettings:\n  m_GIWorkflowMode: {lightingSettingsGiWorkflowMode.Value}\n")[0];
+                ls.ReadSerialized(lsDoc.Body, file);
+                file.Objects[lsFileId] = ls;
+            }
+
+            string skyRef = hasSkybox ? $"{{fileID: {skyFileId}}}" : "{fileID: 0}";
+            string lsRef = lightingSettingsGiWorkflowMode.HasValue ? $"{{fileID: {lsFileId}}}" : "{fileID: 0}";
+
+            var rsDoc = UnityYaml.Parse(
+                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 9\n  m_AmbientMode: {(int)ambientMode}\n  m_SkyboxMaterial: {skyRef}\n")[0];
+            var lmDoc = UnityYaml.Parse(
+                $"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {lightmapSettingsVersion}\n  m_GIWorkflowMode: {lightmapGiWorkflowMode}\n  m_BakeOnSceneLoad: {bakeOnSceneLoad}\n  m_LightingDataAsset: {{fileID: 0}}\n  m_LightingSettings: {lsRef}\n")[0];
+
+            SceneSettings.Apply(rsDoc, file, scene, firstOverride: true);
+            SceneSettings.Apply(lmDoc, file, scene, firstOverride: true);
+        }
+
+        [Fact]
+        public void LegacyAutoGenerateWithLightingSettingsSchedulesAutoSkyboxProbeInStandaloneAndEditorOpen()
+        {
+            QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+            SupportedRenderingFeatures.active.ambientProbeBaking = true;
+
+            var scene = SceneManager.CreateScene("LegacyAutoGamma");
+            var data = scene.Data;
+            data.Path = "Assets/LegacyAutoGamma.unity";
+            SceneManager.SetActiveScene(scene);
+            try
+            {
+                // Standalone player (Gamma, legacy v12 m_GIWorkflowMode: 0 + LightingSettings m_GIWorkflowMode: 0): scheduled.
+                ProjectInfo.IsAndroidPlayer = true;
+                data.OpenedInEditor = false;
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: explicit ambientProbe assignment cancels pending auto-bake.
+                RenderSettings.ambientProbe = new SphericalHarmonicsL2();
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Editor opened scene: scheduled.
+                ProjectInfo.IsAndroidPlayer = false;
+                data.OpenedInEditor = true;
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: Editor runtime-loaded scene (not OpenedInEditor) is NOT auto-baked.
+                ProjectInfo.IsAndroidPlayer = false;
+                data.OpenedInEditor = false;
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: legacy scene with null m_LightingSettings (e.g. LegacyAuto without LightingSettings) is NOT auto-baked.
+                ProjectInfo.IsAndroidPlayer = true;
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: null);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: manual LightingSettings (m_GIWorkflowMode: 1) without m_BakeOnSceneLoad is NOT auto-baked.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 1);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: non-Skybox ambient mode is NOT auto-baked.
+                ApplySceneLighting(data, AmbientMode.Flat, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: missing skybox material is NOT auto-baked.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: false,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: m_BakeOnSceneLoad: 1 schedules auto-bake in standalone player even for v13 scenes.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1, lightingSettingsGiWorkflowMode: 1);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+            }
+            finally
+            {
+                RealtimeGI.SceneUnloaded(data.Handle.Value);
+                SceneManagerInternal.Close(data, remove: true);
+            }
+        }
+    }
+}
