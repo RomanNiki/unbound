@@ -50,6 +50,7 @@ impl UnityRenderer {
         let mut cursor = 0usize;
         let command_len = batch.len();
         let mut run_burst = |deadline: Option<std::time::Instant>| -> bool {
+            self.drain_pending_gles_uploads_in_pin();
             loop {
                 if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
                     return false;
@@ -2199,6 +2200,13 @@ impl UnityRenderer {
                     }
                 }
             }
+            if end_frame {
+                // On GLES, run the non-blocking poll inside the already-pinned EGL context so
+                // reclaiming StagingRing buffers does not incur a separate `eglMakeCurrent` pair.
+                if self.gpu.is_gles {
+                    let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                }
+            }
             true
         };
         if pin_gles {
@@ -2254,7 +2262,9 @@ impl UnityRenderer {
             });
         }
         if end_frame {
-            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+            if !self.gpu.is_gles {
+                let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+            }
             if let Some(timing) = self.gpu.vulkan_timing.as_mut() {
                 timing.poll_completed();
             }

@@ -193,83 +193,91 @@ impl SurfacePresenter {
             return false;
         };
         let view_format = self.view_format;
-        let view = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(view_format),
-                ..Default::default()
+        let device = self.device.clone();
+        let mut do_submit = || {
+            let view = surface_texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(view_format),
+                    ..Default::default()
+                });
+            let size = surface_texture.texture.size();
+            let blit = frame.map(|frame| {
+                let pipeline = self.pipelines.blit(&self.device, view_format);
+                let srgb = view_format.is_srgb();
+                let srgb_idx = usize::from(srgb);
+                let params = self.params[srgb_idx]
+                    .get_or_insert_with(|| present_params(&self.device))
+                    .clone();
+                let mode = present_mode_uniform(frame, srgb);
+                let bits = mode.map(f32::to_bits);
+                if self.params_bits[srgb_idx] != Some(bits) {
+                    self.queue
+                        .write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+                    self.params_bits[srgb_idx] = Some(bits);
+                }
+                let slot_idx = frame.slot % self.present_groups.len();
+                let bind_group = match &self.present_groups[slot_idx] {
+                    Some((cached_view, cached_params, bg))
+                        if *cached_view == frame.color && *cached_params == params =>
+                    {
+                        bg.clone()
+                    }
+                    _ => {
+                        let bg = create_present_bind_group(
+                            &self.device,
+                            &self.pipelines.blit_layout,
+                            &self.sampler,
+                            frame,
+                            &params,
+                        );
+                        self.present_groups[slot_idx] =
+                            Some((frame.color.clone(), params.clone(), bg.clone()));
+                        bg
+                    }
+                };
+                (pipeline, bind_group, frame.size, frame.fixed_game_view)
             });
-        let size = surface_texture.texture.size();
-        let blit = frame.map(|frame| {
-            let pipeline = self.pipelines.blit(&self.device, view_format);
-            let srgb = view_format.is_srgb();
-            let srgb_idx = usize::from(srgb);
-            let params = self.params[srgb_idx]
-                .get_or_insert_with(|| present_params(&self.device))
-                .clone();
-            let mode = present_mode_uniform(frame, srgb);
-            let bits = mode.map(f32::to_bits);
-            if self.params_bits[srgb_idx] != Some(bits) {
-                self.queue
-                    .write_buffer(&params, 0, bytemuck::cast_slice(&mode));
-                self.params_bits[srgb_idx] = Some(bits);
-            }
-            let slot_idx = frame.slot % self.present_groups.len();
-            let bind_group = match &self.present_groups[slot_idx] {
-                Some((cached_view, cached_params, bg))
-                    if *cached_view == frame.color && *cached_params == params =>
-                {
-                    bg.clone()
-                }
-                _ => {
-                    let bg = create_present_bind_group(
-                        &self.device,
-                        &self.pipelines.blit_layout,
-                        &self.sampler,
-                        frame,
-                        &params,
-                    );
-                    self.present_groups[slot_idx] =
-                        Some((frame.color.clone(), params.clone(), bg.clone()));
-                    bg
-                }
-            };
-            (pipeline, bind_group, frame.size, frame.fixed_game_view)
-        });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("unbound present"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("unbound present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if let Some((pipeline, bind_group, screen, fixed_game_view)) = &blit {
-                draw_present(
-                    &mut pass,
-                    (pipeline, bind_group),
-                    (size.width, size.height),
-                    *screen,
-                    *fixed_game_view,
-                );
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("unbound present"),
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("unbound present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some((pipeline, bind_group, screen, fixed_game_view)) = &blit {
+                    draw_present(
+                        &mut pass,
+                        (pipeline, bind_group),
+                        (size.width, size.height),
+                        *screen,
+                        *fixed_game_view,
+                    );
+                }
             }
+            self.queue.submit([encoder.finish()]);
+        };
+        if self.adapter.get_info().backend == wgpu::Backend::Gl {
+            device.with_gles_context_pinned(do_submit);
+        } else {
+            do_submit();
         }
-        self.queue.submit([encoder.finish()]);
         on_before_present(&surface_texture.texture);
         self.queue.present(surface_texture);
         self.last_presented_frame = frame.map(|f| f.frame);

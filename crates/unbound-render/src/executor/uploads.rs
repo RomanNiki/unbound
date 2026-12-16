@@ -458,6 +458,8 @@ impl UnityRenderer {
                 pre_stage_buffer_handles: Default::default(),
                 staging_ring: Default::default(),
                 staging_high_water_frame: 0,
+                pending_gles_uploads: Vec::new(),
+                pending_gles_upload_bytes: 0,
                 pending_mesh_handles: Default::default(),
                 last_pending_mesh: 0,
                 pending_texture_handles: Default::default(),
@@ -883,6 +885,7 @@ impl UnityRenderer {
 
     /// Encodes and submits any unsubmitted deferred passes.
     pub fn flush_deferred(&mut self) {
+        self.drain_pending_gles_uploads();
         if !self.has_pending_work() {
             return;
         }
@@ -891,6 +894,80 @@ impl UnityRenderer {
         self.process_packed(&mut passes);
         self.encode(passes);
         self.reset_pending_batch();
+    }
+
+    /// Maximum queued bytes of deferred GLES uploads before auto-draining under one EGL pin.
+    const MAX_PENDING_GLES_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+    /// Maximum count of deferred GLES uploads before auto-draining under one EGL pin.
+    const MAX_PENDING_GLES_UPLOADS: usize = 256;
+
+    /// Returns whether `upload` can be applied purely on CPU without binding an EGL/GL context.
+    fn upload_is_cpu_only(upload: &Upload) -> bool {
+        matches!(
+            upload,
+            Upload::UpdateMaterial(_, _)
+                | Upload::ReleaseMaterial(_)
+                | Upload::TextureMipBias(_, _)
+                | Upload::TextureSampler(_, _)
+        )
+    }
+
+    fn upload_approx_bytes(upload: &Upload) -> usize {
+        match upload {
+            Upload::UploadMesh(_, mesh) => {
+                mesh.positions.len() * 12
+                    + mesh.normals.len() * 12
+                    + mesh.tangents.len() * 16
+                    + mesh.colors.len() * 16
+                    + mesh.uv.iter().map(|u| u.len() * 16).sum::<usize>()
+                    + mesh.indices.len() * 4
+            }
+            Upload::UploadMeshPrepacked(_, mesh) => {
+                mesh.vertex_bytes.len()
+                    + mesh.indices.len() * 4
+                    + mesh.extra_vertices.as_ref().map_or(0, |v| v.len() * 64)
+            }
+            Upload::UploadMeshPrepackedBatch(meshes) => meshes
+                .iter()
+                .map(|(_, m)| {
+                    m.vertex_bytes.len()
+                        + m.indices.len() * 4
+                        + m.extra_vertices.as_ref().map_or(0, |v| v.len() * 64)
+                })
+                .sum(),
+            Upload::UploadMeshDeformed {
+                positions, normals, ..
+            } => positions.len() * 12 + normals.len() * 12,
+            Upload::UploadTexture(_, tex) => tex.data.len(),
+            _ => 64,
+        }
+    }
+
+    /// Drains all buffered GLES uploads inside the caller's already-pinned EGL context.
+    pub(super) fn drain_pending_gles_uploads_in_pin(&mut self) {
+        if self.batch.pending_gles_uploads.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.batch.pending_gles_uploads);
+        self.batch.pending_gles_upload_bytes = 0;
+        for upload in queued {
+            self.apply_inner(upload);
+        }
+    }
+
+    /// Drains all buffered GLES uploads under a single `with_gles_context_pinned` scope.
+    pub(super) fn drain_pending_gles_uploads(&mut self) {
+        if self.batch.pending_gles_uploads.is_empty() {
+            return;
+        }
+        if self.gpu.is_gles {
+            let device = self.gpu.device.clone();
+            crate::gl_interop::deferring_forgets(|| {
+                device.with_gles_context_pinned(|| self.drain_pending_gles_uploads_in_pin())
+            });
+        } else {
+            self.drain_pending_gles_uploads_in_pin();
+        }
     }
 
     pub(super) fn last_pass_is_native_packed(passes: &[Op]) -> bool {
@@ -928,10 +1005,19 @@ impl UnityRenderer {
             self.flush_deferred();
         }
         if self.gpu.is_gles {
-            let device = self.gpu.device.clone();
-            crate::gl_interop::deferring_forgets(|| {
-                device.with_gles_context_pinned(|| self.apply_inner(upload))
-            });
+            if Self::upload_is_cpu_only(&upload) && self.batch.pending_gles_uploads.is_empty() {
+                self.apply_inner(upload);
+                return;
+            }
+            let bytes = Self::upload_approx_bytes(&upload);
+            self.batch.pending_gles_uploads.push(upload);
+            self.batch.pending_gles_upload_bytes =
+                self.batch.pending_gles_upload_bytes.saturating_add(bytes);
+            if self.batch.pending_gles_uploads.len() >= Self::MAX_PENDING_GLES_UPLOADS
+                || self.batch.pending_gles_upload_bytes >= Self::MAX_PENDING_GLES_UPLOAD_BYTES
+            {
+                self.drain_pending_gles_uploads();
+            }
         } else {
             self.apply_inner(upload);
         }

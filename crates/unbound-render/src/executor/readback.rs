@@ -803,6 +803,7 @@ impl UnityRenderer {
     }
 
     pub(crate) fn enqueue_async_readback(&mut self, request: AsyncReadbackRequest) {
+        self.drain_pending_gles_uploads();
         match request {
             AsyncReadbackRequest::Buffer {
                 id,

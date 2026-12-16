@@ -289,6 +289,7 @@ impl UnityRenderer {
     /// texture). `depth`: what a render texture's depth buffer pointer names
     /// ([`Self::depth_pointer`]).
     pub fn native_texture(&mut self, handle: u64, depth: bool) -> u64 {
+        self.drain_pending_gles_uploads();
         #[cfg(target_os = "linux")]
         if self.gpu.vulkan_plugins.is_some() {
             return self.vulkan_native_texture(handle, depth);
@@ -552,6 +553,7 @@ impl UnityRenderer {
         info: &crate::protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
         info.validate()?;
+        self.drain_pending_gles_uploads();
         #[cfg(target_os = "linux")]
         if self.gpu.vulkan_plugins.is_some() {
             return self.external_texture_vulkan(handle, native, info);

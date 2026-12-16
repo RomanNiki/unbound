@@ -786,6 +786,11 @@ struct DrawBatchAndStagingState {
     staging_ring: staging::StagingRing,
     /// Last frame where staging upload scratch exceeded [`STAGING_HIGH_WATER_BYTES`].
     staging_high_water_frame: u64,
+    /// Deferred GLES resource uploads buffered until the next GLES-pinned burst or flush so
+    /// per-object `apply()` calls do not each pay an `eglMakeCurrent` bind/unbind round-trip.
+    pending_gles_uploads: Vec<Upload>,
+    /// Approximate byte size of queued `pending_gles_uploads` to bound memory during bulk loads.
+    pending_gles_upload_bytes: usize,
     /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
     pending_mesh_handles: rustc_hash::FxHashSet<u64>,
     last_pending_mesh: u64,
