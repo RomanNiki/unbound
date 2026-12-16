@@ -1290,18 +1290,19 @@ pub fn scan_ios_plugins_with_packages(
     packages: &[unbound_project::packages::Package],
     sdk: IosSdk,
 ) -> Result<Vec<IosPluginEntry>> {
-    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk, true)?.0)
+    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk, true, false)?.0)
 }
 
 /// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins, optionally
 /// pruning device-only `.a`/`.dylib`/`.framework`/`.xcframework` binaries when targeting
 /// `iphonesimulator` (`arm64`). Mach-O / `ar` inspection is pure Rust so portable Xcode exports
-/// produce host-identical results across Linux, macOS, and Windows.
+/// (`allow_bitcode_recompile == false`) produce host-identical results across Linux, macOS, and Windows.
 fn scan_ios_plugins_with_skipped(
     project_root: &Path,
     packages: &[unbound_project::packages::Package],
     sdk: IosSdk,
     prune_sim_binaries: bool,
+    allow_bitcode_recompile: bool,
 ) -> Result<(Vec<IosPluginEntry>, Vec<PathBuf>)> {
     let mut entries = Vec::new();
     let mut skipped_sim_archives = Vec::new();
@@ -1454,7 +1455,8 @@ fn scan_ios_plugins_with_skipped(
                 && !binary_supports_ios_simulator_arm64(path, kind)
             {
                 if kind == IosPluginKind::StaticLib
-                    && let Some(sibling_dev) = find_sibling_iphoneos_arm64_archive(path)
+                    && let Some(sibling_dev) =
+                        find_sibling_iphoneos_arm64_archive(path, allow_bitcode_recompile)
                 {
                     println!(
                         "Retagging sibling iphoneos arm64 archive for iOS plugin '{}' on iphonesimulator (arm64)",
@@ -1463,7 +1465,7 @@ fn scan_ios_plugins_with_skipped(
                     staged_source_path = sibling_dev;
                     retag_arm64_for_sim = true;
                 } else if kind == IosPluginKind::StaticLib
-                    && archive_has_retaggable_iphoneos_arm64(path)
+                    && archive_has_retaggable_iphoneos_arm64(path, allow_bitcode_recompile)
                 {
                     println!(
                         "Retagging device-only iphoneos arm64 archive for iOS plugin '{}' on iphonesimulator (arm64)",
@@ -2825,7 +2827,7 @@ fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) 
         return MachoArm64Check::NotMacho;
     }
     let mut hdr = [0u8; 32];
-    let to_read = (size as usize).min(32);
+    let to_read = size.min(32) as usize;
     if file.read_exact(&mut hdr[..to_read]).is_err() {
         return MachoArm64Check::NotMacho;
     }
@@ -3324,23 +3326,29 @@ fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool
 /// Checks whether a Mach-O member slice in a static archive is a 64-bit `arm64` object whose
 /// platform tag can be safely retagged in-place for Apple Silicon iOS Simulator
 /// (`LC_BUILD_VERSION` with `PLATFORM_IOS`/`PLATFORM_IOSSIMULATOR`, or legacy 16-byte
-/// `LC_VERSION_MIN_IPHONEOS`).
-fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -> Option<bool> {
+/// `LC_VERSION_MIN_IPHONEOS`), or an LLVM bitcode member when `allow_bitcode_recompile` is enabled.
+fn inspect_macho_arm64_retaggable(
+    file: &mut fs::File,
+    offset: u64,
+    size: u64,
+    allow_bitcode_recompile: bool,
+) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
     if size < 4 || file.seek(SeekFrom::Start(offset)).is_err() {
         return None;
     }
     let mut hdr = [0u8; 32];
-    let to_read = (size as usize).min(32);
+    let to_read = size.min(32) as usize;
     if file.read_exact(&mut hdr[..to_read]).is_err() {
         return None;
     }
     if is_llvm_bitcode_magic(&hdr[..to_read]) {
         // Legacy iOS static plugins compiled with `-fembed-bitcode` / `-flto` store LLVM bitcode
-        // members with an `arm64-apple-ios*` triple; on macOS, Xcode's `clang -x ir` can compile
-        // them cleanly to native `arm64` iOS Simulator Mach-O objects.
-        return Some(cfg!(target_os = "macos"));
+        // members; during full macOS builds (`allow_bitcode_recompile`), Xcode's `clang -x ir`
+        // recompiles them to native `arm64` iOS Simulator Mach-O objects. Portable Xcode exports
+        // keep `allow_bitcode_recompile == false` so they stay pure Rust and host-identical.
+        return Some(allow_bitcode_recompile);
     }
     if to_read < 32 {
         return None;
@@ -3391,11 +3399,17 @@ fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -
     Some(has_retaggable_tag)
 }
 
-fn ar_slice_is_retaggable_arm64(file: &mut fs::File, offset: u64, size: u64) -> bool {
+fn ar_slice_is_retaggable_arm64(
+    file: &mut fs::File,
+    offset: u64,
+    size: u64,
+    allow_bitcode_recompile: bool,
+) -> bool {
     let mut found_member = false;
     let mut all_retaggable = true;
     let is_ar = for_each_ar_member(file, offset, size, |f, m_off, m_size| {
-        if let Some(ok) = inspect_macho_arm64_retaggable(f, m_off, m_size) {
+        if let Some(ok) = inspect_macho_arm64_retaggable(f, m_off, m_size, allow_bitcode_recompile)
+        {
             found_member = true;
             if !ok {
                 all_retaggable = false;
@@ -3408,9 +3422,9 @@ fn ar_slice_is_retaggable_arm64(file: &mut fs::File, offset: u64, size: u64) -> 
 }
 
 /// Checks whether a static archive (`.a`, thin or universal) contains a complete `arm64` archive
-/// slice whose Mach-O members use `LC_BUILD_VERSION` and can be safely retagged for Apple Silicon
-/// iOS Simulator (`PLATFORM_IOSSIMULATOR`).
-fn archive_has_retaggable_iphoneos_arm64(path: &Path) -> bool {
+/// slice whose Mach-O members can be safely retagged (or bitcode-recompiled when
+/// `allow_bitcode_recompile` is true) for Apple Silicon iOS Simulator (`PLATFORM_IOSSIMULATOR`).
+fn archive_has_retaggable_iphoneos_arm64(path: &Path, allow_bitcode_recompile: bool) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
@@ -3433,18 +3447,21 @@ fn archive_has_retaggable_iphoneos_arm64(path: &Path) -> bool {
             .map(|(_, off, sz)| (off, sz))
             .collect();
         return arm64_slices.into_iter().any(|(off, sz)| {
-            ar_slice_is_retaggable_arm64(&mut file, off, sz)
+            ar_slice_is_retaggable_arm64(&mut file, off, sz, allow_bitcode_recompile)
                 && arm64_ar_slice_is_complete_against_peers(&mut file, off, sz, &peer_slices)
         });
     }
-    ar_slice_is_retaggable_arm64(&mut file, 0, file_len)
+    ar_slice_is_retaggable_arm64(&mut file, 0, file_len, allow_bitcode_recompile)
 }
 
 /// When an `iphonesimulator` static archive lacks a complete `arm64` Simulator slice, looks for a
 /// sibling `iphoneos` static archive at the matching relative subpath (e.g.
 /// `.../iphonesimulator/Profile/libFoo.a` -> `.../iphoneos/Profile/libFoo.a`) with a complete,
 /// retaggable `arm64` slice.
-fn find_sibling_iphoneos_arm64_archive(path: &Path) -> Option<PathBuf> {
+fn find_sibling_iphoneos_arm64_archive(
+    path: &Path,
+    allow_bitcode_recompile: bool,
+) -> Option<PathBuf> {
     let components: Vec<std::ffi::OsString> = path
         .components()
         .map(|c| c.as_os_str().to_os_string())
@@ -3462,7 +3479,9 @@ fn find_sibling_iphoneos_arm64_archive(path: &Path) -> Option<PathBuf> {
                 candidate.push(comp);
             }
         }
-        if candidate.is_file() && archive_has_retaggable_iphoneos_arm64(&candidate) {
+        if candidate.is_file()
+            && archive_has_retaggable_iphoneos_arm64(&candidate, allow_bitcode_recompile)
+        {
             return Some(candidate);
         }
     }
@@ -3536,10 +3555,65 @@ fn retag_macho64_arm64_member_in_place(buf: &mut [u8]) -> usize {
     changed
 }
 
+fn is_macho64_arm64_member(buf: &[u8]) -> bool {
+    if buf.len() < 32 {
+        return false;
+    }
+    let magic_be = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let little_endian = match magic_be {
+        MACHO_MH_MAGIC_64 => false,
+        MACHO_MH_CIGAM_64 => true,
+        _ => return false,
+    };
+    read_u32_endian(&buf[4..8], little_endian) == MACHO_CPU_TYPE_ARM64
+}
+
+fn archive_contains_llvm_bitcode(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let ranges: Vec<(u64, u64)> = if let Some(slices) = read_fat_slices(&mut file, file_len) {
+        slices
+            .into_iter()
+            .filter(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect()
+    } else {
+        vec![(0, file_len)]
+    };
+    for (off, sz) in ranges {
+        let mut found_bc = false;
+        let _ = for_each_ar_member(&mut file, off, sz, |f, m_off, m_size| {
+            use std::io::{Read, Seek, SeekFrom};
+            if m_size >= 4 && f.seek(SeekFrom::Start(m_off)).is_ok() {
+                let mut hdr = [0u8; 4];
+                if f.read_exact(&mut hdr).is_ok() && is_llvm_bitcode_magic(&hdr) {
+                    found_bc = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if found_bc {
+            return true;
+        }
+    }
+    false
+}
+
 /// Copies a static archive (`.a`, thinning to `arm64` if universal) to `dest` and retags every
 /// `arm64` Mach-O member's `LC_BUILD_VERSION` platform from `PLATFORM_IOS` (2) to
-/// `PLATFORM_IOSSIMULATOR` (7) in place without modifying the source archive.
-fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<usize> {
+/// `PLATFORM_IOSSIMULATOR` (7) in place without modifying the source archive (or recompiles LLVM
+/// bitcode members for `iphonesimulator` using `deployment_target` on full macOS builds).
+fn copy_and_retag_archive_for_ios_simulator(
+    src: &Path,
+    dest: &Path,
+    deployment_target: &str,
+    allow_bitcode_recompile: bool,
+) -> Result<usize> {
     let mut file =
         fs::File::open(src).with_context(|| format!("opening archive {}", src.display()))?;
     let file_len = file
@@ -3561,7 +3635,7 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
         arm64_slices
             .into_iter()
             .find(|&(off, sz)| {
-                ar_slice_is_retaggable_arm64(&mut file, off, sz)
+                ar_slice_is_retaggable_arm64(&mut file, off, sz, allow_bitcode_recompile)
                     && arm64_ar_slice_is_complete_against_peers(&mut file, off, sz, &peer_slices)
             })
             .with_context(|| {
@@ -3640,7 +3714,19 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
     }
 
     if has_bitcode {
-        return recompile_bitcode_arm64_archive_for_ios_simulator(src, dest, &data, &member_spans);
+        if !allow_bitcode_recompile {
+            bail!(
+                "LLVM bitcode archive {} cannot be recompiled outside full macOS Simulator builds",
+                src.display()
+            );
+        }
+        return recompile_bitcode_arm64_archive_for_ios_simulator(
+            src,
+            dest,
+            &data,
+            &member_spans,
+            deployment_target,
+        );
     }
 
     let mut retagged_members = 0usize;
@@ -3653,15 +3739,20 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
     Ok(retagged_members)
 }
 
-/// Recompiles LLVM bitcode members (and retags any Mach-O members) from an `arm64` static archive
-/// into native `arm64-apple-ios15.0-simulator` Mach-O objects and repacks them with `libtool`.
+/// Recompiles LLVM bitcode members (and retags any `arm64` Mach-O members) from an `arm64` static
+/// archive into native `arm64-apple-ios<deployment_target>-simulator` Mach-O objects and repacks
+/// them with `libtool`.
 fn recompile_bitcode_arm64_archive_for_ios_simulator(
     src: &Path,
     dest: &Path,
     ar_data: &[u8],
     member_spans: &[(usize, usize)],
+    deployment_target: &str,
 ) -> Result<usize> {
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BITCODE_RETAG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     if member_spans.is_empty() {
         bail!(
@@ -3669,15 +3760,16 @@ fn recompile_bitcode_arm64_archive_for_ios_simulator(
             src.display()
         );
     }
+    let seq = BITCODE_RETAG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir().join(format!(
         "unbound_ios_bc_retag_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        seq
     ));
+    let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)?;
+
+    let target_triple = ios_clang_target_triple(IosSdk::Simulator, deployment_target);
 
     let result = (|| -> Result<usize> {
         let mut work_items: Vec<(usize, PathBuf, PathBuf, bool)> =
@@ -3685,6 +3777,10 @@ fn recompile_bitcode_arm64_archive_for_ios_simulator(
         for (idx, &(start, end)) in member_spans.iter().enumerate() {
             let member = &ar_data[start..end];
             let is_bc = is_llvm_bitcode_magic(member);
+            if !is_bc && !is_macho64_arm64_member(member) {
+                // Skip non-object archive metadata members so `libtool -static` only sees object files.
+                continue;
+            }
             let in_path = tmp_dir.join(format!("m_{idx:04}.in"));
             let out_path = tmp_dir.join(format!("m_{idx:04}.o"));
             if is_bc {
@@ -3696,12 +3792,20 @@ fn recompile_bitcode_arm64_archive_for_ios_simulator(
             }
             work_items.push((idx, in_path, out_path, is_bc));
         }
+        if work_items.is_empty() {
+            bail!(
+                "no bitcode or arm64 Mach-O members found while recompiling {}",
+                src.display()
+            );
+        }
 
         let bc_errors: Vec<String> = work_items
             .par_iter()
             .filter(|(_, _, _, is_bc)| *is_bc)
             .filter_map(|(idx, in_path, out_path, _)| {
-                let status = Command::new("xcrun")
+                let mut cmd = Command::new("xcrun");
+                clear_xcode_phase_env(&mut cmd);
+                let status = cmd
                     .args([
                         "--sdk",
                         "iphonesimulator",
@@ -3709,7 +3813,7 @@ fn recompile_bitcode_arm64_archive_for_ios_simulator(
                         "-x",
                         "ir",
                         "-target",
-                        "arm64-apple-ios15.0-simulator",
+                        &target_triple,
                         "-O2",
                         "-Wno-override-module",
                         "-c",
@@ -3737,6 +3841,7 @@ fn recompile_bitcode_arm64_archive_for_ios_simulator(
         }
 
         let mut cmd = Command::new("xcrun");
+        clear_xcode_phase_env(&mut cmd);
         cmd.args(["libtool", "-static", "-o"]).arg(dest);
         for (_, _, out_path, _) in &work_items {
             cmd.arg(out_path);
@@ -4310,8 +4415,14 @@ pub(crate) fn generate_ios_xcode_project(
     // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
     let edm_ios = scan_edm4u_ios_pods_with_packages(&project_root, &project.packages)?;
     let deployment_target = edm_ios.effective_deployment_target(&base_deployment_target);
-    let (ios_plugins, skipped_sim_archives) =
-        scan_ios_plugins_with_skipped(&project_root, &project.packages, sdk, true)?;
+    let allow_bitcode_recompile = cfg!(target_os = "macos") && mode == IosBuildMode::FullMacOsBuild;
+    let (ios_plugins, mut skipped_sim_archives) = scan_ios_plugins_with_skipped(
+        &project_root,
+        &project.packages,
+        sdk,
+        true,
+        allow_bitcode_recompile,
+    )?;
     let google_service_plist = find_google_service_info_plist(&project_root);
 
     if !edm_ios.is_empty() {
@@ -4683,7 +4794,13 @@ pub(crate) fn generate_ios_xcode_project(
         fs::write(&podfile_path, podfile_contents)?;
     }
 
-    let mut staged_plugins = stage_ios_plugins(&xcode_dir, &ios_plugins)?;
+    let mut staged_plugins = stage_ios_plugins(
+        &xcode_dir,
+        &ios_plugins,
+        &deployment_target,
+        allow_bitcode_recompile,
+        &mut skipped_sim_archives,
+    )?;
     if sdk == IosSdk::Simulator && has_managed_aot && !skipped_sim_archives.is_empty() {
         let sim_stub = match mode {
             IosBuildMode::FullMacOsBuild => generate_sim_skipped_archive_stubs(
@@ -5719,6 +5836,13 @@ pub fn parse_unity_link_xml_into(xml: &str, out: &mut UnityLinkRules) {
     }
 }
 
+/// Returns true if a Unity `link.xml` `<type fullname="...">` pattern should be expanded to
+/// exact defined type names before NativeAOT trimming. Excludes whole-assembly `*` and leading
+/// nested wildcards (`*/Foo*`, `*+Foo*`) which trigger unbounded generic expansion in ILC.
+fn is_expandable_link_xml_wildcard(pat: &str) -> bool {
+    pat != "*" && pat.contains('*') && !pat.starts_with("*/") && !pat.starts_with("*+")
+}
+
 /// Scans `Assets/` and resolved UPM packages for Unity `link.xml` files (excluding `Editor/`,
 /// `Tests/`, and hidden directories).
 pub fn scan_unity_link_xml(
@@ -5927,9 +6051,6 @@ fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String
     (is_instantiable, bases)
 }
 
-/// Extracts all concrete, non-generic `[Serializable]` / `[System.Serializable]` class/struct
-/// full names declared in a C# source file (including nested types such as `Outer+Inner` and
-/// helper data types declared alongside a primary `MonoBehaviour`/`ScriptableObject`).
 fn extract_first_namespace(source: &str) -> Option<String> {
     for line in source.lines() {
         let code = line.split("//").next().unwrap_or(line).trim();
@@ -5952,6 +6073,10 @@ fn extract_first_namespace(source: &str) -> Option<String> {
     None
 }
 
+/// Extracts all non-static `[Serializable]` / `[System.Serializable]` class/struct full names
+/// declared in a C# source file (including generic arity suffixes like ``Foo`2``, abstract bases,
+/// nested types such as `Outer+Inner`, and helper data types declared alongside a primary
+/// `MonoBehaviour`/`ScriptableObject`).
 fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending_serializable = false;
@@ -8253,7 +8378,7 @@ fn compile_ios_scripts(
             let pats: Vec<String> = rule
                 .types
                 .keys()
-                .filter(|pat| *pat != "*" && pat.contains('*'))
+                .filter(|pat| is_expandable_link_xml_wildcard(pat))
                 .cloned()
                 .collect();
             if !pats.is_empty() {
@@ -8546,7 +8671,13 @@ struct StagedPlugin {
     framework_dependencies: Vec<String>,
 }
 
-fn stage_ios_plugins(xcode_dir: &Path, plugins: &[IosPluginEntry]) -> Result<Vec<StagedPlugin>> {
+fn stage_ios_plugins(
+    xcode_dir: &Path,
+    plugins: &[IosPluginEntry],
+    deployment_target: &str,
+    allow_bitcode_recompile: bool,
+    skipped_sim_archives: &mut Vec<PathBuf>,
+) -> Result<Vec<StagedPlugin>> {
     let plugins_root = xcode_dir.join("Libraries/Plugins");
     if plugins_root.exists() {
         fs::remove_dir_all(&plugins_root)?;
@@ -8571,7 +8702,23 @@ fn stage_ios_plugins(xcode_dir: &Path, plugins: &[IosPluginEntry]) -> Result<Vec
         if entry.source_path.is_dir() {
             copy_dir_recursive(&entry.source_path, &dest)?;
         } else if entry.retag_arm64_for_sim {
-            copy_and_retag_archive_for_ios_simulator(&entry.source_path, &dest)?;
+            if let Err(err) = copy_and_retag_archive_for_ios_simulator(
+                &entry.source_path,
+                &dest,
+                deployment_target,
+                allow_bitcode_recompile,
+            ) {
+                if archive_contains_llvm_bitcode(&entry.source_path) {
+                    eprintln!(
+                        "Warning: skipping LLVM bitcode archive '{}' for iphonesimulator (arm64) after recompilation failed: {err:#}",
+                        entry.rel_path
+                    );
+                    let _ = fs::remove_file(&dest);
+                    skipped_sim_archives.push(entry.source_path.clone());
+                    continue;
+                }
+                return Err(err);
+            }
         } else {
             fs::copy(&entry.source_path, &dest)?;
         }
@@ -12168,7 +12315,7 @@ PluginImporter:
         .unwrap();
 
         let (before, _) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false).unwrap();
         assert_eq!(before.len(), 1);
         assert!(
             before[0]
@@ -12189,7 +12336,7 @@ PluginImporter:
         .unwrap();
 
         let (after, _) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false).unwrap();
         assert_eq!(after.len(), 1);
         assert!(
             after[0]
@@ -12602,7 +12749,7 @@ end
         // Simulator scan keeps arm64-simulator directly, retags complete arm64 device archives
         // (both LC_BUILD_VERSION and legacy LC_VERSION_MIN_IPHONEOS), and skips x86_64-only.
         let (kept_sim, skipped_sim) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false).unwrap();
         assert_eq!(kept_sim.len(), 3);
         let sim_entry = kept_sim
             .iter()
@@ -12624,7 +12771,10 @@ end
         // Staging retagged device archives produces Simulator-compatible arm64 slices without
         // modifying the source archives.
         let staged_xcode = dir.join("StagedRetagXcode");
-        let staged_libs = stage_ios_plugins(&staged_xcode, &kept_sim).unwrap();
+        let mut staged_skipped = Vec::new();
+        let staged_libs =
+            stage_ios_plugins(&staged_xcode, &kept_sim, "15.0", false, &mut staged_skipped)
+                .unwrap();
         for lib in &staged_libs {
             assert!(binary_supports_ios_simulator_arm64(
                 &staged_xcode.join(&lib.xcode_rel_path),
@@ -12642,7 +12792,7 @@ end
 
         // Device builds keep all archives untouched (no simulator pruning or retagging).
         let (kept_dev, skipped_dev) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false).unwrap();
         assert_eq!(kept_dev.len(), 4);
         assert!(kept_dev.iter().all(|e| !e.retag_arm64_for_sim));
         assert!(skipped_dev.is_empty());
@@ -12913,17 +13063,17 @@ end
         .unwrap();
 
         assert_eq!(
-            find_sibling_iphoneos_arm64_archive(&sim_archive).as_deref(),
+            find_sibling_iphoneos_arm64_archive(&sim_archive, false).as_deref(),
             Some(dev_archive.as_path())
         );
         assert_eq!(
-            find_sibling_iphoneos_arm64_archive(&legacy_sim_archive).as_deref(),
+            find_sibling_iphoneos_arm64_archive(&legacy_sim_archive, false).as_deref(),
             Some(legacy_dev_archive.as_path())
         );
-        assert!(find_sibling_iphoneos_arm64_archive(&orphan_sim_archive).is_none());
+        assert!(find_sibling_iphoneos_arm64_archive(&orphan_sim_archive, false).is_none());
 
         let (kept, skipped) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false).unwrap();
         assert_eq!(kept.len(), 2);
         let audio = kept
             .iter()
@@ -12946,7 +13096,9 @@ end
         assert_eq!(skipped, vec![orphan_sim_archive]);
 
         let xcode_dir = dir.join("XcodeOut");
-        let staged = stage_ios_plugins(&xcode_dir, &kept).unwrap();
+        let mut staged_skipped = Vec::new();
+        let staged =
+            stage_ios_plugins(&xcode_dir, &kept, "15.0", false, &mut staged_skipped).unwrap();
         assert_eq!(staged.len(), 2);
         for lib in &staged {
             let staged_path = xcode_dir.join(&lib.xcode_rel_path);
@@ -13367,7 +13519,8 @@ ld: unresolved entries not found for architecture arm64
         )
         .unwrap();
 
-        let (kept, _) = scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true).unwrap();
+        let (kept, _) =
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false).unwrap();
         assert!(
             kept.iter()
                 .any(|p| p.rel_path.ends_with("IncludedBridge.mm"))
@@ -13846,12 +13999,10 @@ ld: unresolved entries not found for architecture arm64
             &bc_path,
             IosPluginKind::StaticLib
         ));
-        // On macOS it is recognized as retaggable/recompilable via `xcrun clang -x ir`;
-        // on non-macOS hosts it is not retaggable so cross-OS export stubs/skips cleanly.
-        assert_eq!(
-            archive_has_retaggable_iphoneos_arm64(&bc_path),
-            cfg!(target_os = "macos")
-        );
+        // Recognized as retaggable/recompilable only when `allow_bitcode_recompile` is enabled
+        // (full macOS builds), and rejected during portable `--export-xcode` (`false`).
+        assert!(archive_has_retaggable_iphoneos_arm64(&bc_path, true));
+        assert!(!archive_has_retaggable_iphoneos_arm64(&bc_path, false));
 
         // Control: regular arm64 iOS Simulator Mach-O archive is still accepted directly.
         let sim_obj = make_synthetic_macho64_object(
@@ -13869,5 +14020,15 @@ ld: unresolved entries not found for architecture arm64
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expandable_link_xml_wildcard_skips_leading_nested_wildcards() {
+        assert!(is_expandable_link_xml_wildcard("Example.Foo*"));
+        assert!(is_expandable_link_xml_wildcard("Example.Outer/Inner*"));
+        assert!(!is_expandable_link_xml_wildcard("*"));
+        assert!(!is_expandable_link_xml_wildcard("*/Foo*"));
+        assert!(!is_expandable_link_xml_wildcard("*+Foo*"));
+        assert!(!is_expandable_link_xml_wildcard("Example.ExactType"));
     }
 }

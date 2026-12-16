@@ -1837,8 +1837,13 @@ public static class BuildCallbacksHost
             string fullName = GetFullTypeName(reader, tdHandle);
             if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                 continue;
+#pragma warning disable SYSLIB0050 // Detecting [Serializable] metadata for Odin serializer parity.
+            bool isSerializable = (td.Attributes & TypeAttributes.Serializable) != 0;
+#pragma warning restore SYSLIB0050
+            bool isEnum = enumTypes.Contains((currentAsmName, fullName));
+            bool isInterface = (td.Attributes & TypeAttributes.Interface) != 0;
             bool isSeed = odinUnityBaseTypes.Contains(fullName)
-                || (td.Attributes & TypeAttributes.Serializable) != 0;
+                || (isSerializable && !isEnum && !isInterface);
             if (isSeed && visitedTypes.Add(fullName))
                 reachableTypes.Enqueue(fullName);
             List<OdinDecodedType>? typeFields = null;
@@ -1846,7 +1851,10 @@ public static class BuildCallbacksHost
             {
                 try
                 {
-                    var decoded = reader.GetFieldDefinition(fieldHandle).DecodeSignature(provider, null);
+                    var fd = reader.GetFieldDefinition(fieldHandle);
+                    if ((fd.Attributes & FieldAttributes.Static) != 0)
+                        continue;
+                    var decoded = fd.DecodeSignature(provider, null);
                     if (decoded != null)
                     {
                         typeFields ??= new List<OdinDecodedType>();
