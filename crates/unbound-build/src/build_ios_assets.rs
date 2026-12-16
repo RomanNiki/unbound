@@ -1680,7 +1680,7 @@ pub fn collect_serialize_reference_types(
     }
 
     fn try_extract_assembly_qualified_type(s: &str, out: &mut BTreeSet<(String, String)>) {
-        if !s.contains("Version=") {
+        if !s.contains(',') {
             return;
         }
         let s = s.trim();
@@ -1702,15 +1702,18 @@ pub fn collect_serialize_reference_types(
             return;
         };
         let type_raw = s[..c1].trim();
-        let after_type = s[c1 + 1..].trim_start();
-        let Some(c2) = after_type.find(',') else {
-            return;
+        let after_type = s[c1 + 1..].trim();
+        // Accept both 5-part (`Type, Asm, Version=...`) and 2-part (`Namespace.Type, Asm`)
+        // .NET assembly-qualified names used by `Type.GetType(...)`.
+        let (asm_raw, require_namespace_dot) = if let Some(c2) = after_type.find(',') {
+            let rest = after_type[c2 + 1..].trim_start();
+            if !rest.starts_with("Version=") {
+                return;
+            }
+            (after_type[..c2].trim(), false)
+        } else {
+            (after_type, true)
         };
-        let asm_raw = after_type[..c2].trim();
-        let rest = after_type[c2 + 1..].trim_start();
-        if !rest.starts_with("Version=") {
-            return;
-        }
         let asm_clean =
             if asm_raw.len() >= 4 && asm_raw[asm_raw.len() - 4..].eq_ignore_ascii_case(".dll") {
                 &asm_raw[..asm_raw.len() - 4]
@@ -1726,6 +1729,7 @@ pub fn collect_serialize_reference_types(
         }
         let type_base = type_raw.split('[').next().unwrap_or(type_raw).trim();
         if type_base.is_empty()
+            || (require_namespace_dot && !type_base.contains('.'))
             || !type_base
                 .bytes()
                 .next()
@@ -2607,13 +2611,15 @@ MonoBehaviour:
   - serviceClass: Sample.Core.StateService, Sample.Core, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
   - serviceClass: Sample.Core.Outer+NestedService, Sample.Core.dll, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null
   - serviceClass: Sample.Core.Box`1[[System.Int32, mscorlib]], Sample.Core, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
+  - shortClass: Sample.Consent.ConsentManager, Sample.Consent
+  - plainPhrase: Hello, World
   - label: Not a type, just a note, Version=1
   - empty: ""
 "#;
         let aqn_docs = unbound_yaml::parse_documents(aqn_yaml).unwrap();
         let mut aqn_out = BTreeSet::new();
         collect_serialize_reference_types(&aqn_docs, &mut aqn_out);
-        assert_eq!(aqn_out.len(), 3);
+        assert_eq!(aqn_out.len(), 4);
         assert!(aqn_out.contains(&(
             "Sample.Core".to_string(),
             "Sample.Core.StateService".to_string(),
@@ -2622,7 +2628,11 @@ MonoBehaviour:
             "Sample.Core".to_string(),
             "Sample.Core.Outer/NestedService".to_string(),
         )));
-        assert!(aqn_out.contains(&("Sample.Core".to_string(), "Sample.Core.Box`1".to_string(),)));
+        assert!(aqn_out.contains(&("Sample.Core".to_string(), "Sample.Core.Box`1".to_string())));
+        assert!(aqn_out.contains(&(
+            "Sample.Consent".to_string(),
+            "Sample.Consent.ConsentManager".to_string(),
+        )));
     }
 
     #[test]
