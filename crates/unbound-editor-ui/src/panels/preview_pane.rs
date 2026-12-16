@@ -229,6 +229,7 @@ pub fn show(
                 .fill(theme.chrome)
                 .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let footer = format_preview_footer(&state.asset_preview, kind);
                         ui.add(
@@ -313,15 +314,23 @@ fn mini_toggle_btn(ui: &mut Ui, theme: &Theme, label: &str, active: bool) -> boo
 }
 
 fn show_texture_toolbar(ui: &mut Ui, theme: &Theme, pv: &mut AssetPreviewState) {
+    let compact = ui.available_width() < 320.;
+    if compact {
+        ui.spacing_mut().button_padding.x = 4.;
+    }
     let max_mip = pv.info.mip_count.saturating_sub(1);
     if max_mip > 0 {
-        ui.spacing_mut().slider_width = (ui.available_width() - 238.).clamp(32., 110.);
         let mut mip = pv.mip_level.min(max_mip);
-        ui.add(
-            egui::Slider::new(&mut mip, 0..=max_mip)
-                .text("Mip")
-                .show_value(true),
-        );
+        if compact {
+            ui.add(
+                egui::DragValue::new(&mut mip)
+                    .range(0..=max_mip)
+                    .prefix("Mip "),
+            );
+        } else {
+            ui.spacing_mut().slider_width = (ui.available_width() - 260.).clamp(32., 110.);
+            ui.add(egui::Slider::new(&mut mip, 0..=max_mip).text("Mip"));
+        }
         pv.mip_level = mip;
     }
     for (mask, lbl) in [

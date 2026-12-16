@@ -1132,11 +1132,40 @@ fn preview_header_controls_canvas_and_footer_fit_reserved_space() {
             let out = d.stable();
             let title = label_rect(&out, "Map.png");
             let button = label_rect(&out, "RGBA");
+            assert!(button.left() >= 9., "channel control {button:?}");
+            let mut mip_visible = false;
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    if (button.center().y - r.center().y).abs() < 6. {
+                        mip_visible |= t.galley.text().starts_with("Mip");
+                        assert!(
+                            r.left() >= 9. && r.right() <= d.width - 9.,
+                            "{} at {r:?}",
+                            t.galley.text()
+                        );
+                    }
+                }
+            }
+            assert!(
+                mip_visible,
+                "missing mip control in {:?}",
+                collect_shape_texts(&out)
+            );
+            assert!(out.shapes.iter().all(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.intersects(button) && r.rect.height() <= 24. =>
+                    r.rect.left() >= 0.,
+                _ => true,
+            }));
             assert!(title.bottom() <= button.top() && button.bottom() < height - 16.);
             let canvas = label_rect(&out, "Rendering GPU preview...");
             assert!(canvas.top() > button.bottom() && canvas.bottom() <= height);
             if height > 100. {
                 let footer = label_rect(&out, "Texture Preview");
+                assert!(
+                    footer.left() >= 8. && footer.right() <= d.width - 8.,
+                    "footer {footer:?}"
+                );
                 assert!(footer.bottom() <= height && footer.top() > button.bottom() + 80.);
             }
             if height > 100. && scale == 2 {
