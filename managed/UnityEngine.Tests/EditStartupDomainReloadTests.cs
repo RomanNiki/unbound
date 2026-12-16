@@ -3087,13 +3087,17 @@ public sealed class AlcQueryClosure
             public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
         }
 
-        static byte[] CompileCollectibleAssembly(string name, string source)
+        static byte[] CompileCollectibleAssembly(string name, string source, params string[] extraRefDlls)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
             var refs = new List<Microsoft.CodeAnalysis.MetadataReference>();
             foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
                 if (!a.IsDynamic && !string.IsNullOrEmpty(a.Location) && File.Exists(a.Location))
                     refs.Add(Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(a.Location));
+            if (extraRefDlls != null)
+                foreach (var dll in extraRefDlls)
+                    if (!string.IsNullOrEmpty(dll))
+                        refs.Add(Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(dll));
             var comp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
                 name,
                 new[] { tree },
@@ -3271,43 +3275,79 @@ public static class ToolbarExtenderProbe
                 File.WriteAllBytes(scriptDllV1, CompileCollectibleAssembly(scriptName, "public static class ScriptMarker { public static int Version => 1; }"));
                 File.WriteAllBytes(scriptDllV2, CompileCollectibleAssembly(scriptName, "public static class ScriptMarker { public static int Version => 2; }"));
 
+                // Control plugin that directly references the compiled script assembly.
+                string depPluginName = "ScriptDepPlugin_" + Guid.NewGuid().ToString("N");
+                string depPluginDll = Path.Combine(tempDir, depPluginName + ".dll");
+                File.WriteAllBytes(depPluginDll, CompileCollectibleAssembly(
+                    depPluginName,
+                    "public static class DepPluginMarker { public static int ReadScriptVersion() => ScriptMarker.Version; }",
+                    scriptDllV1));
+
                 var v1List = new List<GameAssembly>
                 {
                     new GameAssembly { Name = pluginName, Dll = pluginDll, PluginGuid = "11111111111111111111111111111111", SourcePath = "Assets/Plugins/UnchangedPlugin.dll" },
+                    new GameAssembly { Name = depPluginName, Dll = depPluginDll, PluginGuid = "22222222222222222222222222222222", SourcePath = "Assets/Plugins/ScriptDepPlugin.dll" },
                     new GameAssembly { Name = scriptName, Dll = scriptDllV1, SourcePath = "Assets/ScriptMarker.cs", Sources = new[] { "Assets/ScriptMarker.cs" } },
                 };
-                GameDomain.Load(v1List, facadeDir: null, collectible: true);
-                var layoutField = typeof(GameDomain).GetField("s_LastLoadLayoutHash", BindingFlags.Static | BindingFlags.NonPublic);
-                Assert.NotNull(layoutField);
-                string layoutV1 = (string)layoutField!.GetValue(null);
-                Assert.False(string.IsNullOrEmpty(layoutV1));
-
-                // Incremental script edit moves the compiled script DLL to a new content-hashed path.
-                var v2List = new List<GameAssembly>
+                var prevFilter = GameDomain.ImageFilter;
+                int filterCalls = 0;
+                GameDomain.ImageFilter = (bytes, pdb) => { System.Threading.Interlocked.Increment(ref filterCalls); return (bytes, pdb); };
+                try
                 {
-                    new GameAssembly { Name = pluginName, Dll = pluginDll, PluginGuid = "11111111111111111111111111111111", SourcePath = "Assets/Plugins/UnchangedPlugin.dll" },
-                    new GameAssembly { Name = scriptName, Dll = scriptDllV2, SourcePath = "Assets/ScriptMarker.cs", Sources = new[] { "Assets/ScriptMarker.cs" } },
-                };
-                bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true, v2List);
-                Assert.True(collected);
-                string layoutV2 = (string)layoutField.GetValue(null);
-                Assert.Equal(layoutV1, layoutV2);
-                var reloadedScript = GameDomain.Find(scriptName);
-                Assert.NotNull(reloadedScript);
-                int ver = (int)reloadedScript.GetType("ScriptMarker", throwOnError: true)!.GetProperty("Version")!.GetValue(null)!;
-                Assert.Equal(2, ver);
+                    GameDomain.Load(v1List, facadeDir: null, collectible: true);
+                    var layoutField = typeof(GameDomain).GetField("s_LastLoadLayoutHash", BindingFlags.Static | BindingFlags.NonPublic);
+                    var resolvedField = typeof(GameDomain).GetField("s_LastLoadResolved", BindingFlags.Static | BindingFlags.NonPublic);
+                    Assert.NotNull(layoutField);
+                    Assert.NotNull(resolvedField);
+                    string layoutV1 = (string)layoutField!.GetValue(null);
+                    Assert.False(string.IsNullOrEmpty(layoutV1));
 
-                // Control: adding a new script assembly changes the layout hash so plugin caches re-validate.
-                string extraName = "ExtraScript_" + Guid.NewGuid().ToString("N");
-                string extraDll = Path.Combine(tempDir, extraName + ".dll");
-                File.WriteAllBytes(extraDll, CompileCollectibleAssembly(extraName, "public static class ExtraMarker { }"));
-                var v3List = new List<GameAssembly>(v2List)
+                    // Incremental script edit moves the compiled script DLL to a new content-hashed path
+                    // while leaving scriptDllV1 untouched on disk.
+                    Assert.True(File.Exists(scriptDllV1));
+                    filterCalls = 0;
+                    var v2List = new List<GameAssembly>
+                    {
+                        new GameAssembly { Name = pluginName, Dll = pluginDll, PluginGuid = "11111111111111111111111111111111", SourcePath = "Assets/Plugins/UnchangedPlugin.dll" },
+                        new GameAssembly { Name = depPluginName, Dll = depPluginDll, PluginGuid = "22222222222222222222222222222222", SourcePath = "Assets/Plugins/ScriptDepPlugin.dll" },
+                        new GameAssembly { Name = scriptName, Dll = scriptDllV2, SourcePath = "Assets/ScriptMarker.cs", Sources = new[] { "Assets/ScriptMarker.cs" } },
+                    };
+                    bool collected = EditStartupDomainReload.ReloadInProcess(collectible: true, v2List);
+                    Assert.True(collected);
+                    string layoutV2 = (string)layoutField.GetValue(null);
+                    Assert.Equal(layoutV1, layoutV2);
+                    // Unrelated plugin reused its cache; rebuilt script + script-dependent plugin adapted (2 calls, not 3).
+                    Assert.Equal(2, filterCalls);
+
+                    var resolvedDict = (System.Collections.IDictionary)resolvedField!.GetValue(null)!;
+                    var depEntry = resolvedDict[Path.GetFullPath(depPluginDll)];
+                    Assert.NotNull(depEntry);
+                    var depStamps = (List<(string FullPath, long Length, long LastWriteTicks)>)depEntry!.GetType()
+                        .GetField("DependencyStamps", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(depEntry)!;
+                    Assert.Contains(depStamps, s => string.Equals(s.FullPath, Path.GetFullPath(scriptDllV2), StringComparison.Ordinal));
+                    Assert.DoesNotContain(depStamps, s => string.Equals(s.FullPath, Path.GetFullPath(scriptDllV1), StringComparison.Ordinal));
+
+                    var reloadedScript = GameDomain.Find(scriptName);
+                    Assert.NotNull(reloadedScript);
+                    int ver = (int)reloadedScript.GetType("ScriptMarker", throwOnError: true)!.GetProperty("Version")!.GetValue(null)!;
+                    Assert.Equal(2, ver);
+
+                    // Control: adding a new script assembly changes the layout hash so plugin caches re-validate.
+                    string extraName = "ExtraScript_" + Guid.NewGuid().ToString("N");
+                    string extraDll = Path.Combine(tempDir, extraName + ".dll");
+                    File.WriteAllBytes(extraDll, CompileCollectibleAssembly(extraName, "public static class ExtraMarker { }"));
+                    var v3List = new List<GameAssembly>(v2List)
+                    {
+                        new GameAssembly { Name = extraName, Dll = extraDll, SourcePath = "Assets/ExtraMarker.cs", Sources = new[] { "Assets/ExtraMarker.cs" } },
+                    };
+                    EditStartupDomainReload.ReloadInProcess(collectible: true, v3List);
+                    string layoutV3 = (string)layoutField.GetValue(null);
+                    Assert.NotEqual(layoutV2, layoutV3);
+                }
+                finally
                 {
-                    new GameAssembly { Name = extraName, Dll = extraDll, SourcePath = "Assets/ExtraMarker.cs", Sources = new[] { "Assets/ExtraMarker.cs" } },
-                };
-                EditStartupDomainReload.ReloadInProcess(collectible: true, v3List);
-                string layoutV3 = (string)layoutField.GetValue(null);
-                Assert.NotEqual(layoutV2, layoutV3);
+                    GameDomain.ImageFilter = prevFilter;
+                }
             }
             finally
             {

@@ -2402,7 +2402,7 @@ namespace Unbound.Runtime
                     if (missingPrefabInstanceIds != null && d.Body.Get("m_PrefabInstance") is YText piRef)
                     {
                         long piId = ParseFileId(piRef);
-                        if (piId != 0 && missingPrefabInstanceIds.Contains(piId))
+                        if (piId != 0 && missingPrefabInstanceIds.Contains(piId) && !m_KnownObjects.ContainsKey(d.FileId))
                         {
                             m_Out[d.FileId] = Clone(d);
                             continue;

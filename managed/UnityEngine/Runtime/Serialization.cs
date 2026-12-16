@@ -745,6 +745,7 @@ namespace Unbound.Runtime
         bool m_Nested, m_EngineOwned;
         Object m_MissingOwner;
         List<MissingPathSegment> m_MissingPath;
+        int m_MissingPathStart;
 
         /// <summary>The placeholder of an unassigned reference read now, or null.</summary>
         Object Unassigned(Type type) =>
@@ -756,9 +757,9 @@ namespace Unbound.Runtime
             if (owner == null) return;
             var reference = node.AsRef();
             if (!reference.IsNull && (object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
-                MissingReferences.Record(owner, MissingReferences.FormatPath(m_MissingPath, leafName), reference);
+                MissingReferences.Record(owner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, leafName), reference);
             else if (MissingReferences.HasAny(owner))
-                MissingReferences.Clear(owner, MissingReferences.FormatPath(m_MissingPath, leafName));
+                MissingReferences.Clear(owner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, leafName));
         }
 
         internal void ReadFields(object target, Type type, YNode map, int depth, bool guiStatePayload = false, YNode modLayers = null)
@@ -769,11 +770,12 @@ namespace Unbound.Runtime
             if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
             Object prevOwner = m_MissingOwner;
-            List<MissingPathSegment> prevPath = m_MissingPath;
+            int prevPathStart = m_MissingPathStart;
+            int prevPathCount = m_MissingPath?.Count ?? 0;
             if (depth == 0)
             {
                 m_MissingOwner = target as Object;
-                m_MissingPath = null;
+                m_MissingPathStart = prevPathCount;
             }
             m_Nested = depth > 0;
             m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
@@ -784,8 +786,10 @@ namespace Unbound.Runtime
                 m_EngineOwned = wasEngineOwned;
                 if (depth == 0)
                 {
+                    if (m_MissingPath != null && m_MissingPath.Count > prevPathCount)
+                        m_MissingPath.RemoveRange(prevPathCount, m_MissingPath.Count - prevPathCount);
+                    m_MissingPathStart = prevPathStart;
                     m_MissingOwner = prevOwner;
-                    m_MissingPath = prevPath;
                 }
             }
         }
@@ -910,7 +914,7 @@ namespace Unbound.Runtime
                     {
                         resolved = Unassigned(fieldType);
                         if (m_MissingOwner != null && MissingReferences.HasAny(m_MissingOwner))
-                            MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name));
+                            MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name));
                     }
                     else
                     {
@@ -919,9 +923,9 @@ namespace Unbound.Runtime
                         if (m_MissingOwner != null)
                         {
                             if ((object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
-                                MissingReferences.Record(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name), reference);
+                                MissingReferences.Record(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name), reference);
                             else if (MissingReferences.HasAny(m_MissingOwner))
-                                MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, member.Name));
+                                MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name));
                         }
                     }
                     ((Action<object, object>)del)(target, resolved);
@@ -983,7 +987,9 @@ namespace Unbound.Runtime
                     if (TryReadAndSetFast(target, member, node))
                         continue;
                     var existing = NeedsExistingValue(member.Shape) ? member.Field.GetValue(target) : null;
-                    bool pushPath = m_MissingOwner != null && (SerializationRules.IsComposite(member.Shape) || member.Shape == Shape.Array || member.Shape == Shape.List);
+                    bool pushPath = m_MissingOwner != null && (SerializationRules.IsComposite(member.Shape)
+                        || ((member.Shape == Shape.Array || member.Shape == Shape.List)
+                            && (member.ElementShape == Shape.UnityObject || SerializationRules.IsComposite(member.ElementShape))));
                     if (pushPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = member.Name, Index = -1 });
                     object value;
                     try
@@ -1273,7 +1279,24 @@ namespace Unbound.Runtime
             var instance = SerializationRules.Create(type);
             m_ManagedReferences[rid] = instance;
             ManagedReferenceIds.Remember(instance, rid);
-            ReadFields(instance, type, found.Get("data"), 1);
+            // ManagedReference payloads are serialized under `references.RefIds`, not as inline
+            // fields on the outer UnityEngine.Object; suspend outer missing-ref tracking so an
+            // unresolved asset ref inside a [SerializeReference] object cannot alias a root field.
+            Object prevOwner = m_MissingOwner;
+            int prevStart = m_MissingPathStart;
+            int prevCount = m_MissingPath?.Count ?? 0;
+            m_MissingOwner = null;
+            try
+            {
+                ReadFields(instance, type, found.Get("data"), 1);
+            }
+            finally
+            {
+                if (m_MissingPath != null && m_MissingPath.Count > prevCount)
+                    m_MissingPath.RemoveRange(prevCount, m_MissingPath.Count - prevCount);
+                m_MissingPathStart = prevStart;
+                m_MissingOwner = prevOwner;
+            }
             if (instance is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
             return instance;
         }
@@ -2475,11 +2498,11 @@ namespace Unbound.Runtime
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>> s_Unresolved =
             new System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>>();
 
-        internal static string FormatPath(List<MissingPathSegment> prefix, string leafName)
+        internal static string FormatPath(List<MissingPathSegment> prefix, int startIndex, string leafName)
         {
-            if (prefix == null || prefix.Count == 0) return leafName ?? "";
+            if (prefix == null || startIndex >= prefix.Count) return leafName ?? "";
             var sb = new System.Text.StringBuilder(32);
-            for (int i = 0; i < prefix.Count; i++)
+            for (int i = startIndex; i < prefix.Count; i++)
             {
                 var seg = prefix[i];
                 if (seg.Index >= 0)

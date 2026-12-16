@@ -730,11 +730,19 @@ namespace UnityEngine.Tests
             public Texture2D m_Icon;
         }
 
+        [Serializable]
+        sealed class ManagedRefMissingIconPayload
+        {
+            public Texture2D m_Icon;
+        }
+
         sealed class NestedMissingRefProbeBehaviour : MonoBehaviour
         {
+            public Texture2D m_Icon;
             public NestedMissingFontHolder m_FontData = new NestedMissingFontHolder();
             public NestedMissingStructHolder m_StructData;
             public List<Texture2D> m_Textures = new List<Texture2D>();
+            [SerializeReference] public ManagedRefMissingIconPayload m_ManagedPayload;
         }
 
         [Fact]
@@ -746,25 +754,39 @@ namespace UnityEngine.Tests
                 var mb = go.AddComponent<NestedMissingRefProbeBehaviour>();
                 var doc = UnityYamlText.Parse(
                     "--- !u!114 &1\nMonoBehaviour:\n"
+                    + "  m_Icon: {fileID: 0}\n"
                     + "  m_FontData:\n"
                     + "    m_Font: {fileID: 12800000, guid: 2761556540dbc3140ac251b9fd74d14b, type: 3}\n"
                     + "    m_FontSize: 80\n"
                     + "  m_StructData:\n"
                     + "    m_Icon: {fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n"
                     + "  m_Textures:\n"
-                    + "  - {fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n")[0];
+                    + "  - {fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n"
+                    + "  m_ManagedPayload:\n"
+                    + "    rid: 100\n"
+                    + "  references:\n"
+                    + "    version: 2\n"
+                    + "    RefIds:\n"
+                    + "    - rid: 100\n"
+                    + "      type: {class: SceneSaveWriterTests/ManagedRefMissingIconPayload, ns: UnityEngine.Tests, asm: UnityEngine.Tests}\n"
+                    + "      data:\n"
+                    + "        m_Icon: {fileID: 2800000, guid: cccccccccccccccccccccccccccccccc, type: 3}\n")[0];
                 var reader = new Unbound.Runtime.YamlReader(new NullRefResolver());
                 reader.ReadScriptObject(mb, doc.Body.ToNode());
+                Assert.True(mb.m_Icon == null);
                 Assert.True(mb.m_FontData.m_Font == null);
                 Assert.Equal(80, mb.m_FontData.m_FontSize);
                 Assert.True(mb.m_StructData.m_Icon == null);
                 Assert.Single(mb.m_Textures);
                 Assert.True(mb.m_Textures[0] == null);
+                Assert.NotNull(mb.m_ManagedPayload);
 
                 var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [go] = 1, [mb] = 2 };
 
-                // Unmodified nested class, struct, and list elements preserve their unresolved GUIDs.
+                // Unmodified nested class, struct, and list elements preserve their unresolved GUIDs,
+                // while an unresolved ref inside [SerializeReference] does not alias the root m_Icon field.
                 var preserved = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
+                Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(preserved.Get("m_Icon")));
                 Assert.Equal(
                     "{fileID: 12800000, guid: 2761556540dbc3140ac251b9fd74d14b, type: 3}",
                     UnityYamlText.FlowText(preserved.Get("m_FontData").Get("m_Font")));

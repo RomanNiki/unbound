@@ -408,18 +408,20 @@ namespace Unbound.Runtime
             Object m_MissingOwner;
             bool m_TrackMissing;
             List<MissingPathSegment> m_MissingPath;
+            int m_MissingPathStart;
 
             internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
             {
                 bool isRoot = obj is Object;
                 Object prevOwner = m_MissingOwner;
                 bool prevTrack = m_TrackMissing;
-                List<MissingPathSegment> prevPath = m_MissingPath;
+                int prevPathStart = m_MissingPathStart;
+                int prevPathCount = m_MissingPath?.Count ?? 0;
                 if (isRoot)
                 {
                     m_MissingOwner = (Object)obj;
                     m_TrackMissing = MissingReferences.HasAny(m_MissingOwner);
-                    m_MissingPath = null;
+                    m_MissingPathStart = prevPathCount;
                 }
                 try
                 {
@@ -434,7 +436,7 @@ namespace Unbound.Runtime
                         }
                         if (m_TrackMissing && member.Shape == Shape.UnityObject)
                         {
-                            var path = MissingReferences.FormatPath(m_MissingPath, member.Name);
+                            var path = MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name);
                             if (value is Object liveObj && liveObj != null)
                                 MissingReferences.Clear(m_MissingOwner, path);
                             else if (MissingReferences.TryGet(m_MissingOwner, path, out var unresolved))
@@ -450,9 +452,11 @@ namespace Unbound.Runtime
                 {
                     if (isRoot)
                     {
+                        if (m_MissingPath != null && m_MissingPath.Count > prevPathCount)
+                            m_MissingPath.RemoveRange(prevPathCount, m_MissingPath.Count - prevPathCount);
+                        m_MissingPathStart = prevPathStart;
                         m_MissingOwner = prevOwner;
                         m_TrackMissing = prevTrack;
-                        m_MissingPath = prevPath;
                     }
                 }
             }
@@ -537,7 +541,7 @@ namespace Unbound.Runtime
                             {
                                 if (trackList && elementShape == Shape.UnityObject)
                                 {
-                                    var path = MissingReferences.FormatPath(m_MissingPath, null);
+                                    var path = MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, null);
                                     if (list[i] is Object liveEl && liveEl != null)
                                         MissingReferences.Clear(m_MissingOwner, path);
                                     else if (MissingReferences.TryGet(m_MissingOwner, path, out var unresolvedEl))

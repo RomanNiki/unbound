@@ -1495,11 +1495,20 @@ namespace Unbound.Runtime
         }
 
         internal static readonly MainThreadContext Instance = new MainThreadContext();
+        static readonly DomainSynchronizationContext s_DisposedContext = CreateDisposedContext();
         readonly Queue<(SendOrPostCallback Callback, object State, int Generation, ManualResetEventSlim CancelSignal)> m_Queue =
             new Queue<(SendOrPostCallback, object, int, ManualResetEventSlim)>();
         readonly object m_Lock = new object();
         volatile DomainSynchronizationContext m_CurrentDomainContext;
         int m_ActiveGeneration;
+        int m_MaxDeactivatedGeneration;
+
+        static DomainSynchronizationContext CreateDisposedContext()
+        {
+            var ctx = new DomainSynchronizationContext(null, 0);
+            ctx.Dispose();
+            return ctx;
+        }
 
         internal SynchronizationContext GetCurrentDomainContext()
         {
@@ -1510,6 +1519,8 @@ namespace Unbound.Runtime
                 return existing;
             lock (m_Lock)
             {
+                if (gen <= m_MaxDeactivatedGeneration)
+                    return s_DisposedContext;
                 if (m_CurrentDomainContext == null || m_CurrentDomainContext.Generation != gen || m_CurrentDomainContext.IsDisposed)
                 {
                     m_CurrentDomainContext?.Dispose();
@@ -1581,6 +1592,8 @@ namespace Unbound.Runtime
             List<ManualResetEventSlim> canceled = null;
             lock (m_Lock)
             {
+                if (oldGeneration > m_MaxDeactivatedGeneration)
+                    m_MaxDeactivatedGeneration = oldGeneration;
                 if (m_ActiveGeneration == oldGeneration)
                     m_ActiveGeneration = 0;
                 if (m_CurrentDomainContext != null && m_CurrentDomainContext.Generation == oldGeneration)

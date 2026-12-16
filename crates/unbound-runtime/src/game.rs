@@ -478,25 +478,80 @@ pub struct Game {
     /// Metadata stamps of package/version files used to detect when `Project::open_with_options`
     /// must re-resolve packages during `edit_compile_and_reload`.
     packages_manifest_stamp: Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>,
+    /// Metadata stamps of `.dll` plugin binaries and their `.meta` files in `AssetDb` used to
+    /// detect plugin additions, removals, in-place overwrites, or `PluginImporter` edits regardless
+    /// of prior `AssetDatabase.Refresh()` calls.
+    plugin_dll_stamp: Vec<(
+        String,
+        Option<(u64, std::time::SystemTime)>,
+        Option<(u64, std::time::SystemTime)>,
+    )>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)))
 }
 
 fn packages_manifest_stamp(
-    root: &std::path::Path,
+    project: &Project,
 ) -> Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)> {
-    [
-        root.join("Packages/manifest.json"),
-        root.join("Packages/packages-lock.json"),
-        root.join("ProjectSettings/ProjectVersion.txt"),
-        root.join("Packages"),
-    ]
-    .into_iter()
-    .map(|path| {
-        let meta = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| Some((m.len(), m.modified().ok()?)));
-        (path, meta)
-    })
-    .collect()
+    let mut paths = vec![
+        project.root.join("Packages/manifest.json"),
+        project.root.join("Packages/packages-lock.json"),
+        project.root.join("ProjectSettings/ProjectVersion.txt"),
+        project.root.join("Packages"),
+    ];
+    let mut pkg_jsons: Vec<std::path::PathBuf> = project
+        .packages
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.source,
+                unbound_project::PackageSource::Embedded | unbound_project::PackageSource::Local
+            )
+        })
+        .map(|p| p.root.join("package.json"))
+        .collect();
+    pkg_jsons.sort();
+    paths.extend(pkg_jsons);
+    paths
+        .into_iter()
+        .map(|path| {
+            let meta = file_stamp(&path);
+            (path, meta)
+        })
+        .collect()
+}
+
+fn plugin_dll_stamp(
+    db: &unbound_project::AssetDb,
+) -> Vec<(
+    String,
+    Option<(u64, std::time::SystemTime)>,
+    Option<(u64, std::time::SystemTime)>,
+)> {
+    let mut entries: Vec<(
+        String,
+        Option<(u64, std::time::SystemTime)>,
+        Option<(u64, std::time::SystemTime)>,
+    )> = db
+        .iter()
+        .filter(|asset| asset.path.to_ascii_lowercase().ends_with(".dll"))
+        .map(|asset| {
+            let mut meta_os = asset.file.as_os_str().to_os_string();
+            meta_os.push(".meta");
+            let meta_path = std::path::PathBuf::from(meta_os);
+            (
+                asset.path.clone(),
+                file_stamp(&asset.file),
+                file_stamp(&meta_path),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
 }
 
 fn filter_readonly_package_scripts(
@@ -622,7 +677,8 @@ impl Game {
         HIERARCHY_REVISION.fetch_add(1, Ordering::AcqRel);
         state::save_import_cache();
         let readonly_package_scripts = filter_readonly_package_scripts(&project, &scripts);
-        let packages_manifest_stamp = packages_manifest_stamp(&project.root);
+        let packages_manifest_stamp = packages_manifest_stamp(&project);
+        let plugin_dll_stamp = plugin_dll_stamp(&db);
         Ok(Self {
             runtime,
             options: options.clone(),
@@ -647,6 +703,7 @@ impl Game {
             cached_plugins: plugins,
             readonly_package_scripts,
             packages_manifest_stamp,
+            plugin_dll_stamp,
         })
     }
 
@@ -1105,10 +1162,11 @@ impl Game {
     /// Refreshes the native asset table, rescans the project's script graph, builds the
     /// compilation request and assembly metadata, and invokes managed `mcp-compile-reload`.
     pub fn edit_compile_and_reload(&mut self, reload: bool, force: bool) -> Result<Json> {
-        let changed = state::refresh_assets();
-        let current_stamp = packages_manifest_stamp(&self.project.root);
+        let _ = state::refresh_assets();
+        let current_stamp = packages_manifest_stamp(&self.project);
         let packages_changed = current_stamp != self.packages_manifest_stamp;
         let db = state::state().db();
+        let current_dll_stamp = plugin_dll_stamp(&db);
         let mut scanned: Vec<unbound_project::assemblies::ScannedScript>;
         if packages_changed {
             self.project =
@@ -1118,19 +1176,15 @@ impl Game {
             self.readonly_package_scripts =
                 filter_readonly_package_scripts(&self.project, &full_scripts);
             self.cached_plugins = plugins;
-            self.packages_manifest_stamp = current_stamp;
+            self.packages_manifest_stamp = packages_manifest_stamp(&self.project);
+            self.plugin_dll_stamp = current_dll_stamp;
             scanned = full_scripts;
         } else {
             self.project.settings = unbound_project::Settings::read(&self.project.root)?;
             apply_define_overrides(&mut self.project.settings);
-            let dll_changed = changed.iter().any(|entry| {
-                entry
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".dll"))
-            });
-            if dll_changed {
+            if current_dll_stamp != self.plugin_dll_stamp {
                 self.cached_plugins = crate::prepare_plugins(&self.project);
+                self.plugin_dll_stamp = current_dll_stamp;
             }
             scanned = self.project.mutable_scripts_from_db(&db);
             scanned.extend(self.readonly_package_scripts.iter().cloned());

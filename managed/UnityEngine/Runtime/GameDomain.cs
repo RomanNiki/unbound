@@ -909,6 +909,10 @@ namespace Unbound.Runtime
             }
 
             string layoutHash = ComputeLayoutHash(loadable, identityByAssembly, currentResolved);
+            var activeLoadablePaths = new HashSet<string>(loadable.Count, StringComparer.Ordinal);
+            foreach (var a in loadable)
+                if (currentResolved.TryGetValue(a, out var activeRes) && !string.IsNullOrEmpty(activeRes.FullPath))
+                    activeLoadablePaths.Add(activeRes.FullPath);
             bool memoryLayoutMatches = canReusePool && string.Equals(s_LastLoadLayoutHash, layoutHash, StringComparison.Ordinal);
             if (manifest != null && !string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal))
             {
@@ -919,11 +923,11 @@ namespace Unbound.Runtime
             {
                 if (!currentResolved.TryGetValue(a, out var res)) continue;
                 if (reusedFromMemory.TryGetValue(a, out var mem)
-                    && TryApplyMemoryResolvedEntry(a, mem, memoryLayoutMatches, res))
+                    && TryApplyMemoryResolvedEntry(a, mem, memoryLayoutMatches, activeLoadablePaths, res))
                     continue;
                 if (manifest != null && manifestCandidates.TryGetValue(a, out var entry) && entry.HasAdaptedInfo)
                 {
-                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, diskLayoutMatches, res)) continue;
+                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
                     manifest.Dirty = true;
                 }
                 else if (manifest != null && reusedFromMemory.ContainsKey(a)
@@ -931,7 +935,7 @@ namespace Unbound.Runtime
                     && fallbackEntry.Length == res.Length && fallbackEntry.LastWriteTicks == res.LastWriteTicks
                     && manifest.IsStampSafe(res.LastWriteTicks))
                 {
-                    if (TryApplyManifestAdaptedEntry(a, fallbackEntry, manifest, diskLayoutMatches, res)) continue;
+                    if (TryApplyManifestAdaptedEntry(a, fallbackEntry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
                     manifest.Dirty = true;
                 }
             }
@@ -1041,7 +1045,7 @@ namespace Unbound.Runtime
         }
 
         static bool TryApplyMemoryResolvedEntry(GameAssembly game, ResolvedAssemblyCache prev,
-            bool layoutMatches, ResolvedAssemblyCache target)
+            bool layoutMatches, HashSet<string> activeLoadablePaths, ResolvedAssemblyCache target)
         {
             if (prev.AdaptedPath == null || string.IsNullOrEmpty(prev.ContentHash)) return false;
             if (prev.AdaptedPath.Length > 0 && !File.Exists(prev.AdaptedPath)) return false;
@@ -1054,7 +1058,8 @@ namespace Unbound.Runtime
                     for (int i = 0; i < prev.DependencyStamps.Count; i++)
                     {
                         var dep = prev.DependencyStamps[i];
-                        if (!FileStampMatches(dep.FullPath, dep.Length, dep.LastWriteTicks))
+                        if (!activeLoadablePaths.Contains(dep.FullPath)
+                            || !FileStampMatches(dep.FullPath, dep.Length, dep.LastWriteTicks))
                             return false;
                     }
                 }
@@ -1085,7 +1090,7 @@ namespace Unbound.Runtime
         }
 
         static bool TryApplyManifestAdaptedEntry(GameAssembly game, AdaptedManifestEntry entry,
-            AdaptedManifest manifest, bool layoutMatches, ResolvedAssemblyCache target)
+            AdaptedManifest manifest, bool layoutMatches, HashSet<string> activeLoadablePaths, ResolvedAssemblyCache target)
         {
             bool isPlugin = game.PluginGuid != null;
             if (entry.IsPlugin != isPlugin) return false;
@@ -1098,7 +1103,8 @@ namespace Unbound.Runtime
                 {
                     foreach (var dep in entry.DependencyStamps)
                     {
-                        if (!manifest.IsStampSafe(dep.LastWriteTicks)
+                        if (!activeLoadablePaths.Contains(dep.FullPath)
+                            || !manifest.IsStampSafe(dep.LastWriteTicks)
                             || !FileStampMatches(dep.FullPath, dep.Length, dep.LastWriteTicks))
                             return false;
                     }
