@@ -12,13 +12,13 @@
 
 use crate::{
     bridge::{EditorBridge, EditorCameraPatch, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
-    state::{EditorState, ProfilerSample},
+    state::EditorState,
     theme::Theme,
     widgets::{self, IconKind},
 };
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
-    pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Margin, Rect, RichText, Sense, Stroke, Ui, pos2,
+    vec2,
 };
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -1539,13 +1539,28 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                     } else {
                                         theme.text_2
                                     };
-                                    if ui
-                                        .selectable_label(
-                                            is_sel,
-                                            RichText::new(label).size(10.5).monospace().color(col),
+                                    let row = ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                is_sel,
+                                                RichText::new(label)
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(col),
+                                            )
+                                            .truncate(),
                                         )
-                                        .clicked()
-                                    {
+                                        .on_hover_text(&ev.shader_name);
+                                    if is_sel {
+                                        let id = ui.scope_id().with("visible_draw");
+                                        if ui.data_mut(|d| d.get_temp::<u32>(id))
+                                            != Some(ev.event_index)
+                                        {
+                                            row.scroll_to_me(None);
+                                            ui.data_mut(|d| d.insert_temp(id, ev.event_index));
+                                        }
+                                    }
+                                    if row.clicked() {
                                         state.frame_debugger_selected_event = Some(ev.event_index);
                                         state.frame_debugger_step_limit =
                                             if ev.event_index >= snap.total_draws {
@@ -2049,401 +2064,431 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
 
     let mut commit_curve: Option<(usize, Vec<(f32, f32)>, &'static str)> = None;
 
-    ui.columns(2, |cols| {
-        // Left: Property Tracks List + Add Curve
-        egui::ScrollArea::vertical()
-            .id_salt("anim_curves_list")
-            .show(&mut cols[0], |ui| {
-                egui::Frame::NONE
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        section_heading(
-                            ui,
-                            &theme,
-                            &format!(
-                                "Properties ({}) · {:.2}s @ {:.0} fps",
-                                curves.len(),
-                                clip_length,
-                                sample_rate
-                            ),
-                        );
-                        for (i, c) in curves.iter().enumerate() {
-                            let sel = state.animation_selected_curve == i;
-                            let title = if c.relative_path.is_empty() {
-                                format!("{}.{}", c.short_type, c.property_name)
-                            } else {
-                                format!("{}: {}.{}", c.relative_path, c.short_type, c.property_name)
-                            };
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(sel, title).clicked() {
+    egui::ScrollArea::both()
+        .id_salt("animation_tracks")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let width = ui.available_width().max(540.);
+            let rail = (width * 0.31).clamp(226., 348.);
+            let row_h = 26.;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.;
+                ui.allocate_ui(vec2(rail, 0.), |ui| {
+                    ui.set_width(rail);
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 24.],
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Properties ({}) · {:.2}s @ {:.0} fps",
+                                        curves.len(),
+                                        clip_length,
+                                        sample_rate
+                                    ))
+                                    .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(6.);
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            for (i, c) in curves.iter().enumerate() {
+                                let sel = state.animation_selected_curve == i;
+                                let title = if c.relative_path.is_empty() {
+                                    format!("{}.{}", c.short_type, c.property_name)
+                                } else {
+                                    format!(
+                                        "{}: {}.{}",
+                                        c.relative_path, c.short_type, c.property_name
+                                    )
+                                };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), row_h],
+                                        egui::Button::selectable(sel, &title).truncate(),
+                                    )
+                                    .on_hover_text(format!("{} · {} keys", title, c.keys.len()))
+                                    .clicked()
+                                {
                                     state.animation_selected_curve = i;
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} keys", c.keys.len()))
-                                                .size(10.0)
-                                                .color(theme.text_3),
-                                        );
-                                    },
+                            }
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Add Property Curve")
+                                    .size(10.5)
+                                    .color(theme.text_3),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut new_prop)
+                                        .desired_width(130.0)
+                                        .hint_text("m_LocalPosition.x"),
                                 );
+                                if ui.small_button("+ Add").clicked() && !new_prop.trim().is_empty()
+                                {
+                                    let p = state.animation_clip_path.clone();
+                                    bridge.send_command(
+                                        NativeGuiCommand::AnimationClipSetCurve {
+                                            path: p.clone(),
+                                            patch: json!({
+                                                "path": p,
+                                                "relativePath": "",
+                                                "componentType": "Transform",
+                                                "propertyName": new_prop.trim(),
+                                                "keys": [
+                                                    { "time": 0.0, "value": 0.0 },
+                                                    { "time": 1.0, "value": 1.0 }
+                                                ]
+                                            }),
+                                        },
+                                        "Add Animation Curve",
+                                        RefreshFlags::NONE,
+                                    );
+                                }
                             });
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Add Property Curve")
-                                .size(10.5)
-                                .color(theme.text_3),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut new_prop)
-                                    .desired_width(130.0)
-                                    .hint_text("m_LocalPosition.x"),
-                            );
-                            if ui.small_button("+ Add").clicked() && !new_prop.trim().is_empty() {
-                                let p = state.animation_clip_path.clone();
-                                bridge.send_command(
-                                    NativeGuiCommand::AnimationClipSetCurve {
-                                        path: p.clone(),
-                                        patch: json!({
-                                            "path": p,
-                                            "relativePath": "",
-                                            "componentType": "Transform",
-                                            "propertyName": new_prop.trim(),
-                                            "keys": [
-                                                { "time": 0.0, "value": 0.0 },
-                                                { "time": 1.0, "value": 1.0 }
-                                            ]
-                                        }),
-                                    },
-                                    "Add Animation Curve",
-                                    RefreshFlags::NONE,
-                                );
-                            }
                         });
-                    });
-            });
+                });
 
-        // Right: Dopesheet OR Curves Editor
-        egui::ScrollArea::vertical()
-            .id_salt("anim_curve_editor")
-            .show(&mut cols[1], |ui| {
-                egui::Frame::NONE
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        // Interactive Time Ruler + Playhead Scrubber
-                        let ruler_w = ui.available_width().max(180.0);
-                        let (ruler_rect, ruler_resp) =
-                            ui.allocate_exact_size(vec2(ruler_w, 24.0), Sense::click_and_drag());
-                        if (ruler_resp.clicked() || ruler_resp.dragged())
-                            && let Some(pos) = ruler_resp.interact_pointer_pos()
-                        {
-                            let frac =
-                                ((pos.x - ruler_rect.left()) / ruler_rect.width()).clamp(0.0, 1.0);
-                            state.animation_playhead = frac * clip_length;
-                            state.animation_preview_active = true;
-                            need_sample_preview = true;
-                        }
-                        if ui.is_rect_visible(ruler_rect) {
-                            let painter = ui.painter().with_clip_rect(ruler_rect);
-                            painter.rect_filled(ruler_rect, CornerRadius::same(3), theme.chrome);
-                            let ticks = 10;
-                            for i in 0..=ticks {
-                                let frac = i as f32 / ticks as f32;
-                                let x = ruler_rect.left() + frac * ruler_rect.width();
-                                painter.line_segment(
-                                    [
-                                        pos2(x, ruler_rect.bottom() - 8.0),
-                                        pos2(x, ruler_rect.bottom()),
-                                    ],
-                                    Stroke::new(1.0, theme.border_strong),
-                                );
-                                if i % 2 == 0 {
-                                    painter.text(
-                                        pos2(x + 2.0, ruler_rect.top() + 8.0),
-                                        Align2::LEFT_CENTER,
-                                        format!("{:.2}s", frac * clip_length),
-                                        FontId::monospace(8.5),
-                                        theme.text_3,
-                                    );
-                                }
-                            }
-                            let ph_x = ruler_rect.left()
-                                + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
-                                    * ruler_rect.width();
-                            painter.line_segment(
-                                [
-                                    pos2(ph_x, ruler_rect.top()),
-                                    pos2(ph_x, ruler_rect.bottom()),
-                                ],
-                                Stroke::new(2.0, theme.sem_err),
-                            );
-                        }
-
-                        ui.add_space(6.0);
-
-                        if !state.animation_mode_curves {
-                            // ── Dopesheet View ───────────────────────────────────────
-                            let row_h = 22.0;
-                            let sheet_h = (curves.len().max(1) as f32 * row_h + 12.0).max(96.0);
-                            let (sheet_rect, sheet_resp) = ui.allocate_exact_size(
-                                vec2(ruler_w, sheet_h),
-                                Sense::click_and_drag(),
-                            );
-                            let painter = ui.painter().with_clip_rect(sheet_rect);
-                            painter.rect(
-                                sheet_rect,
-                                CornerRadius::same(4),
-                                theme.input,
-                                Stroke::new(1.0, theme.border),
-                                egui::StrokeKind::Inside,
-                            );
-
-                            for (ci, curve) in curves.iter().enumerate() {
-                                let y0 = sheet_rect.top() + 4.0 + ci as f32 * row_h;
-                                let cy = y0 + row_h * 0.5;
-                                if ci == state.animation_selected_curve {
-                                    painter.rect_filled(
-                                        Rect::from_min_size(
-                                            pos2(sheet_rect.left() + 1.0, y0),
-                                            vec2(sheet_rect.width() - 2.0, row_h),
-                                        ),
-                                        CornerRadius::ZERO,
-                                        Color32::from_rgba_unmultiplied(
-                                            theme.sem_prefab.r(),
-                                            theme.sem_prefab.g(),
-                                            theme.sem_prefab.b(),
-                                            28,
-                                        ),
-                                    );
-                                }
-                                painter.line_segment(
-                                    [
-                                        pos2(sheet_rect.left(), y0 + row_h),
-                                        pos2(sheet_rect.right(), y0 + row_h),
-                                    ],
-                                    Stroke::new(0.5, theme.border_subtle),
-                                );
-                                for (ki, (t, _)) in curve.keys.iter().enumerate() {
-                                    let kx = sheet_rect.left()
-                                        + (*t / clip_length).clamp(0.0, 1.0) * sheet_rect.width();
-                                    let is_sel = state.animation_selected_key == Some((ci, ki));
-                                    let r = 4.5_f32;
-                                    let diamond = vec![
-                                        pos2(kx, cy - r),
-                                        pos2(kx + r, cy),
-                                        pos2(kx, cy + r),
-                                        pos2(kx - r, cy),
-                                    ];
-                                    painter.add(egui::Shape::convex_polygon(
-                                        diamond,
-                                        if is_sel { theme.sem_warn } else { theme.sem_z },
-                                        Stroke::new(1.0, theme.text),
-                                    ));
-                                }
-                            }
-
-                            // Playhead vertical bar over dopesheet
-                            let ph_x = sheet_rect.left()
-                                + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
-                                    * sheet_rect.width();
-                            painter.line_segment(
-                                [
-                                    pos2(ph_x, sheet_rect.top()),
-                                    pos2(ph_x, sheet_rect.bottom()),
-                                ],
-                                Stroke::new(1.5, theme.sem_err),
-                            );
-
-                            // Click / Drag diamond to select or move keyframe
-                            if sheet_resp.clicked()
-                                && let Some(pp) = sheet_resp.interact_pointer_pos()
+                // Right: Dopesheet OR Curves Editor
+                ui.allocate_ui(vec2(width - rail - 1., 0.), |ui| {
+                    ui.set_width(width - rail - 1.);
+                    egui::Frame::NONE
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            // Interactive Time Ruler + Playhead Scrubber
+                            let ruler_w = ui.available_width().max(180.0);
+                            let (ruler_rect, ruler_resp) = ui
+                                .allocate_exact_size(vec2(ruler_w, 24.0), Sense::click_and_drag());
+                            let ruler_rect = ruler_rect.shrink2(vec2(6., 0.));
+                            if (ruler_resp.clicked() || ruler_resp.dragged())
+                                && let Some(pos) = ruler_resp.interact_pointer_pos()
                             {
-                                let mut hit = None;
+                                let frac = ((pos.x - ruler_rect.left()) / ruler_rect.width())
+                                    .clamp(0.0, 1.0);
+                                state.animation_playhead = frac * clip_length;
+                                state.animation_preview_active = true;
+                                need_sample_preview = true;
+                            }
+                            if ui.is_rect_visible(ruler_rect) {
+                                let painter = ui.painter().with_clip_rect(ruler_rect);
+                                painter.rect_filled(
+                                    ruler_rect,
+                                    CornerRadius::same(3),
+                                    theme.chrome,
+                                );
+                                let ticks = ((ruler_rect.width() / 76.) as i32).clamp(2, 12) * 2;
+                                for i in 0..=ticks {
+                                    let frac = i as f32 / ticks as f32;
+                                    let x = ruler_rect.left() + frac * ruler_rect.width();
+                                    painter.line_segment(
+                                        [
+                                            pos2(x, ruler_rect.bottom() - 8.0),
+                                            pos2(x, ruler_rect.bottom()),
+                                        ],
+                                        Stroke::new(1.0, theme.border_strong),
+                                    );
+                                    if i % 2 == 0 {
+                                        painter.text(
+                                            pos2(x, ruler_rect.top() + 8.0),
+                                            if i == 0 {
+                                                Align2::LEFT_CENTER
+                                            } else if i == ticks {
+                                                Align2::RIGHT_CENTER
+                                            } else {
+                                                Align2::CENTER_CENTER
+                                            },
+                                            format!("{:.2}s", frac * clip_length),
+                                            FontId::monospace(11.),
+                                            theme.text_3,
+                                        );
+                                    }
+                                }
+                                let ph_x = ruler_rect.left()
+                                    + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
+                                        * ruler_rect.width();
+                                painter.line_segment(
+                                    [
+                                        pos2(ph_x, ruler_rect.top()),
+                                        pos2(ph_x, ruler_rect.bottom()),
+                                    ],
+                                    Stroke::new(2.0, theme.sem_err),
+                                );
+                            }
+
+                            ui.add_space(6.0);
+
+                            if !state.animation_mode_curves {
+                                // ── Dopesheet View ───────────────────────────────────────
+
+                                let sheet_h = (curves.len().max(1) as f32 * row_h + 12.0).max(96.0);
+                                let (sheet_rect, sheet_resp) = ui.allocate_exact_size(
+                                    vec2(ruler_w, sheet_h),
+                                    Sense::click_and_drag(),
+                                );
+                                let painter = ui.painter().with_clip_rect(sheet_rect);
+                                let sheet_rect = sheet_rect.shrink2(vec2(6., 0.));
+                                painter.rect(
+                                    sheet_rect,
+                                    CornerRadius::same(4),
+                                    theme.input,
+                                    Stroke::new(1.0, theme.border),
+                                    egui::StrokeKind::Inside,
+                                );
+
                                 for (ci, curve) in curves.iter().enumerate() {
-                                    let cy =
-                                        sheet_rect.top() + 4.0 + ci as f32 * row_h + row_h * 0.5;
+                                    let y0 = sheet_rect.top() + ci as f32 * row_h;
+                                    let cy = y0 + row_h * 0.5;
+                                    if ci == state.animation_selected_curve {
+                                        painter.rect_filled(
+                                            Rect::from_min_size(
+                                                pos2(sheet_rect.left() + 1.0, y0),
+                                                vec2(sheet_rect.width() - 2.0, row_h),
+                                            ),
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgba_unmultiplied(
+                                                theme.sem_prefab.r(),
+                                                theme.sem_prefab.g(),
+                                                theme.sem_prefab.b(),
+                                                28,
+                                            ),
+                                        );
+                                    }
+                                    painter.line_segment(
+                                        [
+                                            pos2(sheet_rect.left(), y0 + row_h),
+                                            pos2(sheet_rect.right(), y0 + row_h),
+                                        ],
+                                        Stroke::new(0.5, theme.border_subtle),
+                                    );
                                     for (ki, (t, _)) in curve.keys.iter().enumerate() {
                                         let kx = sheet_rect.left()
                                             + (*t / clip_length).clamp(0.0, 1.0)
                                                 * sheet_rect.width();
-                                        if (pp.x - kx).abs() <= 7.0 && (pp.y - cy).abs() <= 8.0 {
-                                            hit = Some((ci, ki));
+                                        let is_sel = state.animation_selected_key == Some((ci, ki));
+                                        let r = 4.5_f32;
+                                        let diamond = vec![
+                                            pos2(kx, cy - r),
+                                            pos2(kx + r, cy),
+                                            pos2(kx, cy + r),
+                                            pos2(kx - r, cy),
+                                        ];
+                                        painter.add(egui::Shape::convex_polygon(
+                                            diamond,
+                                            if is_sel { theme.sem_warn } else { theme.sem_z },
+                                            Stroke::new(1.0, theme.text),
+                                        ));
+                                    }
+                                }
+
+                                // Playhead vertical bar over dopesheet
+                                let ph_x = sheet_rect.left()
+                                    + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
+                                        * sheet_rect.width();
+                                painter.line_segment(
+                                    [
+                                        pos2(ph_x, sheet_rect.top()),
+                                        pos2(ph_x, sheet_rect.bottom()),
+                                    ],
+                                    Stroke::new(1.5, theme.sem_err),
+                                );
+
+                                // Click / Drag diamond to select or move keyframe
+                                if sheet_resp.clicked()
+                                    && let Some(pp) = sheet_resp.interact_pointer_pos()
+                                {
+                                    let mut hit = None;
+                                    for (ci, curve) in curves.iter().enumerate() {
+                                        let cy = sheet_rect.top() + ci as f32 * row_h + row_h * 0.5;
+                                        for (ki, (t, _)) in curve.keys.iter().enumerate() {
+                                            let kx = sheet_rect.left()
+                                                + (*t / clip_length).clamp(0.0, 1.0)
+                                                    * sheet_rect.width();
+                                            if (pp.x - kx).abs() <= 7.0 && (pp.y - cy).abs() <= 8.0
+                                            {
+                                                hit = Some((ci, ki));
+                                                break;
+                                            }
+                                        }
+                                        if hit.is_some() {
                                             break;
                                         }
                                     }
-                                    if hit.is_some() {
-                                        break;
+                                    state.animation_selected_key = hit;
+                                    if let Some((ci, _)) = hit {
+                                        state.animation_selected_curve = ci;
                                     }
-                                }
-                                state.animation_selected_key = hit;
-                                if let Some((ci, _)) = hit {
-                                    state.animation_selected_curve = ci;
-                                }
-                            } else if sheet_resp.drag_stopped()
-                                && let Some((ci, ki)) = state.animation_selected_key
-                                && let Some(pp) = sheet_resp.interact_pointer_pos()
-                                && let Some(curve) = curves.get(ci)
-                                && ki < curve.keys.len()
-                            {
-                                let new_t = (((pp.x - sheet_rect.left()) / sheet_rect.width())
-                                    .clamp(0.0, 1.0))
-                                    * clip_length;
-                                let mut keys = curve.keys.clone();
-                                keys[ki].0 = new_t;
-                                commit_curve = Some((ci, keys, "Move Animation Keyframe"));
-                            } else if sheet_resp.double_clicked()
-                                && let Some(curve) = curves.get(state.animation_selected_curve)
-                            {
-                                let mut keys = curve.keys.clone();
-                                let val = keys.last().map(|(_, v)| *v).unwrap_or(0.0);
-                                keys.push((state.animation_playhead, val));
-                                commit_curve = Some((
-                                    state.animation_selected_curve,
-                                    keys,
-                                    "Insert Animation Keyframe",
-                                ));
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("+ Add Key at Playhead").clicked()
+                                } else if sheet_resp.drag_stopped()
+                                    && let Some((ci, ki)) = state.animation_selected_key
+                                    && let Some(pp) = sheet_resp.interact_pointer_pos()
+                                    && let Some(curve) = curves.get(ci)
+                                    && ki < curve.keys.len()
+                                {
+                                    let new_t = (((pp.x - sheet_rect.left()) / sheet_rect.width())
+                                        .clamp(0.0, 1.0))
+                                        * clip_length;
+                                    let mut keys = curve.keys.clone();
+                                    keys[ki].0 = new_t;
+                                    commit_curve = Some((ci, keys, "Move Animation Keyframe"));
+                                } else if sheet_resp.double_clicked()
                                     && let Some(curve) = curves.get(state.animation_selected_curve)
                                 {
                                     let mut keys = curve.keys.clone();
-                                    keys.push((state.animation_playhead, new_key_v));
+                                    let val = keys.last().map(|(_, v)| *v).unwrap_or(0.0);
+                                    keys.push((state.animation_playhead, val));
                                     commit_curve = Some((
                                         state.animation_selected_curve,
                                         keys,
-                                        "Add Animation Keyframe",
+                                        "Insert Animation Keyframe",
                                     ));
                                 }
-                                if let Some((ci, ki)) = state.animation_selected_key
-                                    && let Some(curve) = curves.get(ci)
-                                    && curve.keys.len() > 1
-                                    && ki < curve.keys.len()
-                                    && ui.small_button("Delete Selected Key").clicked()
-                                {
-                                    let mut keys = curve.keys.clone();
-                                    keys.remove(ki);
-                                    state.animation_selected_key = None;
-                                    commit_curve = Some((ci, keys, "Delete Animation Keyframe"));
-                                }
-                            });
-                        } else {
-                            // ── Curves View ──────────────────────────────────────────
-                            let Some(curve) = curves.get(state.animation_selected_curve) else {
-                                ui.label(
-                                    RichText::new("Select or add a curve to edit keyframes.")
-                                        .size(11.5)
-                                        .color(theme.text_3),
-                                );
-                                return;
-                            };
 
-                            section_heading(
-                                ui,
-                                &theme,
-                                &format!("{}.{}", curve.short_type, curve.property_name),
-                            );
-
-                            widgets::curve_preview(ui, &theme, &curve.keys, 128.0);
-                            ui.add_space(8.0);
-
-                            let mut edited_keys = curve.keys.clone();
-                            let mut changed = false;
-                            let mut remove_idx: Option<usize> = None;
-
-                            egui::Grid::new("anim_keys_grid")
-                                .num_columns(4)
-                                .striped(true)
-                                .spacing([10.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("#").size(10.5).color(theme.text_3));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("+ Add Key at Playhead").clicked()
+                                        && let Some(curve) =
+                                            curves.get(state.animation_selected_curve)
+                                    {
+                                        let mut keys = curve.keys.clone();
+                                        keys.push((state.animation_playhead, new_key_v));
+                                        commit_curve = Some((
+                                            state.animation_selected_curve,
+                                            keys,
+                                            "Add Animation Keyframe",
+                                        ));
+                                    }
+                                    if let Some((ci, ki)) = state.animation_selected_key
+                                        && let Some(curve) = curves.get(ci)
+                                        && curve.keys.len() > 1
+                                        && ki < curve.keys.len()
+                                        && ui.small_button("Delete Selected Key").clicked()
+                                    {
+                                        let mut keys = curve.keys.clone();
+                                        keys.remove(ki);
+                                        state.animation_selected_key = None;
+                                        commit_curve =
+                                            Some((ci, keys, "Delete Animation Keyframe"));
+                                    }
+                                });
+                            } else {
+                                // ── Curves View ──────────────────────────────────────────
+                                let Some(curve) = curves.get(state.animation_selected_curve) else {
                                     ui.label(
-                                        RichText::new("Time (s)").size(10.5).color(theme.text_3),
+                                        RichText::new("Select or add a curve to edit keyframes.")
+                                            .size(11.5)
+                                            .color(theme.text_3),
                                     );
-                                    ui.label(RichText::new("Value").size(10.5).color(theme.text_3));
-                                    ui.label("");
-                                    ui.end_row();
+                                    return;
+                                };
 
-                                    for (k_idx, (t, v)) in edited_keys.iter_mut().enumerate() {
+                                section_heading(
+                                    ui,
+                                    &theme,
+                                    &format!("{}.{}", curve.short_type, curve.property_name),
+                                );
+
+                                widgets::curve_preview(ui, &theme, &curve.keys, 236.);
+                                ui.add_space(8.0);
+
+                                let mut edited_keys = curve.keys.clone();
+                                let mut changed = false;
+                                let mut remove_idx: Option<usize> = None;
+
+                                egui::Grid::new("anim_keys_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("#").size(10.5).color(theme.text_3));
                                         ui.label(
-                                            RichText::new(format!("{k_idx}"))
+                                            RichText::new("Time (s)")
                                                 .size(10.5)
-                                                .monospace()
                                                 .color(theme.text_3),
                                         );
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(t)
-                                                    .range(0.0..=3600.0)
-                                                    .speed(0.02)
-                                                    .max_decimals(3),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::DragValue::new(v).speed(0.05).max_decimals(3),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                        if ui.small_button("x").clicked() {
-                                            remove_idx = Some(k_idx);
-                                        }
+                                        ui.label(
+                                            RichText::new("Value").size(10.5).color(theme.text_3),
+                                        );
+                                        ui.label("");
                                         ui.end_row();
+
+                                        for (k_idx, (t, v)) in edited_keys.iter_mut().enumerate() {
+                                            ui.label(
+                                                RichText::new(format!("{k_idx}"))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(theme.text_3),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(t)
+                                                        .range(0.0..=3600.0)
+                                                        .speed(0.02)
+                                                        .max_decimals(3),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(v)
+                                                        .speed(0.05)
+                                                        .max_decimals(3),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui.small_button("x").clicked() {
+                                                remove_idx = Some(k_idx);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+
+                                if let Some(ri) = remove_idx
+                                    && edited_keys.len() > 1
+                                {
+                                    edited_keys.remove(ri);
+                                    changed = true;
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("t:").size(10.5).color(theme.text_3));
+                                    ui.add(
+                                        egui::DragValue::new(&mut new_key_t)
+                                            .range(0.0..=3600.0)
+                                            .speed(0.05)
+                                            .max_decimals(2),
+                                    );
+                                    ui.label(RichText::new("v:").size(10.5).color(theme.text_3));
+                                    ui.add(
+                                        egui::DragValue::new(&mut new_key_v)
+                                            .speed(0.1)
+                                            .max_decimals(2),
+                                    );
+                                    if ui.small_button("+ Add Key").clicked() {
+                                        edited_keys.push((new_key_t, new_key_v));
+                                        changed = true;
                                     }
                                 });
 
-                            if let Some(ri) = remove_idx
-                                && edited_keys.len() > 1
-                            {
-                                edited_keys.remove(ri);
-                                changed = true;
-                            }
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("t:").size(10.5).color(theme.text_3));
-                                ui.add(
-                                    egui::DragValue::new(&mut new_key_t)
-                                        .range(0.0..=3600.0)
-                                        .speed(0.05)
-                                        .max_decimals(2),
-                                );
-                                ui.label(RichText::new("v:").size(10.5).color(theme.text_3));
-                                ui.add(
-                                    egui::DragValue::new(&mut new_key_v)
-                                        .speed(0.1)
-                                        .max_decimals(2),
-                                );
-                                if ui.small_button("+ Add Key").clicked() {
-                                    edited_keys.push((new_key_t, new_key_v));
-                                    changed = true;
+                                if changed {
+                                    commit_curve = Some((
+                                        state.animation_selected_curve,
+                                        edited_keys,
+                                        "Edit Animation Keyframes",
+                                    ));
                                 }
-                            });
-
-                            if changed {
-                                commit_curve = Some((
-                                    state.animation_selected_curve,
-                                    edited_keys,
-                                    "Edit Animation Keyframes",
-                                ));
                             }
-                        }
-                    });
+                        });
+                });
             });
-    });
-
+        });
     if let Some((ci, mut edited_keys, label)) = commit_curve
         && let Some(curve) = curves.get(ci)
     {
@@ -2519,25 +2564,20 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
         }
     }
 
-    let mixer_names: Vec<String> = state
-        .audio_mixer_state
-        .mixers
-        .iter()
-        .map(|m| m.name.clone())
-        .collect();
+    let mixers = &state.audio_mixer_state.mixers;
     let sel_idx = state
         .audio_mixer_state
         .selected_mixer_idx
-        .min(mixer_names.len().saturating_sub(1));
+        .min(mixers.len().saturating_sub(1));
 
     panel_header(ui, &theme, "Audio Mixer", |ui| {
-        if !mixer_names.is_empty() {
+        if !mixers.is_empty() {
             egui::ComboBox::from_id_salt("audio_mixer_select")
-                .selected_text(&mixer_names[sel_idx])
+                .selected_text(&mixers[sel_idx].name)
                 .width(140.0)
                 .show_ui(ui, |ui| {
-                    for (i, nm) in mixer_names.iter().enumerate() {
-                        if ui.selectable_label(sel_idx == i, nm).clicked() {
+                    for (i, nm) in mixers.iter().enumerate() {
+                        if ui.selectable_label(sel_idx == i, &nm.name).clicked() {
                             state.audio_mixer_state.selected_mixer_idx = i;
                         }
                     }
@@ -2577,7 +2617,10 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
             egui::Frame::NONE
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    section_heading(ui, &theme, "Mixer Strips & Live VU Meters");
+                    section_heading(ui, &theme, "Groups");
+                    if state.audio_mixer_state.mixers.is_empty() {
+                        ui.weak("No mixer assets loaded. Master output is available.");
+                    }
 
                     egui::ScrollArea::horizontal()
                         .id_salt("audio_mixer_strips")
@@ -2597,7 +2640,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                     .corner_radius(theme.small_radius())
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
-                                        ui.set_width(98.0);
+                                        ui.set_width(110.);
                                         ui.vertical_centered(|ui| {
                                             ui.label(
                                                 RichText::new("Master Out")
@@ -2656,8 +2699,8 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                 // Real AudioMixerAsset Groups
                                 if let Some(mixer) = state.audio_mixer_state.mixers.get_mut(sel_idx)
                                 {
-                                    let mixer_path = mixer.path.clone();
-                                    let mixer_name = mixer.name.clone();
+                                    let mixer_path = &mixer.path;
+                                    let mixer_name = &mixer.name;
                                     let any_solo = mixer.groups.iter().any(|g| g.solo);
                                     for group in &mut mixer.groups {
                                         let effective_audible =
@@ -2669,7 +2712,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                             .corner_radius(theme.small_radius())
                                             .inner_margin(Margin::same(8))
                                             .show(ui, |ui| {
-                                                ui.set_width(98.0);
+                                                ui.set_width(110.);
                                                 ui.vertical_centered(|ui| {
                                                     ui.label(
                                                         RichText::new(&group.name)
@@ -2799,7 +2842,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                         });
 
                     // Snapshots row (when a mixer asset has snapshots)
-                    if let Some(mixer) = state.audio_mixer_state.mixers.get(sel_idx).cloned()
+                    if let Some(mixer) = state.audio_mixer_state.mixers.get(sel_idx)
                         && !mixer.snapshots.is_empty()
                     {
                         ui.add_space(10.0);
@@ -2833,7 +2876,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                     // Live Scene AudioSources table
                     ui.add_space(12.0);
                     section_heading(ui, &theme, "Scene AudioSources");
-                    let sources = state.audio_mixer_state.sources.clone();
+                    let sources = &state.audio_mixer_state.sources;
                     if sources.is_empty() {
                         ui.label(
                             RichText::new("No AudioSource components found in open scenes.")
@@ -2860,7 +2903,7 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                     );
                                 }
                                 ui.end_row();
-                                for row in &sources {
+                                for row in sources {
                                     let mut en = row.enabled;
                                     if ui.checkbox(&mut en, "").changed() {
                                         bridge.send_command(
@@ -2936,11 +2979,16 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
         });
 }
 
+const METER_HEIGHT: f32 = 184.;
+fn db_fraction(db: f32) -> f32 {
+    ((db + 80.) / 86.).clamp(0., 1.)
+}
+
 fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) -> bool {
     let min_db = -80.0_f32;
     let max_db = 6.0_f32;
     let prev = *db;
-    let size = vec2(28.0, 124.0);
+    let size = vec2(28., METER_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
     if resp.double_clicked() {
@@ -2948,7 +2996,7 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
     } else if (resp.dragged() || resp.clicked())
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let frac = (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let frac = ((rect.bottom() - 4. - pos.y) / (rect.height() - 8.)).clamp(0., 1.);
         *db = (min_db + frac * (max_db - min_db)).clamp(min_db, max_db);
     }
 
@@ -2963,7 +3011,7 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
             egui::StrokeKind::Inside,
         );
 
-        let frac = ((*db - min_db) / (max_db - min_db)).clamp(0.0, 1.0);
+        let frac = db_fraction(*db);
         let fill_h = track.height() * frac;
         if fill_h > 1.0 {
             let fill_rect = Rect::from_min_max(
@@ -2982,7 +3030,7 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
             painter.rect_filled(fill_rect, CornerRadius::same(2), fill_col);
         }
 
-        let zero_frac = (0.0 - min_db) / (max_db - min_db);
+        let zero_frac = db_fraction(0.);
         let zero_y = track.bottom() - track.height() * zero_frac;
         painter.line_segment(
             [
@@ -3011,13 +3059,29 @@ fn vertical_db_fader(ui: &mut Ui, theme: &Theme, db: &mut f32, audible: bool) ->
 }
 
 fn stereo_vu_meter(ui: &mut Ui, theme: &Theme, peak_l: f32, peak_r: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 124.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(54., METER_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(2), theme.input);
-    let inner = rect.shrink(1.5);
+    let well = rect.with_max_x(rect.left() + 18.);
+    painter.rect_filled(well, CornerRadius::same(2), theme.input);
+    let inner = well.shrink2(vec2(2., 4.));
+    for db in [0, -10, -20, -30, -40, -50, -60, -70] {
+        let y = inner.bottom() - db_fraction(db as f32) * inner.height();
+        painter.hline(
+            well.right()..=well.right() + 4.,
+            y,
+            Stroke::new(1., theme.text_3),
+        );
+        painter.text(
+            pos2(rect.right(), y),
+            Align2::RIGHT_CENTER,
+            db,
+            FontId::monospace(11.),
+            theme.text_3,
+        );
+    }
     let bar_w = (inner.width() - 2.0) * 0.5;
     for (ci, peak) in [peak_l, peak_r].iter().enumerate() {
         let db = if *peak > 1e-4 {
@@ -3025,7 +3089,7 @@ fn stereo_vu_meter(ui: &mut Ui, theme: &Theme, peak_l: f32, peak_r: f32) {
         } else {
             -80.0
         };
-        let frac = ((db + 80.0) / 86.0).clamp(0.0, 1.0);
+        let frac = db_fraction(db);
         let h = inner.height() * frac;
         let x0 = inner.left() + ci as f32 * (bar_w + 2.0);
         if h > 1.0 {
@@ -3522,469 +3586,8 @@ fn paint_nav_agent_preview(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
-// 8. Profiler Window (Live Stacked CPU Breakdown + GPU/Render + Memory/GC + Scrubber)
-// ═════════════════════════════════════════════════════════════════════════════════════════════════
+pub use super::profiler::show_profiler;
 
-const COL_PROF_RENDER: Color32 = Color32::from_rgb(86, 174, 118);
-const COL_PROF_SCRIPTS: Color32 = Color32::from_rgb(80, 146, 224);
-const COL_PROF_PHYSICS: Color32 = Color32::from_rgb(232, 152, 62);
-const COL_PROF_ANIM: Color32 = Color32::from_rgb(184, 116, 224);
-const COL_PROF_AUDIO: Color32 = Color32::from_rgb(230, 198, 72);
-const COL_PROF_UI: Color32 = Color32::from_rgb(72, 198, 214);
-const COL_PROF_EDITOR_UI: Color32 = Color32::from_rgb(220, 96, 120);
-const COL_PROF_WAIT: Color32 = Color32::from_rgb(108, 116, 128);
-
-pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
-    let theme = state.theme.clone();
-
-    panel_header(ui, &theme, "Profiler", |ui| {
-        if widgets::pill_badge(
-            ui,
-            theme.sem_err_bg,
-            theme.sem_err,
-            theme.sem_err,
-            if state.profiler_recording {
-                "[*] Record"
-            } else {
-                "[ ] Record"
-            },
-            state.profiler_recording,
-        )
-        .clicked()
-        {
-            state.profiler_recording = !state.profiler_recording;
-        }
-        if widgets::toolbar_text_btn(
-            ui,
-            &theme,
-            state.profiler_deep_profile,
-            "Deep Profile",
-            "Collect per-subsystem CPU phase timings (zero overhead when closed/off)",
-        )
-        .clicked()
-        {
-            state.profiler_deep_profile = !state.profiler_deep_profile;
-        }
-        if ui.small_button("Clear").clicked() {
-            state.profiler_history.clear();
-            state.profiler_selected_idx = None;
-        }
-        if !state.profiler_history.is_empty() {
-            let max_i = state.profiler_history.len() - 1;
-            let cur = state.profiler_selected_idx.unwrap_or(max_i);
-            if ui.small_button("<").clicked() {
-                state.profiler_selected_idx = Some(cur.saturating_sub(1));
-            }
-            if ui.small_button(">").clicked() {
-                state.profiler_selected_idx = Some((cur + 1).min(max_i));
-            }
-            if state.profiler_selected_idx.is_some() && ui.small_button("Live").clicked() {
-                state.profiler_selected_idx = None;
-            }
-        }
-        if ui.small_button("Sample").clicked() {
-            bridge.request_native(NativeGuiRequest::RuntimeStats);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{:.1} FPS · {:.2} ms · {}/240",
-                    state.fps_smoothed,
-                    state.frame_ms_smoothed,
-                    state.profiler_history.len()
-                ))
-                .size(10.5)
-                .monospace()
-                .color(theme.text_2),
-            );
-        });
-    });
-
-    egui::ScrollArea::vertical()
-        .id_salt("profiler_scroll")
-        .show(ui, |ui| {
-            egui::Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    // Stacked series legend
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        legend_dot(ui, COL_PROF_RENDER, "Rendering");
-                        legend_dot(ui, COL_PROF_SCRIPTS, "Scripts");
-                        legend_dot(ui, COL_PROF_PHYSICS, "Physics");
-                        legend_dot(ui, COL_PROF_ANIM, "Animation");
-                        legend_dot(ui, COL_PROF_AUDIO, "Audio");
-                        legend_dot(ui, COL_PROF_UI, "UI");
-                        legend_dot(ui, COL_PROF_EDITOR_UI, "Editor UI");
-                        legend_dot(ui, COL_PROF_WAIT, "Wait/Other");
-                    });
-                    ui.add_space(4.0);
-
-                    // Rolling 240-frame stacked CPU timeline
-                    paint_profiler_timeline(ui, &theme, state);
-
-                    ui.add_space(10.0);
-
-                    let sample: ProfilerSample = state
-                        .profiler_selected_idx
-                        .and_then(|i| state.profiler_history.get(i))
-                        .or_else(|| state.profiler_history.back())
-                        .cloned()
-                        .unwrap_or_else(|| ProfilerSample {
-                            fps: state.fps_smoothed,
-                            frame_ms: state.frame_ms_smoothed,
-                            ui_ms: state.ui_ms_smoothed,
-                            scripts_ms: state.runtime_stats.cpu_scripts_ms,
-                            physics_ms: state.runtime_stats.cpu_physics_ms,
-                            rendering_ms: state.runtime_stats.cpu_rendering_ms,
-                            animation_ms: state.runtime_stats.cpu_animation_ms,
-                            audio_ms: state.runtime_stats.cpu_audio_ms,
-                            canvas_ui_ms: state.runtime_stats.cpu_ui_ms,
-                            wait_ms: state.runtime_stats.cpu_wait_ms,
-                            render_thread_ms: state.native_render_stats.render_thread_ms,
-                            draw_calls: state.runtime_stats.draw_calls,
-                            batches: state.runtime_stats.batches,
-                            set_pass_calls: state.runtime_stats.set_pass_calls,
-                            triangles: state.runtime_stats.triangles,
-                            vertices: state.runtime_stats.vertices,
-                            memory_mb: state.runtime_stats.managed_heap_mb as f32,
-                            native_memory_mb: state.runtime_stats.native_memory_mb as f32,
-                            gc_reserved_mb: state.runtime_stats.gc_reserved_mb as f32,
-                            gc_alloc_bytes: state.runtime_stats.gc_alloc_bytes_frame,
-                        });
-
-                    let stats = &state.runtime_stats;
-                    let total_ms = sample.frame_ms.max(0.01);
-                    let accounted = sample.rendering_ms
-                        + sample.scripts_ms
-                        + sample.physics_ms
-                        + sample.animation_ms
-                        + sample.audio_ms
-                        + sample.canvas_ui_ms
-                        + sample.ui_ms;
-                    let wait_ms = (sample.frame_ms - accounted).max(sample.wait_ms).max(0.0);
-
-                    ui.columns(2, |cols| {
-                        // Left column: CPU Breakdown + GPU & Rendering
-                        egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::same(10))
-                            .show(&mut cols[0], |ui| {
-                                section_heading(ui, &theme, "CPU Frame Breakdown");
-                                for (lbl, ms, col) in [
-                                    ("Rendering", sample.rendering_ms, COL_PROF_RENDER),
-                                    ("Scripts", sample.scripts_ms, COL_PROF_SCRIPTS),
-                                    ("Physics", sample.physics_ms, COL_PROF_PHYSICS),
-                                    ("Animation", sample.animation_ms, COL_PROF_ANIM),
-                                    ("Audio", sample.audio_ms, COL_PROF_AUDIO),
-                                    ("Canvas / UI", sample.canvas_ui_ms, COL_PROF_UI),
-                                    ("Editor UI", sample.ui_ms, COL_PROF_EDITOR_UI),
-                                    ("Wait / Other", wait_ms, COL_PROF_WAIT),
-                                ] {
-                                    profiler_bar_row(ui, &theme, lbl, ms, total_ms, col);
-                                }
-                                ui.add_space(4.0);
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Render Thread",
-                                    &format!("{:.2} ms", sample.render_thread_ms),
-                                );
-                            });
-
-                        cols[0].add_space(8.0);
-                        egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::same(10))
-                            .show(&mut cols[0], |ui| {
-                                section_heading(ui, &theme, "GPU & Rendering");
-                                kv_row(ui, &theme, "Draw Calls", &sample.draw_calls.to_string());
-                                kv_row(ui, &theme, "Batches", &sample.batches.to_string());
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "SetPass Calls",
-                                    &sample.set_pass_calls.to_string(),
-                                );
-                                kv_row(ui, &theme, "Triangles", &format_count(sample.triangles));
-                                kv_row(ui, &theme, "Vertices", &format_count(sample.vertices));
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Render / Shadow Passes",
-                                    &format!(
-                                        "{} / {}",
-                                        state.native_render_stats.render_passes,
-                                        state.native_render_stats.shadow_passes
-                                    ),
-                                );
-                            });
-
-                        // Right column: Memory & GC + Scene & Audio
-                        egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::same(10))
-                            .show(&mut cols[1], |ui| {
-                                section_heading(ui, &theme, "Memory & GC");
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Managed Heap Used",
-                                    &format!("{:.2} MB", sample.memory_mb),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "GC Reserved",
-                                    &format!("{:.2} MB", sample.gc_reserved_mb),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Native Working Set",
-                                    &format!("{:.1} MB", sample.native_memory_mb),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "GC Alloc / Frame",
-                                    &format!("{:.1} KB", sample.gc_alloc_bytes as f64 / 1024.0),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "GC Collections",
-                                    &format!(
-                                        "G0:{}  G1:{}  G2:{}",
-                                        stats.gc_gen0, stats.gc_gen1, stats.gc_gen2
-                                    ),
-                                );
-                            });
-
-                        cols[1].add_space(8.0);
-                        egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::same(10))
-                            .show(&mut cols[1], |ui| {
-                                section_heading(ui, &theme, "Scene & Audio");
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "GameObjects",
-                                    &stats.game_object_count.to_string(),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Active Cameras",
-                                    &stats.active_camera_count.to_string(),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "Rigidbodies (3D / 2D)",
-                                    &format!(
-                                        "{} / {}",
-                                        stats.rigidbody_count, stats.rigidbody2d_count
-                                    ),
-                                );
-                                kv_row(
-                                    ui,
-                                    &theme,
-                                    "AudioSources (Active / Playing)",
-                                    &format!(
-                                        "{} / {}",
-                                        stats.active_audio_source_count,
-                                        stats.playing_audio_source_count
-                                    ),
-                                );
-                                kv_row(ui, &theme, "Frame Count", &stats.frame_count.to_string());
-                            });
-                    });
-                });
-        });
-}
-
-fn profiler_bar_row(
-    ui: &mut Ui,
-    theme: &Theme,
-    label: &str,
-    ms: f32,
-    total_ms: f32,
-    color: Color32,
-) {
-    let pct = (ms / total_ms.max(0.01) * 100.0).clamp(0.0, 100.0);
-    ui.horizontal(|ui| {
-        let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-        ui.painter().circle_filled(dot_r.center(), 3.5, color);
-        ui.label(RichText::new(label).size(10.5).color(theme.text_2));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{ms:.2} ms ({pct:4.1}%)"))
-                    .size(10.0)
-                    .monospace()
-                    .color(theme.text),
-            );
-            let (bar_r, _) = ui.allocate_exact_size(vec2(64.0, 7.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(bar_r, CornerRadius::same(2), theme.input);
-            let fw = bar_r.width() * (pct / 100.0);
-            if fw > 0.5 {
-                painter.rect_filled(
-                    Rect::from_min_size(bar_r.min, vec2(fw, bar_r.height())),
-                    CornerRadius::same(2),
-                    color,
-                );
-            }
-        });
-    });
-}
-
-fn paint_profiler_timeline(ui: &mut Ui, theme: &Theme, state: &mut EditorState) {
-    let w = ui.available_width().max(200.0);
-    let h = 168.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect(
-        rect,
-        CornerRadius::same(5),
-        theme.input,
-        Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
-    );
-
-    let plot = rect.shrink2(vec2(8.0, 12.0));
-    let n = state.profiler_history.len();
-
-    let max_ms = state
-        .profiler_history
-        .iter()
-        .map(|s| s.frame_ms.max(s.ui_ms))
-        .fold(40.0_f32, f32::max);
-
-    for (ref_ms, label) in [
-        (16.667_f32, "16.6ms (60 FPS)"),
-        (33.333_f32, "33.3ms (30 FPS)"),
-    ] {
-        let y = plot.bottom() - (ref_ms / max_ms).clamp(0.0, 1.0) * plot.height();
-        painter.line_segment(
-            [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0, theme.border_subtle),
-        );
-        painter.text(
-            pos2(plot.left() + 3.0, y - 6.0),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::monospace(9.0),
-            theme.text_3,
-        );
-    }
-
-    if n < 2 {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            if state.profiler_recording {
-                "Collecting live frame samples..."
-            } else {
-                "Recording paused (click Record to capture)"
-            },
-            FontId::proportional(11.0),
-            theme.text_3,
-        );
-        return;
-    }
-
-    let capacity = 240.0_f32;
-    let step_x = plot.width() / (capacity - 1.0);
-    let offset_x = plot.right() - ((n - 1) as f32) * step_x;
-    let bar_w = step_x.max(1.5);
-
-    let mut total_pts: Vec<Pos2> = Vec::with_capacity(n);
-    for (i, s) in state.profiler_history.iter().enumerate() {
-        let x = offset_x + (i as f32) * step_x;
-        let mut base_y = plot.bottom();
-        let accounted = s.rendering_ms
-            + s.scripts_ms
-            + s.physics_ms
-            + s.animation_ms
-            + s.audio_ms
-            + s.canvas_ui_ms
-            + s.ui_ms;
-        let wait_ms = (s.frame_ms - accounted).max(s.wait_ms).max(0.0);
-        for (val, col) in [
-            (s.rendering_ms, COL_PROF_RENDER),
-            (s.scripts_ms, COL_PROF_SCRIPTS),
-            (s.physics_ms, COL_PROF_PHYSICS),
-            (s.animation_ms, COL_PROF_ANIM),
-            (s.audio_ms, COL_PROF_AUDIO),
-            (s.canvas_ui_ms, COL_PROF_UI),
-            (s.ui_ms, COL_PROF_EDITOR_UI),
-            (wait_ms, COL_PROF_WAIT),
-        ] {
-            let dh = (val / max_ms).clamp(0.0, 1.0) * plot.height();
-            if dh > 0.3 {
-                let top_y = (base_y - dh).max(plot.top());
-                painter.line_segment([pos2(x, base_y), pos2(x, top_y)], Stroke::new(bar_w, col));
-                base_y = top_y;
-            }
-        }
-        let fy = plot.bottom() - (s.frame_ms / max_ms).clamp(0.0, 1.0) * plot.height();
-        total_pts.push(pos2(x, fy));
-    }
-
-    painter.add(egui::Shape::line(total_pts, Stroke::new(1.4, theme.text)));
-
-    if (resp.clicked() || resp.dragged())
-        && let Some(pp) = resp.interact_pointer_pos()
-    {
-        let idx_f = ((pp.x - offset_x) / step_x).round();
-        let idx = (idx_f as isize).clamp(0, (n - 1) as isize) as usize;
-        state.profiler_selected_idx = Some(idx);
-    }
-
-    if let Some(sel) = state.profiler_selected_idx
-        && sel < n
-    {
-        let x = offset_x + (sel as f32) * step_x;
-        painter.line_segment(
-            [pos2(x, plot.top()), pos2(x, plot.bottom())],
-            Stroke::new(1.4, theme.sem_warn),
-        );
-        if let Some(s) = state.profiler_history.get(sel) {
-            let label = format!(
-                "Frame #{} · {:.1} FPS · {:.2}ms (Render {:.2}ms · Scripts {:.2}ms · UI {:.2}ms)",
-                sel + 1,
-                s.fps,
-                s.frame_ms,
-                s.rendering_ms,
-                s.scripts_ms,
-                s.ui_ms
-            );
-            painter.text(
-                pos2(plot.right() - 4.0, plot.top() + 4.0),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::monospace(9.5),
-                theme.text,
-            );
-        }
-    }
-}
-
-// ═════════════════════════════════════════════════════════════════════════════════════════════════
 // Shared Window Helpers
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 
@@ -3994,10 +3597,11 @@ pub(crate) fn panel_header(ui: &mut Ui, theme: &Theme, title: &str, content: imp
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.set_min_height(24.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(title).size(11.5).strong().color(theme.text));
+                ui.label(RichText::new(title).size(13.).strong().color(theme.text));
                 ui.separator();
                 content(ui);
             });
@@ -4005,15 +3609,15 @@ pub(crate) fn panel_header(ui: &mut Ui, theme: &Theme, title: &str, content: imp
 }
 
 pub(crate) fn section_heading(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text).size(11.5).strong().color(theme.text));
+    ui.label(RichText::new(text).size(13.).strong().color(theme.text));
     ui.separator();
 }
 
 pub(crate) fn kv_row(ui: &mut Ui, theme: &Theme, k: &str, v: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(k).size(11.0).color(theme.text_2));
+        ui.label(RichText::new(k).size(12.).color(theme.text_2));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(v).size(11.0).monospace().color(theme.text));
+            ui.label(RichText::new(v).size(12.).monospace().color(theme.text));
         });
     });
 }
@@ -4027,7 +3631,7 @@ pub(crate) fn stat_tile(ui: &mut Ui, theme: &Theme, label: &str, value: &str, ac
         .show(ui, |ui| {
             ui.set_min_width(92.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(10.0).color(theme.text_3));
+                ui.label(RichText::new(label).size(11.).color(theme.text_3));
                 ui.label(
                     RichText::new(value)
                         .size(13.5)
@@ -4037,15 +3641,6 @@ pub(crate) fn stat_tile(ui: &mut Ui, theme: &Theme, label: &str, value: &str, ac
                 );
             });
         });
-}
-
-fn legend_dot(ui: &mut Ui, color: Color32, label: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 3.5, color);
-        ui.label(RichText::new(label).size(10.0));
-    });
 }
 
 fn parse_color_rgba(v: Option<&Value>, fallback: [f32; 4]) -> [f32; 4] {

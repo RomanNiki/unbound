@@ -16,7 +16,7 @@ use crate::{
 };
 use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};
 
-use super::unity_windows::{kv_row, panel_header, section_heading, stat_tile};
+use super::unity_windows::{kv_row, panel_header, section_heading};
 
 const STATIC_FLAG_OCCLUDER: u32 = 2;
 const STATIC_FLAG_OCCLUDEE: u32 = 16;
@@ -123,54 +123,8 @@ fn show_physics_debugger_info(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-                    // Top summary tiles
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        stat_tile(
-                            ui,
-                            theme,
-                            "Rigidbodies 3D",
-                            &stats.rigidbodies_3d.to_string(),
-                            theme.sem_y,
-                        );
-                        stat_tile(
-                            ui,
-                            theme,
-                            "Colliders 3D",
-                            &(stats.static_colliders_3d
-                                + stats.dynamic_colliders_3d
-                                + stats.triggers_3d)
-                                .to_string(),
-                            theme.sem_z,
-                        );
-                        stat_tile(
-                            ui,
-                            theme,
-                            "Triggers 3D",
-                            &stats.triggers_3d.to_string(),
-                            theme.sem_warn,
-                        );
-                        stat_tile(
-                            ui,
-                            theme,
-                            "Rigidbodies 2D",
-                            &stats.rigidbodies_2d.to_string(),
-                            theme.sem_prefab,
-                        );
-                        stat_tile(
-                            ui,
-                            theme,
-                            "Colliders 2D",
-                            &(stats.static_colliders_2d
-                                + stats.dynamic_colliders_2d
-                                + stats.triggers_2d)
-                                .to_string(),
-                            theme.text,
-                        );
-                    });
-
-                    // 3D vs 2D detailed cards
-                    ui.columns(2, |cols| {
+                    let n = if ui.available_width() < 470. { 1 } else { 2 };
+                    ui.columns(n, |cols| {
                         egui::Frame::NONE
                             .fill(theme.panel_alt)
                             .stroke(Stroke::new(1.0, theme.border))
@@ -213,7 +167,7 @@ fn show_physics_debugger_info(
                             .stroke(Stroke::new(1.0, theme.border))
                             .corner_radius(theme.small_radius())
                             .inner_margin(Margin::same(10))
-                            .show(&mut cols[1], |ui| {
+                            .show(&mut cols[n - 1], |ui| {
                                 section_heading(ui, theme, "2D Physics World");
                                 kv_row(
                                     ui,
@@ -284,7 +238,7 @@ fn show_physics_debugger_info(
                     ];
 
                     egui::Grid::new("phys_dbg_overlay_grid")
-                        .num_columns(2)
+                        .num_columns(n)
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
                             for (i, (bit, label, swatch)) in entries.iter().enumerate() {
@@ -302,7 +256,7 @@ fn show_physics_debugger_info(
                                         changed = true;
                                     }
                                 });
-                                if i % 2 == 1 {
+                                if (i + 1) % n == 0 {
                                     ui.end_row();
                                 }
                             }
@@ -399,7 +353,7 @@ pub fn show_occlusion_culling(ui: &mut Ui, state: &mut EditorState, bridge: &Edi
                 }
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal(|ui| {
             if ui.small_button("Refresh").clicked() {
                 bridge.request_native(NativeGuiRequest::OcclusionState);
             }
@@ -640,6 +594,7 @@ fn show_occlusion_bake_tab(
     state: &mut EditorState,
     bridge: &EditorBridge,
 ) {
+    ui.set_max_width(ui.available_width().min(640.));
     section_heading(ui, theme, "Bake Settings");
 
     widgets::property_row(ui, theme, "Smallest Occluder", false, |ui| {
@@ -704,7 +659,9 @@ fn show_occlusion_bake_tab(
         }
     });
 
-    if state.occlusion_state.has_baked_data {
+    if !state.occlusion_state.has_baked_data {
+        ui.weak("No baked data");
+    } else {
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!(

@@ -704,6 +704,14 @@ pub struct RuntimeStatsData {
 
 #[derive(Clone, Debug, Default)]
 pub struct ProfilerSample {
+    pub bodies: u32,
+    pub bodies_2d: u32,
+    pub active_sources: u32,
+    pub playing_sources: u32,
+    pub collections: [u32; 3],
+    pub objects: u32,
+    pub cameras: u32,
+    pub frame_count: u32,
     pub fps: f32,
     pub frame_ms: f32,
     pub ui_ms: f32,
@@ -1417,6 +1425,7 @@ pub struct EditorState {
     pub animator_zoom: f32,
     pub animator_selected_state: Option<String>,
     pub runtime_stats: RuntimeStatsData,
+    pub(crate) profiler_view: crate::panels::profiler::View,
     pub profiler_history: VecDeque<ProfilerSample>,
     pub profiler_recording: bool,
     pub profiler_deep_profile: bool,
@@ -1724,7 +1733,8 @@ impl EditorState {
             animator_zoom: 1.0,
             animator_selected_state: None,
             runtime_stats: RuntimeStatsData::default(),
-            profiler_history: VecDeque::with_capacity(240),
+            profiler_view: Default::default(),
+            profiler_history: VecDeque::with_capacity(crate::panels::profiler::CAPACITY),
             profiler_recording: true,
             profiler_deep_profile: true,
             profiler_selected_idx: None,

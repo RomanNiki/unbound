@@ -14,6 +14,7 @@ pub mod physics_occlusion_windows;
 pub mod preferences;
 pub mod preview_pane;
 pub mod prewarm_modal;
+pub(crate) mod profiler;
 pub mod project;
 pub mod project_settings;
 pub mod property_drawers;

@@ -3595,8 +3595,7 @@ fn multi_window_review_regressions_maximize_open_fail_blit_step_and_save_quit() 
     );
 }
 
-#[test]
-fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
+fn seed_core_windows(app: &mut EditorApp) {
     use crate::state::{
         AudioMixerStateData, BakedLightmapEntry, LightExplorerData, LightExplorerEmissiveRow,
         LightExplorerLightProbeRow, LightExplorerLightRow, LightExplorerProbeRow,
@@ -3605,37 +3604,6 @@ fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
         OcclusionVolumeRow, PHYSICS_DEBUG_DYNAMIC, PHYSICS_DEBUG_STATIC, PhysicsDebugStatsData,
         ProfilerSample,
     };
-    use unbound_runtime::frame_debugger::{
-        self, FrameDebugDrawEvent, FrameDebugPassInfo, FrameDebuggerSnapshot,
-    };
-
-    let mut app = fixture();
-
-    // 1. Default workspace: heavy live telemetry gates are OFF when core windows are closed.
-    app.dispatch_bridge_requests();
-    let _ = stable_frame(&mut app);
-    assert!(
-        !frame_debugger::is_enabled(),
-        "Frame Debugger capture must stay disabled when closed"
-    );
-    assert!(
-        !app.last_profiler_detailed_synced,
-        "Profiler detailed timing must stay off when Profiler is closed"
-    );
-
-    // 2. Quick Search & env-name discovery for the two new built-in core windows.
-    assert_eq!(
-        EditorTab::from_env_name("physicsdebugger"),
-        Some(EditorTab::PhysicsDebugger)
-    );
-    assert_eq!(
-        EditorTab::from_env_name("occlusionculling"),
-        Some(EditorTab::OcclusionCulling)
-    );
-    assert_eq!(EditorTab::PhysicsDebugger.title(), "Physics Debugger");
-    assert_eq!(EditorTab::OcclusionCulling.title(), "Occlusion Culling");
-
-    // 3. Populate live typed data for all 8 built-in core windows via NativeGuiResponse.
     app.apply_native_response(crate::bridge::NativeGuiResponse::NavMeshState {
         data: NavMeshStateData {
             loaded: true,
@@ -3865,8 +3833,45 @@ fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
             native_memory_mb: 120.0,
             gc_reserved_mb: 64.0,
             gc_alloc_bytes: 2048,
+            ..Default::default()
         });
     }
+}
+
+#[test]
+fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
+    use unbound_runtime::frame_debugger::{
+        self, FrameDebugDrawEvent, FrameDebugPassInfo, FrameDebuggerSnapshot,
+    };
+
+    let mut app = fixture();
+
+    // 1. Default workspace: heavy live telemetry gates are OFF when core windows are closed.
+    app.dispatch_bridge_requests();
+    let _ = stable_frame(&mut app);
+    assert!(
+        !frame_debugger::is_enabled(),
+        "Frame Debugger capture must stay disabled when closed"
+    );
+    assert!(
+        !app.last_profiler_detailed_synced,
+        "Profiler detailed timing must stay off when Profiler is closed"
+    );
+
+    // 2. Quick Search & env-name discovery for the two new built-in core windows.
+    assert_eq!(
+        EditorTab::from_env_name("physicsdebugger"),
+        Some(EditorTab::PhysicsDebugger)
+    );
+    assert_eq!(
+        EditorTab::from_env_name("occlusionculling"),
+        Some(EditorTab::OcclusionCulling)
+    );
+    assert_eq!(EditorTab::PhysicsDebugger.title(), "Physics Debugger");
+    assert_eq!(EditorTab::OcclusionCulling.title(), "Occlusion Culling");
+
+    // 3. Populate live typed data for all 8 built-in core windows via NativeGuiResponse.
+    seed_core_windows(&mut app);
 
     // Seed Frame Debugger live snapshot & enable it.
     frame_debugger::publish_snapshot(FrameDebuggerSnapshot {

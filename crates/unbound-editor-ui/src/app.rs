@@ -616,6 +616,10 @@ impl EditorApp {
 
         // Handle Play Mode entry / exit focus & layout transitions cleanly.
         if !was_playing && now_playing {
+            if self.state.profiler_view.clear_on_play {
+                self.state.profiler_history.clear();
+                self.state.profiler_selected_idx = None;
+            }
             match self.state.game_play_mode {
                 GamePlayFocusMode::PlayFocused => {
                     self.layout.focus_or_open(EditorTab::Game);
@@ -1741,10 +1745,22 @@ impl EditorApp {
                     stats.vertices
                 };
                 if self.state.profiler_recording {
-                    if self.state.profiler_history.len() >= 240 {
+                    if self.state.profiler_history.len() >= panels::profiler::CAPACITY {
+                        self.state.profiler_selected_idx = self
+                            .state
+                            .profiler_selected_idx
+                            .map(|i| i.saturating_sub(1));
                         self.state.profiler_history.pop_front();
                     }
                     self.state.profiler_history.push_back(ProfilerSample {
+                        bodies: stats.rigidbody_count,
+                        bodies_2d: stats.rigidbody2d_count,
+                        active_sources: stats.active_audio_source_count,
+                        playing_sources: stats.playing_audio_source_count,
+                        collections: [stats.gc_gen0, stats.gc_gen1, stats.gc_gen2],
+                        objects: stats.game_object_count,
+                        cameras: stats.active_camera_count,
+                        frame_count: stats.frame_count,
                         fps: self.state.fps_smoothed,
                         frame_ms: self.state.frame_ms_smoothed,
                         ui_ms: self.state.ui_ms_smoothed,
