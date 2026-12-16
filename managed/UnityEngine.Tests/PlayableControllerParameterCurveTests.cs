@@ -783,5 +783,54 @@ namespace UnityEngine.Tests
                 Assert.True(acp.IsParameterControlledByCurve("Speed"));
             Assert.False(acp.IsParameterControlledByCurve("Run"));
         }
+
+        struct ReadCustomCurveJob : IAnimationJob
+        {
+            public PropertyStreamHandle CurveA;
+            public PropertyStreamHandle CurveBoolName;
+            internal static float SeenA, SeenBoolName;
+            public void ProcessRootMotion(AnimationStream stream) { }
+            public void ProcessAnimation(AnimationStream stream)
+            {
+                SeenA = CurveA.IsValid(stream) ? CurveA.GetFloat(stream) : float.NaN;
+                SeenBoolName = CurveBoolName.IsValid(stream) ? CurveBoolName.GetFloat(stream) : float.NaN;
+            }
+        }
+
+        [Fact]
+        public void CustomAnimatorCurvesBlendIntoStreamForJobsWithoutMutatingNonFloatParameters()
+        {
+            var animator = Character(Locomotion());
+            var g = Graph("customCurves");
+            var clipA = Keep(new AnimationClip { name = "CustomA" });
+            clipA.SetCurve("", typeof(Animator), "CustomMask", AnimationCurve.Constant(0f, 1f, 0.25f));
+            clipA.SetCurve("", typeof(Animator), "Run", AnimationCurve.Constant(0f, 1f, 1f));
+            var clipB = Keep(new AnimationClip { name = "CustomB" });
+            clipB.SetCurve("", typeof(Animator), "CustomMask", AnimationCurve.Constant(0f, 1f, 0.75f));
+
+            var handleA = animator.BindStreamProperty(animator.transform, typeof(Animator), "CustomMask");
+            var handleBool = animator.BindStreamProperty(animator.transform, typeof(Animator), "Run");
+
+            var mixer = AnimationMixerPlayable.Create(g, 2);
+            g.Connect(AnimationClipPlayable.Create(g, clipA), 0, mixer, 0);
+            g.Connect(AnimationClipPlayable.Create(g, clipB), 0, mixer, 1);
+            mixer.SetInputWeight(0, 0.25f);
+            mixer.SetInputWeight(1, 0.75f);
+
+            var job = AnimationScriptPlayable.Create(g, new ReadCustomCurveJob { CurveA = handleA, CurveBoolName = handleBool }, 1);
+            g.Connect(mixer, 0, job, 0);
+            job.SetInputWeight(0, 1f);
+            var output = AnimationPlayableOutput.Create(g, "Out", animator);
+            output.SetSourcePlayable(job);
+
+            ReadCustomCurveJob.SeenA = ReadCustomCurveJob.SeenBoolName = float.NaN;
+            g.Evaluate(0f);
+
+            // Blended value: 0.25 * 0.25 + 0.75 * 0.75 = 0.625; bool parameter "Run" stays false.
+            Near.Equal(0.625f, ReadCustomCurveJob.SeenA);
+            Near.Equal(0.25f, ReadCustomCurveJob.SeenBoolName);
+            Assert.False(animator.GetBool("Run"));
+            Assert.DoesNotContain(m_Logs, l => l.Contains("is not supported yet"));
+        }
     }
 }

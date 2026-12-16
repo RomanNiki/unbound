@@ -2512,15 +2512,12 @@ namespace Unbound.Runtime
                     // values (measured, tests/projects/modelclips).
                     if (animator.HasFloatParameterNamed(name))
                         return Make(animator, "param:" + name, 0, () => new ParameterCurveGroup(animator, name, ownDriven: true));
-                    // The root Animator's own controller has no such float: a clip a controller
-                    // playable on it plays drives that playable's float of the name.
-                    if (clip != null && ReferenceEquals(go, root))
-                    {
-                        if (PlayableParameters.Owned(animator, name, clip))
-                            return Make(animator, "param:" + name, 0, () => new ParameterCurveGroup(animator, name, ownDriven: false) { MadeBy = clip });
-                        missedAnimator = animator;
-                        missedName = name;
-                    }
+                    // On the root Animator, any other non-humanoid float curve (a controller
+                    // playable's float parameter, or a custom curve read by animation jobs via
+                    // BindStreamProperty) binds a stream channel without mutating non-float
+                    // Animator parameters.
+                    if (ReferenceEquals(go, root))
+                        return Make(animator, "param:" + name, 0, () => new ParameterCurveGroup(animator, name, ownDriven: false) { MadeBy = clip });
                     break;
                 }
             }
