@@ -2375,6 +2375,102 @@ pub extern "C" fn unbound_android_world_api() -> *const c_void {
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 
+/// One serialized input axis from `ProjectSettings/InputManager.asset`, matching
+/// `Unbound.Host` (`inputAxes`) and `Unbound.AndroidHost.AndroidInputAxisEntry`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BootInputAxisJson {
+    pub(crate) name: String,
+    pub(crate) negative: String,
+    pub(crate) positive: String,
+    pub(crate) alt_negative: String,
+    pub(crate) alt_positive: String,
+    pub(crate) gravity: f32,
+    pub(crate) dead: f32,
+    pub(crate) sensitivity: f32,
+    pub(crate) snap: bool,
+    pub(crate) invert: bool,
+    #[serde(rename = "type")]
+    pub(crate) kind: i32,
+    pub(crate) axis: i32,
+    pub(crate) joy_num: i32,
+}
+
+fn parse_input_axes_yaml(text: &str) -> Vec<BootInputAxisJson> {
+    let Ok(docs) = unbound_yaml::parse_documents(text) else {
+        return Vec::new();
+    };
+    let Some(body) = docs.first().map(|d| &d.body) else {
+        return Vec::new();
+    };
+    let mut axes = Vec::new();
+    for axis in body
+        .get("m_Axes")
+        .and_then(unbound_yaml::Value::as_seq)
+        .unwrap_or_default()
+    {
+        let s = |k: &str| {
+            axis.get(k)
+                .and_then(unbound_yaml::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let f = |k: &str| {
+            axis.get(k)
+                .and_then(unbound_yaml::Value::as_f64)
+                .unwrap_or(0.0) as f32
+        };
+        let i = |k: &str| {
+            axis.get(k)
+                .and_then(unbound_yaml::Value::as_i64)
+                .unwrap_or(0) as i32
+        };
+        let name = s("m_Name");
+        if name.is_empty() {
+            continue;
+        }
+        axes.push(BootInputAxisJson {
+            name,
+            negative: s("negativeButton"),
+            positive: s("positiveButton"),
+            alt_negative: s("altNegativeButton"),
+            alt_positive: s("altPositiveButton"),
+            gravity: f("gravity"),
+            dead: f("dead"),
+            sensitivity: f("sensitivity"),
+            snap: i("snap") != 0,
+            invert: i("invert") != 0,
+            kind: i("type"),
+            axis: i("axis"),
+            joy_num: i("joyNum"),
+        });
+    }
+    axes
+}
+
+/// Loads input axes from `<data_dir>/ProjectSettings/InputManager.asset` (falling back to the
+/// release compatibility profile's default `InputManager.asset` when absent or unreadable),
+/// matching desktop `unbound-runtime::config::input_axes`.
+pub(crate) fn load_input_axes(
+    data_dir: &std::path::Path,
+    unity_version: &str,
+) -> Vec<BootInputAxisJson> {
+    let settings_path = data_dir.join("ProjectSettings/InputManager.asset");
+    if let Ok(text) = std::fs::read_to_string(&settings_path) {
+        let axes = parse_input_axes_yaml(&text);
+        if !axes.is_empty() {
+            return axes;
+        }
+    }
+    if let Some(profile) = compat_profile_for_version(unity_version) {
+        let axes = parse_input_axes_yaml(profile.default_input_manager());
+        if !axes.is_empty() {
+            return axes;
+        }
+    }
+    Vec::new()
+}
+
 /// Ensures `opt` is present in a comma-separated `MONO_DEBUG` option string without duplicating it.
 pub(crate) fn merge_mono_debug_option(existing: Option<&str>, opt: &str) -> String {
     let mut parts: Vec<&str> = existing
@@ -2499,6 +2595,7 @@ mod android_coreclr {
         transparency_sort_axis: [f32; 3],
         builtins: serde_json::Value,
         features: Vec<&'static str>,
+        input_axes: Vec<super::BootInputAxisJson>,
         shader_guids: std::collections::BTreeMap<String, String>,
         shader_headers: &'a std::collections::BTreeMap<String, String>,
     }
@@ -3211,6 +3308,7 @@ mod android_coreclr {
                 transparency_sort_axis: manifest.transparency_sort_axis,
                 builtins: super::builtin_resources_for_version(&manifest.unity_version),
                 features: super::compat_features_for_version(&manifest.unity_version),
+                input_axes: super::load_input_axes(&data_dir, &manifest.unity_version),
                 shader_guids: manifest
                     .asset_index
                     .iter()
@@ -4205,5 +4303,92 @@ mod tests {
         assert_eq!(mesh.submeshes[0].index_count, 3);
         assert_eq!(mesh.submeshes[1].index_start, 3);
         assert_eq!(mesh.submeshes[1].index_count, 3);
+    }
+
+    #[test]
+    fn load_input_axes_reads_project_input_manager_and_falls_back_to_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_android_input_axes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = dir.join("ProjectSettings");
+        std::fs::create_dir_all(&settings).unwrap();
+
+        // Fallback when InputManager.asset is absent: profile defaults (18 Unity 6000.0 axes).
+        let fallback = load_input_axes(&dir, "6000.0.71f1");
+        assert!(
+            fallback.len() >= 11,
+            "expected default profile axes, got {}",
+            fallback.len()
+        );
+        assert!(fallback.iter().any(|a| a.name == "Horizontal"));
+        assert!(fallback.iter().any(|a| a.name == "Submit"));
+        assert!(!fallback.iter().any(|a| a.name == "Tap"));
+
+        // Project-specific InputManager.asset with custom buttons & duplicate axis names.
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!13 &1
+InputManager:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Axes:
+  - serializedVersion: 3
+    m_Name: Tap
+    negativeButton:
+    positiveButton: space
+    altNegativeButton:
+    altPositiveButton: mouse 0
+    gravity: 1000
+    dead: 0.001
+    sensitivity: 1000
+    snap: 1
+    invert: 0
+    type: 0
+    axis: 0
+    joyNum: 0
+  - serializedVersion: 3
+    m_Name: Tap
+    negativeButton:
+    positiveButton: up
+    altNegativeButton:
+    altPositiveButton:
+    gravity: 1000
+    dead: 0.001
+    sensitivity: 1000
+    snap: 0
+    invert: 1
+    type: 0
+    axis: 0
+    joyNum: 0
+  - serializedVersion: 3
+    m_Name: Music
+    negativeButton:
+    positiveButton: m
+    altNegativeButton:
+    altPositiveButton:
+    gravity: 1000
+    dead: 0.001
+    sensitivity: 1000
+    snap: 0
+    invert: 0
+    type: 0
+    axis: 0
+    joyNum: 0
+"#;
+        std::fs::write(settings.join("InputManager.asset"), yaml).unwrap();
+        let axes = load_input_axes(&dir, "6000.0.71f1");
+        assert_eq!(axes.len(), 3);
+        assert_eq!(axes[0].name, "Tap");
+        assert_eq!(axes[0].positive, "space");
+        assert_eq!(axes[0].alt_positive, "mouse 0");
+        assert!(axes[0].snap);
+        assert!(!axes[0].invert);
+        assert_eq!(axes[1].name, "Tap");
+        assert_eq!(axes[1].positive, "up");
+        assert!(axes[1].invert);
+        assert_eq!(axes[2].name, "Music");
+        assert_eq!(axes[2].positive, "m");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

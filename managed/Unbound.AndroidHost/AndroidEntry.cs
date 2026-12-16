@@ -48,8 +48,26 @@ internal sealed class AndroidBootConfig
     public Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> Builtins { get; set; } = new();
     public List<string> Features { get; set; } = new();
     public bool HasFeatures { get; set; }
+    public List<AndroidInputAxisEntry> InputAxes { get; set; } = new();
     public Dictionary<string, string> ShaderGuids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> ShaderHeaders { get; set; } = new(StringComparer.Ordinal);
+}
+
+internal sealed class AndroidInputAxisEntry
+{
+    public string Name { get; set; } = "";
+    public string Negative { get; set; } = "";
+    public string Positive { get; set; } = "";
+    public string AltNegative { get; set; } = "";
+    public string AltPositive { get; set; } = "";
+    public float Gravity { get; set; }
+    public float Dead { get; set; }
+    public float Sensitivity { get; set; }
+    public bool Snap { get; set; }
+    public bool Invert { get; set; }
+    public int Type { get; set; }
+    public int Axis { get; set; }
+    public int JoyNum { get; set; }
 }
 
 internal sealed class AndroidBuiltinEntry
@@ -689,7 +707,7 @@ public static unsafe class AndroidEntry
             int initH = Math.Max(cfg.ScreenHeight, 1);
             Screen.SetInitialSize(initW, initH);
             SyncDisplayMetrics(initW, initH, force: true);
-            SeedDefaultInputAxes();
+            ConfigureInputAxes(cfg);
             SeedBuiltinResources(cfg.Builtins);
             RegisterPackedShaderImporter(cfg.ShaderGuids, cfg.ShaderHeaders);
             long msBuiltins = swTotal.ElapsedMilliseconds;
@@ -1022,6 +1040,9 @@ public static unsafe class AndroidEntry
                     break;
                 case 3: // onLowMemory
                     Application.Internal_LowMemory();
+                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                        System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                     break;
                 case 4: // onNewIntent deep link
                     string uri = payloadPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(payloadPtr) ?? "";
@@ -1263,6 +1284,31 @@ public static unsafe class AndroidEntry
             foreach (var v in features.EnumerateArray())
                 if (v.ValueKind == JsonValueKind.String) cfg.Features.Add(v.GetString() ?? "");
         }
+        if (root.TryGetProperty("inputAxes", out var inputAxes) && inputAxes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in inputAxes.EnumerateArray())
+            {
+                if (a.ValueKind != JsonValueKind.Object) continue;
+                string name = Str(a, "name");
+                if (string.IsNullOrEmpty(name)) continue;
+                cfg.InputAxes.Add(new AndroidInputAxisEntry
+                {
+                    Name = name,
+                    Negative = Str(a, "negative"),
+                    Positive = Str(a, "positive"),
+                    AltNegative = Str(a, "altNegative"),
+                    AltPositive = Str(a, "altPositive"),
+                    Gravity = Flt(a, "gravity", 0f),
+                    Dead = Flt(a, "dead", 0f),
+                    Sensitivity = Flt(a, "sensitivity", 0f),
+                    Snap = Bool(a, "snap"),
+                    Invert = Bool(a, "invert"),
+                    Type = Int(a, "type", 0),
+                    Axis = Int(a, "axis", 0),
+                    JoyNum = Int(a, "joyNum", 0),
+                });
+            }
+        }
         if (root.TryGetProperty("shaderGuids", out var shaderGuids) && shaderGuids.ValueKind == JsonValueKind.Object)
         {
             foreach (var prop in shaderGuids.EnumerateObject())
@@ -1344,6 +1390,37 @@ public static unsafe class AndroidEntry
         file.Objects[4800000] = shader;
         file.Objects[-6465566751694194690] = shader;
         return file;
+    }
+
+    static void ConfigureInputAxes(AndroidBootConfig cfg)
+    {
+        if (cfg.InputAxes.Count > 0)
+        {
+            var axes = new Input.InputAxis[cfg.InputAxes.Count];
+            for (int i = 0; i < cfg.InputAxes.Count; i++)
+            {
+                var a = cfg.InputAxes[i];
+                axes[i] = new Input.InputAxis
+                {
+                    Name = a.Name,
+                    Negative = a.Negative,
+                    Positive = a.Positive,
+                    AltNegative = a.AltNegative,
+                    AltPositive = a.AltPositive,
+                    Gravity = a.Gravity,
+                    Dead = a.Dead,
+                    Sensitivity = a.Sensitivity,
+                    Snap = a.Snap,
+                    Invert = a.Invert,
+                    Type = a.Type,
+                    Axis = a.Axis,
+                    JoyNum = a.JoyNum,
+                };
+            }
+            Input.ConfigureAxes(axes);
+            return;
+        }
+        SeedDefaultInputAxes();
     }
 
     static void SeedDefaultInputAxes()
