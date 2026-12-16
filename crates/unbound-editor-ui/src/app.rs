@@ -1752,7 +1752,12 @@ impl EditorApp {
                             .map(|i| i.saturating_sub(1));
                         self.state.profiler_history.pop_front();
                     }
+                    self.state.profiler_view.revision =
+                        self.state.profiler_view.revision.wrapping_add(1);
                     self.state.profiler_history.push_back(ProfilerSample {
+                        detailed: self.last_profiler_detailed_synced,
+                        render_passes: native.render_passes,
+                        shadow_passes: native.shadow_passes,
                         bodies: stats.rigidbody_count,
                         bodies_2d: stats.rigidbody2d_count,
                         active_sources: stats.active_audio_source_count,

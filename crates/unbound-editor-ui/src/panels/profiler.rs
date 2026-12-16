@@ -5,7 +5,7 @@ use crate::{
     theme::Theme,
 };
 use egui::{Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Clone, Copy)]
 struct Series {
@@ -87,6 +87,8 @@ const MODULES: [Module; 10] = [
 #[derive(Default)]
 pub(crate) struct View {
     pub clear_on_play: bool,
+    pub revision: u64,
+    graphs: [Plot; 10],
     hidden: u16,
     off: [u8; 10],
     module: usize,
@@ -193,7 +195,7 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
     let h = ui.available_height().max(1.);
     egui::Panel::top(ui.scope_id().with("module_plots"))
         .resizable(true)
-        .default_size(h * 0.56)
+        .default_size((h * 0.56).min(410.))
         .size_range(h * 0.23..=h * 0.78)
         .frame(egui::Frame::NONE.fill(theme.bg))
         .show(ui, |ui| {
@@ -265,7 +267,7 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                         p.text(
                             header.left_center() + vec2(6., 0.),
                             Align2::LEFT_CENTER,
-                            if active { "⌄" } else { "›" },
+                            if active { "−" } else { "›" },
                             FontId::proportional(13.),
                             fg,
                         );
@@ -347,6 +349,8 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                                 selected.unwrap_or(history.len() - 1),
                                 i,
                                 view.off[i],
+                                view.revision,
+                                &mut view.graphs[i],
                             );
                         } else if active || module.2.is_empty() {
                             p.with_clip_rect(plot).text(
@@ -372,6 +376,100 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
     details(ui, theme, view, history, selected);
 }
 
+#[derive(Default)]
+struct Plot {
+    key: Option<(Rect, usize, u8, u64, Color32)>,
+    series: Vec<Arc<egui::Mesh>>,
+    peak: f32,
+}
+
+fn frame_x(rect: Rect, n: usize, k: usize) -> f32 {
+    rect.left() + rect.width() * k as f32 / (n.max(2) - 1) as f32
+}
+
+impl Plot {
+    fn rebuild(
+        &mut self,
+        rect: Rect,
+        history: &VecDeque<Sample>,
+        index: usize,
+        off: u8,
+        total: Color32,
+    ) {
+        let module = &MODULES[index];
+        let cpu = index == 0;
+        let n = history.len();
+        let mut peak = if cpu { 36. } else { 1.0_f32 };
+        let mut levels = [0.0_f32; CAPACITY];
+        for (j, series) in module.2.iter().enumerate() {
+            if off & (1 << j) != 0 {
+                continue;
+            }
+            for (k, sample) in history.iter().enumerate() {
+                let v = (series.value)(sample).max(0.);
+                levels[k] = if cpu { levels[k] + v } else { v };
+                peak = peak.max(levels[k] * 1.08);
+            }
+        }
+        if cpu {
+            for sample in history {
+                peak = peak.max(sample.frame_ms * 1.08);
+            }
+        }
+        self.peak = peak;
+        let y = |v: f32| rect.bottom() - 2. - (rect.height() - 4.) * v / peak;
+        levels.fill(0.);
+        let frame = series!("Frame", total, frame_ms);
+        let all = module.2.iter().chain(cpu.then_some(&frame));
+        self.series
+            .resize_with(module.2.len() + usize::from(cpu), Default::default);
+        for (j, series) in all.enumerate() {
+            let mesh = Arc::make_mut(&mut self.series[j]);
+            mesh.clear();
+            let area = cpu && j < module.2.len();
+            if j < module.2.len() && off & (1 << j) != 0 {
+                continue;
+            }
+            mesh.reserve_vertices(n.max(2) * 2);
+            mesh.reserve_triangles((n.max(2) - 1) * 2);
+            let mut previous: Option<egui::Pos2> = None;
+            for k in 0..n.max(2) {
+                let sample = &history[k.min(n - 1)];
+                let v = (series.value)(sample).max(0.);
+                let x = frame_x(rect, n, k);
+                let a = mesh.vertices.len() as u32;
+                if area {
+                    let base = levels[k];
+                    levels[k] += v;
+                    for val in [base, levels[k]] {
+                        mesh.colored_vertex(pos2(x, y(val)), series.color);
+                    }
+                    if k > 0 && sample.detailed && history[(k - 1).min(n - 1)].detailed {
+                        mesh.add_triangle(a - 2, a - 1, a);
+                        mesh.add_triangle(a - 1, a, a + 1);
+                    }
+                } else {
+                    if index == 7 && j == 0 && !sample.detailed {
+                        previous = None;
+                        continue;
+                    }
+                    let end = pos2(x, y(v));
+                    if let Some(start) = previous {
+                        let delta: egui::Vec2 = end - start;
+                        let normal = delta.normalized().rot90() * 0.7;
+                        for point in [start - normal, start + normal, end - normal, end + normal] {
+                            mesh.colored_vertex(point, series.color);
+                        }
+                        mesh.add_triangle(a, a + 1, a + 2);
+                        mesh.add_triangle(a + 1, a + 2, a + 3);
+                    }
+                    previous = Some(end);
+                }
+            }
+        }
+    }
+}
+
 fn graph(
     p: &egui::Painter,
     rect: Rect,
@@ -380,24 +478,17 @@ fn graph(
     current: usize,
     index: usize,
     off: u8,
+    revision: u64,
+    plot: &mut Plot,
 ) {
     let n = history.len();
     let module = &MODULES[index];
     let cpu = index == 0;
-    let mut peak = if cpu { 36. } else { 1.0_f32 };
-    let mut levels = [0.0_f32; CAPACITY];
-    for (j, series) in module.2.iter().enumerate() {
-        if off & (1 << j) != 0 {
-            continue;
-        }
-        for (k, s) in history.iter().enumerate() {
-            let v = (series.value)(s).max(0.);
-            levels[k] = if cpu { levels[k] + v } else { v };
-            peak = peak.max(levels[k] * 1.08);
-        }
+    let key = (rect, n, off, revision, t.text);
+    if plot.key != Some(key) {
+        plot.rebuild(rect, history, index, off, t.text);
+        plot.key = Some(key);
     }
-    let x = |k: usize| rect.left() + rect.width() * k as f32 / (n.max(2) - 1) as f32;
-    let y = |v: f32| rect.bottom() - 2. - (rect.height() - 4.) * v / peak;
     for i in 1..12 {
         p.vline(
             rect.left() + rect.width() * i as f32 / 12.,
@@ -405,47 +496,16 @@ fn graph(
             Stroke::new(1., t.border_subtle),
         );
     }
-    levels.fill(0.);
-    for (j, series) in module.2.iter().enumerate() {
-        if off & (1 << j) != 0 {
-            continue;
-        }
-        let mut mesh = egui::Mesh::default();
-        let mut path = Vec::new();
-        if cpu {
-            mesh.reserve_vertices(n.max(2) * 2);
-            mesh.reserve_triangles((n.max(2) - 1) * 2);
-        } else {
-            path.reserve(n.max(2));
-        }
-        for k in 0..n.max(2) {
-            let v = (series.value)(&history[k.min(n - 1)]).max(0.);
-            if cpu {
-                let base = levels[k];
-                levels[k] += v;
-                for val in [base, levels[k]] {
-                    mesh.colored_vertex(pos2(x(k), y(val)), series.color);
-                }
-                if k > 0 {
-                    let a = (k * 2) as u32;
-                    mesh.add_triangle(a - 2, a - 1, a);
-                    mesh.add_triangle(a - 1, a, a + 1);
-                }
-            } else {
-                path.push(pos2(x(k), y(v)));
-            }
-        }
-        if cpu {
-            p.add(egui::Shape::mesh(mesh));
-        } else {
-            p.add(egui::Shape::line(path, Stroke::new(1.25, series.color)));
+    for mesh in &plot.series {
+        if !mesh.indices.is_empty() {
+            p.add(egui::Shape::mesh(Arc::clone(mesh)));
         }
     }
     if cpu {
         for (ms, label) in [(16.667, "60 FPS / 16.6 ms"), (33.333, "30 FPS / 33.3 ms")] {
-            let at = y(ms);
+            let at = rect.bottom() - 2. - (rect.height() - 4.) * ms / plot.peak;
             p.hline(rect.x_range(), at, Stroke::new(1., t.border_strong));
-            if rect.height() > 70. && rect.width() > 232. && peak < 160. {
+            if rect.height() > 70. && rect.width() > 232. && plot.peak < 160. {
                 p.text(
                     pos2(rect.left() + 6., at + 1.),
                     Align2::LEFT_TOP,
@@ -456,17 +516,17 @@ fn graph(
             }
         }
     }
-    let cursor = x(current).clamp(rect.left(), rect.right());
+    let cursor = frame_x(rect, n, current).clamp(rect.left(), rect.right());
     p.vline(cursor, rect.y_range(), Stroke::new(1.5, t.text));
-    if rect.width() > 210. && off != u8::MAX {
+    if rect.width() > 210. {
         let sample = &history[current];
         let readout = if cpu {
-            format!("{:.2} ms", sample.frame_ms)
+            format!("{:.2} ms avg", sample.frame_ms)
         } else if let Some((_, series)) = module
             .2
             .iter()
             .enumerate()
-            .find(|(j, _)| off & (1 << j) == 0)
+            .find(|(j, _)| off & (1 << j) == 0 && (index != 7 || *j != 0 || sample.detailed))
         {
             let v = (series.value)(sample);
             if module.1.is_empty() {
@@ -531,78 +591,210 @@ fn details(
                 );
             });
         });
-    egui::ScrollArea::both().id_salt("frame_details").auto_shrink([false,false]).show(ui,|ui|{
-        egui::Frame::NONE.inner_margin(Margin::symmetric(10,6)).show(ui,|ui|{
-            ui.set_min_width(ui.available_width().max(420.));
-            let Some(sample)=history.get(selected.unwrap_or(history.len().saturating_sub(1))) else {
-                ui.weak("No frame selected. Enable Record to collect local samples.");
-                return
-            };
-            if module.2.is_empty(){ui.weak(UNSUPPORTED);return}
-            let cpu=view.module==0;
-            ui.horizontal(|ui|{
-                ui.strong(if cpu {"CPU Frame Breakdown"}else{module.0});
-                ui.monospace(format!("{:.2} ms   {:.1} FPS",sample.frame_ms,sample.fps));
-            });
-            let mut order=[0usize;8];
-            for (i,id) in order.iter_mut().enumerate(){*id=i;}
-            let order=&mut order[..module.2.len()];
-            let peak=module.2.iter().map(|s|(s.value)(sample)).fold(if cpu {sample.frame_ms}else{0.},f32::max).max(0.001);
-            let time=module.1=="ms";
-            if view.hierarchy {
-                ui.horizontal(|ui|{
-                    ui.add_sized([168.,22.],egui::Label::new("Overview"));
-                    if ui.button(if time {"Time ms"}else{"Value"}).clicked(){view.sort=Some(!view.sort.unwrap_or(false));}
-                    if cpu {ui.label("Total");}
+    egui::ScrollArea::both()
+        .id_salt("frame_details")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let Some(sample) =
+                        history.get(selected.unwrap_or(history.len().saturating_sub(1)))
+                    else {
+                        ui.weak("No frame selected. Enable Record to collect local samples.");
+                        return;
+                    };
+                    frame_rows(ui, t, view, sample, module);
                 });
-                if let Some(desc)=view.sort {
-                    order.sort_unstable_by(|a,b|{
-                        let v=|i:usize|(module.2[i].value)(sample);
-                        let cmp=v(*a).total_cmp(&v(*b));
-                        if desc {cmp.reverse()}else{cmp}
-                    });
-                }
-            }else{
-                let (r,_)=ui.allocate_exact_size(vec2(ui.available_width(),22.),Sense::hover());
-                let axis=r.with_min_x(r.left()+138.).with_max_x(r.right()-90.);
-                for tick in 0..=4 {
-                    let f=tick as f32/4.;
-                    let align=if tick==0 {Align2::LEFT_CENTER}else if tick==4 {Align2::RIGHT_CENTER}else{Align2::CENTER_CENTER};
-                    ui.painter().text(pos2(axis.left()+axis.width()*f,r.center().y),align,format!("{:.1}",peak*f),FontId::monospace(11.),t.text_3);
-                }
-            }
-            let query=view.search.trim().as_bytes();
-            let mut shown=0;
-            for &i in order.iter() {
-                let s=&module.2[i];
-                if !query.is_empty() && !s.label.as_bytes().windows(query.len()).any(|w|w.eq_ignore_ascii_case(query)){continue}
-                let value=(s.value)(sample);
-                let (r,_)=ui.allocate_exact_size(vec2(ui.available_width(),22.),Sense::hover());
-                let p=ui.painter();
-                if shown%2==0 {p.rect_filled(r,0,t.panel_alt);}
-                shown+=1;
-                p.rect_filled(Rect::from_center_size(r.left_center()+vec2(9.,0.),vec2(9.,9.)),2,s.color);
-                p.text(r.left_center()+vec2(24.,0.),Align2::LEFT_CENTER,s.label,FontId::proportional(12.),t.text_2);
-                let number=if module.1.is_empty(){format!("{value:.0}")}else{format!("{value:.2} {}",module.1)};
-                if view.hierarchy {
-                    p.text(r.left_center()+vec2(235.,0.),Align2::RIGHT_CENTER,number,FontId::monospace(12.),t.text);
-                    if cpu && sample.frame_ms>0. {p.text(r.left_center()+vec2(304.,0.),Align2::RIGHT_CENTER,format!("{:.1}%",value/sample.frame_ms*100.),FontId::monospace(12.),t.text_2);}
-                }else {
-                    let bar=r.with_min_x(r.left()+138.).with_max_x(r.right()-90.).shrink2(vec2(0.,5.));
-                    for tick in 0..=4 {p.vline(bar.left()+bar.width()*tick as f32/4.,r.y_range(),Stroke::new(1.,t.border));}
-                    if value>0. {p.rect_filled(bar.with_max_x(bar.left()+bar.width()*(value/peak).min(1.)),2,s.color);}
-                    p.text(r.right_center()-vec2(4.,0.),Align2::RIGHT_CENTER,number,FontId::monospace(12.),t.text);
-                }
-            }
-            if shown==0 {ui.weak("No matching samples");}
-            ui.separator();
-            match view.module {
-                0=>{ui.monospace(format!("Render Thread  {:.2} ms     GC Alloc  {} B",sample.render_thread_ms,sample.gc_alloc_bytes));ui.weak("Phase durations only. Thread markers and call counts are unavailable.");}
-                2=>{ui.monospace(format!("Triangles  {}     Vertices  {}",sample.triangles,sample.vertices));}
-                3=>{ui.monospace(format!("GC Alloc  {} B     Collections  {:?}",sample.gc_alloc_bytes,sample.collections));}
-                _=>{}
-            }
-            ui.monospace(format!("Frame count  {}     GameObjects  {}     Cameras  {}",sample.frame_count,sample.objects,sample.cameras));
         });
+}
+
+fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: &Module) {
+    ui.set_min_width(ui.available_width().max(420.));
+    if module.2.is_empty() {
+        ui.weak(UNSUPPORTED);
+        return;
+    }
+    let cpu = view.module == 0;
+    ui.horizontal(|ui| {
+        ui.strong(if cpu { "CPU Frame Breakdown" } else { module.0 });
+        ui.monospace(format!(
+            "Average  {:.2} ms   {:.1} FPS",
+            sample.frame_ms, sample.fps
+        ));
     });
+    if !sample.detailed && (cpu || view.module == 7) {
+        ui.weak(
+            "CPU phases were not recorded for this frame. Enable Deep Profile for future samples.",
+        );
+    }
+    let mut order = [0usize; 8];
+    for (i, id) in order.iter_mut().enumerate() {
+        *id = i;
+    }
+    let order = &mut order[..module.2.len()];
+    let peak = module
+        .2
+        .iter()
+        .map(|s| (s.value)(sample))
+        .fold(if cpu { sample.frame_ms } else { 0. }, f32::max)
+        .max(0.001);
+    let time = module.1 == "ms";
+    if view.hierarchy {
+        ui.horizontal(|ui| {
+            ui.add_sized([168., 22.], egui::Label::new("Overview"));
+            if ui.button(if time { "Time ms" } else { "Value" }).clicked() {
+                view.sort = Some(!view.sort.unwrap_or(false));
+            }
+            if cpu {
+                ui.label("Total");
+            }
+        });
+        if let Some(desc) = view.sort {
+            order.sort_unstable_by(|a, b| {
+                let v = |i: usize| (module.2[i].value)(sample);
+                let cmp = v(*a).total_cmp(&v(*b));
+                if desc { cmp.reverse() } else { cmp }
+            });
+        }
+    } else {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
+        let axis = r.with_min_x(r.left() + 138.).with_max_x(r.right() - 90.);
+        for tick in 0..=4 {
+            let f = tick as f32 / 4.;
+            let align = if tick == 0 {
+                Align2::LEFT_CENTER
+            } else if tick == 4 {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::CENTER_CENTER
+            };
+            ui.painter().text(
+                pos2(axis.left() + axis.width() * f, r.center().y),
+                align,
+                format!("{:.1}", peak * f),
+                FontId::monospace(11.),
+                t.text_3,
+            );
+        }
+    }
+    let query = view.search.trim().as_bytes();
+    let mut shown = 0;
+    for &i in order.iter() {
+        let s = &module.2[i];
+        if !sample.detailed && (cpu && i != 6 || view.module == 7 && i == 0) {
+            continue;
+        }
+        if !query.is_empty()
+            && !s
+                .label
+                .as_bytes()
+                .windows(query.len())
+                .any(|w| w.eq_ignore_ascii_case(query))
+        {
+            continue;
+        }
+        let value = (s.value)(sample);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
+        let p = ui.painter();
+        if shown % 2 == 0 {
+            p.rect_filled(r, 0, t.panel_alt);
+        }
+        shown += 1;
+        p.rect_filled(
+            Rect::from_center_size(r.left_center() + vec2(9., 0.), vec2(9., 9.)),
+            2,
+            s.color,
+        );
+        p.text(
+            r.left_center() + vec2(24., 0.),
+            Align2::LEFT_CENTER,
+            s.label,
+            FontId::proportional(12.),
+            t.text_2,
+        );
+        let number = if module.1.is_empty() {
+            format!("{value:.0}")
+        } else {
+            format!("{value:.2} {}", module.1)
+        };
+        if view.hierarchy {
+            p.text(
+                r.left_center() + vec2(235., 0.),
+                Align2::RIGHT_CENTER,
+                number,
+                FontId::monospace(12.),
+                t.text,
+            );
+            if cpu && sample.frame_ms > 0. {
+                p.text(
+                    r.left_center() + vec2(304., 0.),
+                    Align2::RIGHT_CENTER,
+                    format!("{:.1}%", value / sample.frame_ms * 100.),
+                    FontId::monospace(12.),
+                    t.text_2,
+                );
+            }
+        } else {
+            let bar = r
+                .with_min_x(r.left() + 138.)
+                .with_max_x(r.right() - 90.)
+                .shrink2(vec2(0., 5.));
+            for tick in 0..=4 {
+                p.vline(
+                    bar.left() + bar.width() * tick as f32 / 4.,
+                    r.y_range(),
+                    Stroke::new(1., t.border),
+                );
+            }
+            if value > 0. {
+                p.rect_filled(
+                    bar.with_max_x(bar.left() + bar.width() * (value / peak).min(1.)),
+                    2,
+                    s.color,
+                );
+            }
+            p.text(
+                r.right_center() - vec2(4., 0.),
+                Align2::RIGHT_CENTER,
+                number,
+                FontId::monospace(12.),
+                t.text,
+            );
+        }
+    }
+    if shown == 0 {
+        ui.weak("No matching samples");
+    }
+    ui.separator();
+    match view.module {
+        0 => {
+            ui.monospace(format!(
+                "Render Thread  {:.2} ms     GC Alloc  {} B",
+                sample.render_thread_ms, sample.gc_alloc_bytes
+            ));
+            ui.weak("Phase durations only. Thread markers and call counts are unavailable.");
+        }
+        2 => {
+            ui.monospace(format!(
+                "Triangles  {}     Vertices  {}",
+                sample.triangles, sample.vertices
+            ));
+            ui.monospace(format!(
+                "Render Passes  {}     Shadow Passes  {}",
+                sample.render_passes, sample.shadow_passes
+            ));
+        }
+        3 => {
+            ui.monospace(format!(
+                "GC Alloc  {} B     Collections  {:?}",
+                sample.gc_alloc_bytes, sample.collections
+            ));
+        }
+        _ => {}
+    }
+    ui.monospace(format!(
+        "Frame count  {}     GameObjects  {}     Cameras  {}",
+        sample.frame_count, sample.objects, sample.cameras
+    ));
 }

@@ -704,6 +704,9 @@ pub struct RuntimeStatsData {
 
 #[derive(Clone, Debug, Default)]
 pub struct ProfilerSample {
+    pub detailed: bool,
+    pub render_passes: u32,
+    pub shadow_passes: u32,
     pub bodies: u32,
     pub bodies_2d: u32,
     pub active_sources: u32,

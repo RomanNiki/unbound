@@ -3813,6 +3813,7 @@ fn seed_core_windows(app: &mut EditorApp) {
     // Seed Profiler ring buffer with realistic per-phase samples.
     for i in 0..12 {
         app.state.profiler_history.push_back(ProfilerSample {
+            detailed: true,
             fps: 115.0,
             frame_ms: 8.5 + i as f32 * 0.2,
             ui_ms: 0.4,
