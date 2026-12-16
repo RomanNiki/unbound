@@ -7939,7 +7939,7 @@ fn compile_ios_scripts(
     let mut source_cache: Vec<(usize, usize, Option<String>)> = Vec::new();
     for (ai, asm) in graph.assemblies.iter().enumerate() {
         for (si, src) in asm.sources.iter().enumerate() {
-            let text = fs::read_to_string(&src.file).ok();
+            let text = unbound_project::script_class::read_source_text(&src.file);
             if let Some(ref t) = text
                 && t.contains("PreserveAttribute")
             {

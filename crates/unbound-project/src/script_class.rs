@@ -3,6 +3,36 @@
 //! game's `Game.Managers.CameraController` and TextMesh Pro's `TMPro.Examples.CameraController`).
 //! This finds the namespace of the declaration with a light scan of the source.
 
+use std::path::Path;
+
+/// Decodes raw C# source file bytes to a Rust `String`, handling UTF-8 (with or without BOM),
+/// UTF-16 LE (`0xFF 0xFE` BOM), UTF-16 BE (`0xFE 0xFF` BOM), and lossy fallback for legacy
+/// single-byte encodings in comments (matching Roslyn's source file decoding).
+pub fn decode_source_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(utf8_slice).into_owned()
+}
+
+/// Reads a C# source file to text, decoding UTF-8, UTF-16 LE/BE with BOM, and lossy non-UTF-8
+/// comments so script-class resolution never drops UTF-16 scripts saved by Visual Studio / Windows.
+pub fn read_source_text(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|b| decode_source_bytes(&b))
+}
+
 /// The namespace (`A.B`, or `""` for the global namespace) of the type named `class_name`
 /// declared in `source`; `None` when the file declares no such type.
 pub fn declared_namespace(source: &str, class_name: &str) -> Option<String> {
@@ -200,6 +230,36 @@ mod tests {
         assert_eq!(
             script_class(source, "MyAsset"),
             Some(("MyPkg".into(), "MyAsset".into()))
+        );
+    }
+
+    #[test]
+    fn decodes_utf16_le_be_and_lossy_latin_comments() {
+        let src = "namespace Demo.UI {\n    public sealed class PanelView : MonoBehaviour {}\n}\n";
+        let mut le = vec![0xFFu8, 0xFE];
+        for u in src.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            script_class(&super::decode_source_bytes(&le), "PanelView"),
+            Some(("Demo.UI".into(), "PanelView".into()))
+        );
+
+        let mut be = vec![0xFEu8, 0xFF];
+        for u in src.encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(
+            script_class(&super::decode_source_bytes(&be), "PanelView"),
+            Some(("Demo.UI".into(), "PanelView".into()))
+        );
+
+        // Non-UTF-8 comment byte (e.g. Windows-1251/Latin-1) must not break class resolution.
+        let mut raw = b"// caf\xe9 comment\n".to_vec();
+        raw.extend_from_slice(src.as_bytes());
+        assert_eq!(
+            script_class(&super::decode_source_bytes(&raw), "PanelView"),
+            Some(("Demo.UI".into(), "PanelView".into()))
         );
     }
 }

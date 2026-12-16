@@ -2581,9 +2581,10 @@ fn compile_android_scripts_and_facades(
                                         .map(|n| n as i32)
                                 })
                                 .unwrap_or(0);
-                            let class = fs::read_to_string(&src.file).ok().and_then(|text| {
-                                unbound_project::script_class::script_class(&text, stem)
-                            });
+                            let class = unbound_project::script_class::read_source_text(&src.file)
+                                .and_then(|text| {
+                                    unbound_project::script_class::script_class(&text, stem)
+                                });
                             let (namespace, class_name) = match class {
                                 Some((ns, name)) => (Some(ns), name),
                                 None => (None, stem.to_string()),

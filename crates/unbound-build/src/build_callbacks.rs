@@ -253,7 +253,7 @@ pub fn graph_mentions_build_callbacks(
     let mut scanned_dlls: HashSet<&Path> = HashSet::new();
     for asm in &graph.assemblies {
         for src in &asm.sources {
-            if let Ok(content) = fs::read_to_string(&src.file) {
+            if let Some(content) = unbound_project::script_class::read_source_text(&src.file) {
                 if COMMON_BUILD_CALLBACK_MARKERS
                     .iter()
                     .chain(extra_markers.iter())
@@ -352,8 +352,7 @@ fn collect_scripts_by_assembly(
             else {
                 continue;
             };
-            let class = fs::read_to_string(&src.file)
-                .ok()
+            let class = unbound_project::script_class::read_source_text(&src.file)
                 .and_then(|text| unbound_project::script_class::script_class(&text, stem));
             let (namespace, class_name) = match class {
                 Some((ns, name)) => (Some(ns), name),

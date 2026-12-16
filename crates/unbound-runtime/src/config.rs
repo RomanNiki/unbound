@@ -116,7 +116,7 @@ fn meta_guid(file: &Path) -> Option<String> {
 }
 
 const SCRIPT_CLASS_CACHE_MAGIC: &[u8; 4] = b"USC1";
-const SCRIPT_CLASS_CACHE_VERSION: u32 = 1;
+const SCRIPT_CLASS_CACHE_VERSION: u32 = 2;
 const SCRIPT_CLASS_CACHE_FILE: &str = "script-classes-v1.bin";
 const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
@@ -420,8 +420,7 @@ pub(crate) fn assembly_configs<'a>(
                 } else {
                     // The class the file declares (named like it, else its first type): the
                     // script is that class.
-                    let parsed = std::fs::read_to_string(&s.file)
-                        .ok()
+                    let parsed = unbound_project::script_class::read_source_text(&s.file)
                         .and_then(|text| unbound_project::script_class::script_class(&text, &stem));
                     let update = stamp.map(|(mtime_ns, len, ino)| {
                         (

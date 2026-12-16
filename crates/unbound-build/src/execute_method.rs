@@ -624,7 +624,7 @@ pub fn build_unity_command_line(
 pub fn graph_mentions_build_player_handler(graph: &unbound_project::assemblies::Graph) -> bool {
     for asm in &graph.assemblies {
         for src in &asm.sources {
-            if let Ok(content) = fs::read_to_string(&src.file)
+            if let Some(content) = unbound_project::script_class::read_source_text(&src.file)
                 && (content.contains("RegisterBuildPlayerHandler")
                     || content.contains("RegisterGetBuildPlayerOptionsHandler"))
             {

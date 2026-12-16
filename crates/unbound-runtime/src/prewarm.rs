@@ -815,8 +815,7 @@ impl<'a> PrewarmEngine<'a> {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or_default();
-                    let parsed = std::fs::read_to_string(file)
-                        .ok()
+                    let parsed = unbound_project::script_class::read_source_text(file)
                         .and_then(|text| unbound_project::script_class::script_class(&text, stem));
                     let update = stamp.map(|(mtime_ns, len, ino)| {
                         (
