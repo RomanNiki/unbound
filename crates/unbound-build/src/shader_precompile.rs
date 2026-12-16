@@ -159,7 +159,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 13;
+const PRECOMPILE_CACHE_VERSION: u32 = 14;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -596,6 +596,11 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT"]);
         dynamic_extras.push(&["UNITY_UI_ALPHACLIP"]);
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP"]);
+    }
+    if shader_name.starts_with("TextMeshPro/") {
+        dynamic_extras.push(&["OUTLINE_ON"]);
+        dynamic_extras.push(&["UNDERLAY_ON"]);
+        dynamic_extras.push(&["OUTLINE_ON", "UNDERLAY_ON"]);
     }
     if mode_lower == "forwardbase" || mode_lower.is_empty() {
         dynamic_extras.push(&["DIRECTIONAL"]);
@@ -1929,5 +1934,20 @@ GraphicsSettings:
         assert!(skybox.contains(&vec!["_SUNDISK_NONE".to_string()]));
         assert!(skybox.contains(&vec!["_SUNDISK_SIMPLE".to_string()]));
         assert!(skybox.contains(&vec!["_SUNDISK_HIGH_QUALITY".to_string()]));
+    }
+
+    #[test]
+    fn tmp_shaders_include_outline_and_underlay_candidate_keywords() {
+        let tmp_sets =
+            build_candidate_keyword_sets("TextMeshPro/Mobile/Distance Field", None, &[], false);
+        assert!(tmp_sets.contains(&vec!["OUTLINE_ON".to_string()]));
+        assert!(tmp_sets.contains(&vec!["UNDERLAY_ON".to_string()]));
+        assert!(tmp_sets.contains(&vec!["OUTLINE_ON".to_string(), "UNDERLAY_ON".to_string()]));
+        assert!(tmp_sets.contains(&vec!["UNITY_UI_CLIP_RECT".to_string()]));
+
+        // Non-TMP UI shaders must not pick up TMP-specific keywords.
+        let ui_sets = build_candidate_keyword_sets("UI/Default", None, &[], false);
+        assert!(!ui_sets.contains(&vec!["UNDERLAY_ON".to_string()]));
+        assert!(!ui_sets.contains(&vec!["OUTLINE_ON".to_string()]));
     }
 }

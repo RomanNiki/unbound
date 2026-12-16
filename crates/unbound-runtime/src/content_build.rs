@@ -472,6 +472,15 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             script_guid: None,
             script_local_id: None,
         });
+    } else if ext == "shadergraph" {
+        objects.push(InspectedObject {
+            local_id: SHADERGRAPH_MAIN_FILE_ID,
+            class_id: 48,
+            is_main: true,
+            is_representation: true,
+            script_guid: None,
+            script_local_id: None,
+        });
     } else if ext == "compute" {
         objects.push(InspectedObject {
             local_id: 7200000,
@@ -1419,6 +1428,61 @@ fn synthesize_audio_doc(
     })
 }
 
+const SHADERGRAPH_MAIN_FILE_ID: i64 = -6465566751694194690;
+
+fn declared_shadergraph_name(file: &Path, text: &str) -> String {
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Graph");
+    let mut prefix = String::from("Shader Graphs");
+    let mut de = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+    if let Some(Ok(first)) = de.next()
+        && let Some(p) = first.get("m_Path").and_then(|v| v.as_str())
+    {
+        let trimmed = p.trim().trim_matches('/');
+        if !trimmed.is_empty() {
+            prefix = trimmed.to_string();
+        }
+    }
+    format!("{prefix}/{stem}")
+}
+
+fn synthesize_shader_doc(file: &Path, is_shadergraph: bool) -> Result<Document> {
+    let bytes = fs::read(file).with_context(|| format!("reading shader {}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Shader");
+    let shader_name = if is_shadergraph {
+        declared_shadergraph_name(file, &text)
+    } else {
+        unbound_shaders::shader_tags::declared_shader_name(&text)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(stem)
+            .to_string()
+    };
+    Ok(Document {
+        class_id: 48,
+        file_id: if is_shadergraph {
+            SHADERGRAPH_MAIN_FILE_ID
+        } else {
+            4_800_000
+        },
+        stripped: false,
+        type_name: "Shader".to_string(),
+        body: Value::Map(Map::from(vec![
+            ("m_Name".to_string(), scalar(&shader_name)),
+            (
+                "m_ParsedForm".to_string(),
+                Value::Map(Map::from(vec![(
+                    "m_Name".to_string(),
+                    scalar(&shader_name),
+                )])),
+            ),
+        ])),
+    })
+}
+
 fn synthesize_text_doc(file: &Path, class_id: i32, type_name: &str) -> Result<Document> {
     let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Asset");
@@ -1808,8 +1872,13 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             ]
         } else if ext == "shader" {
             vec![
-                synthesize_text_doc(&file, 48, "Shader")
+                synthesize_shader_doc(&file, false)
                     .with_context(|| format!("synthesizing shader {}", file.display()))?,
+            ]
+        } else if ext == "shadergraph" {
+            vec![
+                synthesize_shader_doc(&file, true)
+                    .with_context(|| format!("synthesizing shadergraph {}", file.display()))?,
             ]
         } else if ext == "compute" {
             vec![
@@ -2571,6 +2640,107 @@ mod tests {
             );
             assert_eq!(payload.len(), 32 * 32 * 4);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthesize_shader_doc_preserves_declared_name_through_bundle_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_sbp_shader_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Standard ShaderLab file whose filename stem differs from its declared Shader name.
+        let tmp_shader = dir.join("TMP_SDF-Mobile.shader");
+        fs::write(
+            &tmp_shader,
+            "// comment before declaration\nShader \"TextMeshPro/Mobile/Distance Field\" {\n    Properties {}\n    SubShader { Pass {} }\n}\n",
+        )
+        .unwrap();
+        let shader_doc = synthesize_shader_doc(&tmp_shader, false).unwrap();
+        assert_eq!(shader_doc.class_id, 48);
+        assert_eq!(shader_doc.file_id, 4_800_000);
+        assert_eq!(
+            shader_doc.body.get("m_Name").and_then(Value::as_str),
+            Some("TextMeshPro/Mobile/Distance Field")
+        );
+        assert_eq!(
+            shader_doc
+                .body
+                .get("m_ParsedForm")
+                .and_then(|v| v.get("m_Name"))
+                .and_then(Value::as_str),
+            Some("TextMeshPro/Mobile/Distance Field")
+        );
+
+        // 2. ShaderGraph file with default path and custom m_Path.
+        let sg_default = dir.join("SampleSurface.shadergraph");
+        fs::write(
+            &sg_default,
+            "{\"m_Type\":\"UnityEditor.ShaderGraph.GraphData\"}",
+        )
+        .unwrap();
+        let sg_doc = synthesize_shader_doc(&sg_default, true).unwrap();
+        assert_eq!(sg_doc.class_id, 48);
+        assert_eq!(sg_doc.file_id, SHADERGRAPH_MAIN_FILE_ID);
+        assert_eq!(
+            sg_doc
+                .body
+                .get("m_ParsedForm")
+                .and_then(|v| v.get("m_Name"))
+                .and_then(Value::as_str),
+            Some("Shader Graphs/SampleSurface")
+        );
+
+        let sg_custom = dir.join("SampleAccent.shadergraph");
+        fs::write(&sg_custom, "{\"m_Path\":\"Custom/Materials\"}").unwrap();
+        let sg_custom_doc = synthesize_shader_doc(&sg_custom, true).unwrap();
+        assert_eq!(
+            sg_custom_doc
+                .body
+                .get("m_ParsedForm")
+                .and_then(|v| v.get("m_Name"))
+                .and_then(Value::as_str),
+            Some("Custom/Materials/SampleAccent")
+        );
+
+        // 3. Binary UnityFS bundle round-trip must preserve the declared Shader name after slim_shader.
+        let written = write_serialized_file(
+            "6000.0.71f1",
+            BUILD_TARGET_ANDROID,
+            &[shader_doc, sg_doc, sg_custom_doc],
+            &[],
+        )
+        .unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![BundleFile {
+                path: "CAB-shaders".to_string(),
+                flags: NODE_SERIALIZED,
+                data: written.bytes,
+            }],
+        };
+        let (packed, crc) = bundle.write_with_compression(2, false).unwrap();
+        let archive = unbound_assets::bundle::Archive::open_slice(&packed, crc).unwrap();
+        let decoded = archive.documents("CAB-shaders").unwrap();
+        let names: Vec<Option<&str>> = decoded
+            .iter()
+            .map(|d| d.body.get("m_Name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("TextMeshPro/Mobile/Distance Field"),
+                Some("Shader Graphs/SampleSurface"),
+                Some("Custom/Materials/SampleAccent"),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

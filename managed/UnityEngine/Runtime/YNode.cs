@@ -403,7 +403,8 @@ namespace Unbound.Runtime
                 key == "_typelessdata"
                 || key == "image data"
                 || key == "m_SourceTextureData"
-                || key == "m_IndexBuffer";
+                || key == "m_IndexBuffer"
+                || key == "m_FontData";
 
             static int HexNibble(byte b)
             {

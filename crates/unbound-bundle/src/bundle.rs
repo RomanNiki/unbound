@@ -1775,17 +1775,25 @@ fn set_if_missing(map: &mut Map, key: &str, value: Value) {
     }
 }
 
-/// A built shader's name only (`m_ParsedForm.m_Name`): Unbound compiles shaders from their sources
-/// by name and leaves the built programs alone.
+/// A built shader's name only (`m_ParsedForm.m_Name`, falling back to top-level `m_Name`):
+/// Unbound compiles shaders from their sources by name and leaves the built programs alone.
 fn slim_shader(body: &mut Value) {
     let name = match body {
-        Value::Map(map) => match map.get("m_ParsedForm") {
-            Some(Value::Map(parsed)) => match parsed.get("m_Name") {
-                Some(Value::Scalar(n)) => n.clone(),
-                _ => String::new(),
-            },
-            _ => String::new(),
-        },
+        Value::Map(map) => map
+            .get("m_ParsedForm")
+            .and_then(|v| match v {
+                Value::Map(parsed) => parsed.get("m_Name"),
+                _ => None,
+            })
+            .and_then(|v| match v {
+                Value::Scalar(n) if !n.is_empty() => Some(n.clone()),
+                _ => None,
+            })
+            .or_else(|| match map.get("m_Name") {
+                Some(Value::Scalar(n)) if !n.is_empty() => Some(n.clone()),
+                _ => None,
+            })
+            .unwrap_or_default(),
         _ => String::new(),
     };
     let mut slim = Map::default();
@@ -2782,6 +2790,62 @@ mod crc_tests {
         let arch = Archive::open_bytes(std::fs::read(&path).unwrap(), 0).unwrap();
         assert!(matches!(arch.storage, ArchiveStorage::Eager(_)));
         assert!(!arch.nodes.is_empty());
+    }
+
+    #[test]
+    fn slim_shader_reads_parsed_form_and_falls_back_to_top_level_name() {
+        let mut standard = Value::Map(Map::from(vec![
+            ("m_Name".into(), Value::Scalar("StemFallback".into())),
+            (
+                "m_ParsedForm".into(),
+                Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("TextMeshPro/Mobile/Distance Field".into()),
+                )])),
+            ),
+        ]));
+        slim_shader(&mut standard);
+        assert_eq!(
+            standard.get("m_Name").and_then(Value::as_str),
+            Some("TextMeshPro/Mobile/Distance Field")
+        );
+
+        let mut top_level_only = Value::Map(Map::from(vec![
+            (
+                "m_Name".into(),
+                Value::Scalar("TextMeshPro/Distance Field".into()),
+            ),
+            (
+                "m_Script".into(),
+                Value::Scalar("Shader \"ignored\" {}".into()),
+            ),
+        ]));
+        slim_shader(&mut top_level_only);
+        assert_eq!(
+            top_level_only.get("m_Name").and_then(Value::as_str),
+            Some("TextMeshPro/Distance Field")
+        );
+        assert!(top_level_only.get("m_Script").is_none());
+
+        let mut empty_parsed = Value::Map(Map::from(vec![
+            ("m_Name".into(), Value::Scalar("Custom/Fallback".into())),
+            (
+                "m_ParsedForm".into(),
+                Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar(String::new()),
+                )])),
+            ),
+        ]));
+        slim_shader(&mut empty_parsed);
+        assert_eq!(
+            empty_parsed.get("m_Name").and_then(Value::as_str),
+            Some("Custom/Fallback")
+        );
+
+        let mut missing = Value::Map(Map::default());
+        slim_shader(&mut missing);
+        assert_eq!(missing.get("m_Name").and_then(Value::as_str), Some(""));
     }
 }
 

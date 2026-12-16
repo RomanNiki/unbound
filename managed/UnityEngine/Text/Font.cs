@@ -449,6 +449,24 @@ namespace UnityEngine
                 m_CharacterRects.Add(info);
             }
             m_Dynamic = false;
+            var fontData = body.HexBytes("m_FontData");
+            if (fontData.Length > 0)
+            {
+                var source = NativeGlyphSource.OpenData(Convert.ToBase64String(fontData), quiet: true);
+                if (source != null)
+                {
+                    float serializedAscent = m_Ascent;
+                    float serializedDescent = m_Descent;
+                    float serializedLineSpacing = m_LineSpacing;
+                    int fontSize = Math.Max(1, (int)Math.Round(m_FontSize > 0f ? m_FontSize : 16f));
+                    using (ObjectRegistry.AsAssets())
+                        InitFromSource(source, fontSize, m_Name);
+                    if (serializedAscent != 0f) m_Ascent = serializedAscent;
+                    if (serializedDescent != 0f) m_Descent = serializedDescent;
+                    if (serializedLineSpacing != 0f) m_LineSpacing = serializedLineSpacing;
+                    m_Dynamic = m_CharacterRects.Count == 0 && body.Int("m_ConvertCase", -2) == -2;
+                }
+            }
         }
 
         static Rect ReadRect(YNode node) =>

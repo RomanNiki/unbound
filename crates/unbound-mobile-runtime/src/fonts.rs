@@ -49,6 +49,26 @@ struct LoadedFont {
 struct FontRegistry {
     next_handle: u64,
     faces: HashMap<u64, Arc<LoadedFont>>,
+    data_cache: HashMap<(u64, u64, usize, u32), u64>,
+}
+
+fn hash_font_data_key(bytes: &[u8], face_index: u32) -> (u64, u64, usize, u32) {
+    // Two independent 64-bit FNV-1a passes (standard + reversed bytes) plus exact length and
+    // face index avoid retaining a second copy of the raw font payload in RAM.
+    const FNV_OFFSET_A: u64 = 0xcbf29ce484222325;
+    const FNV_OFFSET_B: u64 = 0x84222325cbf29ce4;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h1 = FNV_OFFSET_A;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(FNV_PRIME);
+    }
+    let mut h2 = FNV_OFFSET_B;
+    for &b in bytes.iter().rev() {
+        h2 ^= u64::from(b);
+        h2 = h2.wrapping_mul(FNV_PRIME);
+    }
+    (h1, h2, bytes.len(), face_index)
 }
 
 static REGISTRY: OnceLock<Mutex<FontRegistry>> = OnceLock::new();
@@ -218,8 +238,31 @@ pub fn open(
         .map_err(|e| format!("invalid font-open request: {e}"))?;
 
     let found = true;
+    let mut data_cache_key: Option<(u64, u64, usize, u32)> = None;
     let (bytes, family_hint) = if let Some(ref b64) = req.data {
         let bytes = decode_base64(b64).ok_or_else(|| "invalid base64 font data".to_string())?;
+        let key = hash_font_data_key(&bytes, req.face_index);
+        if let Some((handle, face)) = {
+            let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.data_cache
+                .get(&key)
+                .copied()
+                .and_then(|h| reg.faces.get(&h).cloned().map(|f| (h, f)))
+        } {
+            return Ok(json!({
+                "handle": handle,
+                "unitsPerEm": face.units_per_em,
+                "ascender": face.ascender,
+                "descender": face.descender,
+                "lineGap": face.line_gap,
+                "yMax": face.y_max,
+                "yMin": face.y_min,
+                "family": face.family,
+                "style": face.style,
+                "found": found,
+            }));
+        }
+        data_cache_key = Some(key);
         (bytes, "Embedded".to_string())
     } else if let Some(ref guid) = req.guid {
         if let Some(path) = resolve_guid(guid) {
@@ -268,6 +311,10 @@ pub fn open(
 
     let (handle, face) = parse_and_register(bytes, req.face_index, family_hint)
         .ok_or_else(|| "failed to parse TrueType/OpenType font".to_string())?;
+    if let Some(key) = data_cache_key {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.data_cache.insert(key, handle);
+    }
 
     Ok(json!({
         "handle": handle,
@@ -610,6 +657,17 @@ pub fn render_textcore_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_font_data_key_distinguishes_payloads_and_face_index() {
+        let a = hash_font_data_key(b"OTTO\x00\x01fontA", 0);
+        let a_again = hash_font_data_key(b"OTTO\x00\x01fontA", 0);
+        let a_face1 = hash_font_data_key(b"OTTO\x00\x01fontA", 1);
+        let b = hash_font_data_key(b"OTTO\x00\x01fontB", 0);
+        assert_eq!(a, a_again);
+        assert_ne!(a, a_face1);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn open_system_font_and_rasterize_ascii_glyph() {

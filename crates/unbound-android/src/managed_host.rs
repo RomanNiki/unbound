@@ -883,7 +883,10 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                     }
                 }
             } else if entry.kind == "shader" {
-                has_missing_shader_name = true;
+                let lower_path = entry.unity_path.to_ascii_lowercase();
+                if lower_path.ends_with(".shader") || lower_path.ends_with(".shadergraph") {
+                    has_missing_shader_name = true;
+                }
             }
             let indexed = IndexedAsset {
                 guid: entry.guid.to_ascii_lowercase(),
