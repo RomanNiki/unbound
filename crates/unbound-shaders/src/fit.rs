@@ -3094,6 +3094,7 @@ fn is_per_draw_block(
     members: &[naga::StructMember],
     read_uniforms: Option<&HashSet<String>>,
 ) -> bool {
+    let name = crate::scopes::canonical_cbuffer_name(name);
     name == "UnityPerDraw"
         || name == "UnityPerMaterial"
         || name == "PerInstance"

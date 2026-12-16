@@ -22,9 +22,33 @@
 //!   int Mode = 1; }`): HLSL's compilers keep them out of the constant buffer, glslang makes them
 //!   members of the block, which read zero. They move after the block, in their order. core's
 //!   DOTS instancing macros declare each property's override mode so.
+//! - duplicate top-level `cbuffer` blocks sharing a name (such as a shader that `#include`s a
+//!   header declaring `CBUFFER_START(UnityPerMaterial)` and then opens another
+//!   `CBUFFER_START(UnityPerMaterial)` block): glslang emits separate SPIR-V uniform blocks with
+//!   the same type name, which later collide during cross-stage uniform block layout. Subsequent
+//!   blocks are merged into the first in declaration order when safe (matching register clause, no
+//!   `packoffset`, no dependency on intervening declarations), or disambiguated in place with
+//!   [`DUP_CBUFFER_SUFFIX`] when they cannot move.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+
+/// Suffix appended to a duplicate `cbuffer` block name when it cannot be merged into the first
+/// declaration (for example due to `packoffset`, a different `register(...)`, or an intervening
+/// type/constant dependency).
+pub(crate) const DUP_CBUFFER_SUFFIX: &str = "__unbound_cb";
+
+/// Returns the original `cbuffer` name before any [`DUP_CBUFFER_SUFFIX`] disambiguation suffix.
+pub(crate) fn canonical_cbuffer_name(name: &str) -> &str {
+    if let Some((prefix, rest)) = name.rsplit_once(DUP_CBUFFER_SUFFIX)
+        && !prefix.is_empty()
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return prefix;
+    }
+    name
+}
 
 /// The source with namespaces and out-of-line member function definitions rewritten.
 #[cfg(test)]
@@ -55,6 +79,14 @@ pub(crate) fn flatten_scopes_with_tokens(
     if source.contains("namespace") {
         let t = toks.get_or_insert_with(|| tokens(source));
         if let Some(next) = flatten_namespaces_with_tokens(source, t) {
+            *source = std::borrow::Cow::Owned(next);
+            *toks = None;
+            must_rewrite = true;
+        }
+    }
+    if source.contains("cbuffer") {
+        let t = toks.get_or_insert_with(|| tokens(source));
+        if let Some(next) = merge_duplicate_cbuffers_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
             *toks = None;
             must_rewrite = true;
@@ -129,6 +161,393 @@ fn hoist_cbuffer_statics_with_tokens(source: &str, toks: &[Token]) -> Option<Str
         return None;
     }
     Some(edit(source, removed, inserts))
+}
+
+struct CbufferDecl<'a> {
+    name: &'a str,
+    register: Option<String>,
+    kw: usize,
+    name_tok: usize,
+    open: usize,
+    close: usize,
+    end: usize,
+    has_packoffset: bool,
+}
+
+/// Merges duplicate top-level `cbuffer` declarations that share a name into the first declaration
+/// (preserving member declaration order), or disambiguates a duplicate in place when merging would
+/// violate `packoffset`, explicit `register(...)` slots, or intervening type/constant scope.
+fn merge_duplicate_cbuffers_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
+    let mut decls: Vec<CbufferDecl<'_>> = Vec::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut has_duplicate = false;
+
+    let mut k = 0usize;
+    while k < toks.len() {
+        if toks[k].depth != 0
+            || !is(k, "cbuffer")
+            || !toks.get(k + 1).is_some_and(|t| t.kind == Kind::Word)
+        {
+            k += 1;
+            continue;
+        }
+        let name = text(source, &toks[k + 1]);
+        let mut open = k + 2;
+        while open < toks.len() && !(toks[open].depth == 0 && (is(open, "{") || is(open, ";"))) {
+            open += 1;
+        }
+        let Some(close) = (open < toks.len() && is(open, "{"))
+            .then(|| matching(source, toks, open))
+            .flatten()
+        else {
+            k = open.min(toks.len());
+            continue;
+        };
+        let end = if is(close + 1, ";") { close + 1 } else { close };
+        let register = if k + 2 < open {
+            let mut reg = String::new();
+            for t in &toks[k + 2..open] {
+                reg.push_str(text(source, t));
+            }
+            Some(reg)
+        } else {
+            None
+        };
+        let has_packoffset = toks[open + 1..close]
+            .iter()
+            .any(|t| t.kind == Kind::Word && text(source, t) == "packoffset");
+        if !seen_names.insert(name) {
+            has_duplicate = true;
+        }
+        decls.push(CbufferDecl {
+            name,
+            register,
+            kw: k,
+            name_tok: k + 1,
+            open,
+            close,
+            end,
+            has_packoffset,
+        });
+        k = end + 1;
+    }
+
+    if !has_duplicate {
+        return None;
+    }
+
+    // Group declaration indices by cbuffer name in first-appearance order.
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (idx, d) in decls.iter().enumerate() {
+        if let Some((_, indices)) = groups.iter_mut().find(|(n, _)| *n == d.name) {
+            indices.push(idx);
+        } else {
+            groups.push((d.name, vec![idx]));
+        }
+    }
+
+    let mut all_words: Option<HashSet<&str>> = None;
+    let mut used_generated: HashSet<String> = HashSet::new();
+    let mut removed: Vec<Range<usize>> = Vec::new();
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+
+    for (name, indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let first = &decls[indices[0]];
+        let mut merged_bodies = String::new();
+        let mut rename_idx = 0usize;
+
+        for &dup_idx in &indices[1..] {
+            let dup = &decls[dup_idx];
+            let dup_is_empty = dup.open + 1 == dup.close;
+            let same_register = first.register == dup.register;
+            let can_merge = same_register
+                && (dup_is_empty
+                    || (!first.has_packoffset
+                        && !dup.has_packoffset
+                        && !cbuffer_body_uses_intervening_decl(
+                            source,
+                            toks,
+                            first.end + 1,
+                            dup.kw,
+                            dup.open + 1,
+                            dup.close,
+                        )));
+            if can_merge {
+                let raw_body = &source[toks[dup.open].end..toks[dup.close].start];
+                if !dup_is_empty && !raw_body.trim().is_empty() {
+                    merged_bodies.push('\n');
+                    merged_bodies.push_str(raw_body);
+                    merged_bodies.push('\n');
+                }
+                removed.push(toks[dup.kw].start..toks[dup.end].end);
+            } else {
+                let existing = all_words.get_or_insert_with(|| {
+                    toks.iter()
+                        .filter(|t| t.kind == Kind::Word)
+                        .map(|t| text(source, t))
+                        .collect()
+                });
+                let unique = loop {
+                    rename_idx += 1;
+                    let cand = format!("{name}{DUP_CBUFFER_SUFFIX}{rename_idx}");
+                    if !existing.contains(cand.as_str()) && used_generated.insert(cand.clone()) {
+                        break cand;
+                    }
+                };
+                removed.push(toks[dup.name_tok].start..toks[dup.name_tok].end);
+                inserts.push((toks[dup.name_tok].start, unique));
+            }
+        }
+
+        if !merged_bodies.is_empty() {
+            inserts.push((toks[first.close].start, merged_bodies));
+        }
+    }
+
+    if removed.is_empty() && inserts.is_empty() {
+        return None;
+    }
+    Some(edit(source, removed, inserts))
+}
+
+/// Returns true if any identifier in `toks[body_start..body_end]` matches a top-level type,
+/// enum/enumerator, typedef, or variable/constant declared in `toks[between_start..between_end]`.
+fn cbuffer_body_uses_intervening_decl(
+    source: &str,
+    toks: &[Token],
+    between_start: usize,
+    between_end: usize,
+    body_start: usize,
+    body_end: usize,
+) -> bool {
+    if between_start >= between_end || body_start >= body_end {
+        return false;
+    }
+    let body_words: HashSet<&str> = toks[body_start..body_end]
+        .iter()
+        .filter(|t| t.kind == Kind::Word)
+        .map(|t| text(source, t))
+        .collect();
+    if body_words.is_empty() {
+        return false;
+    }
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
+    let mut k = between_start;
+    while k < between_end {
+        if toks[k].depth != 0 || is(k, ";") {
+            k += 1;
+            continue;
+        }
+        if is(k, "struct") || is(k, "class") || is(k, "interface") {
+            if let Some(name_tok) = toks.get(k + 1).filter(|t| t.kind == Kind::Word)
+                && body_words.contains(text(source, name_tok))
+            {
+                return true;
+            }
+            let mut j = k + 1;
+            while j < between_end && !(toks[j].depth == 0 && (is(j, "{") || is(j, ";"))) {
+                j += 1;
+            }
+            if j < between_end && is(j, "{") {
+                k = matching(source, toks, j).map_or(j + 1, |c| c + 1);
+            } else {
+                k = (j + 1).min(between_end);
+            }
+            continue;
+        }
+        if is(k, "enum") {
+            let mut j = k + 1;
+            if j < between_end && is(j, "class") {
+                j += 1;
+            }
+            if j < between_end
+                && toks[j].kind == Kind::Word
+                && body_words.contains(text(source, &toks[j]))
+            {
+                return true;
+            }
+            while j < between_end && !(toks[j].depth == 0 && (is(j, "{") || is(j, ";"))) {
+                j += 1;
+            }
+            if j < between_end
+                && is(j, "{")
+                && let Some(close) = matching(source, toks, j)
+            {
+                // Check enumerator identifiers inside `{ A, B = 2, ... }`.
+                let enum_depth = toks[j].depth + 1;
+                let mut expect_ident = true;
+                let mut m = j + 1;
+                while m < close {
+                    if toks[m].depth == enum_depth {
+                        if expect_ident && toks[m].kind == Kind::Word {
+                            if body_words.contains(text(source, &toks[m])) {
+                                return true;
+                            }
+                            expect_ident = false;
+                        } else if is(m, ",") {
+                            expect_ident = true;
+                        }
+                    }
+                    m += 1;
+                }
+                k = (close + 1).min(between_end);
+            } else {
+                k = (j + 1).min(between_end);
+            }
+            continue;
+        }
+        if is(k, "cbuffer") || is(k, "tbuffer") {
+            let mut j = k + 1;
+            while j < between_end && !(toks[j].depth == 0 && (is(j, "{") || is(j, ";"))) {
+                j += 1;
+            }
+            if j < between_end && is(j, "{") {
+                k = matching(source, toks, j).map_or(j + 1, |c| c + 1);
+            } else {
+                k = (j + 1).min(between_end);
+            }
+            continue;
+        }
+        if is(k, "typedef") {
+            let mut j = k + 1;
+            let mut bracket_depth = 0usize;
+            while j < between_end && !(toks[j].depth == 0 && is(j, ";")) {
+                if toks[j].depth == 0 {
+                    if (is(j, "struct") || is(j, "class") || is(j, "enum") || is(j, "interface"))
+                        && let Some(tag) = toks.get(j + 1).filter(|t| t.kind == Kind::Word)
+                        && body_words.contains(text(source, tag))
+                    {
+                        return true;
+                    }
+                    if is(j, "[") {
+                        if bracket_depth == 0
+                            && j > k + 1
+                            && toks[j - 1].kind == Kind::Word
+                            && body_words.contains(text(source, &toks[j - 1]))
+                        {
+                            return true;
+                        }
+                        bracket_depth += 1;
+                    } else if is(j, "]") {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                    } else if is(j, ",")
+                        && bracket_depth == 0
+                        && j > k + 1
+                        && toks[j - 1].kind == Kind::Word
+                        && body_words.contains(text(source, &toks[j - 1]))
+                    {
+                        return true;
+                    }
+                }
+                j += 1;
+            }
+            if j < between_end
+                && j > k + 1
+                && toks[j - 1].kind == Kind::Word
+                && body_words.contains(text(source, &toks[j - 1]))
+            {
+                return true;
+            }
+            k = (j + 1).min(between_end);
+            continue;
+        }
+        // Other top-level item: either a function or a variable/const declaration.
+        let mut j = k;
+        let mut saw_eq = false;
+        let mut is_func = false;
+        let mut item_end = between_end;
+        while j < between_end {
+            if toks[j].depth == 0 {
+                if is(j, ";") {
+                    item_end = j + 1;
+                    break;
+                }
+                if is(j, "=") {
+                    saw_eq = true;
+                } else if is(j, "(") && !saw_eq {
+                    is_func = true;
+                } else if is(j, "{") {
+                    if let Some(close) = matching(source, toks, j) {
+                        if !saw_eq && !is(close + 1, ";") {
+                            is_func = true;
+                            item_end = (close + 1).min(between_end);
+                            break;
+                        }
+                        j = close;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        if !is_func {
+            // Collect declared variable/const names in `toks[k..item_end]` outside initializers and
+            // bracket/paren expressions.
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut in_init = false;
+            let mut m = k;
+            while m < item_end {
+                if toks[m].depth == 0 {
+                    if is(m, "(") {
+                        paren += 1;
+                    } else if is(m, ")") {
+                        paren = paren.saturating_sub(1);
+                    } else if is(m, "[") {
+                        if paren == 0
+                            && bracket == 0
+                            && !in_init
+                            && m > k
+                            && toks[m - 1].kind == Kind::Word
+                            && body_words.contains(text(source, &toks[m - 1]))
+                        {
+                            return true;
+                        }
+                        bracket += 1;
+                    } else if is(m, "]") {
+                        bracket = bracket.saturating_sub(1);
+                    } else if paren == 0 && bracket == 0 {
+                        if is(m, "=") || is(m, ":") {
+                            if !in_init
+                                && m > k
+                                && toks[m - 1].kind == Kind::Word
+                                && body_words.contains(text(source, &toks[m - 1]))
+                            {
+                                return true;
+                            }
+                            if is(m, "=") {
+                                in_init = true;
+                            }
+                        } else if is(m, ",") {
+                            if !in_init
+                                && m > k
+                                && toks[m - 1].kind == Kind::Word
+                                && body_words.contains(text(source, &toks[m - 1]))
+                            {
+                                return true;
+                            }
+                            in_init = false;
+                        } else if is(m, ";")
+                            && !in_init
+                            && m > k
+                            && toks[m - 1].kind == Kind::Word
+                            && body_words.contains(text(source, &toks[m - 1]))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                m += 1;
+            }
+        }
+        k = item_end.max(k + 1);
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1020,5 +1439,145 @@ void Kernel(Threading::Group group)
         ) {
             panic!("{e}\n{fixed}");
         }
+    }
+
+    fn merge_duplicate_cbuffers(source: &str) -> String {
+        if !source.contains("cbuffer") {
+            return source.to_string();
+        }
+        let toks = tokens(source);
+        merge_duplicate_cbuffers_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
+    }
+
+    #[test]
+    fn duplicate_cbuffers_merge_preserving_declaration_order() {
+        let source = "\
+cbuffer UnityPerMaterial {
+    float4 _BaseMap_ST;
+    float4 _BaseColor;
+    float _Cutoff;
+};
+float4 HelperColor() { return _BaseColor; }
+cbuffer UnityPerMaterial {
+    float4 _AdditionalMap_ST;
+    float _IgnoreFog;
+};
+cbuffer UnityPerMaterial {
+    float _ExtraFlag;
+};
+";
+        let fixed = merge_duplicate_cbuffers(source);
+        assert_eq!(
+            fixed.matches("cbuffer UnityPerMaterial").count(),
+            1,
+            "{fixed}"
+        );
+        let open = fixed.find('{').unwrap();
+        let close = fixed.find('}').unwrap();
+        let body = &fixed[open..close];
+        let p_base = body.find("_BaseMap_ST").unwrap();
+        let p_cutoff = body.find("_Cutoff").unwrap();
+        let p_add = body.find("_AdditionalMap_ST").unwrap();
+        let p_fog = body.find("_IgnoreFog").unwrap();
+        let p_extra = body.find("_ExtraFlag").unwrap();
+        assert!(
+            p_base < p_cutoff && p_cutoff < p_add && p_add < p_fog && p_fog < p_extra,
+            "{fixed}"
+        );
+        assert!(fixed.contains("HelperColor()"), "{fixed}");
+
+        // Control: distinct cbuffers are left completely untouched.
+        let distinct =
+            "cbuffer UnityPerDraw { float4x4 m; };\ncbuffer UnityPerMaterial { float4 c; };\n";
+        assert_eq!(merge_duplicate_cbuffers(distinct), distinct);
+    }
+
+    #[test]
+    fn duplicate_cbuffers_disambiguate_when_unsafe_to_merge() {
+        // 1. Intervening struct used by second block -> cannot move above struct, disambiguated in place.
+        let with_struct = "\
+cbuffer UnityPerMaterial { float4 _BaseColor; };
+struct ExtraParams { float4 tint; };
+cbuffer UnityPerMaterial { ExtraParams _Extra; };
+";
+        let fixed_struct = merge_duplicate_cbuffers(with_struct);
+        assert!(
+            fixed_struct.contains("cbuffer UnityPerMaterial {"),
+            "{fixed_struct}"
+        );
+        assert!(
+            fixed_struct.contains("cbuffer UnityPerMaterial__unbound_cb1 {"),
+            "{fixed_struct}"
+        );
+        assert_eq!(
+            canonical_cbuffer_name("UnityPerMaterial__unbound_cb1"),
+            "UnityPerMaterial"
+        );
+        assert_eq!(
+            canonical_cbuffer_name("UnityPerMaterial"),
+            "UnityPerMaterial"
+        );
+
+        // 2. Intervening static const array length used by second block -> disambiguated in place.
+        let with_const = "\
+cbuffer MyBuf { float4 _A; };
+static const int COUNT = 4;
+cbuffer MyBuf { float4 _Arr[COUNT]; };
+";
+        let fixed_const = merge_duplicate_cbuffers(with_const);
+        assert!(
+            fixed_const.contains("cbuffer MyBuf__unbound_cb1 {"),
+            "{fixed_const}"
+        );
+
+        // 3. packoffset present -> disambiguated rather than colliding registers.
+        let with_pack = "\
+cbuffer MyBuf { float4 _A : packoffset(c0); };
+cbuffer MyBuf { float4 _B : packoffset(c0); };
+";
+        let fixed_pack = merge_duplicate_cbuffers(with_pack);
+        assert!(
+            fixed_pack.contains("cbuffer MyBuf__unbound_cb1 {"),
+            "{fixed_pack}"
+        );
+
+        // 4. Conflicting explicit register bindings -> disambiguated.
+        let diff_reg = "\
+cbuffer MyBuf : register(b0) { float4 _A; };
+cbuffer MyBuf : register(b1) { float4 _B; };
+";
+        let fixed_reg = merge_duplicate_cbuffers(diff_reg);
+        assert!(
+            fixed_reg.contains("cbuffer MyBuf__unbound_cb1 : register(b1)"),
+            "{fixed_reg}"
+        );
+
+        // 5. Identical explicit register bindings -> merged cleanly.
+        let same_reg = "\
+cbuffer MyBuf : register(b2) { float4 _A; };
+cbuffer MyBuf : register(b2) { float4 _B; };
+";
+        let fixed_same = merge_duplicate_cbuffers(same_reg);
+        assert_eq!(
+            fixed_same.matches("cbuffer MyBuf").count(),
+            1,
+            "{fixed_same}"
+        );
+        assert!(
+            fixed_same.contains("_A") && fixed_same.contains("_B"),
+            "{fixed_same}"
+        );
+
+        // 6. Empty duplicate cbuffer -> removed cleanly.
+        let with_empty = "\
+cbuffer UnityPerMaterial { float4 _A; };
+cbuffer UnityPerMaterial { };
+";
+        let fixed_empty = merge_duplicate_cbuffers(with_empty);
+        assert_eq!(
+            fixed_empty.matches("cbuffer UnityPerMaterial").count(),
+            1,
+            "{fixed_empty}"
+        );
     }
 }

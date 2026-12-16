@@ -2988,6 +2988,176 @@ float4 frag() : SV_Target { return _BaseColor * _Cutoff; }
     assert!(!c.vertex.contains("@group(0) @binding(2)"), "{}", c.vertex);
 }
 
+#[test]
+fn duplicate_same_name_cbuffers_across_include_and_body_compile_and_reflect() {
+    // Reproduces URP custom shaders that `#include` a header declaring `cbuffer UnityPerMaterial`
+    // and then open a second `cbuffer UnityPerMaterial` in the main shader body.
+    let dir = std::env::temp_dir().join(format!("unbound-dup-cbuffer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = dir.join("IncludedInput.hlsl");
+    std::fs::write(
+        &header,
+        r#"
+cbuffer UnityPerMaterial {
+    float4 _BaseMap_ST;
+    float4 _BaseColor;
+    float _Cutoff;
+    float _Surface;
+};
+float4 ReadBaseColor() { return _BaseColor; }
+"#,
+    )
+    .unwrap();
+    let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+cbuffer UnityPerDraw { float4x4 unity_ObjectToWorld; };
+#include "IncludedInput.hlsl"
+cbuffer UnityPerMaterial {
+    float4 _AdditionalMap_ST;
+    float _IgnoreFog;
+};
+struct Attributes { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct Varyings { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+Varyings vert(Attributes i) {
+    Varyings o;
+    o.pos = mul(unity_ObjectToWorld, i.pos);
+    o.uv = i.uv * _BaseMap_ST.xy + _BaseMap_ST.zw;
+    return o;
+}
+float4 frag(Varyings i) : SV_Target {
+    float4 c = ReadBaseColor();
+    c.rgb = lerp(c.rgb, _AdditionalMap_ST.rgb, _IgnoreFog);
+    c.a *= _Cutoff + _Surface;
+    return c;
+}
+"#;
+    let mut prog = program(source, false);
+    prog.file = dir.join("Main.shader");
+    let mut settings = Settings::default();
+    settings.includes.project.push(dir.clone());
+    let mut compiler = ShaderCompiler::new(settings).unwrap();
+    let c = compiler
+        .compile(&prog, &[], false)
+        .expect("duplicate UnityPerMaterial blocks must compile cleanly");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let u = |n: &str| {
+        c.uniforms
+            .iter()
+            .find(|u| u.name == n)
+            .unwrap_or_else(|| panic!("missing uniform {n}: {:?}", c.uniforms))
+    };
+    // All members from both UnityPerMaterial blocks live in ONE UnityPerMaterial block in order,
+    // with strictly non-overlapping offsets.
+    let mat_blocks: Vec<_> = c
+        .blocks
+        .iter()
+        .filter(|b| b.name == "UnityPerMaterial")
+        .collect();
+    assert_eq!(mat_blocks.len(), 1, "blocks: {:?}", c.blocks);
+    let mb = mat_blocks[0];
+    let o_base_st = u("_BaseMap_ST").offset;
+    let o_base_col = u("_BaseColor").offset;
+    let o_cutoff = u("_Cutoff").offset;
+    let o_surface = u("_Surface").offset;
+    let o_add_st = u("_AdditionalMap_ST").offset;
+    let o_fog = u("_IgnoreFog").offset;
+    assert!(
+        o_base_st >= mb.offset
+            && o_base_st < o_base_col
+            && o_base_col < o_cutoff
+            && o_cutoff < o_surface
+            && o_surface < o_add_st
+            && o_add_st < o_fog
+            && o_fog + 4 <= mb.offset + mb.size,
+        "unexpected UnityPerMaterial layout: block={mb:?}, uniforms={:?}",
+        c.uniforms
+    );
+}
+
+#[test]
+fn duplicate_cbuffers_cross_stage_disjoint_reads_and_intervening_struct_compile() {
+    // Case A: Vertex stage reads only from the first `UnityPerMaterial` block and fragment stage
+    // reads only from the second `UnityPerMaterial` block: both stages must agree on layout.
+    let cross_stage = r#"
+#pragma vertex vert
+#pragma fragment frag
+cbuffer UnityPerMaterial { float4 _BaseMap_ST; };
+cbuffer UnityPerMaterial { float4 _TintColor; float _Fade; };
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VOut vert(float4 p : POSITION, float2 uv : TEXCOORD0) {
+    VOut o;
+    o.pos = p;
+    o.uv = uv * _BaseMap_ST.xy + _BaseMap_ST.zw;
+    return o;
+}
+float4 frag(VOut i) : SV_Target { return _TintColor * _Fade + i.uv.x; }
+"#;
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let c = compiler
+        .compile(&program(cross_stage, false), &[], false)
+        .expect("cross-stage disjoint duplicate cbuffer reads must compile cleanly");
+    let o_st = c
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_BaseMap_ST")
+        .unwrap()
+        .offset;
+    let o_tint = c
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_TintColor")
+        .unwrap()
+        .offset;
+    let o_fade = c
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_Fade")
+        .unwrap()
+        .offset;
+    assert!(o_st < o_tint && o_tint < o_fade, "{:?}", c.uniforms);
+
+    // Case B: Second `UnityPerMaterial` uses a struct declared between the two blocks ->
+    // disambiguated in place and still compiles cleanly with both blocks and scalar uniforms
+    // reflected at non-overlapping offsets.
+    let intervening_struct = r#"
+#pragma vertex vert
+#pragma fragment frag
+cbuffer UnityPerMaterial { float4 _BaseColor; };
+struct CustomParams { float4 accent; float strength; };
+cbuffer UnityPerMaterial { CustomParams _Params; float _AfterStruct; };
+float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+float4 frag() : SV_Target { return _BaseColor + _Params.accent * (_Params.strength + _AfterStruct); }
+"#;
+    let c2 = compiler
+        .compile(&program(intervening_struct, false), &[], false)
+        .expect("duplicate cbuffer with intervening struct must compile cleanly");
+    let o_base = c2
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_BaseColor")
+        .expect("missing _BaseColor")
+        .offset;
+    let o_after = c2
+        .uniforms
+        .iter()
+        .find(|u| u.name == "_AfterStruct")
+        .expect("missing _AfterStruct")
+        .offset;
+    assert!(o_base < o_after, "{:?}", c2.uniforms);
+    assert!(
+        c2.blocks.iter().any(|b| b.name == "UnityPerMaterial")
+            && c2
+                .blocks
+                .iter()
+                .any(|b| b.name == "UnityPerMaterial__unbound_cb1"),
+        "{:?}",
+        c2.blocks
+    );
+}
+
 /// cbuffers that together take more than a uniform binding holds (URP's Forward+ tile buffer
 /// is 64 KB alone) are packed into further bindings, each within the size, each cbuffer
 /// whole in one; the uniforms keep their offsets in the draw's uniform data.
