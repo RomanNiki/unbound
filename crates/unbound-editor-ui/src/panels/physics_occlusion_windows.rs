@@ -364,53 +364,40 @@ pub fn show_occlusion_culling(ui: &mut Ui, state: &mut EditorState, bridge: &Edi
                 }
             }
         }
-        ui.horizontal(|ui| {
-            if ui.small_button("Refresh").clicked() {
-                bridge.request_native(NativeGuiRequest::OcclusionState);
-            }
-            let badge = if state.occlusion_state.has_baked_data {
-                format!(
-                    "{} cells ({} KB)",
-                    state.occlusion_state.baked_cell_count, state.occlusion_state.data_size_kb
-                )
-            } else {
-                "Not baked".to_string()
-            };
-            ui.label(RichText::new(badge).size(10.5).color(theme.text_3));
-        });
+        if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false).clicked()
+        {
+            bridge.request_native(NativeGuiRequest::OcclusionState);
+        }
     });
-
-    if state.occlusion_state.active_tab == 1 {
-        widgets::action_footer(ui, &theme, "occlusion_actions", |ui| {
-            if ui.button("Clear").clicked() {
-                bridge.send_command(
-                    NativeGuiCommand::OcclusionClear,
-                    "Clear Occlusion Culling",
-                    RefreshFlags::NONE,
-                );
-                state.toast("Occlusion Culling data cleared");
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
-                        .fill(theme.sem_play)
-                        .corner_radius(theme.small_radius()),
-                )
-                .clicked()
-            {
-                bridge.send_command(
-                    NativeGuiCommand::OcclusionBake {
-                        smallest_occluder: state.occlusion_state.smallest_occluder,
-                        smallest_hole: state.occlusion_state.smallest_hole,
-                        backface_threshold: state.occlusion_state.backface_threshold,
-                    },
-                    "Bake Occlusion Culling",
-                    RefreshFlags::NONE,
-                );
-                state.toast("Baking Occlusion Culling...");
-            }
-        });
-    }
+    widgets::action_footer(ui, &theme, "occlusion_actions", |ui| {
+        if ui.button("Clear").clicked() {
+            bridge.send_command(
+                NativeGuiCommand::OcclusionClear,
+                "Clear Occlusion Culling",
+                RefreshFlags::NONE,
+            );
+            state.toast("Occlusion Culling data cleared");
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Bake").strong().color(Color32::WHITE))
+                    .fill(theme.sem_play)
+                    .corner_radius(theme.small_radius()),
+            )
+            .clicked()
+        {
+            bridge.send_command(
+                NativeGuiCommand::OcclusionBake {
+                    smallest_occluder: state.occlusion_state.smallest_occluder,
+                    smallest_hole: state.occlusion_state.smallest_hole,
+                    backface_threshold: state.occlusion_state.backface_threshold,
+                },
+                "Bake Occlusion Culling",
+                RefreshFlags::NONE,
+            );
+            state.toast("Baking Occlusion Culling...");
+        }
+    });
     egui::ScrollArea::vertical()
         .id_salt("occlusion_culling_scroll")
         .show(ui, |ui| {
@@ -423,6 +410,7 @@ pub fn show_occlusion_culling(ui: &mut Ui, state: &mut EditorState, bridge: &Edi
                         1 => show_occlusion_bake_tab(ui, &theme, state),
                         _ => show_occlusion_visualization_tab(ui, &theme, state, bridge),
                     }
+                    occlusion_summary(ui, &theme, state);
                 });
         });
 }
@@ -447,7 +435,7 @@ fn show_occlusion_object_tab(
     state: &mut EditorState,
     bridge: &EditorBridge,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new("Scene Filter:")
                 .size(10.5)
@@ -559,33 +547,6 @@ fn show_occlusion_object_tab(
         });
     }
 
-    ui.add_space(6.0);
-    section_heading(ui, theme, "Scene Occlusion Summary");
-    kv_row(
-        ui,
-        theme,
-        "Occluder Static Renderers",
-        &state.occlusion_state.occluder_static_count.to_string(),
-    );
-    kv_row(
-        ui,
-        theme,
-        "Occludee Static Renderers",
-        &state.occlusion_state.occludee_static_count.to_string(),
-    );
-    kv_row(
-        ui,
-        theme,
-        "Occlusion Areas",
-        &state.occlusion_state.occlusion_area_count.to_string(),
-    );
-    kv_row(
-        ui,
-        theme,
-        "Occlusion Portals",
-        &state.occlusion_state.occlusion_portal_count.to_string(),
-    );
-
     if ui.small_button("+ Create Occlusion Area").clicked() {
         bridge.send_command(
             NativeGuiCommand::GameObjectCreate {
@@ -663,23 +624,52 @@ fn show_occlusion_bake_tab(ui: &mut Ui, theme: &Theme, state: &mut EditorState) 
         state.occlusion_state.smallest_hole = 0.25;
         state.occlusion_state.backface_threshold = 100.0;
     }
+}
+fn occlusion_summary(ui: &mut Ui, theme: &Theme, state: &EditorState) {
+    ui.add_space(6.0);
+    section_heading(ui, theme, "Scene Occlusion Summary");
+    kv_row(
+        ui,
+        theme,
+        "Occluder Static Renderers",
+        &state.occlusion_state.occluder_static_count.to_string(),
+    );
+    kv_row(
+        ui,
+        theme,
+        "Occludee Static Renderers",
+        &state.occlusion_state.occludee_static_count.to_string(),
+    );
+    kv_row(
+        ui,
+        theme,
+        "Occlusion Areas",
+        &state.occlusion_state.occlusion_area_count.to_string(),
+    );
+    kv_row(
+        ui,
+        theme,
+        "Occlusion Portals",
+        &state.occlusion_state.occlusion_portal_count.to_string(),
+    );
 
+    section_heading(ui, theme, "Occlusion Data");
     if !state.occlusion_state.has_baked_data {
         ui.weak("No baked data");
-    } else {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!(
-                "Baked {} occlusion cell(s) · {} KB ({} occluders, {} occludees)",
-                state.occlusion_state.baked_cell_count,
-                state.occlusion_state.data_size_kb,
-                state.occlusion_state.occluder_static_count,
-                state.occlusion_state.occludee_static_count,
-            ))
-            .size(10.5)
-            .color(theme.sem_ok),
-        );
+        return;
     }
+    kv_row(
+        ui,
+        theme,
+        "Baked Cells",
+        &state.occlusion_state.baked_cell_count.to_string(),
+    );
+    kv_row(
+        ui,
+        theme,
+        "Occlusion Data Size",
+        &format!("{} KB", state.occlusion_state.data_size_kb),
+    );
 }
 
 fn show_occlusion_visualization_tab(
@@ -705,18 +695,4 @@ fn show_occlusion_visualization_tab(
     widgets::property_row(ui, theme, "Portals", false, |ui| {
         ui.checkbox(&mut state.occlusion_state.show_portals, "");
     });
-
-    ui.add_space(6.0);
-    kv_row(
-        ui,
-        theme,
-        "Baked Cells",
-        &state.occlusion_state.baked_cell_count.to_string(),
-    );
-    kv_row(
-        ui,
-        theme,
-        "Occlusion Data Size",
-        &format!("{} KB", state.occlusion_state.data_size_kb),
-    );
 }

@@ -8,7 +8,7 @@ use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde_json::{Value, json};
 
 const SIDE: f32 = 16.;
-const PITCH: f32 = 20.;
+const MIN_PITCH: f32 = 20.;
 const LABEL: f32 = 144.;
 
 #[derive(Default, Clone, Copy)]
@@ -77,51 +77,72 @@ pub(super) fn show(
         ui.weak("No named layer masks available.");
         return;
     }
+    // Leave extra breathing room when a smaller matrix fits the dock.
+    let pitch = ((ui.available_width() - LABEL) / (n as f32))
+        .floor()
+        .clamp(MIN_PITCH, 28.)
+        .min((660. / (n + 1) as f32).floor());
     if bulk {
-        ui.horizontal(|ui| {
-            for (label, value) in [("Enable All", true), ("Disable All", false)] {
-                if ui.button(label).clicked() {
-                    let mut pairs = Vec::with_capacity(n * (n + 1) / 2);
-                    for (i, &a) in layers.iter().enumerate() {
-                        for &b in &layers[i..] {
-                            pairs.push(pair(a, b, value));
+        egui::Frame::NONE
+            .fill(theme.chrome)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::theme::heading("Layer Collision Matrix"));
+                    if ui.available_width() > 360. {
+                        ui.colored_label(theme.sem_prefab, "Collides");
+                        ui.weak("Ignored");
+                    }
+                    for (label, value) in [("Enable All", true), ("Disable All", false)] {
+                        if ui
+                            .add(crate::widgets::action_button(theme, label))
+                            .clicked()
+                        {
+                            let mut pairs = Vec::with_capacity(n * (n + 1) / 2);
+                            for (i, &a) in layers.iter().enumerate() {
+                                for &b in &layers[i..] {
+                                    pairs.push(pair(a, b, value));
+                                }
+                            }
+                            send(bridge, section, pairs);
                         }
                     }
-                    send(bridge, section, pairs);
-                }
-            }
-        });
+                });
+            });
     }
     egui::ScrollArea::horizontal()
         .id_salt(section)
         .show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(
-                vec2(LABEL + n as f32 * PITCH, (n + 1) as f32 * PITCH),
+                vec2(LABEL + n as f32 * pitch, n as f32 * pitch + MIN_PITCH),
                 Sense::hover(),
             );
-            let origin = rect.min + vec2(LABEL, PITCH);
+            let origin = rect.min + vec2(LABEL, MIN_PITCH);
             let cell = |row: usize, col: usize| {
                 Rect::from_min_size(
-                    origin + vec2(col as f32, row as f32) * PITCH,
-                    vec2(PITCH, PITCH),
+                    origin + vec2(col as f32, row as f32) * pitch,
+                    vec2(pitch, pitch),
                 )
             };
             let hover = ui
                 .input(|i| i.pointer.hover_pos())
                 .filter(|&p| ui.rect_contains_pointer(rect) && p.x >= origin.x && p.y >= origin.y)
                 .and_then(|p| {
-                    let local = (p - origin) / PITCH;
+                    let local = (p - origin) / pitch;
                     let (r, c) = (local.y as usize, local.x as usize);
                     (r + c < n).then_some((r, c))
                 });
-            let painter = ui.painter();
+            let painter = ui.painter().clone();
             let top = rect.with_max_y(origin.y);
+            painter.rect_filled(rect, 2, theme.panel_alt);
             painter.rect_filled(top, 2, theme.chrome);
+            painter.rect_stroke(rect, 2, Stroke::new(1., theme.border), StrokeKind::Inside);
             painter.text(
                 top.left_center() + vec2(6., 0.),
                 Align2::LEFT_CENTER,
                 "Layer",
-                FontId::proportional(12.),
+                FontId::new(13., crate::theme::heading_family()),
                 theme.text_2,
             );
             painter.vline(origin.x - 1., rect.y_range(), Stroke::new(1., theme.border));
@@ -147,9 +168,14 @@ pub(super) fn show(
                 );
             }
             for (r, &a) in layers.iter().enumerate() {
-                let head = cell(0, n - 1 - r).translate(vec2(0., -PITCH));
-                let hot = hover.is_some_and(|(row, col)| row == r || col == n - 1 - r);
-                let ink = if hot { theme.sem_prefab } else { theme.text_2 };
+                let head = cell(0, n - 1 - r)
+                    .with_max_y(origin.y + MIN_PITCH)
+                    .translate(vec2(0., -MIN_PITCH));
+                let ink = if hover.is_some_and(|(_, col)| col == n - 1 - r) {
+                    theme.sem_prefab
+                } else {
+                    theme.text_3
+                };
                 painter.text(
                     head.center(),
                     Align2::CENTER_CENTER,
@@ -157,6 +183,11 @@ pub(super) fn show(
                     FontId::monospace(11.),
                     ink,
                 );
+                let ink = if hover.is_some_and(|(row, _)| row == r) {
+                    theme.sem_prefab
+                } else {
+                    theme.text_2
+                };
                 let row = cell(r, 0).translate(vec2(-LABEL, 0.));
                 painter.text(
                     row.center(),
@@ -167,13 +198,21 @@ pub(super) fn show(
                 );
                 let name_rect = Rect::from_min_size(
                     row.right_top() + vec2(6., 0.),
-                    vec2(LABEL - PITCH - 10., PITCH),
+                    vec2(LABEL - pitch - 10., pitch),
                 );
+                if ui.rect_contains_pointer(name_rect) {
+                    ui.interact(
+                        name_rect,
+                        ui.scope_id().with((section, "name", a.id)),
+                        Sense::hover(),
+                    )
+                    .on_hover_text(a.name);
+                }
                 painter.with_clip_rect(name_rect).text(
                     name_rect.left_center(),
                     Align2::LEFT_CENTER,
                     a.name,
-                    FontId::proportional(12.),
+                    FontId::proportional(13.),
                     ink,
                 );
                 for (c, &b) in layers[r..].iter().rev().enumerate() {
@@ -221,6 +260,38 @@ pub(super) fn show(
                     {
                         send(bridge, section, vec![pair(a, b, !checked)]);
                     }
+                }
+            }
+            if bulk {
+                let (bar, _) = ui.allocate_exact_size(vec2(rect.width(), 30.), Sense::hover());
+                painter.rect_filled(bar, 2, theme.chrome);
+                if let Some((r, c)) = hover {
+                    let a = layers[r];
+                    let b = layers[n - 1 - c];
+                    painter.with_clip_rect(bar).text(
+                        bar.left_center() + vec2(8., 0.),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "{} × {}    {}",
+                            a.name,
+                            b.name,
+                            if a.mask & (1 << b.id) != 0 {
+                                "Collides"
+                            } else {
+                                "Ignored"
+                            }
+                        ),
+                        FontId::proportional(13.),
+                        theme.sem_prefab,
+                    );
+                } else {
+                    painter.text(
+                        bar.left_center() + vec2(8., 0.),
+                        Align2::LEFT_CENTER,
+                        format!("{n} layers  ·  {} pairs", n * (n + 1) / 2),
+                        FontId::monospace(12.),
+                        theme.text_2,
+                    );
                 }
             }
         });
