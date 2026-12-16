@@ -92,6 +92,15 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void UnityEditorCoreModule_HasAssemblyIsEditorAssemblyAttribute()
+        {
+            Assert.True(
+                typeof(SceneAsset).Assembly.IsDefined(typeof(AssemblyIsEditorAssembly), inherit: true));
+            Assert.False(
+                typeof(GameObject).Assembly.IsDefined(typeof(AssemblyIsEditorAssembly), inherit: true));
+        }
+
+        [Fact]
         public void UnboundMcp_ReferencesEngineAndEditor_AndOwnsEditMcpBridge()
         {
             var mcpAsm = typeof(McpBootstrap).Assembly;

@@ -21,6 +21,11 @@ using UnityEngine.U2D;
 using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
 
+// Matches Unity 6000.0.71f1 UnityEditor.CoreModule.dll so build pipelines (including
+// Addressables' MapEditorTypeToRuntimeType) recognize UnityEditor types as editor-only and
+// map SceneAsset, AnimatorController, AudioMixerController, etc. to runtime types in catalogs.
+[assembly: UnityEngine.AssemblyIsEditorAssembly]
+
 namespace UnityEditor
 {
     /// <summary>
