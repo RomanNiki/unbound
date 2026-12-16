@@ -63,7 +63,7 @@ fn first<R: std::io::Read + std::io::Seek>(
 
 /// RGBA8 rows (top row first) of a gray or RGB TIFF with extra samples; `None` for every other
 /// TIFF.
-pub(super) fn decode(bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>> {
     let mut decoder = Decoder::new(Cursor::new(bytes))?;
     let samples = usize::from(first(&mut decoder, Tag::SamplesPerPixel)?.unwrap_or(1));
     let colour = match first(&mut decoder, Tag::PhotometricInterpretation)? {

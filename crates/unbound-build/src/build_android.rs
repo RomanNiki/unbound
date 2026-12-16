@@ -3429,7 +3429,7 @@ fn compress_android_textures(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 11;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 12;
 
     fn linear_to_srgb_u8(v: f32) -> u8 {
         if v.is_nan() {

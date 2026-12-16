@@ -14,7 +14,32 @@ pub struct Decoded {
     pub jpeg: bool,
 }
 
+fn flip_rows_rgba8(rgba: &mut [u8], width: u32, height: u32) {
+    let row_bytes = (width as usize) * 4;
+    let h = height as usize;
+    if row_bytes == 0 || h < 2 {
+        return;
+    }
+    for y in 0..(h / 2) {
+        let top = y * row_bytes;
+        let bot = (h - 1 - y) * row_bytes;
+        let (first, second) = rgba.split_at_mut(bot);
+        first[top..top + row_bytes].swap_with_slice(&mut second[..row_bytes]);
+    }
+}
+
 fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<Decoded> {
+    if format == ImageFormat::Tiff
+        && let Some((width, height, mut rgba)) = crate::texture::tiff_samples::decode(bytes)?
+    {
+        flip_rows_rgba8(&mut rgba, width, height);
+        return Ok(Decoded {
+            width,
+            height,
+            rgba,
+            jpeg: false,
+        });
+    }
     let image = image::load_from_memory_with_format(bytes, format).context("decoding the image")?;
     let mut rgba = image.to_rgba8();
     image::imageops::flip_vertical_in_place(&mut rgba);
@@ -42,14 +67,7 @@ pub fn decode_for_path(path: &Path, bytes: &[u8]) -> Result<Decoded> {
     {
         let (width, height, mut rgba) = crate::texture::psd::decode(bytes, false)?;
         // `psd::decode` returns top-down RGBA; flip to bottom-up to match `Decoded`.
-        let row_bytes = (width as usize) * 4;
-        let h = height as usize;
-        for y in 0..(h / 2) {
-            let top = y * row_bytes;
-            let bot = (h - 1 - y) * row_bytes;
-            let (first, second) = rgba.split_at_mut(bot);
-            first[top..top + row_bytes].swap_with_slice(&mut second[..row_bytes]);
-        }
+        flip_rows_rgba8(&mut rgba, width, height);
         return Ok(Decoded {
             width,
             height,
@@ -174,5 +192,107 @@ mod tests {
         assert_eq!((decoded.width, decoded.height, decoded.jpeg), (1, 2, false));
         // Bottom row (red) first, top row (blue) second.
         assert_eq!(decoded.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    fn build_uncompressed_tiff(
+        width: u16,
+        height: u16,
+        samples: u16,
+        extra_sample: Option<u16>,
+        strip: &[u8],
+    ) -> Vec<u8> {
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&[0; 4]);
+        let strip_off = out.len() as u32;
+        out.extend_from_slice(strip);
+        if out.len() & 1 != 0 {
+            out.push(0);
+        }
+        let mut tags: Vec<(u16, u16, Vec<u32>)> = vec![
+            (256, 3, vec![u32::from(width)]),
+            (257, 3, vec![u32::from(height)]),
+            (258, 3, vec![8; usize::from(samples)]),
+            (259, 3, vec![1]), // uncompressed
+            (262, 3, vec![2]), // RGB
+            (273, 4, vec![strip_off]),
+            (277, 3, vec![u32::from(samples)]),
+            (278, 3, vec![u32::from(height)]),
+            (279, 4, vec![strip.len() as u32]),
+            (284, 3, vec![1]), // chunky
+        ];
+        if let Some(extra) = extra_sample {
+            tags.push((338, 3, vec![u32::from(extra)]));
+        }
+        tags.sort_by_key(|t| t.0);
+        let ifd = out.len() as u32;
+        let blob_base = ifd as usize + 2 + 12 * tags.len() + 4;
+        let mut blobs = Vec::new();
+        out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for (tag, kind, values) in &tags {
+            let packed: Vec<u8> = values
+                .iter()
+                .flat_map(|&v| {
+                    if *kind == 3 {
+                        (v as u16).to_le_bytes().to_vec()
+                    } else {
+                        v.to_le_bytes().to_vec()
+                    }
+                })
+                .collect();
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            if packed.len() <= 4 {
+                let mut inline = packed;
+                inline.resize(4, 0);
+                out.extend_from_slice(&inline);
+            } else {
+                out.extend_from_slice(&((blob_base + blobs.len()) as u32).to_le_bytes());
+                blobs.extend_from_slice(&packed);
+            }
+        }
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&blobs);
+        out[4..8].copy_from_slice(&ifd.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn decode_handles_tiff_with_unspecified_extra_sample_without_shearing() {
+        // 2x2 RGBA TIFF with ExtraSamples=0 (unspecified, as Photoshop writes RGBA TIFFs):
+        // top row = (10,20,30,40), (50,60,70,80); bottom row = (90,100,110,120), (130,140,150,160).
+        let top_down = [
+            10, 20, 30, 40, 50, 60, 70, 80, // top row
+            90, 100, 110, 120, 130, 140, 150, 160, // bottom row
+        ];
+        let tiff = build_uncompressed_tiff(2, 2, 4, Some(0), &top_down);
+        let expected_bottom_up = [
+            90, 100, 110, 120, 130, 140, 150, 160, // bottom row first
+            10, 20, 30, 40, 50, 60, 70, 80, // top row second
+        ];
+
+        for decoded in [
+            decode(&tiff).unwrap(),
+            decode_for_path(Path::new("Assets/Textures/road.tif"), &tiff).unwrap(),
+        ] {
+            assert_eq!((decoded.width, decoded.height, decoded.jpeg), (2, 2, false));
+            assert_eq!(decoded.rgba, expected_bottom_up);
+        }
+
+        // Control: plain 3-channel RGB TIFF falls back to the image crate cleanly.
+        let rgb_top_down = [
+            10, 20, 30, 50, 60, 70, // top row
+            90, 100, 110, 130, 140, 150, // bottom row
+        ];
+        let plain_tiff = build_uncompressed_tiff(2, 2, 3, None, &rgb_top_down);
+        let plain = decode_for_path(Path::new("Assets/Textures/plain.tif"), &plain_tiff).unwrap();
+        assert_eq!((plain.width, plain.height, plain.jpeg), (2, 2, false));
+        assert_eq!(
+            plain.rgba,
+            [
+                90, 100, 110, 255, 130, 140, 150, 255, // bottom row
+                10, 20, 30, 255, 50, 60, 70, 255, // top row
+            ]
+        );
     }
 }

@@ -4477,4 +4477,4 @@ mod rgbm;
 mod specular;
 #[cfg(test)]
 mod tests;
-mod tiff_samples;
+pub(crate) mod tiff_samples;
