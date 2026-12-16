@@ -120,6 +120,7 @@ namespace UnityEditor
         /// documents without postprocessing), and what they changed.</summary>
         internal static void Run(LoadedFile file, bool model)
         {
+            AssetPostprocessing.EnsurePreprocessedForPostprocess(file.Path, model ? "model" : "prefab", file.Guid);
             var session = AssetPostprocessing.Session(file.Path);
             using var callbacks = AssetDatabaseRuntime.ImportCallbacks(file.Guid);
             try

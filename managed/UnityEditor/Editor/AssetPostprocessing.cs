@@ -586,10 +586,15 @@ namespace UnityEditor
             EndSession(path);
         }
 
-        /// <summary>Runs an asset's preprocessors once per session, before its import.</summary>
+        /// <summary>Runs an asset's preprocessors once per session, before its import. When an asset
+        /// whose kind has active postprocessors is reloaded after a previous session ended (for
+        /// example following a Play Mode domain reload that cleared <see cref="s_Sessions"/> and
+        /// user postprocessor static state), preprocessors run again in the new session so
+        /// preprocess/postprocess pairs always execute in the same domain and session.</summary>
         internal static void EnsurePreprocessed(string path, string kind, string guid = null)
         {
-            if (path == null || s_Preprocessed.Contains(path)) return;
+            if (path == null) return;
+            if (s_Preprocessed.Contains(path) && !(ExistingSession(path) == null && HasPostprocessorsFor(kind))) return;
             // A prefab and a text asset have no preprocessor of their own: OnPreprocessAsset alone
             // (a TextScriptImporter's, measured: tests/projects/refreshchanged refresh/events,
             // import/txt/events; on 6000.0.71f1 also shader includes, package manifests, fonts,
@@ -598,7 +603,7 @@ namespace UnityEditor
             bool extraPreprocessKind = Compat.AssetPostprocessorParityMeasured && kind is "font" or "shader" or "compute";
             if (own == null && kind != "prefab" && kind != "text" && !extraPreprocessKind) return;
             if (kind == "text" && !Compat.AssetPostprocessorParityMeasured && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
-            if (!s_Preprocessed.Add(path)) return;
+            s_Preprocessed.Add(path);
             bool modelExtra = kind == "model" && !Compat.AssetPostprocessorParityMeasured && Hooks("OnPreprocessAnimation").Count > 0;
             if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && !modelExtra)
                 return;
@@ -606,6 +611,19 @@ namespace UnityEditor
             // An asset with no postprocessor callback ends its session here so the next import
             // creates fresh postprocessor instances.
             if (kind == "text" || extraPreprocessKind) EndSession(path);
+        }
+
+        /// <summary>Ensures an asset entering postprocessing has an active session whose
+        /// preprocessors ran in the current domain.</summary>
+        internal static void EnsurePreprocessedForPostprocess(string path, string kind, string guid = null)
+        {
+            if (string.IsNullOrEmpty(path) || ExistingSession(path) != null) return;
+            s_Preprocessed.Add(path);
+            string own = kind switch { "texture" => "OnPreprocessTexture", "model" => "OnPreprocessModel", "audio" => "OnPreprocessAudio", _ => null };
+            bool modelExtra = kind == "model" && !Compat.AssetPostprocessorParityMeasured && Hooks("OnPreprocessAnimation").Count > 0;
+            if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && !modelExtra)
+                return;
+            Preprocess(path, kind, guid);
         }
 
         /// <summary>An asset's preprocessors: OnPreprocessAsset, then its type's (a model's
@@ -708,6 +726,7 @@ namespace UnityEditor
                 EndSession(path);
                 return;
             }
+            EnsurePreprocessedForPostprocess(path, "texture");
             var session = Session(path);
             if (hooks.Count > 0 && PostprocessBeforeCompression(session, hooks, texture)) { }
             else if (hooks.Count > 0)
@@ -908,6 +927,7 @@ namespace UnityEditor
                 EndSession(path);
                 return;
             }
+            EnsurePreprocessedForPostprocess(path, "texture");
             var session = Session(path);
             bool readable = getReadable(texture);
             setReadable(texture, true);
@@ -931,7 +951,11 @@ namespace UnityEditor
             if (EditorInitialization.DeferPostprocess(() => { if (cubemap != null) PostprocessCubemap(path, cubemap); else EndSession(path); })) return;
             using var callbacks = AssetDatabaseRuntime.ImportCallbacks(AssetDatabase.AssetPathToGUID(path));
             var hooks = Hooks("OnPostprocessCubemap", typeof(Cubemap));
-            if (hooks.Count > 0) AssetPostprocessorHooks.Run(hooks, Session(path), new object[] { cubemap });
+            if (hooks.Count > 0)
+            {
+                EnsurePreprocessedForPostprocess(path, "texture");
+                AssetPostprocessorHooks.Run(hooks, Session(path), new object[] { cubemap });
+            }
             EndSession(path);
         }
 
@@ -947,6 +971,7 @@ namespace UnityEditor
                 EndSession(path);
                 return;
             }
+            EnsurePreprocessedForPostprocess(path, "audio");
             var name = clip.name;
             clip.name = "";
             try { AssetPostprocessorHooks.Run(hooks, Session(path), new object[] { clip }); }

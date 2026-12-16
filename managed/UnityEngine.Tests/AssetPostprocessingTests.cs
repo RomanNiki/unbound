@@ -495,5 +495,83 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate((GameObject)s_Given);
             }
         }
+
+        sealed class PairedDomainReloadPostprocessor : AssetPostprocessor
+        {
+            internal static readonly Dictionary<string, bool> PreprocessedByPath = new Dictionary<string, bool>();
+            internal static int PostprocessHits;
+            void OnPre() => PreprocessedByPath[assetPath] = true;
+            void OnPostTex(Texture2D t)
+            {
+                Assert.True(PreprocessedByPath[assetPath]);
+                PostprocessHits++;
+            }
+            void OnPostModel(GameObject g) => PostprocessHits++;
+        }
+
+        [Fact]
+        public void ReloadedAssetsAfterDomainReloadRunPreprocessBeforePostprocess()
+        {
+            const string modelPath = "Assets/ReloadedModel.fbx";
+            const string modelGuid = "fedcba9876543210fedcba9876543210";
+            const string texPath = "Assets/ReloadedTex.png";
+            PairedDomainReloadPostprocessor.PreprocessedByPath.Clear();
+            PairedDomainReloadPostprocessor.PostprocessHits = 0;
+            AssetPostprocessing.ForgetPreprocessed(modelPath);
+            AssetPostprocessing.ForgetPreprocessed(texPath);
+
+            var preHook = new List<(int, Type, System.Reflection.MethodInfo)> { Hook<PairedDomainReloadPostprocessor>("OnPre") };
+            var postModelHook = new List<(int, Type, System.Reflection.MethodInfo)> { Hook<PairedDomainReloadPostprocessor>("OnPostModel") };
+            var postTexHook = new List<(int, Type, System.Reflection.MethodInfo)> { Hook<PairedDomainReloadPostprocessor>("OnPostTex") };
+            var tex = new Texture2D(2, 2);
+            try
+            {
+                using (AssetPostprocessing.HooksForTests("OnPreprocessModel", preHook))
+                using (AssetPostprocessing.HooksForTests("OnPostprocessModel", postModelHook))
+                using (AssetPostprocessing.HooksForTests("OnPreprocessTexture", preHook))
+                using (AssetPostprocessing.HooksForTests("OnPostprocessTexture", postTexHook))
+                {
+                    // Initial Edit Mode imports: preprocess -> postprocess -> session ends.
+                    AssetPostprocessing.EnsurePreprocessed(modelPath, "model", modelGuid);
+                    Assert.True(PairedDomainReloadPostprocessor.PreprocessedByPath.ContainsKey(modelPath));
+                    AssetPostprocessing.EndSession(modelPath);
+
+                    AssetPostprocessing.EnsurePreprocessed(texPath, "texture");
+                    AssetPostprocessing.PostprocessTexture(texPath, tex, Array.Empty<Sprite>());
+                    Assert.Equal(1, PairedDomainReloadPostprocessor.PostprocessHits);
+                }
+
+                // Simulate Play Mode domain reload: user static dictionaries and sessions clear,
+                // while s_Preprocessed keeps completed imports.
+                PairedDomainReloadPostprocessor.PreprocessedByPath.Clear();
+                AssetPostprocessing.ClearDomainCaches(null);
+                Assert.True(AssetPostprocessing.Preprocessed(modelPath));
+                Assert.True(AssetPostprocessing.Preprocessed(texPath));
+
+                using (AssetPostprocessing.HooksForTests("OnPreprocessModel", preHook))
+                using (AssetPostprocessing.HooksForTests("OnPostprocessModel", postModelHook))
+                using (AssetPostprocessing.HooksForTests("OnPreprocessTexture", preHook))
+                using (AssetPostprocessing.HooksForTests("OnPostprocessTexture", postTexHook))
+                {
+                    // Reloading the model in the new domain must re-run OnPreprocessModel and open a
+                    // fresh session even though s_Preprocessed still contains its path.
+                    AssetPostprocessing.EnsurePreprocessed(modelPath, "model", modelGuid);
+                    Assert.True(PairedDomainReloadPostprocessor.PreprocessedByPath.ContainsKey(modelPath));
+                    Assert.NotNull(AssetPostprocessing.ExistingSession(modelPath));
+                    AssetPostprocessing.EndSession(modelPath);
+
+                    // Entering PostprocessTexture directly without a session must pair
+                    // OnPreprocessTexture before OnPostprocessTexture in the current domain.
+                    AssetPostprocessing.PostprocessTexture(texPath, tex, Array.Empty<Sprite>());
+                    Assert.Equal(2, PairedDomainReloadPostprocessor.PostprocessHits);
+                }
+            }
+            finally
+            {
+                AssetPostprocessing.ForgetPreprocessed(modelPath);
+                AssetPostprocessing.ForgetPreprocessed(texPath);
+                Object.DestroyImmediate(tex);
+            }
+        }
     }
 }
