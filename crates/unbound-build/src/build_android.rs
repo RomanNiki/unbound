@@ -953,7 +953,7 @@ pub(crate) fn build_android_with_runtime(
         bake_scripted_importer_assets(rt, &project.root, &unbound_assets, &mut asset_index)?;
     }
 
-    // 4a2. Import reachable `.fbx`/`.obj` models on host into compact `.umesh` blobs
+    // 4a2. Import reachable `.fbx`/`.obj`/`.dae` models on host into compact `.umesh` blobs
     //      (binary-encoded Unity documents + LZ4-compressed mesh geometry) so the Android player
     //      renders 3D/skinned model meshes and loads embedded clips/avatars without shipping ufbx.
     bake_android_models(
@@ -3020,7 +3020,7 @@ fn is_excluded_player_assembly(name: &str) -> bool {
         || lower.starts_with("unityeditor")
 }
 
-/// Imports reachable `.fbx`/`.obj` models on the host into compact `.umesh` binary blobs
+/// Imports reachable `.fbx`/`.obj`/`.dae` models on the host into compact `.umesh` binary blobs
 /// (binary-encoded Unity documents + LZ4-compressed mesh JSON) cached by content hash under
 /// `Library/Unbound/android-model-cache/`. Replaces the raw model files in `unbound_assets` so
 /// the Android runtime loads models cleanly without shipping `ufbx`.
@@ -3035,7 +3035,7 @@ fn bake_android_models(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 2;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 3;
 
     struct ModelJob {
         index: usize,
@@ -3055,7 +3055,7 @@ fn bake_android_models(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "fbx" | "obj") {
+        if !matches!(ext.as_str(), "fbx" | "obj" | "dae") {
             continue;
         }
         let Some(guid) = Guid::parse(&entry.guid) else {

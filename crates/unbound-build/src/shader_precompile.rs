@@ -136,6 +136,15 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
     "Hidden/Universal Render Pipeline/FinalPost",
     "Hidden/Universal Render Pipeline/UberPost",
     "Hidden/Universal Render Pipeline/Bloom",
+    "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+    "Hidden/Universal Render Pipeline/BokehDepthOfField",
+    "Hidden/Universal Render Pipeline/PaniniProjection",
+    "Hidden/Universal Render Pipeline/CameraMotionBlur",
+    "Hidden/Universal Render Pipeline/SubpixelMorphologicalAntialiasing",
+    "Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling",
+    "Hidden/Universal Render Pipeline/TemporalAA",
+    "Hidden/Universal Render Pipeline/LensFlareScreenSpace",
+    "Hidden/Universal Render Pipeline/LensFlareDataDriven",
     "Hidden/Universal Render Pipeline/LutBuilderLdr",
     "Hidden/Universal Render Pipeline/LutBuilderHdr",
     "Hidden/Universal Render Pipeline/Stop NaN",
@@ -746,6 +755,39 @@ fn build_candidate_keyword_sets(
             dynamic_extras.push(&["_BLOOM_HQ"]);
             dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
             dynamic_extras.push(&["_BLOOM_HQ", "_ENABLE_ALPHA_OUTPUT"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/CopyDepth" {
+            dynamic_extras.push(&["_DEPTH_MSAA_2"]);
+            dynamic_extras.push(&["_DEPTH_MSAA_4"]);
+            dynamic_extras.push(&["_DEPTH_MSAA_8"]);
+            dynamic_extras.push(&["_OUTPUT_DEPTH"]);
+            dynamic_extras.push(&["_DEPTH_MSAA_2", "_OUTPUT_DEPTH"]);
+            dynamic_extras.push(&["_DEPTH_MSAA_4", "_OUTPUT_DEPTH"]);
+            dynamic_extras.push(&["_DEPTH_MSAA_8", "_OUTPUT_DEPTH"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/GaussianDepthOfField" {
+            dynamic_extras.push(&["_HIGH_QUALITY_SAMPLING"]);
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
+            dynamic_extras.push(&["_HIGH_QUALITY_SAMPLING", "_ENABLE_ALPHA_OUTPUT"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/BokehDepthOfField" {
+            dynamic_extras.push(&["_USE_FAST_SRGB_LINEAR_CONVERSION"]);
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
+            dynamic_extras.push(&["_USE_FAST_SRGB_LINEAR_CONVERSION", "_ENABLE_ALPHA_OUTPUT"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/PaniniProjection" {
+            dynamic_extras.push(&["_GENERIC"]);
+            dynamic_extras.push(&["_UNIT_DISTANCE"]);
+        } else if shader_name
+            == "Hidden/Universal Render Pipeline/SubpixelMorphologicalAntialiasing"
+        {
+            dynamic_extras.push(&["_SMAA_PRESET_LOW"]);
+            dynamic_extras.push(&["_SMAA_PRESET_MEDIUM"]);
+            dynamic_extras.push(&["_SMAA_PRESET_HIGH"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/TemporalAA" {
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
+            dynamic_extras.push(&["TAA_LOW_PRECISION_SOURCE"]);
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT", "TAA_LOW_PRECISION_SOURCE"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/CameraMotionBlur"
+            || shader_name == "Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling"
+        {
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
         } else if shader_name == "Hidden/Universal Render Pipeline/UberPost" {
             for bloom in ["", "_BLOOM_LQ", "_BLOOM_HQ"] {
                 for grade in ["", "_HDR_GRADING", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"] {
@@ -800,6 +842,31 @@ fn build_candidate_keyword_sets(
                 "_REFLECTION_PROBE_BLENDING",
             ]);
             dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
+            // URP forward fog variants (scenes using RenderSettings.fog enable FOG_LINEAR /
+            // FOG_EXP2 globally alongside main/additional light keywords).
+            dynamic_extras.push(&["FOG_LINEAR"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&[
+                "FOG_LINEAR",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+            ]);
+            dynamic_extras.push(&[
+                "FOG_LINEAR",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+            ]);
+            dynamic_extras.push(&["FOG_EXP2"]);
+            dynamic_extras.push(&["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
+            dynamic_extras.push(&[
+                "FOG_EXP2",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+            ]);
             dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
             dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
             dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_3"]);
@@ -1786,5 +1853,71 @@ GraphicsSettings:
         assert!(collect_builtin_shader_file_ids(&tmp.join("nonexistent")).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn urp_post_processing_and_copy_depth_precompile_coverage() {
+        for required in [
+            "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+            "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            "Hidden/Universal Render Pipeline/PaniniProjection",
+            "Hidden/Universal Render Pipeline/CameraMotionBlur",
+            "Hidden/Universal Render Pipeline/SubpixelMorphologicalAntialiasing",
+            "Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling",
+            "Hidden/Universal Render Pipeline/TemporalAA",
+            "Hidden/Universal Render Pipeline/LensFlareScreenSpace",
+            "Hidden/Universal Render Pipeline/LensFlareDataDriven",
+        ] {
+            assert!(
+                ESSENTIAL_URP_SHADERS.contains(&required),
+                "missing essential URP post-processing shader: {required}"
+            );
+        }
+
+        let copy_depth = build_candidate_keyword_sets(
+            "Hidden/Universal Render Pipeline/CopyDepth",
+            None,
+            &[],
+            true,
+        );
+        assert!(copy_depth.contains(&vec!["_DEPTH_MSAA_4".to_string()]));
+        assert!(copy_depth.contains(&vec![
+            "_DEPTH_MSAA_4".to_string(),
+            "_OUTPUT_DEPTH".to_string()
+        ]));
+
+        let dof = build_candidate_keyword_sets(
+            "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+            None,
+            &[],
+            true,
+        );
+        assert!(dof.contains(&vec!["_HIGH_QUALITY_SAMPLING".to_string()]));
+        assert!(dof.contains(&vec!["_ENABLE_ALPHA_OUTPUT".to_string()]));
+
+        let panini = build_candidate_keyword_sets(
+            "Hidden/Universal Render Pipeline/PaniniProjection",
+            None,
+            &[],
+            true,
+        );
+        assert!(panini.contains(&vec!["_GENERIC".to_string()]));
+        assert!(panini.contains(&vec!["_UNIT_DISTANCE".to_string()]));
+
+        let urp_lit = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            &[],
+            true,
+        );
+        assert!(urp_lit.contains(&vec![
+            "FOG_LINEAR".to_string(),
+            "_ADDITIONAL_LIGHTS".to_string(),
+            "_MAIN_LIGHT_SHADOWS_CASCADE".to_string(),
+        ]));
+        assert!(urp_lit.contains(&vec![
+            "FOG_EXP2".to_string(),
+            "_MAIN_LIGHT_SHADOWS_CASCADE".to_string(),
+        ]));
     }
 }
