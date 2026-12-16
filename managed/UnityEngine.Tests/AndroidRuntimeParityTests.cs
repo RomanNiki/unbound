@@ -694,5 +694,76 @@ public static class HashShimProbe
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        [Fact]
+        public void MeshSerialized_DirectDecodeMatchesPositionsNormalsUnorm8ColorsUvsAndSubmeshes()
+        {
+            // Stream 0 stride = 36 bytes: pos(12, f32x3) + normal(12, f32x3) + color(4, unorm8x4) + uv0(8, f32x2).
+            const int vCount = 3;
+            const int stride = 36;
+            var vBytes = new byte[vCount * stride];
+            void WriteF32(int off, float v) => BitConverter.GetBytes(v).CopyTo(vBytes, off);
+            // Vertex 0
+            WriteF32(0, 1f); WriteF32(4, 2f); WriteF32(8, 3f);
+            WriteF32(12, 0f); WriteF32(16, 1f); WriteF32(20, 0f);
+            vBytes[24] = 10; vBytes[25] = 20; vBytes[26] = 30; vBytes[27] = 255;
+            WriteF32(28, 0.25f); WriteF32(32, 0.75f);
+            // Vertex 1
+            WriteF32(36, 4f); WriteF32(40, 5f); WriteF32(44, 6f);
+            WriteF32(48, 0f); WriteF32(52, 0f); WriteF32(56, 1f);
+            vBytes[60] = 200; vBytes[61] = 100; vBytes[62] = 50; vBytes[63] = 128;
+            WriteF32(64, 0.5f); WriteF32(68, 0.5f);
+            // Vertex 2
+            WriteF32(72, -1f); WriteF32(76, 0f); WriteF32(80, 2f);
+            WriteF32(84, 1f); WriteF32(88, 0f); WriteF32(92, 0f);
+            vBytes[96] = 255; vBytes[97] = 0; vBytes[98] = 127; vBytes[99] = 64;
+            WriteF32(100, 1f); WriteF32(104, 0f);
+
+            var idxBytes = new byte[6];
+            BitConverter.GetBytes((ushort)0).CopyTo(idxBytes, 0);
+            BitConverter.GetBytes((ushort)2).CopyTo(idxBytes, 2);
+            BitConverter.GetBytes((ushort)1).CopyTo(idxBytes, 4);
+
+            static YNode Chan(int stream, int offset, int format, int dim) => Map(
+                ("stream", Scalar(stream.ToString())),
+                ("offset", Scalar(offset.ToString())),
+                ("format", Scalar(format.ToString())),
+                ("dimension", Scalar(dim.ToString())));
+
+            var body = Map(
+                ("m_Name", Scalar("DirectDecodeMesh")),
+                ("m_IsReadable", Scalar("1")),
+                ("m_IndexFormat", Scalar("0")),
+                ("m_IndexBuffer", new YNode { Kind = YKind.Scalar, RawBytes = idxBytes }),
+                ("m_SubMeshes", Seq(Map(
+                    ("firstByte", Scalar("0")),
+                    ("indexCount", Scalar("3")),
+                    ("topology", Scalar("0")),
+                    ("baseVertex", Scalar("0"))))),
+                ("m_VertexData", Map(
+                    ("m_VertexCount", Scalar(vCount.ToString())),
+                    ("_typelessdata", new YNode { Kind = YKind.Scalar, RawBytes = vBytes }),
+                    ("m_Channels", Seq(
+                        Chan(0, 0, 0, 3),   // Position
+                        Chan(0, 12, 0, 3),  // Normal
+                        Chan(0, 0, 0, 0),   // Tangent (absent)
+                        Chan(0, 24, 2, 4),  // Color UNorm8
+                        Chan(0, 28, 0, 2)   // UV0
+                    )))));
+
+            var mesh = new Mesh();
+            Assert.True(mesh.ReadUnitySerialized(body));
+            Assert.Equal(new[] { new Vector3(1, 2, 3), new Vector3(4, 5, 6), new Vector3(-1, 0, 2) }, mesh.vertices);
+            Assert.Equal(new[] { Vector3.up, Vector3.forward, Vector3.right }, mesh.normals);
+            Assert.Equal(new[]
+            {
+                new Color32(10, 20, 30, 255),
+                new Color32(200, 100, 50, 128),
+                new Color32(255, 0, 127, 64),
+            }, mesh.colors32);
+            Assert.Equal(new[] { new Vector2(0.25f, 0.75f), new Vector2(0.5f, 0.5f), new Vector2(1f, 0f) }, mesh.uv);
+            Assert.Equal(new[] { 0, 2, 1 }, mesh.GetIndices(0));
+            UnityEngine.Object.DestroyImmediate(mesh);
+        }
     }
 }

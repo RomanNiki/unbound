@@ -66,42 +66,62 @@ namespace UnityEngine
                 starts[s] = at;
                 if (strides[s] > 0) at = (at + strides[s] * count + 15) & ~15;
             }
-            float[] Channel(int index)
+            float ReadAt(int stream, int offset, int format, int size, int v, int k)
             {
-                if (index >= channels.Count) return null;
-                var c = channels[index];
-                if (c.Dimension == 0) return null;
-                var values = new float[count * c.Dimension];
-                int size = FormatSize(c.Format);
-                for (int v = 0; v < count; v++)
-                {
-                    int p = starts[c.Stream] + v * strides[c.Stream] + c.Offset;
-                    for (int k = 0; k < c.Dimension; k++)
-                        if (p + (k + 1) * size <= data.Length) values[v * c.Dimension + k] = ReadComponent(data, p + k * size, c.Format);
-                }
-                return values;
+                int p = starts[stream] + v * strides[stream] + offset + k * size;
+                return p >= 0 && p + size <= data.Length ? ReadComponent(data, p, format) : 0f;
             }
-            int Dim(int index) => index < channels.Count ? channels[index].Dimension : 0;
+            bool HasChannel(int index) => index < channels.Count && channels[index].Dimension > 0;
+            static bool BoundsFit(int start, int stride, int count, int width, int len) =>
+                count > 0 && start >= 0 && (long)start + (long)(count - 1) * stride + width <= len;
 
-            var positions = Channel(0);
             var verts = new Vector3[count];
-            if (positions != null)
+            if (HasChannel(0) && count > 0)
             {
-                int d0 = Dim(0);
-                for (int v = 0; v < count; v++)
+                var c = channels[0];
+                int stride = strides[c.Stream], baseOff = starts[c.Stream] + c.Offset;
+                if (c.Format == 0 && c.Dimension >= 3 && BitConverter.IsLittleEndian
+                    && BoundsFit(baseOff, stride, count, 12, data.Length))
                 {
-                    int b = v * d0;
-                    verts[v] = new Vector3(positions[b], d0 > 1 ? positions[b + 1] : 0f, d0 > 2 ? positions[b + 2] : 0f);
+                    var span = data.AsSpan();
+                    for (int v = 0; v < count; v++)
+                        verts[v] = MemoryMarshal.Read<Vector3>(span.Slice(baseOff + v * stride, 12));
+                }
+                else
+                {
+                    int size = FormatSize(c.Format);
+                    for (int v = 0; v < count; v++)
+                        verts[v] = new Vector3(
+                            ReadAt(c.Stream, c.Offset, c.Format, size, v, 0),
+                            c.Dimension > 1 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 1) : 0f,
+                            c.Dimension > 2 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 2) : 0f);
                 }
             }
             AdoptVertices(verts);
-            var normalValues = Channel(1);
-            if (normalValues != null)
+
+            if (HasChannel(1))
             {
                 if (count > 0)
                 {
+                    var c = channels[1];
+                    int stride = strides[c.Stream], baseOff = starts[c.Stream] + c.Offset;
                     var n = new Vector3[count];
-                    for (int v = 0; v < count; v++) n[v] = new Vector3(normalValues[v * 3], normalValues[v * 3 + 1], normalValues[v * 3 + 2]);
+                    if (c.Format == 0 && c.Dimension >= 3 && BitConverter.IsLittleEndian
+                        && BoundsFit(baseOff, stride, count, 12, data.Length))
+                    {
+                        var span = data.AsSpan();
+                        for (int v = 0; v < count; v++)
+                            n[v] = MemoryMarshal.Read<Vector3>(span.Slice(baseOff + v * stride, 12));
+                    }
+                    else
+                    {
+                        int size = FormatSize(c.Format);
+                        for (int v = 0; v < count; v++)
+                            n[v] = new Vector3(
+                                ReadAt(c.Stream, c.Offset, c.Format, size, v, 0),
+                                c.Dimension > 1 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 1) : 0f,
+                                c.Dimension > 2 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 2) : 0f);
+                    }
                     m_Normals = n;
                 }
                 else
@@ -110,17 +130,30 @@ namespace UnityEngine
                 }
                 InvalidatePackedChannel(VertexAttribute.Normal);
             }
-            var tangentValues = Channel(2);
-            if (tangentValues != null)
+
+            if (HasChannel(2))
             {
                 if (count > 0)
                 {
+                    var c = channels[2];
+                    int stride = strides[c.Stream], baseOff = starts[c.Stream] + c.Offset;
                     var t = new Vector4[count];
-                    int d2 = Dim(2);
-                    for (int v = 0; v < count; v++)
+                    if (c.Format == 0 && c.Dimension >= 4 && BitConverter.IsLittleEndian
+                        && BoundsFit(baseOff, stride, count, 16, data.Length))
                     {
-                        int b = v * d2;
-                        t[v] = new Vector4(tangentValues[b], d2 > 1 ? tangentValues[b + 1] : 0f, d2 > 2 ? tangentValues[b + 2] : 0f, d2 > 3 ? tangentValues[b + 3] : 1f);
+                        var span = data.AsSpan();
+                        for (int v = 0; v < count; v++)
+                            t[v] = MemoryMarshal.Read<Vector4>(span.Slice(baseOff + v * stride, 16));
+                    }
+                    else
+                    {
+                        int size = FormatSize(c.Format);
+                        for (int v = 0; v < count; v++)
+                            t[v] = new Vector4(
+                                ReadAt(c.Stream, c.Offset, c.Format, size, v, 0),
+                                c.Dimension > 1 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 1) : 0f,
+                                c.Dimension > 2 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 2) : 0f,
+                                c.Dimension > 3 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 3) : 1f);
                     }
                     m_Tangents = t;
                 }
@@ -130,41 +163,101 @@ namespace UnityEngine
                 }
                 InvalidatePackedChannel(VertexAttribute.Tangent);
             }
-            var colorValues = Channel(3);
-            if (colorValues != null)
+
+            if (HasChannel(3))
             {
-                var c = new Color[count];
-                int d = Dim(3);
-                for (int v = 0; v < count; v++)
+                var c = channels[3];
+                if (c.Format == 2 && count > 0)
                 {
-                    int b = v * d;
-                    c[v] = new Color(colorValues[b], d > 1 ? colorValues[b + 1] : 0f, d > 2 ? colorValues[b + 2] : 0f, d > 3 ? colorValues[b + 3] : 1f);
+                    int stride = strides[c.Stream], baseOff = starts[c.Stream] + c.Offset;
+                    var cols32 = new Color32[count];
+                    if (c.Dimension >= 4 && BoundsFit(baseOff, stride, count, 4, data.Length))
+                    {
+                        for (int v = 0; v < count; v++)
+                        {
+                            int p = baseOff + v * stride;
+                            cols32[v] = new Color32(data[p], data[p + 1], data[p + 2], data[p + 3]);
+                        }
+                    }
+                    else
+                    {
+                        for (int v = 0; v < count; v++)
+                        {
+                            int p = baseOff + v * stride;
+                            byte r = p >= 0 && p < data.Length ? data[p] : (byte)0;
+                            byte g = c.Dimension > 1 && p + 1 >= 0 && p + 1 < data.Length ? data[p + 1] : (byte)0;
+                            byte b = c.Dimension > 2 && p + 2 >= 0 && p + 2 < data.Length ? data[p + 2] : (byte)0;
+                            byte a = c.Dimension > 3 ? (p + 3 >= 0 && p + 3 < data.Length ? data[p + 3] : (byte)0) : (byte)255;
+                            cols32[v] = new Color32(r, g, b, a);
+                        }
+                    }
+                    SetColors32Span(cols32);
                 }
-                SetColorsFloatSpan(c);
+                else
+                {
+                    int size = FormatSize(c.Format);
+                    var cols = new Color[count];
+                    for (int v = 0; v < count; v++)
+                        cols[v] = new Color(
+                            ReadAt(c.Stream, c.Offset, c.Format, size, v, 0),
+                            c.Dimension > 1 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 1) : 0f,
+                            c.Dimension > 2 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 2) : 0f,
+                            c.Dimension > 3 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 3) : 1f);
+                    SetColorsFloatSpan(cols);
+                }
             }
+
             for (int uv = 0; uv < 8; uv++)
             {
-                var values = Channel(4 + uv);
-                if (values == null) continue;
-                int d = Dim(4 + uv);
+                if (!HasChannel(4 + uv)) continue;
+                var c = channels[4 + uv];
+                int d = c.Dimension;
                 var arr = new Vector4[count];
-                for (int v = 0; v < count; v++)
+                if (count > 0)
                 {
-                    int b = v * d;
-                    arr[v] = new Vector4(values[b], d > 1 ? values[b + 1] : 0f, d > 2 ? values[b + 2] : 0f, d > 3 ? values[b + 3] : 0f);
+                    int stride = strides[c.Stream], baseOff = starts[c.Stream] + c.Offset;
+                    if (c.Format == 0 && d == 2 && BitConverter.IsLittleEndian
+                        && BoundsFit(baseOff, stride, count, 8, data.Length))
+                    {
+                        var span = data.AsSpan();
+                        for (int v = 0; v < count; v++)
+                        {
+                            var uv2 = MemoryMarshal.Read<Vector2>(span.Slice(baseOff + v * stride, 8));
+                            arr[v] = new Vector4(uv2.x, uv2.y, 0f, 0f);
+                        }
+                    }
+                    else if (c.Format == 0 && d == 4 && BitConverter.IsLittleEndian
+                        && BoundsFit(baseOff, stride, count, 16, data.Length))
+                    {
+                        var span = data.AsSpan();
+                        for (int v = 0; v < count; v++)
+                            arr[v] = MemoryMarshal.Read<Vector4>(span.Slice(baseOff + v * stride, 16));
+                    }
+                    else
+                    {
+                        int size = FormatSize(c.Format);
+                        for (int v = 0; v < count; v++)
+                            arr[v] = new Vector4(
+                                ReadAt(c.Stream, c.Offset, c.Format, size, v, 0),
+                                d > 1 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 1) : 0f,
+                                d > 2 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 2) : 0f,
+                                d > 3 ? ReadAt(c.Stream, c.Offset, c.Format, size, v, 3) : 0f);
+                    }
                 }
                 SetUVsInternal(uv, arr, d <= 2 ? 2 : (d == 3 ? 3 : 4));
             }
-            var weights = Channel(12);
-            var bones = Channel(13);
-            if (bones != null && (weights != null || Dim(13) == 1))
+
+            if (HasChannel(13) && (HasChannel(12) || channels[13].Dimension == 1))
             {
-                int dw = Dim(12), db = Dim(13);
+                var cw = HasChannel(12) ? channels[12] : default;
+                var cb = channels[13];
+                int dw = cw.Dimension, db = cb.Dimension;
+                int sw = FormatSize(cw.Format), sb = FormatSize(cb.Format);
                 var bw = new BoneWeight[count];
                 for (int v = 0; v < count; v++)
                 {
-                    float W(int k) => k < dw ? weights[v * dw + k] : 0f;
-                    int B(int k) => k < db ? (int)bones[v * db + k] : 0;
+                    float W(int k) => k < dw ? ReadAt(cw.Stream, cw.Offset, cw.Format, sw, v, k) : 0f;
+                    int B(int k) => k < db ? (int)ReadAt(cb.Stream, cb.Offset, cb.Format, sb, v, k) : 0;
                     bw[v] = new BoneWeight
                     {
                         weight0 = dw == 0 ? 1f : W(0), weight1 = W(1), weight2 = W(2), weight3 = W(3),
@@ -228,10 +321,9 @@ namespace UnityEngine
             for (int s = 0; s < submeshes.Count; s++)
             {
                 var sm = submeshes[s];
-                int first = sm.Int("firstByte") / indexSize, n = sm.Int("indexCount");
-                var indices = new int[Math.Max(0, Math.Min(n, indexBytes.Length / indexSize - first))];
-                for (int i = 0; i < indices.Length; i++)
-                    indices[i] = wide ? (int)BitConverter.ToUInt32(indexBytes, (first + i) * 4) : BitConverter.ToUInt16(indexBytes, (first + i) * 2);
+                int first = Math.Max(0, sm.Int("firstByte") / indexSize);
+                int available = Math.Max(0, indexBytes.Length / indexSize - first);
+                int indexCount = Math.Max(0, Math.Min(sm.Int("indexCount"), available));
                 var topology = sm.Int("topology") switch
                 {
                     2 => MeshTopology.Quads,
@@ -243,7 +335,26 @@ namespace UnityEngine
                 // The sub-mesh's bounds and vertex range are those the file holds, as the mesh's own
                 // m_LocalAABB is; measured from the vertices when the file has none.
                 var box = sm.Get("localAABB");
-                SetIndices(indices, topology, s, box == null, sm.Int("baseVertex"));
+                int baseVertex = sm.Int("baseVertex");
+                if (indexCount == 0)
+                {
+                    SetIndicesSpan(s, ReadOnlySpan<int>.Empty, topology, box == null, baseVertex);
+                }
+                else if (BitConverter.IsLittleEndian)
+                {
+                    var slice = indexBytes.AsSpan(first * indexSize, indexCount * indexSize);
+                    if (wide)
+                        SetIndicesSpan(s, MemoryMarshal.Cast<byte, int>(slice), topology, box == null, baseVertex);
+                    else
+                        SetIndicesSpan(s, MemoryMarshal.Cast<byte, ushort>(slice), topology, box == null, baseVertex);
+                }
+                else
+                {
+                    var indices = new int[indexCount];
+                    for (int i = 0; i < indices.Length; i++)
+                        indices[i] = wide ? (int)BitConverter.ToUInt32(indexBytes, (first + i) * 4) : BitConverter.ToUInt16(indexBytes, (first + i) * 2);
+                    SetIndices(indices, topology, s, box == null, baseVertex);
+                }
                 if (box != null)
                 {
                     var read = m_SubMeshes[s];
