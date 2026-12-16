@@ -1317,6 +1317,108 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ScanPluginTypes_PreservesUnityJobAndNativeContainerStructFieldsTransitively()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-job-structs-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string mathDll = Path.Combine(tempDir, "Unity.Mathematics.dll");
+                EmitAssemblyWithUnityRef(mathDll, "Unity.Mathematics", """
+                    namespace Unity.Mathematics
+                    {
+                        public struct float4 { public float x, y, z, w; }
+                        public struct UnusedMathStruct { public int a; }
+                    }
+                    """);
+
+                string collectionsDll = Path.Combine(tempDir, "Unity.Collections.dll");
+                EmitAssemblyWithUnityRef(collectionsDll, "Unity.Collections", """
+                    using Unity.Collections.LowLevel.Unsafe;
+                    using Unity.Jobs.LowLevel.Unsafe;
+                    namespace Unity.Collections
+                    {
+                        public struct AllocHandle { public int Value; }
+                        public struct UnsafeQueue<T> where T : unmanaged
+                        {
+                            public struct ParallelWriter
+                            {
+                                internal AllocHandle m_AllocatorLabel;
+                                [NativeSetThreadIndex] internal int m_ThreadIndex;
+                            }
+                        }
+                        [NativeContainer]
+                        public struct NativeQueue<T> where T : unmanaged
+                        {
+                            [NativeContainer]
+                            [NativeContainerIsAtomicWriteOnly]
+                            public struct ParallelWriter
+                            {
+                                internal UnsafeQueue<T>.ParallelWriter unsafeWriter;
+                            }
+                        }
+                        public struct UnusedCollectionStruct { public int Unused; }
+                    }
+                    namespace Unity.Jobs
+                    {
+                        [JobProducerType(typeof(object))]
+                        public interface IJobCustomDefer { void Execute(int index); }
+                    }
+                    """);
+
+                string solverDll = Path.Combine(tempDir, "SampleSolver.dll");
+                EmitAssemblyWithUnityRef(solverDll, "SampleSolver", """
+                    using Unity.Collections;
+                    using Unity.Jobs;
+                    using Unity.Mathematics;
+                    namespace SampleSolver
+                    {
+                        public struct ContactItem { public float4 Normal; public int BodyA; }
+                        public struct GridHeader { public int Count; }
+                        public struct UnusedPlainStruct { public int Ignored; }
+
+                        public class SolverHost
+                        {
+                            struct GenerateContactsJob : IJobParallelFor
+                            {
+                                [ReadOnly] public GridHeader Header;
+                                [WriteOnly] public NativeQueue<ContactItem>.ParallelWriter ContactsQueue;
+                                public void Execute(int index) { }
+                            }
+                            struct CustomDeferJob : IJobCustomDefer
+                            {
+                                public float4 Gravity;
+                                public void Execute(int index) { }
+                            }
+                        }
+                    }
+                    """, new[] { mathDll, collectionsDll });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { mathDll, collectionsDll, solverDll },
+                });
+
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.SolverHost/GenerateContactsJob");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.SolverHost/CustomDeferJob");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.GridHeader");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.ContactItem");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.NativeQueue`1/ParallelWriter");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.UnsafeQueue`1/ParallelWriter");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.AllocHandle");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Mathematics" && t.FullName == "Unity.Mathematics.float4");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "SampleSolver.UnusedPlainStruct");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "Unity.Collections.UnusedCollectionStruct");
+                Assert.DoesNotContain(resp.SerializableTypes, t => t.FullName == "Unity.Mathematics.UnusedMathStruct");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
         static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
