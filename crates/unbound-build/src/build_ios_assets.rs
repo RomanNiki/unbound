@@ -170,6 +170,27 @@ pub struct PackedIosSortingLayer {
     pub locked: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackedIosInputAxis {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub negative: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub positive: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt_negative: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt_positive: String,
+    pub gravity: f32,
+    pub dead: f32,
+    pub sensitivity: f32,
+    pub snap: bool,
+    pub invert: bool,
+    pub kind: i32,
+    pub axis: i32,
+    pub joy_num: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackedIosProjectSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +199,8 @@ pub struct PackedIosProjectSettings {
     pub layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sorting_layers: Vec<PackedIosSortingLayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_axes: Vec<PackedIosInputAxis>,
     pub fixed_delta_time: f32,
     pub maximum_delta_time: f32,
     pub time_scale: f32,
@@ -192,6 +215,7 @@ impl Default for PackedIosProjectSettings {
             tags: Vec::new(),
             layers: Vec::new(),
             sorting_layers: Vec::new(),
+            input_axes: Vec::new(),
             fixed_delta_time: 0.02,
             maximum_delta_time: 0.333_333_34,
             time_scale: 1.0,
@@ -1141,7 +1165,65 @@ fn stage_ios_project_settings(
             out.transparency_sort_axis = [x, y, z];
         }
     }
+    out.input_axes = parse_input_manager_axes(&src_dir.join("InputManager.asset"));
     Ok(out)
+}
+
+fn parse_input_manager_axes(path: &Path) -> Vec<PackedIosInputAxis> {
+    let mut axes = Vec::new();
+    if let Ok(docs) = unbound_yaml::reads::read_documents(path)
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(seq) = body.get("m_Axes").and_then(unbound_yaml::Value::as_seq)
+    {
+        for item in seq {
+            let name = item
+                .get("m_Name")
+                .and_then(unbound_yaml::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let str_field = |k: &str| {
+                item.get(k)
+                    .and_then(unbound_yaml::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let f32_field = |k: &str| {
+                item.get(k)
+                    .and_then(unbound_yaml::Value::as_f64)
+                    .unwrap_or(0.0) as f32
+            };
+            let i32_field = |k: &str| {
+                item.get(k)
+                    .and_then(unbound_yaml::Value::as_i64)
+                    .unwrap_or(0) as i32
+            };
+            let bool_field = |k: &str| {
+                item.get(k)
+                    .and_then(unbound_yaml::Value::as_i64)
+                    .unwrap_or(0)
+                    != 0
+            };
+            axes.push(PackedIosInputAxis {
+                name,
+                negative: str_field("negativeButton"),
+                positive: str_field("positiveButton"),
+                alt_negative: str_field("altNegativeButton"),
+                alt_positive: str_field("altPositiveButton"),
+                gravity: f32_field("gravity"),
+                dead: f32_field("dead"),
+                sensitivity: f32_field("sensitivity"),
+                snap: bool_field("snap"),
+                invert: bool_field("invert"),
+                kind: i32_field("type"),
+                axis: i32_field("axis"),
+                joy_num: i32_field("joyNum"),
+            });
+        }
+    }
+    axes
 }
 
 fn load_or_parse_yaml_docs<F>(
@@ -2716,6 +2798,66 @@ MonoBehaviour:
         assert_eq!(sp_full.rect, [0.0, 0.0, 64.0, 128.0]);
         assert!((sp_full.pixels_per_unit - 10.0).abs() < 1e-4);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_project_input_manager_custom_axes() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-input-axes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asset = dir.join("InputManager.asset");
+        fs::write(
+            &asset,
+            r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!13 &1
+InputManager:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Axes:
+  - serializedVersion: 3
+    m_Name: Tap
+    negativeButton:
+    positiveButton: mouse 0
+    altNegativeButton:
+    altPositiveButton: space
+    gravity: 1000
+    dead: 0.001
+    sensitivity: 1000
+    snap: 1
+    invert: 0
+    type: 0
+    axis: 0
+    joyNum: 0
+  - serializedVersion: 3
+    m_Name: Music
+    negativeButton:
+    positiveButton: m
+    altNegativeButton:
+    altPositiveButton:
+    gravity: 3
+    dead: 0.001
+    sensitivity: 3
+    snap: 0
+    invert: 1
+    type: 0
+    axis: 0
+    joyNum: 0
+"#,
+        )
+        .unwrap();
+        let axes = parse_input_manager_axes(&asset);
+        assert_eq!(axes.len(), 2);
+        assert_eq!(axes[0].name, "Tap");
+        assert_eq!(axes[0].positive, "mouse 0");
+        assert_eq!(axes[0].alt_positive, "space");
+        assert!(axes[0].snap);
+        assert_eq!(axes[1].name, "Music");
+        assert_eq!(axes[1].positive, "m");
+        assert!(axes[1].invert);
+        assert!(parse_input_manager_axes(&dir.join("Missing.asset")).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

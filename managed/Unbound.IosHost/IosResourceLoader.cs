@@ -60,10 +60,9 @@ namespace Unbound.IosHost
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
 
-            LoadResourcesIndex(dataDir ?? "");
-
-            // Seed standard Unity default InputManager axes so uGUI StandaloneInputModule does not
-            // throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset is absent.
+            // Seed standard Unity default InputManager axes first so uGUI StandaloneInputModule
+            // does not throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset
+            // is absent; packed `project_settings.input_axes` in `resources.json` replaces these.
             Input.ConfigureAxes(new[]
             {
                 new Input.InputAxis { Name = "Horizontal", Negative = "left", Positive = "right", AltNegative = "a", AltPositive = "d", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
@@ -78,6 +77,8 @@ namespace Unbound.IosHost
                 new Input.InputAxis { Name = "Submit", Positive = "return", AltPositive = "joystick button 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
                 new Input.InputAxis { Name = "Cancel", Positive = "escape", AltPositive = "joystick button 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
             });
+
+            LoadResourcesIndex(dataDir ?? "");
 
             // Ensure ProjectInfo.Features enables legacy UnityEngine.UI GUID remapping.
             ProjectInfo.Features.Add("ImplicitUguiReferences");
@@ -332,6 +333,34 @@ namespace Unbound.IosHost
             {
                 UnityEngine.Rendering.GraphicsSettings.transparencySortAxis = new Vector3(
                     tsa[0].GetSingle(), tsa[1].GetSingle(), tsa[2].GetSingle());
+            }
+            if (ps.TryGetProperty("input_axes", out var axesEl) && axesEl.ValueKind == JsonValueKind.Array)
+            {
+                var axes = new List<Input.InputAxis>();
+                foreach (var a in axesEl.EnumerateArray())
+                {
+                    if (a.ValueKind != JsonValueKind.Object) continue;
+                    string name = a.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() ?? "" : "";
+                    if (string.IsNullOrEmpty(name)) continue;
+                    axes.Add(new Input.InputAxis
+                    {
+                        Name = name,
+                        Negative = a.TryGetProperty("negative", out var neg) && neg.ValueKind == JsonValueKind.String ? neg.GetString() ?? "" : "",
+                        Positive = a.TryGetProperty("positive", out var pos) && pos.ValueKind == JsonValueKind.String ? pos.GetString() ?? "" : "",
+                        AltNegative = a.TryGetProperty("alt_negative", out var aneg) && aneg.ValueKind == JsonValueKind.String ? aneg.GetString() ?? "" : "",
+                        AltPositive = a.TryGetProperty("alt_positive", out var apos) && apos.ValueKind == JsonValueKind.String ? apos.GetString() ?? "" : "",
+                        Gravity = a.TryGetProperty("gravity", out var g) && g.TryGetSingle(out var gv) ? gv : 0f,
+                        Dead = a.TryGetProperty("dead", out var d) && d.TryGetSingle(out var dv) ? dv : 0f,
+                        Sensitivity = a.TryGetProperty("sensitivity", out var s) && s.TryGetSingle(out var sv) ? sv : 0f,
+                        Snap = a.TryGetProperty("snap", out var sn) && sn.ValueKind == JsonValueKind.True,
+                        Invert = a.TryGetProperty("invert", out var inv) && inv.ValueKind == JsonValueKind.True,
+                        Type = a.TryGetProperty("kind", out var k) && k.TryGetInt32(out var kv) ? kv : 0,
+                        Axis = a.TryGetProperty("axis", out var ax) && ax.TryGetInt32(out var axv) ? axv : 0,
+                        JoyNum = a.TryGetProperty("joy_num", out var jn) && jn.TryGetInt32(out var jnv) ? jnv : 0,
+                    });
+                }
+                if (axes.Count > 0)
+                    Input.ConfigureAxes(axes);
             }
         }
 
