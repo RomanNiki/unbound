@@ -66,9 +66,7 @@ impl PackageBrowser {
             .into_iter()
             .flatten()
             .filter(|r| {
-                r["isBuiltInModule"] != true
-                    && r["source"] != "builtin"
-                    && r["name"].as_str().is_some_and(|s| !s.is_empty())
+                r["isBuiltInModule"] != true && r["name"].as_str().is_some_and(|s| !s.is_empty())
             })
             .map(parse_package_row)
             .collect();
@@ -342,48 +340,46 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
     let matches = |issue: &&ValidationIssue| {
         filter.eq_ignore_ascii_case("all") || issue.severity.eq_ignore_ascii_case(filter)
     };
-    egui::ScrollArea::vertical().id_salt("scene_validator_scroll").show(ui,|ui|{
-        ui.add_space(8.);
-        if !has_report {ui.weak("Run Validation to check open scenes for missing scripts and broken references.");return}
-        if issues.is_empty() {ui.colored_label(theme.sem_ok,"Scene Valid — 0 issues found.");return}
-        if !issues.iter().any(|i|matches(&i)) {ui.weak("No issues match the selected severity filter.");return}
-        let wide=ui.available_width()>=640.;
-        for issue in issues.iter().filter(matches) {
-            let (ink,icon)=if issue.severity.eq_ignore_ascii_case("error"){(theme.sem_err,IconKind::Error)}
-                else if issue.severity.eq_ignore_ascii_case("warning"){(theme.sem_warn,IconKind::Warning)}
-                else {(theme.sem_prefab,IconKind::Info)};
-            let has_go=!issue.game_object_path.is_empty();
-            let body=egui::Frame::NONE.inner_margin(Margin::symmetric(10,5)).show(ui,|ui|{
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui|{
-                    widgets::icon_widget(ui,16.,icon,ink);
-                    ui.add_sized([if wide {160.} else {92.},22.],egui::Label::new(RichText::new(&issue.code).monospace().color(ink)).truncate()).on_hover_text(&issue.code);
-                    if wide {
-                        ui.add_sized([ui.available_width()*0.52,22.],egui::Label::new(&issue.game_object_path).truncate()).on_hover_text(&issue.game_object_path);
-                    }
-                    ui.add(egui::Label::new(&issue.component).truncate()).on_hover_text(&issue.component);
-                });
-                if !wide && has_go {ui.weak(&issue.game_object_path);}
-                if !issue.field.is_empty(){ui.monospace(&issue.field);}
-                ui.label(&issue.message);
-            });
-            if has_go {
-                let resp=body.response.interact(Sense::click()).on_hover_text("Select and frame object");
-                if resp.hovered(){ui.painter().rect_filled(resp.rect,0,theme.hover);}
-                if resp.clicked(){select_target_path=Some(issue.game_object_path.clone());}
+    egui::ScrollArea::vertical()
+        .id_salt("scene_validator_scroll")
+        .show(ui, |ui| {
+            ui.add_space(8.);
+            if !has_report {
+                ui.weak("Run Validation to check open scenes for missing scripts and broken references.");
+                return;
             }
-            ui.separator();
-        }
-    });
+            if issues.is_empty() {
+                ui.colored_label(theme.sem_ok,"Scene Valid — 0 issues found.");
+                return;
+            }
+            let wide = ui.available_width() >= 640.;
+            let mut visible = issues.iter().filter(matches).peekable();
+            if visible.peek().is_none(){
+                ui.weak("No issues match the selected severity filter.");
+            }
+            for issue in visible {
+                if issue_row(ui, &theme, issue, wide) {
+                    select_target_path = Some(issue.game_object_path.clone());
+                }
+                ui.separator();
+            }
+        });
 
     if let Some(go_path) = select_target_path {
         let trimmed = go_path.trim_start_matches('/');
-        let found_id = state
-            .all_gameobjects_flat()
-            .into_iter()
-            .find(|n| {
-                let np = n.path.trim_start_matches('/');
-                np == trimmed || np.ends_with(&format!("/{trimmed}")) || n.name == trimmed
+        let nodes = state.all_gameobjects_flat();
+        let found_id = nodes
+            .iter()
+            .find(|n| n.path.trim_start_matches('/') == trimmed)
+            .or_else(|| {
+                let mut possible = nodes.iter().filter(|n| {
+                    n.name == trimmed
+                        || n.path
+                            .strip_suffix(trimmed)
+                            .is_some_and(|s| s.ends_with('/'))
+                });
+                let first = possible.next()?;
+                possible.next().is_none().then_some(first)
             })
             .map(|n| n.id.clone());
 
@@ -414,6 +410,58 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
             ));
         }
     }
+}
+
+fn issue_row(ui: &mut Ui, theme: &Theme, issue: &ValidationIssue, wide: bool) -> bool {
+    let (ink, icon) = if issue.severity.eq_ignore_ascii_case("error") {
+        (theme.sem_err, IconKind::Error)
+    } else if issue.severity.eq_ignore_ascii_case("warning") {
+        (theme.sem_warn, IconKind::Warning)
+    } else {
+        (theme.sem_prefab, IconKind::Info)
+    };
+    let has_go = !issue.game_object_path.is_empty();
+    let body = egui::Frame::NONE
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::icon_widget(ui, 16., icon, ink);
+                let code = RichText::new(&issue.code).monospace().color(ink);
+                ui.add_sized(
+                    [if wide { 160. } else { 92. }, 22.],
+                    egui::Label::new(code).truncate(),
+                )
+                .on_hover_text(&issue.code);
+                if wide {
+                    ui.add_sized(
+                        [ui.available_width() * 0.52, 22.],
+                        egui::Label::new(&issue.game_object_path).truncate(),
+                    )
+                    .on_hover_text(&issue.game_object_path);
+                }
+                ui.add(egui::Label::new(&issue.component).truncate())
+                    .on_hover_text(&issue.component);
+            });
+            if !wide && has_go {
+                ui.weak(&issue.game_object_path);
+            }
+            if !issue.field.is_empty() {
+                ui.monospace(&issue.field);
+            }
+            ui.label(&issue.message);
+        });
+    if !has_go {
+        return false;
+    }
+    let resp = body
+        .response
+        .interact(Sense::click())
+        .on_hover_text("Select and frame object");
+    if resp.hovered() {
+        ui.painter().rect_filled(resp.rect, 0, theme.hover);
+    }
+    resp.clicked()
 }
 
 // ── Parsers & Helpers ────────────────────────────────────────────────────────────────────────────
@@ -531,7 +579,7 @@ pub(crate) fn parse_validation_issue(v: &Value) -> ValidationIssue {
             .unwrap_or("issue")
             .to_string(),
         game_object_path: v
-            .get("gameObjectPath")
+            .get("objectPath")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),

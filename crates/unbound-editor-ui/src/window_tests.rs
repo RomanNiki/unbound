@@ -5,18 +5,28 @@ use crate::panels::physics_occlusion_windows::*;
 type Panel = fn(&mut egui::Ui, &mut EditorState, &EditorBridge);
 
 struct Dock {
+    delta: egui::TexturesDelta,
     app: EditorApp,
     show: Panel,
     width: f32,
+    height: f32,
     scale: u32,
+}
+
+impl Drop for Dock {
+    fn drop(&mut self) {
+        self.delta.clear();
+    }
 }
 
 impl Dock {
     fn new(show: Panel, width: f32, scale: u32) -> Self {
         Self {
+            delta: Default::default(),
             app: fixture(),
             show,
             width,
+            height: 900.,
             scale,
         }
     }
@@ -25,17 +35,21 @@ impl Dock {
         let mut raw = input(self.scale);
         raw.screen_rect = Some(Rect::from_min_size(
             egui::Pos2::ZERO,
-            vec2(self.width, 900.),
+            vec2(self.width, self.height),
         ));
+        raw.time = None;
         raw.events = events;
         let app = &mut self.app;
-        app.ctx.run_ui(raw, |ui| {
+        let mut output = app.ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(app.state.theme.panel))
                 .show(ui, |ui| {
                     (self.show)(ui, &mut app.state, &app.bridge);
                 });
-        })
+        });
+        self.delta
+            .append(std::mem::take(&mut output.textures_delta));
+        output
     }
 
     fn stable(&mut self) -> egui::FullOutput {
@@ -73,13 +87,14 @@ impl Dock {
             .command
     }
 
-    fn capture(&mut self, name: &str, out: egui::FullOutput) {
+    fn capture(&mut self, name: &str, mut out: egui::FullOutput) {
         if let Some(dir) = std::env::var_os("UNBOUND_PANEL_CAPTURES") {
+            out.textures_delta = std::mem::take(&mut self.delta);
             capture(
                 &mut self.app,
                 out,
                 self.width as u32 * self.scale,
-                900 * self.scale,
+                self.height as u32 * self.scale,
                 &std::path::PathBuf::from(dir).join(format!("{name}.png")),
             );
         }
@@ -160,13 +175,15 @@ fn package_sources_follow_the_project_and_refresh_without_stale_categories() {
             d.app.apply_native_response(NativeGuiResponse::PackagesList{data:json!({"packages":[
                 {"name":"tools","source":"git","direct":true,"version":"1.8.4"},
                 {"name":"geometry","source":"local","direct":false,"version":"file:../geometry"},
+                {"name":"terrain","source":"builtin","direct":true,"isBuiltInModule":false},
                 {"name":"core","source":"builtin","direct":true,"isBuiltInModule":true}
             ]})});
             let out = d.stable();
             let names = collect_shape_texts(&out);
             for text in [
-                "In Project   2",
-                "Direct   1",
+                "In Project   3",
+                "Direct   2",
+                "Terrain",
                 "Indirect   1",
                 "Git   1",
                 "Local   1",
@@ -218,13 +235,16 @@ fn validator_run_filter_and_select_focus() {
         960.,
         1,
     );
+    let roots = &mut d.app.state.scenes[0].roots;
+    roots[3].path = "/Player".into();
+    roots[0].path = "/Cameras/Player".into();
     d.click("Run Validation");
     assert!(matches!(
         d.app.bridge.pop_native_read(),
         Some(NativeGuiRequest::SceneValidate)
     ));
     d.app.apply_native_response(NativeGuiResponse::SceneValidate{report:json!({"errorCount":1,"issues":[
-        {"severity":"error","gameObjectPath":"Player","code":"Missing","message":"Missing script"}
+        {"severity":"error","objectPath":"Player","code":"Missing","message":"Missing script"}
     ]})});
     d.click("Warnings (0)");
     label_rect(&d.stable(), "No issues match the selected severity filter.");
