@@ -1324,8 +1324,8 @@ fn paint_empty_viewport(
 }
 
 fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state: &EditorState) {
-    let card_w = 236.0;
-    let card_h = 186.0;
+    let card_w = (avail_rect.width() - 20.).clamp(236., 252.);
+    let card_h = (avail_rect.height() - 20.).clamp(186., 256.);
     if avail_rect.width() < card_w + 20.0 || avail_rect.height() < card_h + 20.0 {
         return;
     }
@@ -1352,18 +1352,23 @@ fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state:
         egui::StrokeKind::Inside,
     );
 
-    // Header
+    widgets::paint_icon(
+        &painter,
+        Rect::from_center_size(card.left_top() + vec2(18., 17.), vec2(16., 16.)),
+        IconKind::Profiler,
+        theme.sem_prefab,
+    );
     painter.text(
-        pos2(card.left() + 10.0, card.top() + 13.0),
+        pos2(card.left() + 32.0, card.top() + 17.0),
         Align2::LEFT_CENTER,
         "Statistics",
-        FontId::proportional(11.5),
+        FontId::new(13., crate::theme::heading_family()),
         Color32::from_rgb(240, 242, 248),
     );
     painter.line_segment(
         [
-            pos2(card.left() + 8.0, card.top() + 24.0),
-            pos2(card.right() - 8.0, card.top() + 24.0),
+            pos2(card.left() + 8.0, card.top() + 34.0),
+            pos2(card.right() - 8.0, card.top() + 34.0),
         ],
         Stroke::new(1.0, Color32::from_white_alpha(28)),
     );
@@ -1407,23 +1412,23 @@ fn paint_game_stats_overlay(ui: &Ui, avail_rect: Rect, target_rect: Rect, state:
         ("Screen", format!("{screen_w}x{screen_h}")),
     ];
 
-    let mut y = card.top() + 36.0;
+    let mut y = card.top() + 48.0;
     for (k, v) in rows {
         painter.text(
             pos2(card.left() + 10.0, y),
             Align2::LEFT_CENTER,
             k,
-            FontId::proportional(10.5),
+            FontId::proportional(13.),
             Color32::from_rgb(165, 170, 184),
         );
         painter.text(
             pos2(card.right() - 10.0, y),
             Align2::RIGHT_CENTER,
             v,
-            FontId::monospace(10.5),
+            FontId::monospace(12.),
             Color32::from_rgb(238, 240, 246),
         );
-        y += 16.0;
+        y += (card_h - 62.) / 8.;
     }
 }
 

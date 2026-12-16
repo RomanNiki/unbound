@@ -742,7 +742,10 @@ impl Panel {
                 Node::Any => Color32::from_rgb(18, 112, 139),
                 Node::Entry => Color32::from_rgb(24, 122, 81),
                 Node::Exit => Color32::from_rgb(165, 57, 66),
-                Node::State(_) if default == Some(node) => theme.sem_warn,
+                Node::State(_) if self.selected == Some(node) => theme.selected,
+                Node::State(_) if default == Some(node) => {
+                    theme.panel.lerp_to_gamma(theme.sem_warn, 0.34)
+                }
                 Node::State(_) => theme.elevated,
             };
             let stroke = if self.selected == Some(node) {
@@ -765,11 +768,7 @@ impl Panel {
             let text = painter.with_clip_rect(r.shrink(2.));
             let font = (LABEL_FONT * view.scale).clamp(10., 20.);
             if let Node::State(i) = node {
-                let (fg, sub) = if default == Some(node) {
-                    (Color32::BLACK, Color32::from_black_alpha(190))
-                } else {
-                    (theme.text, theme.text_3)
-                };
+                let (fg, sub) = (theme.text, theme.text_2);
                 let motion = layer["states"][i]["motionName"]
                     .as_str()
                     .filter(|s| !s.is_empty())

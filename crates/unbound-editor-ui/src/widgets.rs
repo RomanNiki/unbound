@@ -454,7 +454,6 @@ pub fn icon_menu(
     egui::InnerResponse::new(inner, resp)
 }
 
-/// Toolbar text toggle button (e.g. `Pivot` / `Center`, `Local` / `Global`).
 /// Reserve a separate row for commands so long forms can scroll independently.
 pub(crate) fn action_footer(ui: &mut Ui, theme: &Theme, id: &str, body: impl FnOnce(&mut Ui)) {
     egui::Panel::bottom(ui.scope_id().with(id))
@@ -470,6 +469,7 @@ pub(crate) fn action_footer(ui: &mut Ui, theme: &Theme, id: &str, body: impl FnO
         });
 }
 
+/// Toolbar text toggle button (e.g. `Pivot` / `Center`, `Local` / `Global`).
 pub fn toolbar_text_btn(
     ui: &mut Ui,
     theme: &Theme,

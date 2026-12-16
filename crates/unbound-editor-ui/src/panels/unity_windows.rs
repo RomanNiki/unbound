@@ -77,41 +77,39 @@ pub fn show_lighting(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
         });
     });
 
-    if state.lighting_state.active_tab == 0 {
-        widgets::action_footer(ui, &theme, "lighting_actions", |ui| {
-            if ui.button("Clear Baked Data").clicked() {
-                bridge.send_command(
-                    NativeGuiCommand::LightingClear,
-                    "Clear Baked Lighting",
-                    RefreshFlags::NONE,
-                );
-                state.toast("Baked lighting cleared");
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Generate Lighting")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(theme.sem_play)
-                    .corner_radius(theme.small_radius()),
+    widgets::action_footer(ui, &theme, "lighting_actions", |ui| {
+        if ui.button("Clear Baked Data").clicked() {
+            bridge.send_command(
+                NativeGuiCommand::LightingClear,
+                "Clear Baked Lighting",
+                RefreshFlags::NONE,
+            );
+            state.toast("Baked lighting cleared");
+        }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Generate Lighting")
+                        .strong()
+                        .color(Color32::WHITE),
                 )
-                .clicked()
-            {
-                state.status_bg_progress.active = true;
-                state.status_bg_progress.determinate = false;
-                state.status_bg_progress.fraction = 0.5;
-                state.status_bg_progress.task_label = "Baking Lighting (GI)".into();
-                state.status_bg_progress.detail_label = "Running Lightmapping.Bake()...".into();
-                bridge.send_command(
-                    NativeGuiCommand::LightingBake,
-                    "Generate Lighting",
-                    RefreshFlags::NONE,
-                );
-            }
-        });
-    }
+                .fill(theme.sem_play)
+                .corner_radius(theme.small_radius()),
+            )
+            .clicked()
+        {
+            state.status_bg_progress.active = true;
+            state.status_bg_progress.determinate = false;
+            state.status_bg_progress.fraction = 0.5;
+            state.status_bg_progress.task_label = "Baking Lighting (GI)".into();
+            state.status_bg_progress.detail_label = "Running Lightmapping.Bake()...".into();
+            bridge.send_command(
+                NativeGuiCommand::LightingBake,
+                "Generate Lighting",
+                RefreshFlags::NONE,
+            );
+        }
+    });
     egui::ScrollArea::vertical()
         .id_salt("lighting_scroll")
         .show(ui, |ui| {
@@ -652,32 +650,47 @@ fn show_lighting_baked_maps_tab(ui: &mut Ui, theme: &Theme, state: &EditorState)
             .color(theme.text_3),
         );
     } else {
-        egui::Grid::new("baked_lightmaps_grid")
-            .num_columns(5)
-            .striped(true)
-            .spacing([12.0, 4.0])
-            .show(ui, |ui| {
-                for hdr in ["Index", "Resolution", "Color", "Directional", "ShadowMask"] {
-                    ui.label(crate::theme::heading(hdr).size(12.).color(theme.text_3));
-                }
-                ui.end_row();
-                for lm in &state.lighting_state.lightmaps {
-                    ui.label(
-                        RichText::new(format!("#{}", lm.index))
-                            .monospace()
-                            .size(11.0),
-                    );
-                    ui.label(
-                        RichText::new(format!("{}x{}", lm.width, lm.height))
-                            .monospace()
-                            .size(11.0),
-                    );
-                    ui.label(if lm.has_color { "Yes" } else { "-" });
-                    ui.label(if lm.has_dir { "Yes" } else { "-" });
-                    ui.label(if lm.has_shadow_mask { "Yes" } else { "-" });
-                    ui.end_row();
-                }
-            });
+        for lm in &state.lighting_state.lightmaps {
+            egui::Frame::NONE
+                .fill(theme.panel_alt)
+                .stroke(Stroke::new(1., theme.border))
+                .inner_margin(Margin::same(10))
+                .corner_radius(3)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::icon_widget(ui, 20., IconKind::Texture, theme.sem_prefab);
+                        ui.label(crate::theme::heading(&format!("Lightmap {}", lm.index)));
+                        ui.monospace(format!("{} × {}", lm.width, lm.height));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (title, available) in [
+                            ("Color", lm.has_color),
+                            ("Directional", lm.has_dir),
+                            ("Shadow mask", lm.has_shadow_mask),
+                        ] {
+                            let ink = if available {
+                                theme.sem_ok
+                            } else {
+                                theme.text_3
+                            };
+                            ui.horizontal(|ui| {
+                                widgets::icon_widget(
+                                    ui,
+                                    13.,
+                                    if available {
+                                        IconKind::Check
+                                    } else {
+                                        IconKind::Close
+                                    },
+                                    ink,
+                                );
+                                ui.label(RichText::new(title).size(12.).color(ink));
+                            });
+                        }
+                    });
+                });
+        }
     }
 }
 
@@ -1811,6 +1824,15 @@ fn edit_key_number(ui: &mut Ui, value: &mut f32, time: bool) -> bool {
     false
 }
 
+fn binding_color(theme: &Theme, property: &str) -> Color32 {
+    match property.rsplit_once('.').map(|(_, axis)| axis) {
+        Some("x") => theme.sem_err,
+        Some("y") => theme.sem_ok,
+        Some("z") => theme.sem_prefab,
+        _ => theme.text,
+    }
+}
+
 pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
 
@@ -2223,6 +2245,10 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                     state.animation_preview_active = true;
                                     need_sample_preview = true;
                                 }
+                                let ticks = ((ruler_rect.width() / 76.) as i32).clamp(2, 12) * 2;
+                                let ph_x = ruler_rect.left()
+                                    + (state.animation_playhead / clip_length).clamp(0., 1.)
+                                        * ruler_rect.width();
                                 if ui.is_rect_visible(ruler_rect) {
                                     let painter = ui.painter().with_clip_rect(ruler_rect);
                                     painter.rect_filled(
@@ -2230,8 +2256,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                         CornerRadius::same(3),
                                         theme.chrome,
                                     );
-                                    let ticks =
-                                        ((ruler_rect.width() / 76.) as i32).clamp(2, 12) * 2;
+
                                     for i in 0..=ticks {
                                         let frac = i as f32 / ticks as f32;
                                         let x = ruler_rect.left() + frac * ruler_rect.width();
@@ -2258,15 +2283,18 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                             );
                                         }
                                     }
-                                    let ph_x = ruler_rect.left()
-                                        + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
-                                            * ruler_rect.width();
+
                                     painter.line_segment(
                                         [
                                             pos2(ph_x, ruler_rect.top()),
                                             pos2(ph_x, ruler_rect.bottom()),
                                         ],
-                                        Stroke::new(2.0, theme.sem_err),
+                                        Stroke::new(1.5, theme.sem_prefab),
+                                    );
+                                    painter.circle_filled(
+                                        pos2(ph_x, ruler_rect.bottom() - 5.),
+                                        4.,
+                                        theme.sem_prefab,
                                     );
                                 }
 
@@ -2291,6 +2319,14 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                         egui::StrokeKind::Inside,
                                     );
 
+                                    for tick in 1..ticks {
+                                        painter.vline(
+                                            sheet_rect.left()
+                                                + sheet_rect.width() * tick as f32 / ticks as f32,
+                                            sheet_rect.y_range(),
+                                            Stroke::new(1., theme.border_subtle),
+                                        );
+                                    }
                                     for (ci, curve) in curves.iter().enumerate() {
                                         let y0 = sheet_rect.top() + ci as f32 * row_h;
                                         let cy = y0 + row_h * 0.5;
@@ -2331,22 +2367,24 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                             ];
                                             painter.add(egui::Shape::convex_polygon(
                                                 diamond,
-                                                if is_sel { theme.sem_warn } else { theme.sem_z },
-                                                Stroke::new(1.0, theme.text),
+                                                if is_sel {
+                                                    theme.sem_warn
+                                                } else {
+                                                    binding_color(&theme, &curve.property_name)
+                                                },
+                                                Stroke::new(1.0, theme.input),
                                             ));
                                         }
                                     }
 
                                     // Playhead vertical bar over dopesheet
-                                    let ph_x = sheet_rect.left()
-                                        + (state.animation_playhead / clip_length).clamp(0.0, 1.0)
-                                            * sheet_rect.width();
+
                                     painter.line_segment(
                                         [
                                             pos2(ph_x, sheet_rect.top()),
                                             pos2(ph_x, sheet_rect.bottom()),
                                         ],
-                                        Stroke::new(1.5, theme.sem_err),
+                                        Stroke::new(1.5, theme.sem_prefab),
                                     );
 
                                     // Use the pressed diamond throughout a gesture, even after crossing other keys.
@@ -2459,7 +2497,62 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                         &format!("{}.{}", curve.short_type, curve.property_name),
                                     );
 
-                                    widgets::curve_preview(ui, &theme, &curve.keys, 236.);
+                                    let (chart, _) =
+                                        ui.allocate_exact_size(vec2(ruler_w, 300.), Sense::hover());
+                                    let painter = ui.painter().with_clip_rect(chart);
+                                    painter.rect_filled(chart, 3, theme.bg);
+                                    for tick in 0..=ticks {
+                                        let x = ruler_rect.left()
+                                            + ruler_rect.width() * tick as f32 / ticks as f32;
+                                        painter.vline(
+                                            x,
+                                            chart.y_range(),
+                                            Stroke::new(1., theme.border_subtle),
+                                        );
+                                    }
+                                    let inner = chart.shrink2(vec2(6., 12.));
+                                    for tick in 0..=8 {
+                                        painter.hline(
+                                            inner.x_range(),
+                                            inner.top() + inner.height() * tick as f32 / 8.,
+                                            Stroke::new(
+                                                1.,
+                                                if tick == 4 {
+                                                    theme.border_strong
+                                                } else {
+                                                    theme.border_subtle
+                                                },
+                                            ),
+                                        );
+                                    }
+                                    let peak = curve
+                                        .keys
+                                        .iter()
+                                        .map(|&(_, v)| v.abs())
+                                        .fold(0.001f32, f32::max);
+                                    let ink = binding_color(&theme, &curve.property_name);
+                                    let mut previous = None;
+                                    for &(time, value) in &curve.keys {
+                                        let point = pos2(
+                                            inner.left()
+                                                + inner.width()
+                                                    * (time / clip_length).clamp(0., 1.),
+                                            inner.center().y - inner.height() * 0.5 * value / peak,
+                                        );
+                                        if let Some(start) = previous {
+                                            painter.line_segment(
+                                                [start, point],
+                                                Stroke::new(1.5, ink),
+                                            );
+                                        }
+                                        painter.circle_filled(point, 3., ink);
+                                        previous = Some(point);
+                                    }
+                                    painter.vline(
+                                        ph_x,
+                                        chart.y_range(),
+                                        Stroke::new(1.5, theme.sem_prefab),
+                                    );
                                     ui.add_space(8.0);
 
                                     let mut edit = None;
@@ -3485,6 +3578,7 @@ fn show_navigation_bake_tab(ui: &mut Ui, theme: &Theme, state: &mut EditorState)
         ui.add(egui::Slider::new(&mut state.nav_step_height, 0.0..=max_step).max_decimals(2));
     });
 
+    section_heading(ui, theme, "Geometry");
     widgets::property_row(ui, theme, "Use Geometry", false, |ui| {
         let cur_lbl = if state.nav_state.collect_geometry == 1 {
             "Physics Colliders"
@@ -3724,7 +3818,7 @@ fn paint_nav_agent_preview(
     step_height: f32,
 ) {
     let w = ui.available_width().max(180.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 100.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 152.), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -3746,8 +3840,8 @@ fn paint_nav_agent_preview(
         Stroke::new(1.0, theme.border_strong),
     );
 
-    let px_h = (height * 22.0).clamp(24.0, 48.0);
-    let px_w = (radius * 28.0).clamp(12.0, 38.0);
+    let px_h = (height * 48.0).clamp(36.0, 102.0);
+    let px_w = (2. * radius * px_h / height.max(0.1)).clamp(16., (w * 0.24).min(68.));
     let cap_rect = Rect::from_min_size(
         pos2(rect.left() + w * 0.16 - px_w * 0.5, floor_y - px_h),
         vec2(px_w, px_h),
@@ -3760,6 +3854,13 @@ fn paint_nav_agent_preview(
         egui::StrokeKind::Inside,
     );
 
+    painter.text(
+        pos2(cap_rect.center().x, cap_rect.top() - 10.),
+        Align2::CENTER_CENTER,
+        format!("r {radius:.2} m"),
+        FontId::monospace(11.),
+        theme.sem_prefab,
+    );
     let step_px = (step_height / height.max(0.1) * px_h).clamp(3.0, px_h * 0.6);
     let step_x = rect.left() + w * 0.46;
     painter.line_segment(
@@ -3776,7 +3877,7 @@ fn paint_nav_agent_preview(
 
     let slope_x = rect.left() + w * 0.74;
     let slope_rad = max_slope.to_radians();
-    let slope_len = 40.0;
+    let slope_len = (w * 0.22).min(94.);
     let slope_end = pos2(
         slope_x + slope_rad.cos() * slope_len,
         floor_y - slope_rad.sin() * slope_len,
