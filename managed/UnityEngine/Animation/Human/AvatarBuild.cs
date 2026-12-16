@@ -378,8 +378,9 @@ namespace Unbound.Runtime.Humanoid
             for (int i = 0; i < count; i++) c.HumanSkeletonIndexArray[i] = skel.FindNode(hs.Id[i]);
             c.HumanSkeletonReverseIndexArray = new int[n];
             for (int i = 0; i < n; i++) c.HumanSkeletonReverseIndexArray[i] = hs.FindNode(skel.Id[i]);
-            if (!string.IsNullOrEmpty(d.m_RootMotionBoneName))
-                Stubs.Ignored("HumanDescription root motion bone", "a humanoid avatar's root motion node is not applied yet");
+            // Humanoid avatars derive root motion from the humanoid rig rather than a generic
+            // root motion bone: RootMotionBoneIndex stays -1 even if HumanDescription retains a
+            // rootMotionBoneName from a prior Generic rig configuration.
         }
 
         static int[] Fill(int n)

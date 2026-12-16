@@ -280,5 +280,45 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(root);
             }
         }
+
+        [Fact]
+        public void HumanoidAvatarIgnoresRootMotionBoneNameAndLeavesHasRootMotionFalse()
+        {
+            var root = Humanoid(out var animator);
+            try
+            {
+                var desc = animator.avatar.humanDescription;
+                desc.m_RootMotionBoneName = "Hips";
+                int before = 0;
+                foreach (var hit in Unbound.Runtime.Stubs.HitReport())
+                    if (hit.Key == "HumanDescription root motion bone") before = hit.Value;
+
+                var humanAvatar = AvatarBuilder.BuildHumanAvatar(root, desc);
+                Assert.True(humanAvatar.isValid);
+                Assert.True(humanAvatar.isHuman);
+                Assert.Equal(-1, humanAvatar.Constant.RootMotionBoneIndex);
+                animator.avatar = humanAvatar;
+                Assert.False(animator.hasRootMotion);
+
+                int after = 0;
+                foreach (var hit in Unbound.Runtime.Stubs.HitReport())
+                    if (hit.Key == "HumanDescription root motion bone") after = hit.Value;
+                Assert.Equal(before, after);
+
+                // Control: a generic avatar with the same root motion bone name DOES have root motion.
+                var genericAvatar = AvatarBuilder.BuildGenericAvatar(root, "Hips");
+                Assert.True(genericAvatar.isValid);
+                Assert.False(genericAvatar.isHuman);
+                animator.avatar = genericAvatar;
+                Assert.True(animator.hasRootMotion);
+
+                Object.DestroyImmediate(humanAvatar);
+                Object.DestroyImmediate(genericAvatar);
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+            }
+        }
     }
 }
