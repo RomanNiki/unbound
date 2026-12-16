@@ -4307,3 +4307,6 @@ fn shortcuts_manager_renders_keyboard_map_conflict_badge_rebind_and_popout() {
         "normal shortcuts must resume once stale capture is cleared"
     );
 }
+
+#[path = "window_tests.rs"]
+mod window_tests;

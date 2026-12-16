@@ -654,8 +654,7 @@ fn show_physics_3d(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, 
     let p3d = state
         .physics_settings_raw
         .get("physics3d")
-        .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or(&Value::Null);
 
     let mut gravity = parse_vec3(p3d.get("gravity"), [0.0, -9.81, 0.0]);
     let mut solver_iters = p3d
@@ -773,19 +772,16 @@ fn show_physics_3d(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, 
     }
 
     // Triangular Layer Collision Matrix (3D)
-    let layers = state.available_layers();
-    if let Some((a, b, collide)) =
-        draw_layer_collision_matrix(ui, theme, "physics3d_matrix", &layers, &p3d)
-    {
-        apply_physics_patch(
-            state,
+    settings_card(ui, theme, "Layer Collision Matrix", |ui| {
+        super::collision_matrix::show(
+            ui,
+            theme,
             bridge,
             "physics3d",
-            json!({
-                "layerCollisions": [{ "layerA": a, "layerB": b, "collide": collide }]
-            }),
+            &state.physics_settings_raw["physics3d"],
+            false,
         );
-    }
+    });
 }
 
 // ── Physics 2D ───────────────────────────────────────────────────────────────────────────────────
@@ -801,8 +797,7 @@ fn show_physics_2d(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, 
     let p2d = state
         .physics_settings_raw
         .get("physics2d")
-        .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or(&Value::Null);
 
     let mut gravity = parse_vec2(p2d.get("gravity"), [0.0, -9.81]);
     let mut vel_iters = p2d
@@ -903,19 +898,16 @@ fn show_physics_2d(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, 
         apply_physics_patch(state, bridge, "physics2d", Value::Object(patch));
     }
 
-    let layers = state.available_layers();
-    if let Some((a, b, collide)) =
-        draw_layer_collision_matrix(ui, theme, "physics2d_matrix", &layers, &p2d)
-    {
-        apply_physics_patch(
-            state,
+    settings_card(ui, theme, "Layer Collision Matrix", |ui| {
+        super::collision_matrix::show(
+            ui,
+            theme,
             bridge,
             "physics2d",
-            json!({
-                "layerCollisions": [{ "layerA": a, "layerB": b, "collide": collide }]
-            }),
+            &state.physics_settings_raw["physics2d"],
+            false,
         );
-    }
+    });
 }
 
 fn apply_physics_patch(state: &mut EditorState, bridge: &EditorBridge, key: &str, patch: Value) {
@@ -939,136 +931,6 @@ fn apply_physics_patch(state: &mut EditorState, bridge: &EditorBridge, key: &str
         "Update Physics Settings",
         RefreshFlags::NONE,
     );
-}
-
-/// Renders an interactive Unity-style upper-left triangular Layer Collision Matrix.
-/// Returns `Some((layerA, layerB, new_collide))` when the user toggles a cell.
-fn draw_layer_collision_matrix(
-    ui: &mut Ui,
-    theme: &Theme,
-    salt: &str,
-    layers: &[(i32, String)],
-    physics_json: &Value,
-) -> Option<(i32, i32, bool)> {
-    let mut toggled = None;
-
-    // Build 32-element collision mask array (default all-1s = everything collides).
-    let mut masks = [-1i32; 32];
-    if let Some(arr) = physics_json
-        .get("layerCollisionMasks")
-        .and_then(|v| v.as_array())
-    {
-        for entry in arr {
-            if let (Some(idx), Some(mask)) = (
-                entry.get("layer").and_then(|v| v.as_i64()),
-                entry.get("mask").and_then(|v| v.as_i64()),
-            ) && (0..32).contains(&idx)
-            {
-                masks[idx as usize] = mask as i32;
-            }
-        }
-    }
-
-    settings_card(ui, theme, "Layer Collision Matrix", |ui| {
-        if layers.is_empty() {
-            ui.label(
-                RichText::new("No named layers available.")
-                    .size(11.0)
-                    .color(theme.text_3),
-            );
-            return;
-        }
-        let n = layers.len();
-        let label_col_w = 112.0;
-        let cell_sz = 20.0;
-
-        egui::ScrollArea::horizontal().id_salt(salt).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-
-            // Top column header row (reversed order: layer[n-1] .. layer[0], classic Unity triangle)
-            ui.horizontal(|ui| {
-                ui.add_space(label_col_w + 4.0);
-                for col in 0..n {
-                    let (l_idx, ref l_name) = layers[n - 1 - col];
-                    let (r, resp) = ui.allocate_exact_size(vec2(cell_sz, 22.0), Sense::hover());
-                    ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{l_idx}"),
-                        FontId::monospace(9.5),
-                        theme.text_2,
-                    );
-                    resp.on_hover_text(format!("Layer {l_idx}: {l_name}"));
-                }
-            });
-
-            // Triangular rows: row r shows columns 0..(n - r), corresponding to layers (n-1)..=r
-            for row in 0..n {
-                let (layer_a, ref name_a) = layers[row];
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        vec2(label_col_w, cell_sz),
-                        egui::Label::new(
-                            RichText::new(format!("{layer_a}: {name_a}"))
-                                .size(10.5)
-                                .color(theme.text_2),
-                        )
-                        .truncate(),
-                    );
-                    ui.add_space(4.0);
-
-                    for col in 0..(n - row) {
-                        let (layer_b, ref name_b) = layers[n - 1 - col];
-                        let collides = if (0..32).contains(&layer_a) && (0..32).contains(&layer_b) {
-                            (masks[layer_a as usize] & (1i32 << layer_b)) != 0
-                        } else {
-                            true
-                        };
-                        let mut val = collides;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(cell_sz, cell_sz), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            let box_r = rect.shrink(2.5);
-                            let bg = if val { theme.sem_prefab } else { theme.input };
-                            let border = if resp.hovered() {
-                                theme.text
-                            } else {
-                                theme.border_strong
-                            };
-                            ui.painter().rect(
-                                box_r,
-                                CornerRadius::same(3),
-                                bg,
-                                Stroke::new(1.0, border),
-                                egui::StrokeKind::Inside,
-                            );
-                            if val {
-                                ui.painter().text(
-                                    box_r.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "x",
-                                    FontId::proportional(10.5),
-                                    Color32::WHITE,
-                                );
-                            }
-                        }
-                        if resp
-                            .on_hover_text(format!(
-                                "{name_a} <-> {name_b}: {}",
-                                if val { "Collides" } else { "Ignored" }
-                            ))
-                            .clicked()
-                        {
-                            val = !val;
-                            toggled = Some((layer_a, layer_b, val));
-                        }
-                    }
-                });
-            }
-        });
-    });
-
-    toggled
 }
 
 // ── Quality ──────────────────────────────────────────────────────────────────────────────────────

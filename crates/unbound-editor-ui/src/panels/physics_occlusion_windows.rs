@@ -15,7 +15,6 @@ use crate::{
     widgets,
 };
 use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};
-use serde_json::{Value, json};
 
 use super::unity_windows::{kv_row, panel_header, section_heading, stat_tile};
 
@@ -338,190 +337,31 @@ fn show_physics_collision_matrix(
     state: &mut EditorState,
     bridge: &EditorBridge,
 ) {
-    let raw = state.physics_settings_raw.clone();
-    let is_2d = state.physics_debug.matrix_is_2d;
-    let section_key = if is_2d { "physics2d" } else { "physics3d" };
-
-    // Collect named layers from PhysicsSettings (fallback to built-in layers 0..5)
-    let mut layers: Vec<(i32, String)> = raw
-        .get("layers")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|l| {
-                    let idx = l.get("index").and_then(|x| x.as_i64())? as i32;
-                    let name = l.get("name").and_then(|x| x.as_str())?.to_string();
-                    (!name.is_empty()).then_some((idx, name))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if layers.is_empty() {
-        layers = vec![
-            (0, "Default".into()),
-            (1, "TransparentFX".into()),
-            (2, "Ignore Raycast".into()),
-            (4, "Water".into()),
-            (5, "UI".into()),
-        ];
-    }
-
-    // Build bitmask array from layerCollisionMasks
-    let mut masks = [u32::MAX; 32];
-    if let Some(arr) = raw
-        .get(section_key)
-        .and_then(|s| s.get("layerCollisionMasks"))
-        .and_then(|v| v.as_array())
-    {
-        for entry in arr {
-            if let (Some(idx), Some(mask)) = (
-                entry.get("layer").and_then(|x| x.as_u64()),
-                entry.get("mask").and_then(|x| x.as_u64()),
-            ) && (idx as usize) < 32
-            {
-                masks[idx as usize] = mask as u32;
-            }
-        }
-    }
-
     egui::Frame::NONE
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if widgets::toolbar_text_btn(
-                    ui,
-                    theme,
-                    !state.physics_debug.matrix_is_2d,
-                    "3D (DynamicsManager)",
-                    "Edit 3D Physics Layer Collision Matrix",
-                )
-                .clicked()
-                {
-                    state.physics_debug.matrix_is_2d = false;
-                }
-                if widgets::toolbar_text_btn(
-                    ui,
-                    theme,
-                    state.physics_debug.matrix_is_2d,
-                    "2D (Physics2DSettings)",
-                    "Edit 2D Physics Layer Collision Matrix",
-                )
-                .clicked()
-                {
-                    state.physics_debug.matrix_is_2d = true;
-                }
-                ui.separator();
-                if ui.small_button("Enable All").clicked() {
-                    let mut pairs = Vec::new();
-                    for i in 0..layers.len() {
-                        for j in i..layers.len() {
-                            pairs.push(json!({
-                                "layerA": layers[i].0,
-                                "layerB": layers[j].0,
-                                "collide": true
-                            }));
-                        }
-                    }
-                    send_collision_matrix_patch(state, bridge, section_key, pairs);
-                }
-                if ui.small_button("Disable All").clicked() {
-                    let mut pairs = Vec::new();
-                    for i in 0..layers.len() {
-                        for j in i..layers.len() {
-                            pairs.push(json!({
-                                "layerA": layers[i].0,
-                                "layerB": layers[j].0,
-                                "collide": false
-                            }));
-                        }
-                    }
-                    send_collision_matrix_patch(state, bridge, section_key, pairs);
-                }
+                ui.selectable_value(&mut state.physics_debug.matrix_is_2d, false, "3D Physics");
+                ui.selectable_value(&mut state.physics_debug.matrix_is_2d, true, "2D Physics");
             });
-
-            ui.add_space(8.0);
-            egui::ScrollArea::both()
-                .id_salt("phys_dbg_matrix_scroll")
+            let key = if state.physics_debug.matrix_is_2d {
+                "physics2d"
+            } else {
+                "physics3d"
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("matrix_rows")
                 .show(ui, |ui| {
-                    let n = layers.len();
-                    egui::Grid::new("phys_dbg_matrix_grid")
-                        .spacing([4.0, 3.0])
-                        .show(ui, |ui| {
-                            // Header row (reversed column order matching Unity's triangular matrix)
-                            ui.label(
-                                RichText::new("Layer")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(theme.text_3),
-                            );
-                            for col_idx in (0..n).rev() {
-                                let (l_idx, ref l_name) = layers[col_idx];
-                                let short: String = l_name.chars().take(5).collect();
-                                ui.label(
-                                    RichText::new(short)
-                                        .size(9.5)
-                                        .monospace()
-                                        .color(theme.text_3),
-                                )
-                                .on_hover_text(format!("{l_idx}: {l_name}"));
-                            }
-                            ui.end_row();
-
-                            for (row_idx, (layer_a, name_a)) in layers.iter().enumerate() {
-                                ui.label(
-                                    RichText::new(format!("{layer_a}: {name_a}"))
-                                        .size(10.5)
-                                        .color(theme.text_2),
-                                );
-                                for col_idx in (0..n).rev() {
-                                    if col_idx < row_idx {
-                                        ui.label("");
-                                        continue;
-                                    }
-                                    let (layer_b, ref name_b) = layers[col_idx];
-                                    let a = (*layer_a).clamp(0, 31) as usize;
-                                    let b = layer_b.clamp(0, 31) as usize;
-                                    let mut collides = (masks[a] & (1u32 << b)) != 0;
-                                    let resp = ui
-                                        .checkbox(&mut collides, "")
-                                        .on_hover_text(format!("{name_a} / {name_b}"));
-                                    if resp.changed() {
-                                        send_collision_matrix_patch(
-                                            state,
-                                            bridge,
-                                            section_key,
-                                            vec![json!({
-                                                "layerA": layer_a,
-                                                "layerB": layer_b,
-                                                "collide": collides,
-                                            })],
-                                        );
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                        });
+                    super::collision_matrix::show(
+                        ui,
+                        theme,
+                        bridge,
+                        key,
+                        &state.physics_settings_raw[key],
+                        true,
+                    );
                 });
         });
-}
-
-fn send_collision_matrix_patch(
-    state: &mut EditorState,
-    bridge: &EditorBridge,
-    section_key: &str,
-    pairs: Vec<Value>,
-) {
-    let patch = if section_key == "physics2d" {
-        json!({ "physics2d": { "layerCollisions": pairs } })
-    } else {
-        json!({ "physics3d": { "layerCollisions": pairs } })
-    };
-    bridge.send_command(
-        NativeGuiCommand::PhysicsSettingsSet { patch },
-        "Update Layer Collision Matrix",
-        RefreshFlags::NONE,
-    );
-    state.toast("Updated Layer Collision Matrix");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
