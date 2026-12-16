@@ -2230,6 +2230,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         serialized_file: true,
     }];
     let mut extra_externals: Vec<External> = Vec::new();
+    let mut split_scene_first_obj: Option<(String, i64, u64, u64)> = None;
     if let Some((scene_file_name, scene_docs, scene_externals)) = split_scene_output {
         let scene_written = write_serialized_file(
             unity_ver,
@@ -2241,6 +2242,8 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         fs::write(&scene_out_path, &scene_written.bytes).with_context(|| {
             format!("writing scene serialized file {}", scene_out_path.display())
         })?;
+        let (path_id, offset, size) = scene_written.objects.first().copied().unwrap_or((1, 0, 0));
+        split_scene_first_obj = Some((scene_file_name.clone(), path_id, offset, size));
         resource_files.push(ResourceFileOutput {
             file_name: scene_out_path.to_string_lossy().into_owned(),
             file_alias: scene_file_name,
@@ -2298,6 +2301,19 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             file_type: 0,
             file_path: String::new(),
             file_name: req.file_name.clone(),
+            offset,
+            size,
+        });
+    }
+    if let Some((scene_file_name, path_id, offset, size)) = split_scene_first_obj {
+        // SBP WriteSerializedFiles.CalculateFileMetadata requires at least one
+        // ObjectSerializedInfo matching every `serializedFile: true` ResourceFile's `fileAlias`.
+        serialized_objects.push(SerializedObjectOutput {
+            guid: "00000000000000000000000000000000".to_string(),
+            local_id: path_id,
+            file_type: 0,
+            file_path: String::new(),
+            file_name: scene_file_name,
             offset,
             size,
         });
