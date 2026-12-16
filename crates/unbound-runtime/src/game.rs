@@ -678,7 +678,7 @@ impl Game {
         state::save_import_cache();
         let readonly_package_scripts = filter_readonly_package_scripts(&project, &scripts);
         let packages_manifest_stamp = packages_manifest_stamp(&project);
-        let plugin_dll_stamp = plugin_dll_stamp(&db);
+        let plugin_dll_stamp = plugin_dll_stamp(&state::state().db());
         Ok(Self {
             runtime,
             options: options.clone(),
@@ -1162,11 +1162,16 @@ impl Game {
     /// Refreshes the native asset table, rescans the project's script graph, builds the
     /// compilation request and assembly metadata, and invokes managed `mcp-compile-reload`.
     pub fn edit_compile_and_reload(&mut self, reload: bool, force: bool) -> Result<Json> {
+        let profile = std::env::var_os("UNBOUND_PLAY_MODE_PROFILE").is_some();
+        let t_all = Instant::now();
         let _ = state::refresh_assets();
+        let ms_refresh = t_all.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
         let current_stamp = packages_manifest_stamp(&self.project);
         let packages_changed = current_stamp != self.packages_manifest_stamp;
         let db = state::state().db();
         let current_dll_stamp = plugin_dll_stamp(&db);
+        let mut dll_changed = false;
         let mut scanned: Vec<unbound_project::assemblies::ScannedScript>;
         if packages_changed {
             self.project =
@@ -1183,6 +1188,7 @@ impl Game {
             self.project.settings = unbound_project::Settings::read(&self.project.root)?;
             apply_define_overrides(&mut self.project.settings);
             if current_dll_stamp != self.plugin_dll_stamp {
+                dll_changed = true;
                 self.cached_plugins = crate::prepare_plugins(&self.project);
                 self.plugin_dll_stamp = current_dll_stamp;
             }
@@ -1194,6 +1200,8 @@ impl Game {
                     .then_with(|| a.relative.cmp(&b.relative))
             });
         }
+        let ms_scan = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
         let graph = self.project.script_graph_with_plugins_and_scan(
             self.options.mode,
             &self.options.target,
@@ -1209,6 +1217,8 @@ impl Game {
             self.options.code_optimization,
         );
         request.path_map = crate::view::compile_path_map(&self.project);
+        let ms_graph = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
         let assemblies = crate::config::assembly_configs(
             &self.project,
             &graph,
@@ -1220,6 +1230,7 @@ impl Game {
             Some(&self.cached_plugins),
         )?;
         let execution_orders = crate::config::execution_orders(&graph, Some(&db));
+        let ms_meta = t0.elapsed().as_secs_f64() * 1000.0;
         let payload = serde_json::json!({
             "compile": request,
             "assemblies": assemblies,
@@ -1227,7 +1238,22 @@ impl Game {
             "reload": reload,
             "force": force,
         });
-        self.runtime.call("mcp-compile-reload", &payload)
+        let t0 = Instant::now();
+        let res = self.runtime.call("mcp-compile-reload", &payload);
+        if profile {
+            tracing::info!(
+                "[PlayPerf] EditCompileAndReload total={:.1}ms refresh={:.1}ms scan={:.1}ms(pkgChg={} dllChg={}) graph={:.1}ms meta={:.1}ms managed={:.1}ms",
+                t_all.elapsed().as_secs_f64() * 1000.0,
+                ms_refresh,
+                ms_scan,
+                packages_changed,
+                dll_changed,
+                ms_graph,
+                ms_meta,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        res
     }
 
     /// The exit code the game asked to quit with, once it has.
