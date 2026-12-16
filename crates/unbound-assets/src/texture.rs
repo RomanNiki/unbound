@@ -2384,7 +2384,9 @@ impl Importer for TextureImporter {
     //     storage fallbacks (such as automatic NPOT ETC_RGB4).
     // 71: downscaled LatLong/SphereMap cubemaps project at natural face size before resizing to
     //     maxTextureSize so sub-texel HDR peaks (such as solar disks) are filtered instead of missed.
-    const VERSION: u32 = 71;
+    // 72: clamp downscaled sprite texture_rect to imported texture bounds in f64 to avoid float32
+    //     overshoot (e.g. 990 * (512f/990f) = 512.00003 > 512).
+    const VERSION: u32 = 72;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

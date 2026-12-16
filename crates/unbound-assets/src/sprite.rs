@@ -314,10 +314,13 @@ pub fn read_sprites(
     original: (u32, u32),
     imported: (u32, u32),
 ) -> Vec<SpriteDef> {
-    let scale = [
-        imported.0 as f32 / original.0.max(1) as f32,
-        imported.1 as f32 / original.1.max(1) as f32,
+    let scale_f64 = [
+        f64::from(imported.0) / f64::from(original.0.max(1)),
+        f64::from(imported.1) / f64::from(original.1.max(1)),
     ];
+    let scale = [scale_f64[0] as f32, scale_f64[1] as f32];
+    let max_w = imported.0 as f32;
+    let max_h = imported.1 as f32;
     let sheet = imp.get("spriteSheet");
     let sheet_field = |key: &str| sheet.and_then(|s| s.get(key));
     let make = |file_id,
@@ -329,16 +332,22 @@ pub fn read_sprites(
                 border,
                 entry: Option<&Value>| {
         let field = |key: &str| entry.or(sheet).and_then(|e| e.get(key));
+        // Compute downscaled texture_rect in f64 and clamp to imported bounds so IEEE-754
+        // float32 rounding (e.g. 990 * (512f / 990f) = 512.00003) never overshoots texture size.
+        let tx = ((f64::from(rect.x) * scale_f64[0]) as f32).clamp(0.0, max_w);
+        let ty = ((f64::from(rect.y) * scale_f64[1]) as f32).clamp(0.0, max_h);
+        let tw = ((f64::from(rect.width) * scale_f64[0]) as f32).clamp(0.0, (max_w - tx).max(0.0));
+        let th = ((f64::from(rect.height) * scale_f64[1]) as f32).clamp(0.0, (max_h - ty).max(0.0));
         SpriteDef {
             file_id,
             file_id_source,
             name: name.to_string(),
             rect,
             texture_rect: Rect {
-                x: rect.x * scale[0],
-                y: rect.y * scale[1],
-                width: rect.width * scale[0],
-                height: rect.height * scale[1],
+                x: tx,
+                y: ty,
+                width: tw,
+                height: th,
             },
             alignment,
             pivot: alignment_pivot(alignment, pivot),
@@ -683,5 +692,27 @@ TextureImporter:
     fn non_sprite_types_have_no_sprites() {
         let meta = "TextureImporter:\n  spriteMode: 1\n  textureType: 0\n";
         assert!(sprites_of(meta, (64, 64), (64, 64)).is_empty());
+    }
+
+    #[test]
+    fn downscaled_sprite_texture_rect_never_exceeds_imported_bounds() {
+        // 990 * (512.0f32 / 990.0f32) == 512.00003f32 in float32; texture_rect must stay <= 512.
+        let meta = "TextureImporter:\n  spriteMode: 1\n  textureType: 8\n";
+        let sprites = sprites_of(meta, (990, 804), (512, 416));
+        assert_eq!(sprites.len(), 1);
+        let tr = sprites[0].texture_rect;
+        assert!(tr.x >= 0.0 && tr.y >= 0.0);
+        assert!(
+            tr.x + tr.width <= 512.0,
+            "xMax {} exceeded imported width 512",
+            tr.x + tr.width
+        );
+        assert!(
+            tr.y + tr.height <= 416.0,
+            "yMax {} exceeded imported height 416",
+            tr.y + tr.height
+        );
+        assert_eq!(tr.width, 512.0);
+        assert_eq!(tr.height, 416.0);
     }
 }

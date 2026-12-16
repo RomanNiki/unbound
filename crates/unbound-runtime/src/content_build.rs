@@ -1226,8 +1226,30 @@ fn synthesize_texture_and_sprites(
             100.0
         };
         let rect = &sp.texture_rect;
-        let rw = rect.width.max(1.0);
-        let rh = rect.height.max(1.0);
+        let rx = if tex_w > 0.0 {
+            rect.x.clamp(0.0, tex_w)
+        } else {
+            rect.x.max(0.0)
+        };
+        let ry = if tex_h > 0.0 {
+            rect.y.clamp(0.0, tex_h)
+        } else {
+            rect.y.max(0.0)
+        };
+        let rw = if tex_w > 0.0 {
+            rect.width
+                .clamp(0.0, (tex_w - rx).max(0.0))
+                .max(1.0_f32.min(tex_w))
+        } else {
+            rect.width.max(1.0)
+        };
+        let rh = if tex_h > 0.0 {
+            rect.height
+                .clamp(0.0, (tex_h - ry).max(0.0))
+                .max(1.0_f32.min(tex_h))
+        } else {
+            rect.height.max(1.0)
+        };
         let pivot_x = sp.pivot[0];
         let pivot_y = sp.pivot[1];
 
@@ -1236,18 +1258,10 @@ fn synthesize_texture_and_sprites(
         let x1 = (1.0 - pivot_x) * rw / ppu;
         let y0 = -pivot_y * rh / ppu;
         let y1 = (1.0 - pivot_y) * rh / ppu;
-        let u0 = if tex_w > 0.0 { rect.x / tex_w } else { 0.0 };
-        let u1 = if tex_w > 0.0 {
-            (rect.x + rw) / tex_w
-        } else {
-            1.0
-        };
-        let v0 = if tex_h > 0.0 { rect.y / tex_h } else { 0.0 };
-        let v1 = if tex_h > 0.0 {
-            (rect.y + rh) / tex_h
-        } else {
-            1.0
-        };
+        let u0 = if tex_w > 0.0 { rx / tex_w } else { 0.0 };
+        let u1 = if tex_w > 0.0 { (rx + rw) / tex_w } else { 1.0 };
+        let v0 = if tex_h > 0.0 { ry / tex_h } else { 0.0 };
+        let v1 = if tex_h > 0.0 { (ry + rh) / tex_h } else { 1.0 };
         let verts: [[f32; 5]; 4] = [
             [x0, y1, 0.0, u0, v1],
             [x1, y1, 0.0, u1, v1],
@@ -1266,9 +1280,9 @@ fn synthesize_texture_and_sprites(
             idx_bytes.extend_from_slice(&i.to_le_bytes());
         }
 
-        // uvTransform: (ppu, rect.x + pivot_x * rw, ppu, rect.y + pivot_y * rh)
-        let uv_tx = rect.x + pivot_x * rw;
-        let uv_ty = rect.y + pivot_y * rh;
+        // uvTransform: (ppu, rx + pivot_x * rw, ppu, ry + pivot_y * rh)
+        let uv_tx = rx + pivot_x * rw;
+        let uv_ty = ry + pivot_y * rh;
 
         let channel = |stream: i32, offset: i32, format: i32, dimension: i32| {
             Value::Map(Map::from(vec![
@@ -1292,8 +1306,8 @@ fn synthesize_texture_and_sprites(
 
         let rect_val = Value::Map(Map::from(vec![
             ("serializedVersion".to_string(), scalar(2)),
-            ("x".to_string(), scalar(rect.x)),
-            ("y".to_string(), scalar(rect.y)),
+            ("x".to_string(), scalar(rx)),
+            ("y".to_string(), scalar(ry)),
             ("width".to_string(), scalar(rw)),
             ("height".to_string(), scalar(rh)),
         ]));
