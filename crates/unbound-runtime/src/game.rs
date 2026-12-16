@@ -469,6 +469,54 @@ pub struct Game {
     frames: u64,
     /// The exit code the game quit with (`Application.Quit(code)`, `EditorApplication.Exit`).
     exit_code: Option<i32>,
+    /// Cached plugin scan results reused across incremental `edit_compile_and_reload` calls when
+    /// no `.dll` asset or package manifest changed.
+    cached_plugins: Vec<unbound_project::plugins::Plugin>,
+    /// Cached `ScannedScript` entries for immutable packages (built-in/registry/git/tarball),
+    /// merged with mutable-root scripts from `AssetDb` on incremental reloads.
+    readonly_package_scripts: Vec<unbound_project::assemblies::ScannedScript>,
+    /// Metadata stamps of package/version files used to detect when `Project::open_with_options`
+    /// must re-resolve packages during `edit_compile_and_reload`.
+    packages_manifest_stamp: Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>,
+}
+
+fn packages_manifest_stamp(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)> {
+    [
+        root.join("Packages/manifest.json"),
+        root.join("Packages/packages-lock.json"),
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        root.join("Packages"),
+    ]
+    .into_iter()
+    .map(|path| {
+        let meta = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        (path, meta)
+    })
+    .collect()
+}
+
+fn filter_readonly_package_scripts(
+    project: &Project,
+    scripts: &[unbound_project::assemblies::ScannedScript],
+) -> Vec<unbound_project::assemblies::ScannedScript> {
+    scripts
+        .iter()
+        .filter(|s| {
+            s.root_index > 0
+                && project.packages.get(s.root_index - 1).is_some_and(|p| {
+                    !matches!(
+                        p.source,
+                        unbound_project::PackageSource::Embedded
+                            | unbound_project::PackageSource::Local
+                    )
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// The key events and text of typing `text`, as a keyboard would send them: each character's key
@@ -573,6 +621,8 @@ impl Game {
         HAS_CUSTOM_WINDOWS.store(false, Ordering::Release);
         HIERARCHY_REVISION.fetch_add(1, Ordering::AcqRel);
         state::save_import_cache();
+        let readonly_package_scripts = filter_readonly_package_scripts(&project, &scripts);
+        let packages_manifest_stamp = packages_manifest_stamp(&project.root);
         Ok(Self {
             runtime,
             options: options.clone(),
@@ -594,6 +644,9 @@ impl Game {
             fixed_delta: None,
             frames: 0,
             exit_code: None,
+            cached_plugins: plugins,
+            readonly_package_scripts,
+            packages_manifest_stamp,
         })
     }
 
@@ -1052,17 +1105,47 @@ impl Game {
     /// Refreshes the native asset table, rescans the project's script graph, builds the
     /// compilation request and assembly metadata, and invokes managed `mcp-compile-reload`.
     pub fn edit_compile_and_reload(&mut self, reload: bool, force: bool) -> Result<Json> {
-        let _ = state::refresh_assets();
-        self.project = Project::open_with_options(&self.project.root, &self.project.open_options)?;
-        apply_define_overrides(&mut self.project.settings);
+        let changed = state::refresh_assets();
+        let current_stamp = packages_manifest_stamp(&self.project.root);
+        let packages_changed = current_stamp != self.packages_manifest_stamp;
         let db = state::state().db();
-        let plugins = crate::prepare_plugins(&self.project);
+        let mut scanned: Vec<unbound_project::assemblies::ScannedScript>;
+        if packages_changed {
+            self.project =
+                Project::open_with_options(&self.project.root, &self.project.open_options)?;
+            apply_define_overrides(&mut self.project.settings);
+            let (plugins, _, full_scripts) = crate::prepare_plugins_and_scan(&self.project);
+            self.readonly_package_scripts =
+                filter_readonly_package_scripts(&self.project, &full_scripts);
+            self.cached_plugins = plugins;
+            self.packages_manifest_stamp = current_stamp;
+            scanned = full_scripts;
+        } else {
+            self.project.settings = unbound_project::Settings::read(&self.project.root)?;
+            apply_define_overrides(&mut self.project.settings);
+            let dll_changed = changed.iter().any(|entry| {
+                entry
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".dll"))
+            });
+            if dll_changed {
+                self.cached_plugins = crate::prepare_plugins(&self.project);
+            }
+            scanned = self.project.mutable_scripts_from_db(&db);
+            scanned.extend(self.readonly_package_scripts.iter().cloned());
+            scanned.sort_by(|a, b| {
+                a.root_index
+                    .cmp(&b.root_index)
+                    .then_with(|| a.relative.cmp(&b.relative))
+            });
+        }
         let graph = self.project.script_graph_with_plugins_and_scan(
             self.options.mode,
             &self.options.target,
-            &plugins,
+            &self.cached_plugins,
             Some(&db),
-            None,
+            Some(&scanned),
         )?;
         let editor = self.options.mode == unbound_compat::CompileMode::EditorPlayMode;
         let mut request = self.project.compile_request(
@@ -1080,7 +1163,7 @@ impl Game {
                 .iter()
                 .map(|spec| (spec.name.as_str(), None, None)),
             Some(&db),
-            Some(&plugins),
+            Some(&self.cached_plugins),
         )?;
         let execution_orders = crate::config::execution_orders(&graph, Some(&db));
         let payload = serde_json::json!({

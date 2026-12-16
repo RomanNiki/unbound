@@ -447,15 +447,18 @@ namespace Unbound.Runtime
         static int s_Generation;
         static string s_AllAssembliesContentHash = "";
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_AssemblyContentHashes = new();
-        static Dictionary<GameAssembly, ResolvedAssemblyCache> s_LastLoadResolved;
+        static Dictionary<string, ResolvedAssemblyCache> s_LastLoadResolved;
         static string s_LastLoadFilterVersion;
         static string s_LastLoadUnboundDir;
+        static string s_LastLoadLayoutHash;
 
         internal sealed class ResolvedAssemblyCache
         {
             internal string FullPath;
             internal long Length;
             internal long LastWriteTicks;
+            internal bool IsPlugin;
+            internal string ExplicitPdbPath;
             internal string AdaptedPath;
             internal string ContentHash;
             internal AssemblyName Identity;
@@ -810,26 +813,13 @@ namespace Unbound.Runtime
         {
             var adaptedDir = ProjectInfo.UnboundPath("AdaptedAssemblies");
             var effectiveFilterKey = AdaptedManifest.EffectiveFilterKey();
-            bool canReuseResolved = ReferenceEquals(assemblies, s_LastAssemblies)
-                && s_LastLoadResolved != null
+            bool canReusePool = s_LastLoadResolved != null
                 && string.Equals(facadeDir, s_LastFacadeDir, StringComparison.Ordinal)
                 && string.Equals(s_LastLoadFilterVersion, effectiveFilterKey, StringComparison.Ordinal)
                 && string.Equals(s_LastLoadUnboundDir, adaptedDir, StringComparison.Ordinal);
-            var previousResolved = canReuseResolved ? s_LastLoadResolved : null;
+            var previousResolvedByPath = canReusePool ? s_LastLoadResolved : null;
             var currentResolved = new Dictionary<GameAssembly, ResolvedAssemblyCache>(assemblies.Count, ReferenceEqualityComparer.Instance);
-            // Verify every file's (Length, LastWriteTimeUtc) still matches before reusing any
-            // previous plugin dependency or adapted-image decision on reload.
-            if (previousResolved != null)
-            {
-                foreach (var pair in previousResolved)
-                {
-                    if (!FileStampMatches(pair.Value.FullPath, pair.Value.Length, pair.Value.LastWriteTicks))
-                    {
-                        previousResolved = null;
-                        break;
-                    }
-                }
-            }
+            var reusedFromMemory = new Dictionary<GameAssembly, ResolvedAssemblyCache>(assemblies.Count, ReferenceEqualityComparer.Instance);
 
             s_Generation++;
             s_LastAssemblies = assemblies;
@@ -857,31 +847,31 @@ namespace Unbound.Runtime
             var loadable = new List<GameAssembly>(assemblies.Count);
             foreach (var a in assemblies)
             {
-                ResolvedAssemblyCache cached = null;
-                previousResolved?.TryGetValue(a, out cached);
-                AdaptedManifestEntry diskEntry = null;
-                string fullPath = null;
-                long length = 0;
-                long ticks = 0;
-                bool hasStat = false;
-                if (cached == null)
+                bool isPlugin = a.PluginGuid != null;
+                bool hasStat = TryStatFile(a.Dll, out var fullPath, out var length, out var ticks);
+                ResolvedAssemblyCache memHit = null;
+                if (hasStat && previousResolvedByPath != null
+                    && previousResolvedByPath.TryGetValue(fullPath, out var prev)
+                    && prev.Length == length && prev.LastWriteTicks == ticks
+                    && prev.IsPlugin == isPlugin)
                 {
-                    hasStat = TryStatFile(a.Dll, out fullPath, out length, out ticks);
-                    if (hasStat && manifest != null
-                        && manifest.Entries.TryGetValue(fullPath, out var candidate)
-                        && candidate.Length == length && candidate.LastWriteTicks == ticks
-                        && manifest.IsStampSafe(ticks))
-                    {
-                        diskEntry = candidate;
-                    }
+                    memHit = prev;
+                }
+                AdaptedManifestEntry diskEntry = null;
+                if (memHit == null && hasStat && manifest != null
+                    && manifest.Entries.TryGetValue(fullPath, out var candidate)
+                    && candidate.Length == length && candidate.LastWriteTicks == ticks
+                    && manifest.IsStampSafe(ticks))
+                {
+                    diskEntry = candidate;
                 }
 
                 AssemblyName identity;
                 bool isReference;
-                if (cached != null)
+                if (memHit != null)
                 {
-                    identity = cached.Identity;
-                    isReference = cached.IsReference;
+                    identity = memHit.Identity;
+                    isReference = memHit.IsReference;
                 }
                 else if (diskEntry != null)
                 {
@@ -901,37 +891,47 @@ namespace Unbound.Runtime
                 else
                     loadable.Add(a);
 
-                if (cached != null)
-                {
-                    currentResolved[a] = cached;
-                }
-                else if (hasStat)
+                if (hasStat)
                 {
                     currentResolved[a] = new ResolvedAssemblyCache
                     {
                         FullPath = fullPath,
                         Length = length,
                         LastWriteTicks = ticks,
+                        IsPlugin = isPlugin,
+                        ExplicitPdbPath = a.Pdb ?? "",
                         Identity = identity,
                         IsReference = isReference,
                     };
-                    if (diskEntry != null) manifestCandidates[a] = diskEntry;
+                    if (memHit != null) reusedFromMemory[a] = memHit;
+                    else if (diskEntry != null) manifestCandidates[a] = diskEntry;
                 }
             }
 
-            string layoutHash = manifest != null ? ComputeLayoutHash(loadable, identityByAssembly, currentResolved) : "";
+            string layoutHash = ComputeLayoutHash(loadable, identityByAssembly, currentResolved);
+            bool memoryLayoutMatches = canReusePool && string.Equals(s_LastLoadLayoutHash, layoutHash, StringComparison.Ordinal);
             if (manifest != null && !string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal))
             {
                 manifest.Dirty = true;
             }
-            if (manifest != null)
+            bool diskLayoutMatches = manifest != null && string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal);
+            foreach (var a in loadable)
             {
-                bool layoutMatches = string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal);
-                foreach (var a in loadable)
+                if (!currentResolved.TryGetValue(a, out var res)) continue;
+                if (reusedFromMemory.TryGetValue(a, out var mem)
+                    && TryApplyMemoryResolvedEntry(a, mem, memoryLayoutMatches, res))
+                    continue;
+                if (manifest != null && manifestCandidates.TryGetValue(a, out var entry) && entry.HasAdaptedInfo)
                 {
-                    if (!manifestCandidates.TryGetValue(a, out var entry) || !entry.HasAdaptedInfo) continue;
-                    if (!currentResolved.TryGetValue(a, out var res)) continue;
-                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, layoutMatches, res)) continue;
+                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, diskLayoutMatches, res)) continue;
+                    manifest.Dirty = true;
+                }
+                else if (manifest != null && reusedFromMemory.ContainsKey(a)
+                    && manifest.Entries.TryGetValue(res.FullPath, out var fallbackEntry) && fallbackEntry.HasAdaptedInfo
+                    && fallbackEntry.Length == res.Length && fallbackEntry.LastWriteTicks == res.LastWriteTicks
+                    && manifest.IsStampSafe(res.LastWriteTicks))
+                {
+                    if (TryApplyManifestAdaptedEntry(a, fallbackEntry, manifest, diskLayoutMatches, res)) continue;
                     manifest.Dirty = true;
                 }
             }
@@ -994,9 +994,13 @@ namespace Unbound.Runtime
                 }
                 IndexScripts(assembly, a);
             }
-            s_LastLoadResolved = currentResolved;
+            var resolvedByPath = new Dictionary<string, ResolvedAssemblyCache>(currentResolved.Count, StringComparer.Ordinal);
+            foreach (var res in currentResolved.Values)
+                if (!string.IsNullOrEmpty(res.FullPath)) resolvedByPath[res.FullPath] = res;
+            s_LastLoadResolved = resolvedByPath;
             s_LastLoadFilterVersion = effectiveFilterKey;
             s_LastLoadUnboundDir = adaptedDir;
+            s_LastLoadLayoutHash = layoutHash;
             s_AllAssembliesContentHash = ComputeAllAssembliesHash(contentEntries);
             if (manifest != null)
             {
@@ -1022,11 +1026,62 @@ namespace Unbound.Runtime
             foreach (var a in loadable)
             {
                 var name = identities.TryGetValue(a, out var id) && id?.Name != null ? id.Name : (a.Name ?? "");
-                var path = resolved.TryGetValue(a, out var res) ? res.FullPath : (a.Dll ?? "");
+                // Compiled script assemblies receive fresh content-hashed output paths on every
+                // incremental edit. Hash their identity name with a stable "<script>" tag so
+                // unrelated precompiled plugin caches stay warm; any plugin that actually depends
+                // on a script assembly tracks its exact (FullPath, Length, LastWriteTicks) in
+                // DependencyStamps and invalidates when that script assembly changes.
+                var path = a.PluginGuid != null
+                    ? (resolved.TryGetValue(a, out var res) ? res.FullPath : (a.Dll ?? ""))
+                    : "<script>";
                 lines.Add(name + "|" + path);
             }
             lines.Sort(StringComparer.Ordinal);
             return GameLoadContext.Hash(Encoding.UTF8.GetBytes(string.Join("\n", lines)), "layout");
+        }
+
+        static bool TryApplyMemoryResolvedEntry(GameAssembly game, ResolvedAssemblyCache prev,
+            bool layoutMatches, ResolvedAssemblyCache target)
+        {
+            if (prev.AdaptedPath == null || string.IsNullOrEmpty(prev.ContentHash)) return false;
+            if (prev.AdaptedPath.Length > 0 && !File.Exists(prev.AdaptedPath)) return false;
+            bool isPlugin = game.PluginGuid != null;
+            if (isPlugin)
+            {
+                if (!layoutMatches) return false;
+                if (prev.DependencyStamps != null)
+                {
+                    for (int i = 0; i < prev.DependencyStamps.Count; i++)
+                    {
+                        var dep = prev.DependencyStamps[i];
+                        if (!FileStampMatches(dep.FullPath, dep.Length, dep.LastWriteTicks))
+                            return false;
+                    }
+                }
+            }
+            bool pdbValid = false;
+            if (prev.PdbResolved)
+            {
+                if (prev.AdaptedPath.Length > 0)
+                {
+                    pdbValid = string.IsNullOrEmpty(prev.ResolvedPdbPath) || File.Exists(prev.ResolvedPdbPath);
+                }
+                else if (string.Equals(prev.ExplicitPdbPath ?? "", game.Pdb ?? "", StringComparison.Ordinal))
+                {
+                    pdbValid = string.IsNullOrEmpty(prev.ResolvedPdbPath)
+                        ? !File.Exists(Path.ChangeExtension(target.FullPath, ".pdb"))
+                        : File.Exists(prev.ResolvedPdbPath);
+                }
+            }
+            target.AdaptedPath = prev.AdaptedPath;
+            target.ContentHash = prev.ContentHash;
+            target.DependencyStamps = prev.DependencyStamps;
+            if (pdbValid)
+            {
+                target.PdbResolved = true;
+                target.ResolvedPdbPath = prev.ResolvedPdbPath;
+            }
+            return pdbValid;
         }
 
         static bool TryApplyManifestAdaptedEntry(GameAssembly game, AdaptedManifestEntry entry,

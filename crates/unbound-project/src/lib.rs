@@ -1248,6 +1248,64 @@ impl Project {
         self.script_graph_with_plugins_and_scan(mode, target_group, plugins, None, None)
     }
 
+    /// Builds [`assemblies::ScannedScript`] entries for all mutable roots (`Assets/` and
+    /// embedded/local packages) straight from an already-refreshed [`AssetDb`], avoiding a
+    /// redundant directory walk on incremental script reloads.
+    pub fn mutable_scripts_from_db(&self, db: &AssetDb) -> Vec<assemblies::ScannedScript> {
+        let mut mutable_roots: Vec<(usize, String, &Path)> =
+            vec![(0, "Assets/".to_string(), &self.assets)];
+        for (i, package) in self.packages.iter().enumerate() {
+            if matches!(
+                package.source,
+                PackageSource::Embedded | PackageSource::Local
+            ) {
+                mutable_roots.push((1 + i, format!("Packages/{}/", package.name), &package.root));
+            }
+        }
+        let mut out = Vec::new();
+        for asset in db.iter() {
+            if asset.is_folder {
+                continue;
+            }
+            let kind = match asset.file.extension().and_then(|e| e.to_str()) {
+                Some("asmdef") => assemblies::ScannedScriptKind::Asmdef,
+                Some("asmref") => assemblies::ScannedScriptKind::Asmref,
+                Some("cs") => assemblies::ScannedScriptKind::Cs,
+                _ => continue,
+            };
+            let Some(&(root_index, _, root_dir)) = mutable_roots
+                .iter()
+                .find(|(_, prefix, _)| asset.path.starts_with(prefix.as_str()))
+            else {
+                continue;
+            };
+            let relative = asset
+                .file
+                .strip_prefix(root_dir)
+                .unwrap_or(&asset.file)
+                .to_path_buf();
+            if relative
+                .components()
+                .any(|c| assetdb::is_hidden(&c.as_os_str().to_string_lossy()))
+            {
+                continue;
+            }
+            let virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
+                asset.path.clone()
+            } else {
+                String::new()
+            };
+            out.push(assemblies::ScannedScript {
+                root_index,
+                file: asset.file.clone(),
+                relative,
+                virtual_path,
+                kind,
+            });
+        }
+        out
+    }
+
     pub fn script_graph_with_plugins_and_scan(
         &self,
         mode: CompileMode,
@@ -2670,6 +2728,36 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(graph_sig(&g_scan), graph_sig(&g_walk));
+
+        // Incremental mutable_scripts_from_db parity vs fresh WalkDir
+        let mut from_db = project.mutable_scripts_from_db(&scan.db);
+        for s in &scan.scripts {
+            if s.root_index > 0
+                && project.packages.get(s.root_index - 1).is_some_and(|p| {
+                    !matches!(
+                        p.source,
+                        super::PackageSource::Embedded | super::PackageSource::Local
+                    )
+                })
+            {
+                from_db.push(s.clone());
+            }
+        }
+        from_db.sort_by(|a, b| {
+            a.root_index
+                .cmp(&b.root_index)
+                .then_with(|| a.relative.cmp(&b.relative))
+        });
+        let g_db = project
+            .script_graph_with_plugins_and_scan(
+                unbound_compat::CompileMode::EditorPlayMode,
+                "Standalone",
+                &scan.plugins,
+                Some(&scan.db),
+                Some(&from_db),
+            )
+            .unwrap();
+        assert_eq!(graph_sig(&g_db), graph_sig(&g_walk));
 
         std::fs::remove_dir_all(&root).unwrap();
     }
