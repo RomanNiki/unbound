@@ -4593,6 +4593,9 @@ fn workspace_gallery() {
             }
             FrameDebugger => {
                 seed_frame_debugger();
+                s.frame_debugger_snapshot =
+                    unbound_runtime::frame_debugger::latest_snapshot(Some(true));
+                s.frame_debugger_selected_event = Some(1);
                 s.frame_debugger_enabled = true;
                 s.frame_debugger_step_limit = 1;
             }

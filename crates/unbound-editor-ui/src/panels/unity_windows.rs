@@ -3382,7 +3382,7 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
         });
     });
 
-    if state.navigation_state.active_tab == 0 {
+    if state.nav_state.active_tab == 0 {
         widgets::action_footer(ui, &theme, "navigation_actions", |ui| {
             if ui.button("Clear").clicked() {
                 bridge.send_command(

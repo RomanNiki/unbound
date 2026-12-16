@@ -325,7 +325,7 @@ fn enum_combo(
     });
 }
 
-pub(super) fn has_staged_settings(state: &EditorState, path: &str) -> bool {
+pub(crate) fn has_staged_settings(state: &EditorState, path: &str) -> bool {
     let Some(data) = state
         .inspected_importer_draft
         .as_ref()
@@ -351,7 +351,7 @@ pub(super) fn has_staged_settings(state: &EditorState, path: &str) -> bool {
     }
 }
 
-pub(super) fn show_revert_apply_bar(
+pub(crate) fn show_revert_apply_bar(
     ui: &mut Ui,
     state: &mut EditorState,
     bridge: &EditorBridge,
