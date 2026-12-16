@@ -1680,7 +1680,7 @@ pub fn collect_serialize_reference_types(
     }
 
     fn try_extract_assembly_qualified_type(s: &str, out: &mut BTreeSet<(String, String)>) {
-        if !s.contains(',') {
+        if !s.is_ascii() || !s.contains(',') {
             return;
         }
         let s = s.trim();
@@ -2613,6 +2613,7 @@ MonoBehaviour:
   - serviceClass: Sample.Core.Box`1[[System.Int32, mscorlib]], Sample.Core, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
   - shortClass: Sample.Consent.ConsentManager, Sample.Consent
   - plainPhrase: Hello, World
+  - utf8Phrase: "Привет, мирш"
   - label: Not a type, just a note, Version=1
   - empty: ""
 "#;
