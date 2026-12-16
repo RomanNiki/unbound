@@ -5491,4 +5491,19 @@ android {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unity_player_activity_exposes_update_command_line_arguments() {
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA
+                .contains("protected String updateUnityCommandLineArguments(String cmdLine)"),
+            "UnityPlayerActivity.java must expose overridable updateUnityCommandLineArguments(String)"
+        );
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA.contains(
+                "updateUnityCommandLineArguments(launchIntent.getStringExtra(\"unity\"))"
+            ),
+            "UnityPlayerActivity.onCreate must pass launch intent's unity extra through updateUnityCommandLineArguments"
+        );
+    }
 }

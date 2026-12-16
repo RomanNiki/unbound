@@ -66,6 +66,14 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
 
     protected UnityPlayer mUnityPlayer;
 
+    /**
+     * Override in custom UnityPlayerActivity subclasses to adjust command-line arguments
+     * stored in the launch intent's "unity" extra.
+     */
+    protected String updateUnityCommandLineArguments(String cmdLine) {
+        return cmdLine;
+    }
+
     static {
         System.loadLibrary("unbound");
         try {
@@ -120,6 +128,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
 
         Intent launchIntent = getIntent();
         if (launchIntent != null) {
+            String cmdLine =
+                    updateUnityCommandLineArguments(launchIntent.getStringExtra("unity"));
+            launchIntent.putExtra("unity", cmdLine);
             forwardIntentToNative(launchIntent);
         }
         nativeOnLifecycleEvent("onCreate");
