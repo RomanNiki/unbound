@@ -1842,7 +1842,25 @@ fn package_sort_keeps_the_selected_detail() {
     assert_eq!(top(&out), "Zebra");
     label_rect(&out, "Selected dependency");
     d.click("Zebra");
-    label_rect(&d.stable(), "Second dependency");
+    let out = d.stable();
+    label_rect(&out, "Second dependency");
+    let pos = label_rect(&out, "Copy package ID").center();
+    for pressed in [true, false] {
+        let out = d.draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+        if !pressed {
+            assert!(out.platform_output.commands.iter().any(
+                |command| matches!(command,egui::OutputCommand::CopyText(text) if text=="zebra")
+            ));
+        }
+    }
 }
 
 #[test]

@@ -141,26 +141,36 @@ impl PackageBrowser {
                     widgets::icon_widget(ui, 24., IconKind::Package, theme.sem_prefab);
                     ui.heading(&row.display_name);
                 });
-                ui.monospace(&row.name);
+                ui.add(egui::Label::new(RichText::new(&row.name).monospace()).wrap());
                 ui.add_space(8.);
-                ui.separator();
+                super::unity_windows::section_heading(ui, theme, "Package details");
                 for (label, value) in [
                     ("Version", row.version.as_str()),
                     ("Source", row.source.as_str()),
                     ("Dependency", if row.direct { "Direct" } else { "Indirect" }),
                 ] {
                     ui.horizontal_top(|ui| {
-                        ui.add_sized(
-                            [96., 24.],
-                            egui::Label::new(RichText::new(label).color(theme.text_3)),
+                        ui.allocate_ui_with_layout(
+                            vec2(96., 24.),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(96.);
+                                ui.label(RichText::new(label).color(theme.text_3));
+                            },
                         );
-                        ui.monospace(value);
+                        ui.add(egui::Label::new(RichText::new(value).monospace()).wrap());
                     });
                 }
                 ui.add_space(8.);
-                ui.label(crate::theme::heading("Description"));
-                ui.separator();
+                super::unity_windows::section_heading(ui, theme, "Description");
                 ui.label(&row.description);
+                ui.add_space(10.);
+                if ui
+                    .add(widgets::action_button(theme, "Copy package ID"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(row.name.clone());
+                }
             });
     }
 }
@@ -399,6 +409,7 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui

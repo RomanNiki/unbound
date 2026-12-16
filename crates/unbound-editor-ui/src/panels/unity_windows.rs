@@ -3583,22 +3583,9 @@ pub fn show_navigation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBrid
                 RefreshFlags::NONE,
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false)
-                .clicked()
-            {
-                bridge.request_native(NativeGuiRequest::NavMeshState);
-            }
-            let badge = if state.nav_state.has_data {
-                format!(
-                    "{} tiles · {} tris",
-                    state.nav_state.tile_count, state.nav_state.triangle_count
-                )
-            } else {
-                "No NavMesh".into()
-            };
-            ui.label(RichText::new(badge).size(10.5).color(theme.text_3));
-        });
+        if widgets::small_action(ui, &theme, IconKind::Refresh, "Refresh", false).clicked() {
+            bridge.request_native(NativeGuiRequest::NavMeshState);
+        }
     });
 
     if state.nav_state.active_tab == 0 {
@@ -3734,20 +3721,20 @@ fn show_navigation_bake_tab(ui: &mut Ui, theme: &Theme, state: &mut EditorState)
         ui.checkbox(&mut state.nav_state.static_only, "");
     });
 
+    ui.add_space(6.);
+    section_heading(ui, theme, "Baked NavMesh");
     if state.nav_state.has_data {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(format!(
-                "Baked NavMesh · {} tile(s), {} polys, {} triangles, {} vertices ({} sources)",
-                state.nav_state.tile_count,
-                state.nav_state.polygon_count,
-                state.nav_state.triangle_count,
-                state.nav_state.vertex_count,
-                state.nav_state.source_count,
-            ))
-            .size(10.5)
-            .color(theme.sem_ok),
-        );
+        for (label, value) in [
+            ("Tiles", state.nav_state.tile_count),
+            ("Polygons", state.nav_state.polygon_count),
+            ("Triangles", state.nav_state.triangle_count),
+            ("Vertices", state.nav_state.vertex_count),
+            ("Sources", state.nav_state.source_count),
+        ] {
+            kv_row(ui, theme, label, &value.to_string());
+        }
+    } else {
+        ui.weak("No NavMesh");
     }
 }
 
