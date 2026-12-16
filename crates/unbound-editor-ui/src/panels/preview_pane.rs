@@ -60,6 +60,8 @@ pub fn show(
     asset_path: &str,
     avail_total_h: f32,
 ) {
+    let bottom =
+        ui.next_widget_position().y + ui.available_height().min(state.asset_preview.height);
     // 1. Draggable resize splitter when expanded.
     if state.asset_preview.expanded {
         let (sep_rect, sep_resp) = ui.allocate_exact_size(
@@ -102,6 +104,8 @@ pub fn show(
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.;
             ui.horizontal(|ui| {
                 let text = ui.painter().layout_no_wrap(
                     file_name.to_owned(),
@@ -147,29 +151,31 @@ pub fn show(
                 toggle_resp.on_hover_text(file_name);
             });
             if state.asset_preview.expanded {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !state.asset_preview.expanded {
-                        return;
-                    }
-                    match kind {
-                        PreviewKind::Texture => {
-                            show_texture_toolbar(ui, theme, &mut state.asset_preview)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        match kind {
+                            PreviewKind::Texture => {
+                                show_texture_toolbar(ui, theme, &mut state.asset_preview)
+                            }
+                            PreviewKind::Material => {
+                                show_material_toolbar(ui, theme, &mut state.asset_preview)
+                            }
+                            PreviewKind::ModelOrPrefab => {
+                                show_model_toolbar(ui, theme, &mut state.asset_preview)
+                            }
+                            PreviewKind::Audio => show_audio_toolbar(
+                                ui,
+                                theme,
+                                &mut state.asset_preview,
+                                asset_path,
+                                bridge,
+                            ),
                         }
-                        PreviewKind::Material => {
-                            show_material_toolbar(ui, theme, &mut state.asset_preview)
-                        }
-                        PreviewKind::ModelOrPrefab => {
-                            show_model_toolbar(ui, theme, &mut state.asset_preview)
-                        }
-                        PreviewKind::Audio => show_audio_toolbar(
-                            ui,
-                            theme,
-                            &mut state.asset_preview,
-                            asset_path,
-                            bridge,
-                        ),
-                    }
-                });
+                    },
+                );
             }
         });
 
@@ -177,18 +183,16 @@ pub fn show(
         return;
     }
 
-    // 3. Preview Body Canvas + Stats Footer (always reserve 24px for the stats footer bar).
-    let remaining_h = ui
-        .available_height()
-        .min((state.asset_preview.height - 32.0).max(72.0))
-        .max(72.0);
-    let canvas_h = (remaining_h - 24.0).max(48.0);
+    let remaining = bottom - ui.next_widget_position().y;
+    let footer_visible = remaining >= 58.;
+    let canvas_h = (remaining - if footer_visible { 30. } else { 2. }).max(1.);
 
     egui::Frame::NONE
-        .fill(Color32::from_rgb(30, 32, 36))
+        .fill(theme.bg)
         .stroke(Stroke::new(1.0, theme.border))
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
             let canvas_w = ui.available_width().max(80.0);
             let ppp = ui.ctx().pixels_per_point().max(1.0);
             if matches!(kind, PreviewKind::Material | PreviewKind::ModelOrPrefab) {
@@ -217,6 +221,9 @@ pub fn show(
                 }
             }
 
+            if !footer_visible {
+                return;
+            }
             // 4. Stats Footer Bar
             egui::Frame::NONE
                 .fill(theme.chrome)
@@ -308,6 +315,7 @@ fn mini_toggle_btn(ui: &mut Ui, theme: &Theme, label: &str, active: bool) -> boo
 fn show_texture_toolbar(ui: &mut Ui, theme: &Theme, pv: &mut AssetPreviewState) {
     let max_mip = pv.info.mip_count.saturating_sub(1);
     if max_mip > 0 {
+        ui.spacing_mut().slider_width = (ui.available_width() - 238.).clamp(32., 110.);
         let mut mip = pv.mip_level.min(max_mip);
         ui.add(
             egui::Slider::new(&mut mip, 0..=max_mip)
