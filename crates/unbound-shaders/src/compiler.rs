@@ -2181,6 +2181,7 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
     apply_cow!(drop_duplicate_overloads_cow, true);
     apply_cow!(drop_empty_declarations_cow, false);
     apply_cow!(rename_type_semantics_cow, true);
+    apply_cow!(rename_varying_target_semantics_cow, true);
     apply_cow!(flat_bool_varyings_cow, true);
     apply_cow!(constructor_statements_cow, true);
     apply_cow!(writable_globals_cow, true);
@@ -2930,6 +2931,125 @@ fn rename_type_semantics_cow(source: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 fn rename_type_semantics(source: &str) -> String {
     rename_type_semantics_cow(source).into_owned()
+}
+
+/// Renames `SV_Target` / `SV_Target<n>` semantics on members of a vertex-to-fragment interpolator
+/// struct (identified by also carrying a varying semantic such as `SV_POSITION`, `POSITION`, or
+/// `TEXCOORD*`) to `UNBOUND_VARYING_<semantic>`. FXC treats `SV_Target` on a `v2f` struct member
+/// as an ordinary varying semantic, whereas glslang assigns it fragment input location 0 and fails
+/// SPIR-V validation when `TEXCOORD0` also occupies location 0. Fragment return semantics and
+/// MRT fragment output structs (which never carry `SV_POSITION`/`POSITION`/`TEXCOORD*`) are left
+/// untouched.
+fn rename_varying_target_semantics_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = source.as_bytes();
+    if !bytes
+        .windows(9)
+        .any(|w| w.eq_ignore_ascii_case(b"sv_target"))
+    {
+        return std::borrow::Cow::Borrowed(source);
+    }
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel) = source[pos..].find("struct") {
+        let kw = pos + rel;
+        let kw_end = kw + 6;
+        let prev_ok = kw == 0 || !is_ident(bytes[kw - 1]);
+        let next_ok = bytes.get(kw_end).is_some_and(|b| !is_ident(*b));
+        if !prev_ok || !next_ok {
+            pos = kw_end;
+            continue;
+        }
+        // Advance past optional struct name to `{`.
+        let mut cursor = kw_end;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && is_ident(bytes[cursor]) {
+            while cursor < bytes.len() && is_ident(bytes[cursor]) {
+                cursor += 1;
+            }
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        }
+        if bytes.get(cursor) != Some(&b'{') {
+            pos = kw_end;
+            continue;
+        }
+        let body_start = cursor + 1;
+        let mut depth = 1usize;
+        let mut scan = body_start;
+        while scan < bytes.len() && depth > 0 {
+            match bytes[scan] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            scan += 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        let body_end = scan - 1;
+        let body = &source[body_start..body_end];
+
+        let mut has_varying_semantic = false;
+        let mut target_spans: Vec<(usize, usize)> = Vec::new();
+        let mut bpos = 0usize;
+        while let Some(crel) = body[bpos..].find(':') {
+            let colon = bpos + crel;
+            let after = &body[colon + 1..];
+            let trimmed = after.trim_start();
+            let word_len = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let sem = &trimmed[..word_len];
+            if !sem.is_empty() && trimmed[word_len..].trim_start().starts_with(';') {
+                if sem.eq_ignore_ascii_case("SV_POSITION")
+                    || sem.eq_ignore_ascii_case("POSITION")
+                    || sem.eq_ignore_ascii_case("POSITION0")
+                    || (sem.len() >= 8 && sem[..8].eq_ignore_ascii_case("TEXCOORD"))
+                {
+                    has_varying_semantic = true;
+                } else if sem.len() >= 9
+                    && sem[..9].eq_ignore_ascii_case("SV_TARGET")
+                    && sem[9..].bytes().all(|b| b.is_ascii_digit())
+                {
+                    let skipped = after.len() - trimmed.len();
+                    let abs_start = body_start + colon + 1 + skipped;
+                    target_spans.push((abs_start, abs_start + word_len));
+                }
+            }
+            bpos = colon + 1;
+        }
+        if has_varying_semantic && !target_spans.is_empty() {
+            replacements.extend(target_spans);
+        }
+        pos = scan;
+    }
+
+    if replacements.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+
+    let mut out = String::with_capacity(source.len() + replacements.len() * 16);
+    let mut copied = 0usize;
+    for (start, end) in replacements {
+        out.push_str(&source[copied..start]);
+        out.push_str("UNBOUND_VARYING_");
+        out.push_str(&source[start..end]);
+        copied = end;
+    }
+    out.push_str(&source[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn rename_varying_target_semantics(source: &str) -> String {
+    rename_varying_target_semantics_cow(source).into_owned()
 }
 
 fn is_type_name(word: &str) -> bool {

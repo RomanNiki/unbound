@@ -2481,6 +2481,56 @@ fn type_named_semantics_are_renamed() {
 }
 
 #[test]
+fn varying_sv_target_semantic_compiles_without_location_conflict() {
+    // Vertex-to-fragment interpolator using `: SV_Target` alongside `TEXCOORD0` must not collide
+    // at fragment input location 0, while MRT fragment output structs and fragment return
+    // semantics keep `SV_Target*` intact.
+    let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+struct v2f {
+    float2 uv : TEXCOORD0;
+    float4 vertex : SV_POSITION;
+    float3 worldPos : SV_Target;
+};
+struct FragOut {
+    float4 c0 : SV_Target0;
+    float4 c1 : SV_Target1;
+};
+v2f vert(appdata v) {
+    v2f o;
+    o.vertex = v.vertex;
+    o.uv = v.uv;
+    o.worldPos = v.vertex.xyz;
+    return o;
+}
+float4 frag(v2f i) : SV_Target {
+    return float4(i.uv, i.worldPos.y, 1.0);
+}
+"#;
+    let rewritten = rename_varying_target_semantics(source);
+    assert!(
+        rewritten.contains("float3 worldPos : UNBOUND_VARYING_SV_Target;"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("float4 c0 : SV_Target0;")
+            && rewritten.contains("float4 c1 : SV_Target1;"),
+        "MRT output struct must remain untouched: {rewritten}"
+    );
+    assert!(
+        rewritten.contains("float4 frag(v2f i) : SV_Target"),
+        "fragment return semantic must remain untouched: {rewritten}"
+    );
+
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    compiler
+        .compile(&program(source, false), &[], false)
+        .expect("v2f SV_Target varying should compile without location 0 conflict");
+}
+
+#[test]
 fn duplicate_min_precision_overloads_are_dropped() {
     let source = "#line 1 \"a\"\nmin16float F(min16float x) { return x; } float F(float x) { return x; }\nfloat2 F(float2 x) { return x; }\nstruct S { float a; };\nfloat G(float x) { if (x > 0) { return 1; } return 0; }\nfloat G(min16float x) { return 2; }\n";
     let out = drop_duplicate_overloads(source);
