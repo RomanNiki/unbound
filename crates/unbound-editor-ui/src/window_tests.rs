@@ -953,6 +953,17 @@ fn asset_inspectors_stage_revert_and_apply_each_payload_kind() {
                     &s.theme.clone(),
                     "Assets/Item",
                 );
+                assert!(crate::panels::asset_inspectors::has_staged_settings(
+                    s,
+                    "Assets/Item"
+                ));
+                crate::panels::asset_inspectors::show_revert_apply_bar(
+                    ui,
+                    s,
+                    b,
+                    &s.theme.clone(),
+                    "Assets/Item",
+                );
             },
             768.,
             1,
@@ -1776,5 +1787,72 @@ fn curve_table_add_and_remove_use_the_selected_binding() {
         assert_eq!(patch["propertyName"], "m_LocalPosition.x");
         assert_eq!(patch["keys"].as_array().unwrap().len(), count);
         assert_eq!(patch["keys"][0]["outWeight"], 0.5);
+    }
+}
+
+#[test]
+fn profiler_detail_tabs_preserve_frame_and_explain_missing_markers() {
+    let mut d = Dock::core(show_profiler);
+    d.app.state.profiler_selected_idx = Some(3);
+    d.click("Hierarchy");
+    label_rect(&d.stable(), "Time ms");
+    d.click("Raw Hierarchy");
+    label_rect(&d.stable(), "Raw markers unavailable in local capture");
+    d.click("Timeline");
+    label_rect(&d.stable(), "CPU Frame Breakdown");
+    assert_eq!(d.app.state.profiler_selected_idx, Some(3));
+}
+
+#[test]
+fn package_sort_keeps_the_selected_detail() {
+    let mut d = Dock::new(
+        crate::panels::build_packages_validator::show_package_manager,
+        1060.,
+        1,
+    );
+    d.app
+        .apply_native_response(NativeGuiResponse::PackagesList {
+            data: json!({"packages":[
+                {"name":"alpha","description":"Selected dependency"},
+                {"name":"zebra","description":"Second dependency"}
+            ]}),
+        });
+    let top = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == "Alpha" || t.galley.text() == "Zebra" =>
+                {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(top(&d.stable()), "Alpha");
+    d.click("Name");
+    let out = d.stable();
+    assert_eq!(top(&out), "Zebra");
+    label_rect(&out, "Selected dependency");
+    d.click("Zebra");
+    label_rect(&d.stable(), "Second dependency");
+}
+
+#[test]
+fn bake_actions_stay_reachable_in_a_short_dock() {
+    for (panel, name) in [
+        (show_lighting as Panel, "Generate Lighting"),
+        (show_navigation, "Bake"),
+        (show_occlusion_culling, "Bake"),
+    ] {
+        let mut d = Dock::core(panel);
+        d.height = 320.;
+        d.width = 400.;
+        let button = label_rect(&d.stable(), name);
+        assert!(
+            button.bottom() <= d.height && button.center().y > d.height - 46.,
+            "{name}: {button:?}"
+        );
     }
 }
