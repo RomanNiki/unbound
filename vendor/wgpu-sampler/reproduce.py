@@ -77,5 +77,7 @@ PATCHES.append('gl-float-targets.patch')
 PATCHES.append('native-metal-lib-disk-cache.patch')
 # Make offline Metal CLI .mlib disk cache opt-in and cap Metal binary archive dirty-flush age during bursts.
 PATCHES.append('native-metal-pso-flush-and-lib-optin.patch')
+# Probe OpenGL ES TEXTURE_2D_MULTISAMPLE FBO completeness before advertising MSAA sample counts.
+PATCHES.append('gles-msaa-texture-fbo-probe.patch')
 
 if __name__ == '__main__': main()

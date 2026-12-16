@@ -225,22 +225,54 @@ impl super::Adapter {
         complete
     }
 
-    /// Unbound: whether `TEXTURE_2D_MULTISAMPLE` color + depth attachments at `samples` form a
-    /// complete framebuffer on this driver without GL errors (including checking `glDrawArrays`
-    /// so guest GLES encoders that validate attachment completeness on draw rather than
+    /// Unbound: whether `TEXTURE_2D_MULTISAMPLE` color + depth (`TEXTURE_2D_MULTISAMPLE` when
+    /// `depth_as_renderbuffer` is false, or `RENDERBUFFER` when true) at `samples` form a complete
+    /// framebuffer on this driver without GL errors (tested with a real clear + empty draw so
+    /// guest GLES encoders that validate attachment completeness on draw rather than
     /// `glCheckFramebufferStatus` are detected accurately).
-    unsafe fn multisample_texture_fbo_complete(
+    unsafe fn multisample_fbo_complete(
         gl: &glow::Context,
         color_internal: u32,
         depth_internal: u32,
         depth_attachment: u32,
         samples: i32,
+        depth_as_renderbuffer: bool,
     ) -> bool {
-        let (Ok(color_tex), Ok(depth_tex), Ok(fbo)) = (
-            unsafe { gl.create_texture() },
-            unsafe { gl.create_texture() },
-            unsafe { gl.create_framebuffer() },
-        ) else {
+        let Ok(color_tex) = (unsafe { gl.create_texture() }) else {
+            return false;
+        };
+        let depth_tex = if depth_as_renderbuffer {
+            None
+        } else {
+            match unsafe { gl.create_texture() } {
+                Ok(tex) => Some(tex),
+                Err(_) => {
+                    unsafe { gl.delete_texture(color_tex) };
+                    return false;
+                }
+            }
+        };
+        let depth_rbo = if depth_as_renderbuffer {
+            match unsafe { gl.create_renderbuffer() } {
+                Ok(rbo) => Some(rbo),
+                Err(_) => {
+                    unsafe { gl.delete_texture(color_tex) };
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let Ok(fbo) = (unsafe { gl.create_framebuffer() }) else {
+            unsafe {
+                if let Some(rbo) = depth_rbo {
+                    gl.delete_renderbuffer(rbo);
+                }
+                if let Some(tex) = depth_tex {
+                    gl.delete_texture(tex);
+                }
+                gl.delete_texture(color_tex);
+            }
             return false;
         };
         unsafe {
@@ -255,16 +287,28 @@ impl super::Adapter {
                 true,
             );
             let color_ok = gl.get_error() == glow::NO_ERROR;
-            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, Some(depth_tex));
-            gl.tex_storage_2d_multisample(
-                glow::TEXTURE_2D_MULTISAMPLE,
-                samples,
-                depth_internal,
-                4,
-                4,
-                true,
-            );
-            let depth_ok = gl.get_error() == glow::NO_ERROR;
+            let depth_ok = if let Some(rbo) = depth_rbo {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rbo));
+                gl.renderbuffer_storage_multisample(
+                    glow::RENDERBUFFER,
+                    samples,
+                    depth_internal,
+                    4,
+                    4,
+                );
+                gl.get_error() == glow::NO_ERROR
+            } else {
+                gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, depth_tex);
+                gl.tex_storage_2d_multisample(
+                    glow::TEXTURE_2D_MULTISAMPLE,
+                    samples,
+                    depth_internal,
+                    4,
+                    4,
+                    true,
+                );
+                gl.get_error() == glow::NO_ERROR
+            };
             let complete = if color_ok && depth_ok {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                 gl.framebuffer_texture_2d(
@@ -274,13 +318,22 @@ impl super::Adapter {
                     Some(color_tex),
                     0,
                 );
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    depth_attachment,
-                    glow::TEXTURE_2D_MULTISAMPLE,
-                    Some(depth_tex),
-                    0,
-                );
+                if let Some(rbo) = depth_rbo {
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        depth_attachment,
+                        glow::RENDERBUFFER,
+                        Some(rbo),
+                    );
+                } else {
+                    gl.framebuffer_texture_2d(
+                        glow::FRAMEBUFFER,
+                        depth_attachment,
+                        glow::TEXTURE_2D_MULTISAMPLE,
+                        depth_tex,
+                        0,
+                    );
+                }
                 let attach_ok = gl.get_error() == glow::NO_ERROR;
                 let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
                 let mut draw_ok = attach_ok && status == glow::FRAMEBUFFER_COMPLETE;
@@ -304,89 +357,17 @@ impl super::Adapter {
             } else {
                 false
             };
+            if depth_rbo.is_some() {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            }
             gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, None);
             gl.delete_framebuffer(fbo);
-            gl.delete_texture(depth_tex);
-            gl.delete_texture(color_tex);
-            while gl.get_error() != glow::NO_ERROR {}
-            complete
-        }
-    }
-
-    /// Unbound: whether `TEXTURE_2D_MULTISAMPLE` color + `RENDERBUFFER` depth (and vice versa)
-    /// at `samples` form a complete framebuffer on this driver without GL errors.
-    unsafe fn multisample_mixed_fbo_complete(
-        gl: &glow::Context,
-        color_internal: u32,
-        depth_internal: u32,
-        depth_attachment: u32,
-        samples: i32,
-    ) -> bool {
-        let (Ok(color_tex), Ok(depth_rbo), Ok(fbo)) = (
-            unsafe { gl.create_texture() },
-            unsafe { gl.create_renderbuffer() },
-            unsafe { gl.create_framebuffer() },
-        ) else {
-            return false;
-        };
-        unsafe {
-            while gl.get_error() != glow::NO_ERROR {}
-            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, Some(color_tex));
-            gl.tex_storage_2d_multisample(
-                glow::TEXTURE_2D_MULTISAMPLE,
-                samples,
-                color_internal,
-                4,
-                4,
-                true,
-            );
-            let color_ok = gl.get_error() == glow::NO_ERROR;
-            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
-            gl.renderbuffer_storage_multisample(
-                glow::RENDERBUFFER,
-                samples,
-                depth_internal,
-                4,
-                4,
-            );
-            let depth_ok = gl.get_error() == glow::NO_ERROR;
-            let complete = if color_ok && depth_ok {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D_MULTISAMPLE,
-                    Some(color_tex),
-                    0,
-                );
-                gl.framebuffer_renderbuffer(
-                    glow::FRAMEBUFFER,
-                    depth_attachment,
-                    glow::RENDERBUFFER,
-                    Some(depth_rbo),
-                );
-                let attach_ok = gl.get_error() == glow::NO_ERROR;
-                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-                let mut draw_ok = attach_ok && status == glow::FRAMEBUFFER_COMPLETE;
-                if draw_ok {
-                    gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
-                    gl.clear(glow::DEPTH_BUFFER_BIT);
-                    let mut err = gl.get_error();
-                    if err == glow::NO_ERROR {
-                        gl.draw_arrays(glow::TRIANGLES, 0, 0);
-                        err = gl.get_error();
-                    }
-                    draw_ok = err == glow::NO_ERROR;
-                }
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                draw_ok
-            } else {
-                false
-            };
-            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, None);
-            gl.delete_framebuffer(fbo);
-            gl.delete_renderbuffer(depth_rbo);
+            if let Some(rbo) = depth_rbo {
+                gl.delete_renderbuffer(rbo);
+            }
+            if let Some(tex) = depth_tex {
+                gl.delete_texture(tex);
+            }
             gl.delete_texture(color_tex);
             while gl.get_error() != glow::NO_ERROR {}
             complete
@@ -410,48 +391,53 @@ impl super::Adapter {
                 continue;
             }
             let d24s8 = unsafe {
-                Self::multisample_texture_fbo_complete(
+                Self::multisample_fbo_complete(
                     gl,
                     glow::RGBA8,
                     glow::DEPTH24_STENCIL8,
                     glow::DEPTH_STENCIL_ATTACHMENT,
                     s,
+                    false,
                 )
             };
             let d32fs8 = unsafe {
-                Self::multisample_texture_fbo_complete(
+                Self::multisample_fbo_complete(
                     gl,
                     glow::RGBA8,
                     glow::DEPTH32F_STENCIL8,
                     glow::DEPTH_STENCIL_ATTACHMENT,
                     s,
+                    false,
                 )
             };
             let d32f = unsafe {
-                Self::multisample_texture_fbo_complete(
+                Self::multisample_fbo_complete(
                     gl,
                     glow::RGBA8,
                     glow::DEPTH_COMPONENT32F,
                     glow::DEPTH_ATTACHMENT,
                     s,
+                    false,
                 )
             };
             let mixed_d32fs8 = unsafe {
-                Self::multisample_mixed_fbo_complete(
+                Self::multisample_fbo_complete(
                     gl,
                     glow::RGBA8,
                     glow::DEPTH32F_STENCIL8,
                     glow::DEPTH_STENCIL_ATTACHMENT,
                     s,
+                    true,
                 )
             };
             let srgb_d32fs8 = unsafe {
-                Self::multisample_texture_fbo_complete(
+                Self::multisample_fbo_complete(
                     gl,
                     glow::SRGB8_ALPHA8,
                     glow::DEPTH32F_STENCIL8,
                     glow::DEPTH_STENCIL_ATTACHMENT,
                     s,
+                    false,
                 )
             };
             if d24s8 && d32fs8 && d32f && mixed_d32fs8 && srgb_d32fs8 {

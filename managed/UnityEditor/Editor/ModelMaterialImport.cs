@@ -74,27 +74,8 @@ namespace Unbound.Runtime
         /// (URP's global settings reference core's ProbeSamplingDebugMesh.fbx, and the asset's
         /// renderer loads them) gets it once the pipeline asset is read whole, as the Editor's
         /// models have it from their import (tests/projects/rpglobalsettings).</summary>
-        internal static void UsePipelineDefault(LoadedFile file)
-        {
-            var pipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline;
-            if (pipeline != null && AssetDatabaseRuntime.WhenLoaded(pipeline, () => ReplaceBuiltinDefault(file, pipeline)))
-                return;
-            ReplaceBuiltinDefault(file, pipeline);
-        }
-
-        static void ReplaceBuiltinDefault(LoadedFile file, UnityEngine.Rendering.RenderPipelineAsset pipeline)
-        {
-            var replacement = pipeline != null ? pipeline.defaultMaterial : null;
-            if (replacement == null) return;
-            var builtin = BuiltinShaders.Resolve(BuiltinShaders.ExtraGuid, BuiltinShaders.DefaultMaterialFileId) as Material;
-            if (builtin == null) return;
-            foreach (var obj in file.Objects.Values)
-            {
-                if (obj is not Renderer renderer) continue;
-                for (int i = 0; i < renderer.m_Materials.Length; i++)
-                    if (ReferenceEquals(renderer.m_Materials[i], builtin)) renderer.m_Materials[i] = replacement;
-            }
-        }
+        internal static void UsePipelineDefault(LoadedFile file) =>
+            ModelMaterialImportRuntime.UsePipelineDefault(file);
 
         static MaterialDescription Read(YNode import, IReferenceResolver resolver, string name)
         {

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -11,6 +13,7 @@ namespace Unbound.Tests
     /// <summary>Verifies automatic skybox ambient probe scheduling for scenes without
     /// LightingDataAsset (legacy <c>m_GIWorkflowMode: 0</c> with a <c>LightingSettings</c>
     /// asset or <c>m_BakeOnSceneLoad: 1</c>) and its negative controls.</summary>
+    [Collection("Engine")]
     public class AutoSkyboxAmbientProbeTests : IDisposable
     {
         readonly ColorSpace m_PrevColorSpace;
@@ -149,6 +152,14 @@ namespace Unbound.Tests
         [Fact]
         public void StandaloneDefaultSkyboxMaterialUsesProceduralShaderAndDefaults()
         {
+            const BindingFlags privateStatic = BindingFlags.NonPublic | BindingFlags.Static;
+            var publicShaders = (Dictionary<string, Shader>)typeof(Shader).GetField("s_ByName", privateStatic).GetValue(null);
+            var builtinShaders = (Dictionary<string, Shader>)typeof(BuiltinShaders).GetField("s_Shaders", privateStatic).GetValue(null);
+            bool hadPubSky = publicShaders.TryGetValue("Skybox/Procedural", out var prevPubSky);
+            bool hadPubStd = publicShaders.TryGetValue("Standard", out var prevPubStd);
+            bool hadBiSky = builtinShaders.TryGetValue("Skybox/Procedural", out var prevBiSky);
+            bool hadBiStd = builtinShaders.TryGetValue("Standard", out var prevBiStd);
+
             ProjectInfo.IsAndroidPlayer = true;
             bool hadSky = BuiltinShaders.ExtraNames.TryGetValue(106L, out var prevSkyName);
             bool hadSkyCls = BuiltinObjects.ExtraClasses.TryGetValue(106L, out var prevSkyCls);
@@ -158,6 +169,11 @@ namespace Unbound.Tests
             BuiltinObjects.ExtraClasses[106L] = 48;
             BuiltinShaders.ExtraNames[46L] = "Standard";
             BuiltinObjects.ExtraClasses[46L] = 48;
+            publicShaders.Remove("Skybox/Procedural");
+            publicShaders.Remove("Standard");
+            builtinShaders.Remove("Skybox/Procedural");
+            builtinShaders.Remove("Standard");
+            BuiltinSpriteData.ClearStandaloneMaterialCache();
             try
             {
                 var sky = BuiltinSpriteData.LoadMaterial(BuiltinShaders.ExtraGuid, 10304L, "Default-Skybox");
@@ -182,6 +198,11 @@ namespace Unbound.Tests
             }
             finally
             {
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                if (hadPubSky) publicShaders["Skybox/Procedural"] = prevPubSky; else publicShaders.Remove("Skybox/Procedural");
+                if (hadPubStd) publicShaders["Standard"] = prevPubStd; else publicShaders.Remove("Standard");
+                if (hadBiSky) builtinShaders["Skybox/Procedural"] = prevBiSky; else builtinShaders.Remove("Skybox/Procedural");
+                if (hadBiStd) builtinShaders["Standard"] = prevBiStd; else builtinShaders.Remove("Standard");
                 if (hadSky) BuiltinShaders.ExtraNames[106L] = prevSkyName; else BuiltinShaders.ExtraNames.Remove(106L);
                 if (hadSkyCls) BuiltinObjects.ExtraClasses[106L] = prevSkyCls; else BuiltinObjects.ExtraClasses.Remove(106L);
                 if (hadStd) BuiltinShaders.ExtraNames[46L] = prevStdName; else BuiltinShaders.ExtraNames.Remove(46L);

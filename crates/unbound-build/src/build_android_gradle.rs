@@ -2936,10 +2936,12 @@ fn extract_template_compile_sdk(content: &str) -> Option<u32> {
                     val = inner.split(')').next().unwrap_or("").trim();
                 }
                 val = val.trim_end_matches(';').trim();
-                if (val.starts_with('\'') && val.ends_with('\''))
-                    || (val.starts_with('"') && val.ends_with('"'))
+                if let Some(unquoted) = val
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
                 {
-                    val = &val[1..val.len() - 1];
+                    val = unquoted;
                 }
                 if let Some(api) = val.strip_prefix("android-") {
                     val = api;
@@ -5231,6 +5233,12 @@ android {
         assert_eq!(
             extract_template_compile_sdk("android {\n    compileSdkVersion(36);\n}\n"),
             Some(36)
+        );
+        assert_eq!(
+            extract_template_compile_sdk(
+                "android {\n    compileSdkVersion \"\n    compileSdkVersion '\n}\n"
+            ),
+            None
         );
 
         let dir = std::env::temp_dir().join(format!(

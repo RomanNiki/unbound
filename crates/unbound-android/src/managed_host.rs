@@ -933,15 +933,25 @@ fn locate_android_asset_by_guid(guid: unbound_yaml::Guid) -> Option<PathBuf> {
 }
 
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (after an optional UTF-8 BOM).
+/// ShaderLab keywords are ASCII case-insensitive (`shader`, `Shader`, `SHADER`).
 fn declared_shader_name(text: &str) -> Option<&str> {
-    text.trim_start_matches('\u{feff}')
-        .lines()
-        .find_map(|l| {
-            l.trim_start_matches('\u{feff}')
-                .trim_start()
-                .strip_prefix("Shader")
-        })
-        .and_then(|rest| rest.split('"').nth(1))
+    text.trim_start_matches('\u{feff}').lines().find_map(|l| {
+        let trimmed = l.trim_start_matches('\u{feff}').trim();
+        if trimmed.len() < 6
+            || !trimmed.is_char_boundary(6)
+            || !trimmed[..6].eq_ignore_ascii_case("Shader")
+        {
+            return None;
+        }
+        let rest = &trimmed[6..];
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '"') {
+            return None;
+        }
+        let start = rest.find('"')?;
+        let end = rest[start + 1..].find('"')?;
+        let name = rest[start + 1..start + 1 + end].trim();
+        (!name.is_empty()).then_some(name)
+    })
 }
 
 /// Resolves a project shader's GUID by declared ShaderLab name, caching the scan lazily.
@@ -4690,5 +4700,23 @@ InputManager:
         assert_eq!(axes[2].positive, "m");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_shader_name_is_case_insensitive_with_boundary_check() {
+        assert_eq!(
+            declared_shader_name("Shader \"Custom/Lit\" {}"),
+            Some("Custom/Lit")
+        );
+        assert_eq!(
+            declared_shader_name("\u{feff}  shader \"Custom/Lower\" {}"),
+            Some("Custom/Lower")
+        );
+        assert_eq!(
+            declared_shader_name("SHADER\"Custom/Tight\" {}"),
+            Some("Custom/Tight")
+        );
+        assert_eq!(declared_shader_name("ShaderGraph \"Not/AShader\" {}"), None);
+        assert_eq!(declared_shader_name("shader \"\" {}"), None);
     }
 }

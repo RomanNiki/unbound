@@ -187,6 +187,8 @@ namespace Unbound.Runtime
 
         static readonly Dictionary<(string Guid, long FileId), Material> s_StandaloneMaterials = new();
 
+        internal static void ClearStandaloneMaterialCache() => s_StandaloneMaterials.Clear();
+
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
             if (ProjectInfo.IsStandalonePlayer)

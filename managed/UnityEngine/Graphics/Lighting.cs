@@ -514,6 +514,7 @@ namespace UnityEngine
         static readonly int s_IdxBakedProbe = StateIndex(nameof(s_BakedProbe));
         static readonly int s_IdxEnvironmentProbe = StateIndex(nameof(s_EnvironmentProbe));
         static readonly int s_IdxBakedReflection = StateIndex(nameof(s_BakedReflection));
+        static readonly int s_IdxPendingAutoSkyboxProbe = StateIndex(nameof(s_PendingAutoSkyboxProbe));
         static readonly int s_IdxSubtractiveShadowColor = StateIndex(nameof(s_SubtractiveShadowColor));
         static readonly int s_IdxReflectionIntensity = StateIndex(nameof(s_ReflectionIntensity));
         static readonly int s_IdxReflectionBounces = StateIndex(nameof(s_ReflectionBounces));
@@ -1174,6 +1175,7 @@ namespace UnityEngine
                     entry.Saved[s_IdxBakedProbe] = null;
                     entry.Saved[s_IdxBakedReflection] = null;
                     entry.Saved[s_IdxEnvironmentProbe] = null;
+                    entry.Saved[s_IdxPendingAutoSkyboxProbe] = false;
                 }
             }
 
