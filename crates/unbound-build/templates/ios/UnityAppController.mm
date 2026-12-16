@@ -451,6 +451,12 @@ extern "C" void UnityPause(int pause) {
     }
 }
 
+static int s_unityMuted = 0;
+
+extern "C" void UnityUpdateMuteState(int mute) {
+    s_unityMuted = mute ? 1 : 0;
+}
+
 typedef struct {
     void* touchPtr;
     int32_t fingerId;

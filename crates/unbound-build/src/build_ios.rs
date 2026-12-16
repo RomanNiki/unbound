@@ -11131,6 +11131,9 @@ PluginImporter:
         assert!(swift_compat.contains("#import <Foundation/Foundation.h>"));
 
         let header = fs::read_to_string(dir.join("Classes/UnityAppController.h")).unwrap();
+        assert!(header.contains("UnityUpdateMuteState(int mute)"));
+        let pch = fs::read_to_string(dir.join("Classes/Prefix.pch")).unwrap();
+        assert!(pch.contains("UnityUpdateMuteState(int mute)"));
         assert!(header.contains("UnityPause"));
         assert!(header.contains("UnityIsPaused"));
         assert!(header.contains("_didResignActive"));

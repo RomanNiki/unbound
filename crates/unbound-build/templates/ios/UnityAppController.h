@@ -40,6 +40,7 @@ UNITY_INTERFACE_EXPORT UIView* UnityGetGLView(void);
 UNITY_INTERFACE_EXPORT id<MTLDevice> UnityGetMetalDevice(void);
 UNITY_INTERFACE_EXPORT int UnityIsPaused(void);
 UNITY_INTERFACE_EXPORT void UnityPause(int pause);
+UNITY_INTERFACE_EXPORT void UnityUpdateMuteState(int mute);
 UNITY_INTERFACE_EXPORT void UnitySetAbsoluteURL(const char* url);
 extern BOOL _didResignActive;
 
