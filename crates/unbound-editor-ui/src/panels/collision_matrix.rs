@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 const SIDE: f32 = 16.;
 const MIN_PITCH: f32 = 20.;
+const FULL_MATRIX_HEIGHT: f32 = MIN_PITCH * (32. + 1.);
 const LABEL: f32 = 144.;
 
 #[derive(Default, Clone, Copy)]
@@ -81,7 +82,7 @@ pub(super) fn show(
     let pitch = ((ui.available_width() - LABEL) / (n as f32))
         .floor()
         .clamp(MIN_PITCH, 28.)
-        .min((660. / (n + 1) as f32).floor());
+        .min((FULL_MATRIX_HEIGHT / (n + 1) as f32).floor());
     if bulk {
         egui::Frame::NONE
             .fill(theme.chrome)

@@ -646,12 +646,23 @@ fn details(
             });
         });
     if view.detail == Detail::Raw {
-        ui.add_space(12.);
-        ui.horizontal_wrapped(|ui| {
-            widgets::icon_widget(ui, 16., IconKind::Info, t.sem_prefab);
-            ui.label("Raw markers unavailable in local capture");
-        });
-        ui.weak("Select Hierarchy to inspect aggregate frame timings.");
+        egui::Frame::NONE
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::icon_widget(ui, 16., IconKind::Info, t.sem_prefab);
+                    ui.label(crate::theme::heading(
+                        "Raw markers unavailable in local capture",
+                    ));
+                });
+                ui.weak("Local capture records totals by module without individual call stacks.");
+                if ui
+                    .add(widgets::action_button(t, "Show Hierarchy"))
+                    .clicked()
+                {
+                    view.detail = Detail::Hierarchy;
+                }
+            });
         return;
     }
     egui::ScrollArea::both()
@@ -686,7 +697,7 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
             module.0
         }));
         ui.monospace(format!(
-            "Average  {:.2} ms   {:.1} FPS",
+            "Frame  {:.2} ms   {:.1} FPS",
             sample.frame_ms, sample.fps
         ));
     });

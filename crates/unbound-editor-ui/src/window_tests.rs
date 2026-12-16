@@ -254,6 +254,12 @@ fn validator_run_filter_and_select_focus() {
     d.click("Warnings (0)");
     label_rect(&d.stable(), "No issues match the selected severity filter.");
     d.click("Errors (1)");
+    let out = d.stable();
+    let issue = label_rect(&out, "Issue");
+    let object = label_rect(&out, "Object");
+    assert!(object.left() - issue.left() > 260.);
+    assert!((label_rect(&out, "Player").left() - object.left()).abs() < 1.);
+    assert!((label_rect(&out, "Missing script").left() - issue.left()).abs() < 1.);
     d.click("Missing script");
     assert!(matches!(d.command(),NativeGuiCommand::EditorSelectionSet{ids,..} if ids==["Player"]));
     assert!(
@@ -1742,7 +1748,7 @@ fn animator_motion_layer_and_removals_use_the_selected_graph() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "Walk" && t.pos.x < 280. => {
+            egui::Shape::Text(t) if t.galley.text() == "Walk" && t.pos.x > d.width - 296. => {
                 Some(t.pos + vec2(-16., t.galley.size().y * 0.5))
             }
             _ => None,
@@ -1796,6 +1802,8 @@ fn profiler_detail_tabs_preserve_frame_and_explain_missing_markers() {
     label_rect(&d.stable(), "Time ms");
     d.click("Raw Hierarchy");
     label_rect(&d.stable(), "Raw markers unavailable in local capture");
+    d.click("Show Hierarchy");
+    label_rect(&d.stable(), "Time ms");
     d.click("Timeline");
     label_rect(&d.stable(), "CPU Frame Breakdown");
     assert_eq!(d.app.state.profiler_selected_idx, Some(3));

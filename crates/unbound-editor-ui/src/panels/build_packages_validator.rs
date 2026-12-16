@@ -473,7 +473,9 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         .show(ui, |ui| {
             ui.add_space(8.);
             if !has_report {
-                ui.weak("Run Validation to check open scenes for missing scripts and broken references.");
+                ui.weak(
+                    "Run Validation to check open scenes for missing scripts and broken references.",
+                );
                 return;
             }
             if issues.is_empty() {
@@ -482,15 +484,19 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
             }
             let wide = ui.available_width() >= 640.;
             let mut visible = issues.iter().filter(matches).peekable();
-            if visible.peek().is_none(){
+            if visible.peek().is_none() {
                 ui.weak("No issues match the selected severity filter.");
+                return;
             }
-            if wide && visible.peek().is_some(){
-                validation_columns(ui,&theme,None,false);
+            if wide {
+                validation_columns(ui, &theme, None, false);
             }
             for issue in visible {
-                let selected=selected_path.is_some_and(|path| !issue.game_object_path.is_empty() && path==issue.game_object_path.trim_start_matches('/'));
-                if issue_row(ui, &theme, issue, wide,selected) {
+                let selected = selected_path.is_some_and(|path| {
+                    !issue.game_object_path.is_empty()
+                        && path == issue.game_object_path.trim_start_matches('/')
+                });
+                if issue_row(ui, &theme, issue, wide, selected) {
                     select_target_path = Some(issue.game_object_path.clone());
                 }
                 ui.separator();
@@ -599,6 +605,7 @@ fn validation_columns(
                         vec2(w * ratio, 26.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            ui.set_width(w * ratio);
                             ui.add(egui::Label::new(text).truncate())
                                 .on_hover_text(name);
                         },
