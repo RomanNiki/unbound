@@ -2772,4 +2772,61 @@ mod crc_tests {
         let parsed = Bundle::parse_with_crc(&stripped, crc).unwrap();
         assert_eq!(parsed.unity_version, "0.0.0");
     }
+
+    /// An editor-made LZMA bundle (one block for the whole content) goes the eager way: the block
+    /// cannot be looked up by offset, so its content has to be materialized next to the input.
+    #[test]
+    fn an_editor_lzma_bundle_is_read_in_one_go() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles/lzma/things");
+        let arch = Archive::open_bytes(std::fs::read(&path).unwrap(), 0).unwrap();
+        assert!(matches!(arch.storage, ArchiveStorage::Eager(_)));
+        assert!(!arch.nodes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    /// What `open_bytes` keeps for the archive it returns: the caller's buffer with blocks read on
+    /// demand, or the buffer plus the whole unpacked content. Only LZ4/uncompressed blocks can be
+    /// found by offset, and only without a CRC (every byte is hashed before anything is read).
+    #[test]
+    fn only_chunked_lz4_without_a_crc_is_read_on_demand() {
+        let layout = |compressions: &[u16]| Layout {
+            version: 8,
+            player: String::new(),
+            unity_version: String::new(),
+            header_size: 0,
+            blocks: compressions
+                .iter()
+                .map(|&flags| Block {
+                    size: 128 * 1024,
+                    stored: 128 * 1024,
+                    flags,
+                })
+                .collect(),
+            nodes: Vec::new(),
+            data_start: 0,
+        };
+        let above_threshold = 2 * (128 * 1024) + 1;
+        assert!(layout(&[2, 3]).reads_on_demand(above_threshold, 0), "LZ4 chunks");
+        assert!(
+            layout(&[0, 2]).reads_on_demand(above_threshold, 0),
+            "uncompressed and LZ4 blocks"
+        );
+        assert!(
+            !layout(&[1]).reads_on_demand(above_threshold, 0),
+            "an LZMA block is one stream, not a table of chunks"
+        );
+        assert!(
+            !layout(&[0, 2]).reads_on_demand(above_threshold, 1),
+            "a CRC needs every byte decompressed at once"
+        );
+        assert!(
+            !layout(&[0, 2]).reads_on_demand(128 * 1024, 0),
+            "a tiny archive is decoded eagerly"
+        );
+    }
 }
