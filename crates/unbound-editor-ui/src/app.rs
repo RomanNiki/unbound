@@ -1952,8 +1952,11 @@ impl EditorApp {
                     .project_thumbnails
                     .on_render_response(result, epoch, frame);
             }
-            NativeGuiResponse::AnimationClip { data, .. } => {
-                self.state.animation_clip_raw = data;
+            NativeGuiResponse::AnimationClip { path, data } => {
+                if path == self.state.animation_clip_path {
+                    self.state.animation_selected_key = None;
+                    self.state.animation_clip.refresh(path, &data);
+                }
             }
             NativeGuiResponse::AnimatorController { path, data } => {
                 if path == self.state.animator_controller_path {

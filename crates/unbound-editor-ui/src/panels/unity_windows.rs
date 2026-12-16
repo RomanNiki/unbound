@@ -1686,18 +1686,142 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
 // 4. Animation Window (Dopesheet + Curves + Live Scene View Preview)
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 
+enum KeyEdit {
+    Add(f32, f32),
+    Remove(usize),
+    Update(usize, f32, f32),
+}
+
+struct CurveItem {
+    original_keys: Vec<Value>,
+    relative_path: String,
+    component_type: String,
+    short_type: String,
+    property_name: String,
+    keys: Vec<(f32, f32)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipView {
+    path: String,
+    revision: u64,
+    curves: Vec<CurveItem>,
+    length: f32,
+    sample_rate: f32,
+    loop_time: bool,
+}
+
+impl ClipView {
+    pub(crate) fn refresh(&mut self, path: String, clip_raw: &Value) {
+        self.revision = self.revision.wrapping_add(1);
+        self.path = if clip_raw.is_object() {
+            path
+        } else {
+            String::new()
+        };
+        self.length = clip_raw["length"].as_f64().unwrap_or(1.) as f32;
+        self.sample_rate = clip_raw["sampleRate"].as_f64().unwrap_or(60.) as f32;
+        self.loop_time = clip_raw["loopTime"].as_bool().unwrap_or(true);
+        self.curves = clip_raw
+            .get("curves")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|c| {
+                        let keys = c
+                            .get("keys")
+                            .and_then(|k| k.as_array())
+                            .map(|ka| {
+                                ka.iter()
+                                    .map(|kf| {
+                                        (
+                                            kf.get("time").and_then(|x| x.as_f64()).unwrap_or(0.0)
+                                                as f32,
+                                            kf.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0)
+                                                as f32,
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let comp = c
+                            .get("componentType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Transform")
+                            .to_string();
+                        let short = c
+                            .get("shortType")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                comp.rsplit('.').next().unwrap_or(&comp).to_string()
+                            });
+                        CurveItem {
+                            original_keys: c["keys"].as_array().cloned().unwrap_or_default(),
+                            relative_path: c
+                                .get("relativePath")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            component_type: comp,
+                            short_type: short,
+                            property_name: c
+                                .get("propertyName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            keys,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+}
+
+fn edit_key_number(ui: &mut Ui, value: &mut f32, time: bool) -> bool {
+    let id = ui.next_auto_id().with("draft");
+    let start = *value;
+    let pending = ui.data(|d| d.get_temp::<f32>(id));
+    let mut draft = pending.unwrap_or(start);
+    let mut drag = egui::DragValue::new(&mut draft)
+        .speed(if time { 0.02 } else { 0.05 })
+        .max_decimals(3)
+        .update_while_editing(false);
+    if time {
+        drag = drag.range(0.0..=3600.);
+    }
+    let response = ui.add(drag);
+    if response.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+        return false;
+    }
+    if pending.is_some() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+    }
+    if (response.changed() || response.drag_stopped()) && draft != start {
+        *value = draft;
+        return true;
+    }
+    false
+}
+
 pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
 
-    let clips: Vec<String> = state
+    let clips = state
         .assets
         .iter()
-        .filter(|a| !a.is_folder && a.path.to_ascii_lowercase().ends_with(".anim"))
-        .map(|a| a.path.clone())
-        .collect();
-
+        .filter(|a| {
+            !a.is_folder
+                && a.path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("anim"))
+        })
+        .map(|a| &a.path);
     if state.animation_clip_path.is_empty()
-        && let Some(first) = clips.first()
+        && let Some(first) = clips.clone().next()
     {
         state.animation_clip_path = first.clone();
     }
@@ -1714,21 +1838,9 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
         bridge.request_native(NativeGuiRequest::AnimationClipGet { path });
     }
 
-    let clip_raw = state.animation_clip_raw.clone();
-    let clip_length = (clip_raw
-        .get("length")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.0) as f32)
-        .max(0.05);
-    let sample_rate = (clip_raw
-        .get("sampleRate")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(60.0) as f32)
-        .max(1.0);
-    let loop_time_val = clip_raw
-        .get("loopTime")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let clip_length = state.animation_clip.length.max(0.05);
+    let sample_rate = state.animation_clip.sample_rate.max(1.);
+    let loop_time_val = state.animation_clip.loop_time;
 
     let target_go_id = state.active_selection_id.clone().unwrap_or_default();
     let target_go_name = state
@@ -1859,7 +1971,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
             .selected_text(selected_label)
             .width(150.0)
             .show_ui(ui, |ui| {
-                for p in &clips {
+                for p in clips {
                     let lbl = p.rsplit('/').next().unwrap_or(p);
                     if ui
                         .selectable_label(state.animation_clip_path == *p, lbl)
@@ -1876,7 +1988,9 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                 }
             });
 
-        if !clip_raw.is_null() && !state.animation_clip_path.is_empty() {
+        if state.animation_clip.path == state.animation_clip_path
+            && !state.animation_clip_path.is_empty()
+        {
             let mut loop_time = loop_time_val;
             if ui.checkbox(&mut loop_time, "Loop").changed() {
                 let p = state.animation_clip_path.clone();
@@ -1959,68 +2073,12 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
         return;
     }
 
-    // Parse curves from clip_raw
-    struct CurveItem {
-        relative_path: String,
-        component_type: String,
-        short_type: String,
-        property_name: String,
-        keys: Vec<(f32, f32)>,
+    if state.animation_clip.path != state.animation_clip_path {
+        ui.weak("No data for the selected clip.");
+        return;
     }
-
-    let curves: Vec<CurveItem> = clip_raw
-        .get("curves")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let keys = c
-                        .get("keys")
-                        .and_then(|k| k.as_array())
-                        .map(|ka| {
-                            ka.iter()
-                                .map(|kf| {
-                                    (
-                                        kf.get("time").and_then(|x| x.as_f64()).unwrap_or(0.0)
-                                            as f32,
-                                        kf.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0)
-                                            as f32,
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let comp = c
-                        .get("componentType")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Transform")
-                        .to_string();
-                    let short = c
-                        .get("shortType")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| comp.rsplit('.').next().unwrap_or(&comp).to_string());
-                    CurveItem {
-                        relative_path: c
-                            .get("relativePath")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        component_type: comp,
-                        short_type: short,
-                        property_name: c
-                            .get("propertyName")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        keys,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let curves = &state.animation_clip.curves;
+    let revision = state.animation_clip.revision;
     if state.animation_selected_curve >= curves.len() && !curves.is_empty() {
         state.animation_selected_curve = 0;
     }
@@ -2039,7 +2097,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
         .ctx()
         .data_mut(|d| d.get_temp(new_key_v_id).unwrap_or(1.0));
 
-    let mut commit_curve: Option<(usize, Vec<(f32, f32)>, &'static str)> = None;
+    let mut commit_curve: Option<(usize, KeyEdit, &'static str)> = None;
 
     egui::ScrollArea::both()
         .id_salt("animation_tracks")
@@ -2092,6 +2150,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                         .clicked()
                                     {
                                         state.animation_selected_curve = i;
+                                        state.animation_selected_key = None;
                                     }
                                 }
 
@@ -2286,68 +2345,78 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                         Stroke::new(1.5, theme.sem_err),
                                     );
 
-                                    // Click / Drag diamond to select or move keyframe
-                                    if sheet_resp.clicked()
-                                        && let Some(pp) = sheet_resp.interact_pointer_pos()
-                                    {
-                                        let mut hit = None;
-                                        for (ci, curve) in curves.iter().enumerate() {
-                                            let cy =
-                                                sheet_rect.top() + ci as f32 * row_h + row_h * 0.5;
-                                            for (ki, (t, _)) in curve.keys.iter().enumerate() {
-                                                let kx = sheet_rect.left()
-                                                    + (*t / clip_length).clamp(0.0, 1.0)
+                                    // Use the pressed diamond throughout a gesture, even after crossing other keys.
+                                    let hit = |p: egui::Pos2| {
+                                        let row =
+                                            ((p.y - sheet_rect.top()) / row_h).floor() as usize;
+                                        let cy = sheet_rect.top() + (row as f32 + 0.5) * row_h;
+                                        if (p.y - cy).abs() > 8. {
+                                            return None;
+                                        }
+                                        curves
+                                            .get(row)?
+                                            .keys
+                                            .iter()
+                                            .position(|(t, _)| {
+                                                let x = sheet_rect.left()
+                                                    + (*t / clip_length).clamp(0., 1.)
                                                         * sheet_rect.width();
-                                                if (pp.x - kx).abs() <= 7.0
-                                                    && (pp.y - cy).abs() <= 8.0
-                                                {
-                                                    hit = Some((ci, ki));
-                                                    break;
-                                                }
-                                            }
-                                            if hit.is_some() {
-                                                break;
-                                            }
+                                                (p.x - x).abs() <= 7.
+                                            })
+                                            .map(|index| (row, index))
+                                    };
+                                    let at = |p: egui::Pos2| {
+                                        ((p.x - sheet_rect.left()) / sheet_rect.width())
+                                            .clamp(0., 1.)
+                                            * clip_length
+                                    };
+                                    let drag_id = sheet_resp.id.with(revision);
+                                    if sheet_resp.drag_started() {
+                                        let pressed =
+                                            ui.input(|i| i.pointer.press_origin()).and_then(hit);
+                                        state.animation_selected_key = pressed;
+                                        ui.data_mut(|d| d.insert_temp(drag_id, pressed));
+                                    }
+                                    if sheet_resp.drag_stopped() {
+                                        let pressed = ui
+                                            .data_mut(|d| {
+                                                d.remove_temp::<Option<(usize, usize)>>(drag_id)
+                                            })
+                                            .flatten();
+                                        if let Some((ci, ki)) = pressed
+                                            && let Some(pp) = sheet_resp.interact_pointer_pos()
+                                        {
+                                            let keys =
+                                                KeyEdit::Update(ki, at(pp), curves[ci].keys[ki].1);
+                                            commit_curve =
+                                                Some((ci, keys, "Move Animation Keyframe"));
                                         }
-                                        state.animation_selected_key = hit;
-                                        if let Some((ci, _)) = hit {
-                                            state.animation_selected_curve = ci;
-                                        }
-                                    } else if sheet_resp.drag_stopped()
-                                        && let Some((ci, ki)) = state.animation_selected_key
+                                    } else if sheet_resp.clicked()
                                         && let Some(pp) = sheet_resp.interact_pointer_pos()
-                                        && let Some(curve) = curves.get(ci)
-                                        && ki < curve.keys.len()
                                     {
-                                        let new_t = (((pp.x - sheet_rect.left())
-                                            / sheet_rect.width())
-                                        .clamp(0.0, 1.0))
-                                            * clip_length;
-                                        let mut keys = curve.keys.clone();
-                                        keys[ki].0 = new_t;
-                                        commit_curve = Some((ci, keys, "Move Animation Keyframe"));
-                                    } else if sheet_resp.double_clicked()
-                                        && let Some(curve) =
-                                            curves.get(state.animation_selected_curve)
-                                    {
-                                        let mut keys = curve.keys.clone();
-                                        let val = keys.last().map(|(_, v)| *v).unwrap_or(0.0);
-                                        keys.push((state.animation_playhead, val));
-                                        commit_curve = Some((
-                                            state.animation_selected_curve,
-                                            keys,
-                                            "Insert Animation Keyframe",
-                                        ));
+                                        let pressed = hit(pp);
+                                        state.animation_selected_key = pressed;
+                                        if let Some((ci, _)) = pressed {
+                                            state.animation_selected_curve = ci;
+                                        } else if sheet_resp.double_clicked() {
+                                            let ci = ((pp.y - sheet_rect.top()) / row_h).floor()
+                                                as usize;
+                                            if ci < curves.len() {
+                                                state.animation_selected_curve = ci;
+                                                let keys = KeyEdit::Add(at(pp), new_key_v);
+                                                commit_curve =
+                                                    Some((ci, keys, "Insert Animation Keyframe"));
+                                            }
+                                        }
                                     }
 
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         if ui.small_button("+ Add Key at Playhead").clicked()
-                                            && let Some(curve) =
-                                                curves.get(state.animation_selected_curve)
+                                            && state.animation_selected_curve < curves.len()
                                         {
-                                            let mut keys = curve.keys.clone();
-                                            keys.push((state.animation_playhead, new_key_v));
+                                            let keys =
+                                                KeyEdit::Add(state.animation_playhead, new_key_v);
                                             commit_curve = Some((
                                                 state.animation_selected_curve,
                                                 keys,
@@ -2360,8 +2429,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                             && ki < curve.keys.len()
                                             && ui.small_button("Delete Selected Key").clicked()
                                         {
-                                            let mut keys = curve.keys.clone();
-                                            keys.remove(ki);
+                                            let keys = KeyEdit::Remove(ki);
                                             state.animation_selected_key = None;
                                             commit_curve =
                                                 Some((ci, keys, "Delete Animation Keyframe"));
@@ -2390,73 +2458,55 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                     widgets::curve_preview(ui, &theme, &curve.keys, 236.);
                                     ui.add_space(8.0);
 
-                                    let mut edited_keys = curve.keys.clone();
-                                    let mut changed = false;
+                                    let mut edit = None;
                                     let mut remove_idx: Option<usize> = None;
 
-                                    egui::Grid::new("anim_keys_grid")
-                                        .num_columns(4)
-                                        .striped(true)
-                                        .spacing([10.0, 4.0])
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("#").size(10.5).color(theme.text_3),
-                                            );
-                                            ui.label(
-                                                RichText::new("Time (s)")
-                                                    .size(10.5)
-                                                    .color(theme.text_3),
-                                            );
-                                            ui.label(
-                                                RichText::new("Value")
-                                                    .size(10.5)
-                                                    .color(theme.text_3),
-                                            );
-                                            ui.label("");
-                                            ui.end_row();
+                                    egui::Grid::new((
+                                        "anim_keys_grid",
+                                        revision,
+                                        state.animation_selected_curve,
+                                    ))
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("#").size(10.5).color(theme.text_3));
+                                        ui.label(
+                                            RichText::new("Time (s)")
+                                                .size(10.5)
+                                                .color(theme.text_3),
+                                        );
+                                        ui.label(
+                                            RichText::new("Value").size(10.5).color(theme.text_3),
+                                        );
+                                        ui.label("");
+                                        ui.end_row();
 
-                                            for (k_idx, (t, v)) in
-                                                edited_keys.iter_mut().enumerate()
-                                            {
-                                                ui.label(
-                                                    RichText::new(format!("{k_idx}"))
-                                                        .size(10.5)
-                                                        .monospace()
-                                                        .color(theme.text_3),
-                                                );
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(t)
-                                                            .range(0.0..=3600.0)
-                                                            .speed(0.02)
-                                                            .max_decimals(3),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(v)
-                                                            .speed(0.05)
-                                                            .max_decimals(3),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                                if ui.small_button("x").clicked() {
-                                                    remove_idx = Some(k_idx);
-                                                }
-                                                ui.end_row();
+                                        for (k_idx, &(mut t, mut v)) in
+                                            curve.keys.iter().enumerate()
+                                        {
+                                            ui.label(
+                                                RichText::new(format!("{k_idx}"))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(theme.text_3),
+                                            );
+                                            let time_changed = edit_key_number(ui, &mut t, true);
+                                            let value_changed = edit_key_number(ui, &mut v, false);
+                                            if time_changed || value_changed {
+                                                edit = Some(KeyEdit::Update(k_idx, t, v));
                                             }
-                                        });
+                                            if ui.small_button("x").clicked() {
+                                                remove_idx = Some(k_idx);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
 
                                     if let Some(ri) = remove_idx
-                                        && edited_keys.len() > 1
+                                        && curve.keys.len() > 1
                                     {
-                                        edited_keys.remove(ri);
-                                        changed = true;
+                                        edit = Some(KeyEdit::Remove(ri));
                                     }
 
                                     ui.add_space(6.0);
@@ -2479,15 +2529,14 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                                 .max_decimals(2),
                                         );
                                         if ui.small_button("+ Add Key").clicked() {
-                                            edited_keys.push((new_key_t, new_key_v));
-                                            changed = true;
+                                            edit = Some(KeyEdit::Add(new_key_t, new_key_v));
                                         }
                                     });
 
-                                    if changed {
+                                    if let Some(edit) = edit {
                                         commit_curve = Some((
                                             state.animation_selected_curve,
-                                            edited_keys,
+                                            edit,
                                             "Edit Animation Keyframes",
                                         ));
                                     }
@@ -2497,14 +2546,39 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                 );
             });
         });
-    if let Some((ci, mut edited_keys, label)) = commit_curve
+    if let Some((ci, edit, label)) = commit_curve
         && let Some(curve) = curves.get(ci)
     {
-        edited_keys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let keys_json: Vec<Value> = edited_keys
-            .iter()
-            .map(|(t, v)| json!({ "time": t, "value": v }))
-            .collect();
+        state.animation_selected_key = None;
+        let mut keys_json = curve.original_keys.clone();
+        // Presence of a weight enables that handle on write, even when its value is zero.
+        for key in &mut keys_json {
+            if let Some(fields) = key.as_object_mut() {
+                let mode = fields.remove("weightedMode");
+                if !matches!(mode.as_ref().and_then(Value::as_str), Some("In" | "Both")) {
+                    fields.remove("inWeight");
+                }
+                if !matches!(mode.as_ref().and_then(Value::as_str), Some("Out" | "Both")) {
+                    fields.remove("outWeight");
+                }
+            }
+        }
+        match edit {
+            KeyEdit::Add(t, v) => keys_json.push(json!({"time":t,"value":v})),
+            KeyEdit::Update(i, t, v) => {
+                keys_json[i]["time"] = json!(t);
+                keys_json[i]["value"] = json!(v);
+            }
+            KeyEdit::Remove(i) => {
+                keys_json.remove(i);
+            }
+        }
+        keys_json.sort_by(|a, b| {
+            a["time"]
+                .as_f64()
+                .unwrap_or_default()
+                .total_cmp(&b["time"].as_f64().unwrap_or_default())
+        });
         let p = state.animation_clip_path.clone();
         bridge.send_command(
             NativeGuiCommand::AnimationClipSetCurve {
@@ -3428,7 +3502,7 @@ fn show_navigation_object_tab(
             .selected_text(area_name)
             .width(ui.available_width().max(130.0))
             .show_ui(ui, |ui| {
-                let areas = state.nav_state.areas.clone();
+                let areas = &state.nav_state.areas;
                 for (i, a) in areas.iter().enumerate() {
                     if i >= 3 && a.name.is_empty() {
                         continue;
@@ -3456,8 +3530,7 @@ fn show_navigation_areas_tab(
     bridge: &EditorBridge,
 ) {
     section_heading(ui, theme, "Navigation Areas (Cost Multiplier)");
-    let mut areas = state.nav_state.areas.clone();
-    let show_count = areas.len().min(12);
+    let areas = &mut state.nav_state.areas;
 
     egui::Grid::new("nav_areas_grid")
         .num_columns(3)
@@ -3469,7 +3542,7 @@ fn show_navigation_areas_tab(
             ui.label(RichText::new("Cost").size(10.5).color(theme.text_3));
             ui.end_row();
 
-            for (idx, area) in areas.iter_mut().take(show_count).enumerate() {
+            for (idx, area) in areas.iter_mut().enumerate() {
                 let label = if area.builtin {
                     format!("Built-in {}", area.index)
                 } else {
@@ -3484,23 +3557,27 @@ fn show_navigation_areas_tab(
                 let mut changed = false;
                 if area.builtin {
                     ui.label(RichText::new(&area.name).size(11.0).color(theme.text));
-                } else if ui
-                    .add(egui::TextEdit::singleline(&mut area.name).desired_width(120.0))
-                    .lost_focus()
-                {
-                    changed = true;
+                } else {
+                    let name =
+                        ui.add(egui::TextEdit::singleline(&mut area.name).desired_width(120.0));
+                    let original = name.id.with("original");
+                    if name.gained_focus() {
+                        ui.data_mut(|d| d.insert_temp(original, area.name.clone()));
+                    }
+                    if name.lost_focus() {
+                        changed = ui
+                            .data_mut(|d| d.remove_temp::<String>(original))
+                            .is_some_and(|s| s != area.name);
+                    }
                 }
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut area.cost)
-                            .range(1.0..=1000.0)
-                            .speed(0.1)
-                            .max_decimals(2),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
+                let cost = ui.add(
+                    egui::DragValue::new(&mut area.cost)
+                        .range(1.0..=1000.0)
+                        .speed(0.1)
+                        .update_while_editing(false)
+                        .max_decimals(2),
+                );
+                changed |= cost.drag_stopped() || (cost.changed() && !cost.dragged());
                 if changed {
                     bridge.send_command(
                         NativeGuiCommand::NavMeshSetArea {
@@ -3515,7 +3592,6 @@ fn show_navigation_areas_tab(
                 ui.end_row();
             }
         });
-    state.nav_state.areas = areas;
 }
 
 fn paint_nav_agent_preview(

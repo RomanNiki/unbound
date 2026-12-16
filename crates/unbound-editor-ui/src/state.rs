@@ -1414,7 +1414,7 @@ pub struct EditorState {
 
     // Standard Unity Windows (Animation, Animator, Audio Mixer, Navigation, Profiler, Frame Debugger, Physics Debugger, Occlusion Culling)
     pub animation_clip_path: String,
-    pub animation_clip_raw: Value,
+    pub(crate) animation_clip: crate::panels::unity_windows::ClipView,
     pub animation_selected_curve: usize,
     pub animation_mode_curves: bool,
     pub animation_preview_active: bool,
@@ -1722,7 +1722,7 @@ impl EditorState {
             script_search: Default::default(),
             settings_page: None,
             animation_clip_path: String::new(),
-            animation_clip_raw: Value::Null,
+            animation_clip: Default::default(),
             animation_selected_curve: 0,
             animation_mode_curves: false,
             animation_preview_active: false,

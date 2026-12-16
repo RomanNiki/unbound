@@ -3958,15 +3958,19 @@ fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
 
     // 4. Open and render every one of the 8 built-in core windows (including sub-tabs) and assert live output.
     app.state.animation_clip_path = "Assets/Gameplay/Walk.anim".into();
-    app.state.animation_clip_raw = json!({
-        "name": "Walk",
-        "length": 1.0,
-        "frameRate": 60.0,
-        "curves": [{
-            "path": "",
-            "property": "localPosition.x",
-            "keys": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 2.0}]
-        }]
+    app.apply_native_response(NativeGuiResponse::AnimationClip {
+        path: app.state.animation_clip_path.clone(),
+        data: json!({
+            "name": "Walk",
+            "length": 1.0,
+            "sampleRate": 60.0,
+            "curves": [{
+                "relativePath": "",
+                "componentType":"Transform",
+                "propertyName": "m_LocalPosition.x",
+                "keys": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 2.0}]
+            }]
+        }),
     });
     app.state.lighting_state.active_tab = 0;
     let core_tabs = [
