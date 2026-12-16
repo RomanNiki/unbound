@@ -1151,6 +1151,21 @@ namespace UnityEngine.Tests
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.NestedAnchor, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1[[System.Int32, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
+
+                // Unity link.xml namespace/prefix wildcards expand to exact defined type names for NativeAOT.
+                var wildResp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { gameDll },
+                    PreserveScanDllPaths = new List<string> { gameDll },
+                    LinkXmlWildcards = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["samplegame.odin"] = new List<string> { "SampleGame.*", "OtherNs.*" },
+                    },
+                });
+                Assert.True(wildResp.ExpandedLinkXmlTypes.TryGetValue("samplegame.odin", out var patMap));
+                Assert.Contains("SampleGame.Catalog", patMap["SampleGame.*"]);
+                Assert.Contains("SampleGame.NestedAnchor", patMap["SampleGame.*"]);
+                Assert.Empty(patMap["OtherNs.*"]);
             }
             finally
             {

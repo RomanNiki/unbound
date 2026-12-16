@@ -5660,7 +5660,7 @@ fn normalize_link_preserve_mode(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn merge_preserve_mode(existing: Option<&str>, incoming: &'static str) -> String {
+fn merge_preserve_mode(existing: Option<&str>, incoming: &str) -> String {
     match (existing, incoming) {
         (Some("all"), _) | (_, "all") => "all".to_string(),
         (Some("fields"), "methods") | (Some("methods"), "fields") => "all".to_string(),
@@ -8239,12 +8239,49 @@ fn compile_ios_scripts(
             initializer_assemblies: Vec<String>,
             #[serde(default)]
             assembly_references: BTreeMap<String, Vec<String>>,
+            #[serde(default)]
+            expanded_link_xml_types: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+        }
+        let mut link_xml_wildcards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (lower_asm, rule) in &result.link_rules.assemblies {
+            if rule.preserve_all {
+                continue;
+            }
+            let pats: Vec<String> = rule
+                .types
+                .keys()
+                .filter(|pat| *pat != "*" && pat.contains('*'))
+                .cloned()
+                .collect();
+            if !pats.is_empty() {
+                link_xml_wildcards.insert(lower_asm.clone(), pats);
+            }
         }
         let req = json!({
             "dllPaths": plugin_dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
             "preserveScanDllPaths": result.dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+            "linkXmlWildcards": link_xml_wildcards,
         });
         if let Ok(resp) = runtime.call::<_, ScanPluginTypesResponse>("scan-plugin-types", &req) {
+            for (asm_key, pat_map) in resp.expanded_link_xml_types {
+                if let Some(rule) = result
+                    .link_rules
+                    .assemblies
+                    .get_mut(&asm_key.to_ascii_lowercase())
+                {
+                    for (pat, matched_types) in pat_map {
+                        if let Some(mode) = rule.types.remove(&pat) {
+                            for exact_ty in matched_types {
+                                let merged = merge_preserve_mode(
+                                    rule.types.get(&exact_ty).map(String::as_str),
+                                    &mode,
+                                );
+                                rule.types.insert(exact_ty, merged);
+                            }
+                        }
+                    }
+                }
+            }
             for ty in resp.types {
                 if !ty.assembly.is_empty() && !ty.full_name.is_empty() {
                     result

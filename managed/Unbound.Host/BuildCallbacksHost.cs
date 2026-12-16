@@ -122,6 +122,7 @@ internal sealed class ScanPluginTypesRequest
 {
     public List<string> DllPaths { get; set; } = new();
     public List<string> PreserveScanDllPaths { get; set; } = new();
+    public Dictionary<string, List<string>> LinkXmlWildcards { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed class ScannedPluginType
@@ -139,6 +140,7 @@ internal sealed class ScanPluginTypesResponse
     public List<string> RootAssemblies { get; set; } = new();
     public List<string> InitializerAssemblies { get; set; } = new();
     public Dictionary<string, List<string>> AssemblyReferences { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, Dictionary<string, List<string>>> ExpandedLinkXmlTypes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 internal sealed class BakeScriptedAssetItem
@@ -1366,6 +1368,38 @@ public static class BuildCallbacksHost
             }
         }
 
+        // Expand Unity link.xml wildcard type patterns (`Namespace.*`, `Prefix*`) against the
+        // assembly's defined types because .NET NativeAOT `TrimmerRootDescriptor` only treats bare
+        // `*` as a wildcard and ignores partial glob patterns (e.g. `Facebook.Unity.IOS.*`).
+        if (request.LinkXmlWildcards is { Count: > 0 })
+        {
+            foreach (var kv in request.LinkXmlWildcards)
+            {
+                if (!definedTypesByAsm.TryGetValue(kv.Key, out var asmInfo) || kv.Value is not { Count: > 0 })
+                    continue;
+                var patMap = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                foreach (string rawPat in kv.Value)
+                {
+                    if (string.IsNullOrEmpty(rawPat) || rawPat == "*")
+                        continue;
+                    string normPat = rawPat.Replace('/', '+');
+                    var hits = new List<string>();
+                    foreach (string ty in asmInfo.Types)
+                    {
+                        if (string.IsNullOrEmpty(ty) || ty.Contains('<'))
+                            continue;
+                        string normTy = ty.Replace('/', '+');
+                        if (MatchesSimpleWildcard(normTy, normPat))
+                            hits.Add(normTy);
+                    }
+                    hits.Sort(StringComparer.Ordinal);
+                    patMap[rawPat] = hits;
+                }
+                if (patMap.Count > 0)
+                    response.ExpandedLinkXmlTypes[kv.Key] = patMap;
+            }
+        }
+
         // Preserve sibling concrete subclasses of non-system, non-Unity, non-generic abstract base
         // classes where at least one concrete subclass is explicitly marked `[Preserve]` (e.g.
         // reflection-discovered AOT registration or serializer converter hierarchies).
@@ -1587,6 +1621,36 @@ public static class BuildCallbacksHost
         public bool IsEnum;
         public bool IsUserStruct;
         public bool IsPrimitive;
+    }
+
+    static bool MatchesSimpleWildcard(string text, string pattern)
+    {
+        int ti = 0, pi = 0, starPi = -1, starTi = 0;
+        while (ti < text.Length)
+        {
+            if (pi < pattern.Length && pattern[pi] == text[ti])
+            {
+                pi++;
+                ti++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starPi = pi++;
+                starTi = ti;
+            }
+            else if (starPi >= 0)
+            {
+                pi = starPi + 1;
+                ti = ++starTi;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (pi < pattern.Length && pattern[pi] == '*')
+            pi++;
+        return pi == pattern.Length;
     }
 
     static void CollectOdinSerializerRdTypes(
