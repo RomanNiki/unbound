@@ -152,6 +152,7 @@ mod app_loop {
     struct UnboundAndroidApp {
         android_app: AndroidApp,
         manifest: AndroidPackManifest,
+        prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
         window: Option<Arc<Window>>,
         renderer: Option<AndroidUnifiedRenderer>,
         managed: Option<AndroidManagedHost>,
@@ -166,10 +167,15 @@ mod app_loop {
     }
 
     impl UnboundAndroidApp {
-        fn new(android_app: AndroidApp, manifest: AndroidPackManifest) -> Self {
+        fn new(
+            android_app: AndroidApp,
+            manifest: AndroidPackManifest,
+            prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+        ) -> Self {
             Self {
                 android_app,
                 manifest,
+                prefetched_extract,
                 window: None,
                 renderer: None,
                 managed: None,
@@ -280,6 +286,7 @@ mod app_loop {
                             renderer.gpu_identity(),
                             w,
                             h,
+                            self.prefetched_extract.take(),
                         ) {
                             Ok(host) => {
                                 crate::android_log_info("Unbound: managed runtime booted");
@@ -539,6 +546,8 @@ mod app_loop {
             manifest.native_plugins.len(),
         ));
 
+        let prefetched_extract = (!manifest.managed_assemblies.is_empty())
+            .then(|| crate::managed_host::spawn_payload_extract(app.clone(), manifest.clone()));
         let app_clone = app.clone();
         let event_loop = match EventLoop::builder().with_android_app(app).build() {
             Ok(el) => el,
@@ -550,7 +559,7 @@ mod app_loop {
             }
         };
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut handler = UnboundAndroidApp::new(app_clone, manifest);
+        let mut handler = UnboundAndroidApp::new(app_clone, manifest, prefetched_extract);
         if let Err(err) = event_loop.run_app(&mut handler) {
             crate::android_log_error(&format!("Unbound: Android event loop error: {err}"));
         }

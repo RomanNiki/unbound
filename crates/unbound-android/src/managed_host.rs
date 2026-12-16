@@ -2714,6 +2714,16 @@ mod android_coreclr {
         None
     }
 
+    /// Starts extracting the APK's upfront payload (BCL/UnityEngine/game DLLs and ProjectSettings)
+    /// on a background thread so extraction overlaps with `AndroidUnifiedRenderer::new` GPU and
+    /// shader bundle initialization during cold launch.
+    pub(crate) fn spawn_payload_extract(
+        app: AndroidApp,
+        manifest: AndroidPackManifest,
+    ) -> std::thread::JoinHandle<Result<PathBuf>> {
+        std::thread::spawn(move || extract_apk_payload(&app, &manifest))
+    }
+
     fn extract_apk_payload(app: &AndroidApp, manifest: &AndroidPackManifest) -> Result<PathBuf> {
         let t0 = std::time::Instant::now();
         super::set_android_app_handle(app);
@@ -2877,11 +2887,18 @@ mod android_coreclr {
             gpu: &AndroidGpuIdentity,
             screen_width: u32,
             screen_height: u32,
+            prefetched_extract: Option<std::thread::JoinHandle<Result<PathBuf>>>,
         ) -> Result<Self> {
             prepare_thread();
             crate::jni_bridge::ensure_looper_prepared();
             configure_android_tls_certs();
-            let data_dir = extract_apk_payload(app, manifest)?;
+            let data_dir = match prefetched_extract {
+                Some(handle) => match handle.join() {
+                    Ok(res) => res?,
+                    Err(_) => extract_apk_payload(app, manifest)?,
+                },
+                None => extract_apk_payload(app, manifest)?,
+            };
             let managed_dir = data_dir.join("managed");
             let facade_dir = data_dir.join("facades");
 
@@ -3232,6 +3249,8 @@ mod android_coreclr {
 
 #[cfg(target_os = "android")]
 pub use android_coreclr::AndroidManagedHost;
+#[cfg(target_os = "android")]
+pub(crate) use android_coreclr::spawn_payload_extract;
 
 #[cfg(test)]
 mod tests {
