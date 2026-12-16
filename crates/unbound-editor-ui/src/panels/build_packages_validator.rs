@@ -6,170 +6,255 @@ use crate::{
     theme::Theme,
     widgets::{self, IconKind},
 };
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Margin, RichText, Sense, Stroke, Ui, vec2};
 use serde_json::Value;
 
 // ── Package Manager ──────────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    Project,
+    Direct,
+    Indirect,
+    Local,
+    Git,
+}
+
+impl Category {
+    const ALL: [Self; 5] = [
+        Self::Project,
+        Self::Direct,
+        Self::Indirect,
+        Self::Local,
+        Self::Git,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Project => "In Project",
+            Self::Direct => "Direct",
+            Self::Indirect => "Indirect",
+            Self::Local => "Local",
+            Self::Git => "Git",
+        }
+    }
+    fn matches(self, row: &PackageRow) -> bool {
+        match self {
+            Self::Project => true,
+            Self::Direct => row.direct,
+            Self::Indirect => !row.direct,
+            Self::Local => matches!(row.source.as_str(), "embedded" | "local" | "local-tarball"),
+            Self::Git => row.source == "git",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PackageBrowser {
+    rows: Vec<PackageRow>,
+    filtered: Vec<usize>,
+    selected: Option<usize>,
+    category: Category,
+    counts: [usize; 5],
+    search: String,
+}
+
+impl PackageBrowser {
+    pub(crate) fn update(&mut self, data: &Value) {
+        let rows: Vec<_> = data["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r["isBuiltInModule"] != true
+                    && r["source"] != "builtin"
+                    && r["name"].as_str().is_some_and(|s| !s.is_empty())
+            })
+            .map(parse_package_row)
+            .collect();
+        self.selected = self
+            .selected
+            .and_then(|i| rows.iter().position(|row| row.name == self.rows[i].name));
+        self.rows = rows;
+        self.counts =
+            Category::ALL.map(|cat| self.rows.iter().filter(|row| cat.matches(row)).count());
+        if self.counts[self.category as usize] == 0 {
+            self.category = Category::Project;
+        }
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let query = self.search.trim().to_lowercase();
+        self.filtered.clear();
+        self.filtered
+            .extend(self.rows.iter().enumerate().filter_map(|(i, r)| {
+                (self.category.matches(r) && r.keywords.contains(&query)).then_some(i)
+            }));
+        if !self.selected.is_some_and(|i| self.filtered.contains(&i)) {
+            self.selected = self.filtered.first().copied();
+        }
+    }
+
+    fn categories(&mut self, ui: &mut Ui, rail: bool) {
+        for cat in Category::ALL {
+            let n = self.counts[cat as usize];
+            if n == 0 && cat != Category::Project {
+                continue;
+            }
+            if rail && cat == Category::Direct && !self.rows.is_empty() {
+                ui.add_space(10.);
+                ui.weak("Dependencies");
+            }
+            if ui
+                .selectable_value(&mut self.category, cat, format!("{}   {n}", cat.label()))
+                .changed()
+            {
+                self.filter();
+            }
+        }
+    }
+
+    fn details(&self, ui: &mut Ui, theme: &Theme) {
+        let Some(i) = self.selected else { return };
+        let row = &self.rows[i];
+        egui::ScrollArea::vertical()
+            .id_salt("package_details")
+            .show(ui, |ui| {
+                ui.heading(&row.display_name);
+                ui.monospace(&row.name);
+                ui.add_space(8.);
+                ui.separator();
+                for (label, value) in [("Version", &row.version), ("Source", &row.source)] {
+                    ui.horizontal_top(|ui| {
+                        ui.add_sized(
+                            [72., 22.],
+                            egui::Label::new(RichText::new(label).color(theme.text_3)),
+                        );
+                        ui.monospace(value);
+                    });
+                }
+                ui.add_space(8.);
+                ui.label(&row.description);
+            });
+    }
+}
+
 pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
-    let theme = state.theme.clone();
-    let pkg_root = state.packages_raw.clone();
-
-    let packages: Vec<PackageRow> = pkg_root
-        .get("packages")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().map(parse_package_row).collect())
-        .unwrap_or_default();
-
-    let query = state.package_search.trim().to_ascii_lowercase();
-    let filtered: Vec<&PackageRow> = packages
-        .iter()
-        .filter(|p| {
-            query.is_empty()
-                || p.name.to_ascii_lowercase().contains(&query)
-                || p.display_name.to_ascii_lowercase().contains(&query)
-                || p.source.to_ascii_lowercase().contains(&query)
-                || p.description.to_ascii_lowercase().contains(&query)
-        })
-        .collect();
-
-    // Header Bar
+    let theme = &state.theme;
+    let model = &mut state.package_browser;
+    let rail = ui.available_width() >= 750.;
+    let split = ui.available_width() >= 540.;
     egui::Frame::NONE
         .fill(theme.chrome)
-        .stroke(Stroke::new(1.0, theme.border))
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                widgets::icon_widget(ui, 14.0, IconKind::Cube, theme.text_2);
-                ui.label(
-                    RichText::new("Package Manager")
-                        .size(12.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                widgets::pill_badge(
-                    ui,
-                    theme.panel_alt,
-                    theme.text_2,
-                    theme.border,
-                    &format!("{} / {}", filtered.len(), packages.len()),
-                    true,
-                );
-                ui.add_space(6.0);
-                let search_w = (ui.available_width() - 80.0).clamp(110.0, 260.0);
-                ui.allocate_ui(vec2(search_w, 22.0), |ui| {
-                    widgets::search_field(
-                        ui,
-                        &theme,
-                        &mut state.package_search,
-                        "Filter packages...",
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Refresh").size(11.0).color(theme.text),
-                            )
-                            .fill(theme.elevated)
-                            .stroke(Stroke::new(1.0, theme.border_strong))
-                            .corner_radius(theme.small_radius()),
-                        )
-                        .clicked()
-                    {
-                        bridge.request_native(NativeGuiRequest::PackagesList);
-                    }
+                if ui.button("Refresh").clicked() {
+                    bridge.request_native(NativeGuiRequest::PackagesList);
+                }
+                if widgets::search_field(ui, theme, &mut model.search, "Search in project") {
+                    model.filter();
+                }
+            });
+            if !rail {
+                ui.horizontal_wrapped(|ui| model.categories(ui, false));
+            }
+        });
+    if rail {
+        egui::Panel::left("package_sources")
+            .exact_size(166.)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.bg)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    model.categories(ui, true)
                 });
             });
+    }
+    if model.filtered.is_empty() {
+        ui.add_space(16.);
+        ui.vertical_centered(|ui| {
+            ui.weak(if model.rows.is_empty() {
+                "No project packages loaded. Choose Refresh to check the project."
+            } else {
+                "No packages match this filter."
+            });
         });
-
-    egui::ScrollArea::vertical()
-        .id_salt("package_manager_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    if filtered.is_empty() {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(if packages.is_empty() {
-                                    "No packages loaded yet. Click Refresh to query Packages/manifest.json."
-                                } else {
-                                    "No packages match your search."
-                                })
-                                .size(11.5)
-                                .color(theme.text_3),
-                            );
-                        });
-                        return;
+        return;
+    }
+    let list = |ui: &mut Ui, model: &mut PackageBrowser| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("package_list")
+            .show_rows(ui, 36., model.filtered.len(), |ui, range| {
+                for &i in &model.filtered[range] {
+                    let row = &model.rows[i];
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                    if response.clicked() {
+                        model.selected = Some(i);
                     }
-
-                    for pkg in filtered {
-                        let (badge_bg, badge_fg) = source_badge_colors(&pkg.source, &theme);
-                        egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&pkg.display_name)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(theme.text),
-                                    );
-                                    if !pkg.version.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!("v{}", pkg.version))
-                                                .size(10.5)
-                                                .monospace()
-                                                .color(theme.text_2),
-                                        );
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            widgets::pill_badge(
-                                                ui,
-                                                badge_bg,
-                                                badge_fg,
-                                                badge_fg.linear_multiply(0.55),
-                                                &pkg.source,
-                                                true,
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.label(
-                                    RichText::new(&pkg.name)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(theme.text_3),
-                                );
-                                if !pkg.description.is_empty() {
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(&pkg.description)
-                                            .size(11.0)
-                                            .color(theme.text_2),
-                                    );
-                                }
-                            });
+                    if model.selected == Some(i) || response.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            0,
+                            if model.selected == Some(i) {
+                                theme.selected
+                            } else {
+                                theme.hover
+                            },
+                        );
                     }
-                });
-        });
+                    let mut content = rect.shrink2(vec2(10., 3.));
+                    if content.width() > 220. && row.version.len() <= 12 {
+                        ui.painter().text(
+                            content.right_center(),
+                            egui::Align2::RIGHT_CENTER,
+                            &row.version,
+                            egui::FontId::monospace(11.),
+                            theme.text_3,
+                        );
+                        content.max.x -= 88.;
+                    }
+                    ui.put(
+                        content,
+                        egui::Label::new(&row.display_name)
+                            .truncate()
+                            .selectable(false),
+                    );
+                    response.on_hover_text(&row.name);
+                }
+            });
+    };
+    if split {
+        egui::Panel::left("packages")
+            .exact_size((ui.available_width() * 0.43).clamp(230., 440.))
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(theme.panel))
+            .show(ui, |ui| list(ui, model));
+    } else {
+        ui.allocate_ui(
+            vec2(ui.available_width(), (ui.available_height() * 0.5).max(72.)),
+            |ui| list(ui, model),
+        );
+        ui.separator();
+    }
+    egui::Frame::NONE
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| model.details(ui, theme));
 }
 
 // ── Scene Validator ──────────────────────────────────────────────────────────────────────────────
 
 pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
-    let report = state.validation_report_raw.clone();
+    let report = &state.validation_report_raw;
 
     let has_report = !report.is_null();
     let error_count = report
@@ -180,11 +265,7 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         .get("warningCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let issues: Vec<ValidationIssue> = report
-        .get("issues")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().map(parse_validation_issue).collect())
-        .unwrap_or_default();
+    let issues = &state.validation_issues;
     let info_count = issues
         .iter()
         .filter(|i| i.severity.eq_ignore_ascii_case("info"))
@@ -213,7 +294,6 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                     .clicked()
                 {
                     bridge.request_native(NativeGuiRequest::SceneValidate);
-                    state.toast("Running scene validation...");
                 }
 
                 ui.separator();
@@ -256,164 +336,44 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
             });
         });
 
-    let filter_lower = state.validator_severity_filter.to_ascii_lowercase();
-    let visible_issues: Vec<&ValidationIssue> = issues
-        .iter()
-        .filter(|issue| filter_lower == "all" || issue.severity.eq_ignore_ascii_case(&filter_lower))
-        .collect();
-
-    let mut select_target_path: Option<String> = None;
-
-    egui::ScrollArea::vertical()
-        .id_salt("scene_validator_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    if !has_report {
-                        ui.add_space(28.0);
-                        ui.vertical_centered(|ui| {
-                            widgets::icon_widget(ui, 26.0, IconKind::Info, theme.text_3);
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("No Validation Report Yet")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme.text_2),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Click \"Run Validation\" to scan open scenes for missing scripts, broken references, and configuration issues.",
-                                )
-                                .size(11.0)
-                                .color(theme.text_3),
-                            );
-                        });
-                        return;
+    let mut select_target_path = None;
+    let filter = &state.validator_severity_filter;
+    let matches = |issue: &&ValidationIssue| {
+        filter.eq_ignore_ascii_case("all") || issue.severity.eq_ignore_ascii_case(filter)
+    };
+    egui::ScrollArea::vertical().id_salt("scene_validator_scroll").show(ui,|ui|{
+        ui.add_space(8.);
+        if !has_report {ui.weak("Run Validation to check open scenes for missing scripts and broken references.");return}
+        if issues.is_empty() {ui.colored_label(theme.sem_ok,"Scene Valid — 0 issues found.");return}
+        if !issues.iter().any(|i|matches(&i)) {ui.weak("No issues match the selected severity filter.");return}
+        let wide=ui.available_width()>=640.;
+        for issue in issues.iter().filter(matches) {
+            let (ink,icon)=if issue.severity.eq_ignore_ascii_case("error"){(theme.sem_err,IconKind::Error)}
+                else if issue.severity.eq_ignore_ascii_case("warning"){(theme.sem_warn,IconKind::Warning)}
+                else {(theme.sem_prefab,IconKind::Info)};
+            let has_go=!issue.game_object_path.is_empty();
+            let body=egui::Frame::NONE.inner_margin(Margin::symmetric(10,5)).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui|{
+                    widgets::icon_widget(ui,16.,icon,ink);
+                    ui.add_sized([if wide {160.} else {92.},22.],egui::Label::new(RichText::new(&issue.code).monospace().color(ink)).truncate()).on_hover_text(&issue.code);
+                    if wide {
+                        ui.add_sized([ui.available_width()*0.52,22.],egui::Label::new(&issue.game_object_path).truncate()).on_hover_text(&issue.game_object_path);
                     }
-
-                    if visible_issues.is_empty() {
-                        egui::Frame::NONE
-                            .fill(theme.sem_ok_bg)
-                            .stroke(Stroke::new(1.0, theme.sem_ok.linear_multiply(0.55)))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    widgets::icon_widget(ui, 16.0, IconKind::Info, theme.sem_ok);
-                                    ui.label(
-                                        RichText::new(if issues.is_empty() {
-                                            "Scene Valid — 0 issues found."
-                                        } else {
-                                            "No issues match the selected severity filter."
-                                        })
-                                        .size(12.0)
-                                        .strong()
-                                        .color(theme.sem_ok),
-                                    );
-                                });
-                            });
-                        return;
-                    }
-
-                    for issue in visible_issues {
-                        let (stripe_col, bg_col, icon) =
-                            match issue.severity.to_ascii_lowercase().as_str() {
-                                "error" => (theme.sem_err, theme.sem_err_bg, IconKind::Error),
-                                "warning" => (theme.sem_warn, theme.sem_warn_bg, IconKind::Warning),
-                                _ => (theme.sem_prefab, theme.sem_prefab_bg, IconKind::Info),
-                            };
-                        let has_go = !issue.game_object_path.is_empty();
-
-                        let resp = egui::Frame::NONE
-                            .fill(theme.panel_alt)
-                            .stroke(Stroke::new(1.0, theme.border))
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin {
-                                left: 12,
-                                right: 10,
-                                top: 7,
-                                bottom: 7,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    widgets::icon_widget(ui, 14.0, icon, stripe_col);
-                                    widgets::pill_badge(
-                                        ui,
-                                        bg_col,
-                                        stripe_col,
-                                        stripe_col.linear_multiply(0.5),
-                                        &issue.code,
-                                        true,
-                                    );
-                                    if has_go {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("Click to Select")
-                                                        .size(10.0)
-                                                        .color(theme.text_3),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
-                                ui.add_space(3.0);
-                                ui.label(
-                                    RichText::new(&issue.message)
-                                        .size(11.5)
-                                        .color(theme.text),
-                                );
-                                if has_go || !issue.component.is_empty() || !issue.field.is_empty() {
-                                    ui.add_space(2.0);
-                                    let mut meta = Vec::new();
-                                    if has_go {
-                                        meta.push(issue.game_object_path.as_str());
-                                    }
-                                    if !issue.component.is_empty() {
-                                        meta.push(issue.component.as_str());
-                                    }
-                                    if !issue.field.is_empty() {
-                                        meta.push(issue.field.as_str());
-                                    }
-                                    ui.label(
-                                        RichText::new(meta.join(" · "))
-                                            .size(10.0)
-                                            .monospace()
-                                            .color(theme.text_3),
-                                    );
-                                }
-                            })
-                            .response
-                            .interact(if has_go { Sense::click() } else { Sense::hover() });
-
-                        // Left severity accent stripe
-                        let stripe = egui::Rect::from_min_max(
-                            pos2(resp.rect.left() + 1.0, resp.rect.top() + 2.0),
-                            pos2(resp.rect.left() + 4.5, resp.rect.bottom() - 2.0),
-                        );
-                        ui.painter()
-                            .rect_filled(stripe, CornerRadius::same(2), stripe_col);
-
-                        if has_go && resp.hovered() {
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                theme.small_radius(),
-                                Stroke::new(1.0, stripe_col.linear_multiply(0.7)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if has_go && resp.clicked() {
-                            select_target_path = Some(issue.game_object_path.clone());
-                        }
-                    }
+                    ui.add(egui::Label::new(&issue.component).truncate()).on_hover_text(&issue.component);
                 });
-        });
+                if !wide && has_go {ui.weak(&issue.game_object_path);}
+                if !issue.field.is_empty(){ui.monospace(&issue.field);}
+                ui.label(&issue.message);
+            });
+            if has_go {
+                let resp=body.response.interact(Sense::click()).on_hover_text("Select and frame object");
+                if resp.hovered(){ui.painter().rect_filled(resp.rect,0,theme.hover);}
+                if resp.clicked(){select_target_path=Some(issue.game_object_path.clone());}
+            }
+            ui.separator();
+        }
+    });
 
     if let Some(go_path) = select_target_path {
         let trimmed = go_path.trim_start_matches('/');
@@ -458,6 +418,8 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
 // ── Parsers & Helpers ────────────────────────────────────────────────────────────────────────────
 
 struct PackageRow {
+    direct: bool,
+    keywords: String,
     name: String,
     display_name: String,
     version: String,
@@ -517,6 +479,8 @@ fn parse_package_row(v: &Value) -> PackageRow {
         });
 
     PackageRow {
+        direct,
+        keywords: format!("{name} {display_name} {source} {description} {version}").to_lowercase(),
         name,
         display_name,
         version,
@@ -544,16 +508,7 @@ fn format_package_display_name(pkg_id: &str) -> String {
         .join(" ")
 }
 
-fn source_badge_colors(source: &str, theme: &Theme) -> (Color32, Color32) {
-    match source.to_ascii_lowercase().as_str() {
-        "builtin" => (theme.panel, theme.text_2),
-        "embedded" | "local" | "local-tarball" => (theme.sem_ok_bg, theme.sem_ok),
-        "git" => (theme.sem_warn_bg, theme.sem_warn),
-        _ => (theme.sem_prefab_bg, theme.sem_prefab),
-    }
-}
-
-struct ValidationIssue {
+pub(crate) struct ValidationIssue {
     severity: String,
     code: String,
     game_object_path: String,
@@ -562,7 +517,7 @@ struct ValidationIssue {
     message: String,
 }
 
-fn parse_validation_issue(v: &Value) -> ValidationIssue {
+pub(crate) fn parse_validation_issue(v: &Value) -> ValidationIssue {
     ValidationIssue {
         severity: v
             .get("severity")

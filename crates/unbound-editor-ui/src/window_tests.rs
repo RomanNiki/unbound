@@ -150,3 +150,88 @@ fn collision_matrix_square_bounds_sparse_ids_and_both_dimensions() {
         }
     }
 }
+
+#[test]
+fn package_sources_follow_the_project_and_refresh_without_stale_categories() {
+    use crate::panels::build_packages_validator::show_package_manager;
+    for width in [288., 576., 1344.] {
+        for scale in [1, 2] {
+            let mut d = Dock::new(show_package_manager, width, scale);
+            d.app.apply_native_response(NativeGuiResponse::PackagesList{data:json!({"packages":[
+                {"name":"tools","source":"git","direct":true,"version":"1.8.4"},
+                {"name":"geometry","source":"local","direct":false,"version":"file:../geometry"},
+                {"name":"core","source":"builtin","direct":true,"isBuiltInModule":true}
+            ]})});
+            let out = d.stable();
+            let names = collect_shape_texts(&out);
+            for text in [
+                "In Project   2",
+                "Direct   1",
+                "Indirect   1",
+                "Git   1",
+                "Local   1",
+                "Tools",
+                "Geometry",
+            ] {
+                label_rect(&out, text);
+            }
+            for text in [
+                "Unity Registry",
+                "My Assets",
+                "Services",
+                "Built-in",
+                "Core",
+            ] {
+                assert!(!names.iter().any(|s| s.contains(text)));
+            }
+            if width > 1000. && scale == 1 {
+                d.capture("packages", out);
+            }
+            d.click("Local   1");
+            let filtered = d.stable();
+            label_rect(&filtered, "Geometry");
+            assert!(!collect_shape_texts(&filtered).iter().any(|s| s == "Tools"));
+            d.click("Refresh");
+            assert!(matches!(
+                d.app.bridge.pop_native_read(),
+                Some(NativeGuiRequest::PackagesList)
+            ));
+            d.app
+                .apply_native_response(NativeGuiResponse::PackagesList {
+                    data: json!({"packages":[{"name":"tools","direct":true,"source":"git"}]}),
+                });
+            let refreshed = d.stable();
+            label_rect(&refreshed, "Tools");
+            assert!(
+                !collect_shape_texts(&refreshed)
+                    .iter()
+                    .any(|s| s.contains("Local"))
+            );
+        }
+    }
+}
+
+#[test]
+fn validator_run_filter_and_select_focus() {
+    let mut d = Dock::new(
+        crate::panels::build_packages_validator::show_scene_validator,
+        960.,
+        1,
+    );
+    d.click("Run Validation");
+    assert!(matches!(
+        d.app.bridge.pop_native_read(),
+        Some(NativeGuiRequest::SceneValidate)
+    ));
+    d.app.apply_native_response(NativeGuiResponse::SceneValidate{report:json!({"errorCount":1,"issues":[
+        {"severity":"error","gameObjectPath":"Player","code":"Missing","message":"Missing script"}
+    ]})});
+    d.click("Warnings (0)");
+    label_rect(&d.stable(), "No issues match the selected severity filter.");
+    d.click("Errors (1)");
+    d.click("Missing script");
+    assert!(matches!(d.command(),NativeGuiCommand::EditorSelectionSet{ids,..} if ids==["Player"]));
+    assert!(
+        matches!(d.command(),NativeGuiCommand::EditorCameraFocus{target_id:Some(id)} if id=="Player")
+    );
+}

@@ -1835,7 +1835,7 @@ impl EditorApp {
                     }
                 }
             }
-            NativeGuiResponse::PackagesList { data } => self.state.packages_raw = data,
+            NativeGuiResponse::PackagesList { data } => self.state.package_browser.update(&data),
             NativeGuiResponse::DynamicMenus { items } => {
                 self.state.search_cache = None;
                 self.state.dynamic_menus = items;
@@ -1940,6 +1940,12 @@ impl EditorApp {
                 }
             }
             NativeGuiResponse::SceneValidate { report } => {
+                self.state.validation_issues = report["issues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(crate::panels::build_packages_validator::parse_validation_issue)
+                    .collect();
                 self.state.validation_report_raw = report;
             }
             NativeGuiResponse::NavMeshState { data } => {
