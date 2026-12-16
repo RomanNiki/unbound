@@ -2521,7 +2521,9 @@ pub fn compress_astc_rgba(
         12 => BlockFormat::Astc12x12,
         _ => return None,
     };
-    let expected = width.max(1) as usize * height.max(1) as usize * 4;
+    let expected = (width.max(1) as usize)
+        .checked_mul(height.max(1) as usize)
+        .and_then(|px| px.checked_mul(4))?;
     if rgba.len() < expected {
         return None;
     }
@@ -4348,7 +4350,9 @@ pub fn compress_ldr_block_level(
     format: BlockFormat,
     quality: i32,
 ) -> Option<Vec<u8>> {
-    let expected = width.max(1) as usize * height.max(1) as usize * 4;
+    let expected = (width.max(1) as usize)
+        .checked_mul(height.max(1) as usize)
+        .and_then(|px| px.checked_mul(4))?;
     if rgba.len() < expected {
         return None;
     }

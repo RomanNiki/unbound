@@ -805,15 +805,25 @@ fn select_fallback_mobile_block_format(
     target_platform: i32,
     mip_count: usize,
 ) -> Option<unbound_assets::texture::BlockFormat> {
-    use unbound_assets::texture::BlockFormat;
+    use unbound_assets::texture::{BlockFormat, TextureType};
     let s = &imported.settings;
     if imported.format != unbound_assets::texture::TextureFormat::Rgba8
         || s.shape != unbound_assets::texture::TextureShape::Texture2D
         || imported.layers.max(1) != 1
+        || s.texture_type == TextureType::Cursor
         || (s.uncompressed && s.explicit_format.is_none())
     {
         return None;
     }
+
+    let auto_compressible_type = matches!(
+        s.texture_type,
+        TextureType::Default
+            | TextureType::NormalMap
+            | TextureType::Sprite
+            | TextureType::Gui
+            | TextureType::Lightmap
+    );
 
     match target_platform {
         BUILD_TARGET_IOS => {
@@ -832,7 +842,7 @@ fn select_fallback_mobile_block_format(
                 }
                 return None;
             }
-            if imported.width < 4 || imported.height < 4 {
+            if !auto_compressible_type || imported.width < 4 || imported.height < 4 {
                 return None;
             }
             let fmt = match s.compression {
@@ -845,32 +855,34 @@ fn select_fallback_mobile_block_format(
         }
         BUILD_TARGET_ANDROID => {
             // `TextureImporter` already encodes every measured Android format into
-            // `imported.blocks`. Handle two automatic compressed cases that `TextureImporter`
-            // leaves uncompressed: (a) opaque mipless NPOT multiple-of-4 textures under ETC
-            // default -> ETC2_RGB/ETC2_RGBA8; (b) mipless non-multiple-of-4 compressed textures
-            // that cannot use 4x4 ETC2 blocks -> LDR ASTC (clamping partial edge blocks).
-            if s.explicit_format.is_some() || imported.width < 4 || imported.height < 4 {
+            // `imported.blocks`. Handle two automatic mipless compressed cases that
+            // `TextureImporter` leaves uncompressed: (a) opaque mipless NPOT multiple-of-4
+            // textures under ETC default -> ETC2_RGB/ETC2_RGBA8; (b) mipless non-multiple-of-4
+            // compressed textures that cannot use 4x4 ETC2 blocks -> LDR ASTC (clamping partial
+            // edge blocks).
+            if s.explicit_format.is_some()
+                || !auto_compressible_type
+                || mip_count != 1
+                || imported.width < 4
+                || imported.height < 4
+            {
                 return None;
             }
             if imported.width % 4 == 0 && imported.height % 4 == 0 {
-                let fmt = if imported.has_alpha
-                    && s.texture_type != unbound_assets::texture::TextureType::NormalMap
-                {
+                let fmt = if imported.has_alpha && s.texture_type != TextureType::NormalMap {
                     BlockFormat::Etc2Rgba8
                 } else {
                     BlockFormat::Etc2Rgb
                 };
                 block_format_fits_2d_dimensions(fmt, imported.width, imported.height, mip_count)
                     .then_some(fmt)
-            } else if mip_count == 1 {
+            } else {
                 let fmt = match s.compression {
                     2 => BlockFormat::Astc4x4,
                     3 => BlockFormat::Astc8x8,
                     _ => BlockFormat::Astc6x6,
                 };
                 Some(fmt)
-            } else {
-                None
             }
         }
         _ => None,
@@ -930,12 +942,17 @@ fn encode_bundle_texture_payload(
     }
     let mip_count = (imported.mips.len() / image_count as usize).max(1);
 
-    // Fallback mobile compression path (iOS ASTC/ETC and Android NPOT ETC2).
+    // Fallback mobile compression path (iOS ASTC/ETC and Android NPOT ETC2/ASTC).
     if is_2d_single
         && let Some(fmt) = select_fallback_mobile_block_format(imported, target_platform, mip_count)
     {
         let quality = imported.settings.compression_quality.clamp(0, 100);
-        let mut buf = Vec::new();
+        let expected_total: usize = imported
+            .mips
+            .iter()
+            .map(|mip| expected_compressed_mip_bytes(fmt, mip.width.max(1), mip.height.max(1)))
+            .sum();
+        let mut buf = Vec::with_capacity(expected_total);
         let mut all_ok = true;
         for mip in &imported.mips {
             if let Some(encoded) = unbound_assets::texture::compress_ldr_block_level(
@@ -957,10 +974,12 @@ fn encode_bundle_texture_payload(
     }
 
     // Uncompressed fallback: use RGB24 (3) for opaque 2D LDR textures unless RGBA32 was
-    // explicitly required, otherwise RGBA32 (4) or RGBAFloat (20).
+    // explicitly required (or TextureType::Cursor, which requires RGBA32), otherwise RGBA32 (4)
+    // or RGBAFloat (20).
     let use_rgb24 = is_2d_single
         && imported.format == unbound_assets::texture::TextureFormat::Rgba8
         && !imported.has_alpha
+        && imported.settings.texture_type != unbound_assets::texture::TextureType::Cursor
         && imported.settings.format_alpha != Some(true)
         && imported.settings.explicit_format != Some(4);
     if use_rgb24 {
@@ -2475,6 +2494,83 @@ mod tests {
             Some("3")
         );
         assert_eq!(payload.len(), 32 * 32 * 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbp_texture_mobile_keeps_cursor_and_single_channel_alpha_uncompressed() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_sbp_tex_controls_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = unbound_assets::AssetCache::new(dir.join("cache"));
+
+        // 1. Opaque Cursor (textureType: 7) must remain RGBA32 (4) on both Android and iOS
+        //    even with default textureCompression: 1 and no alpha pixels.
+        let cursor_path = dir.join("cursor32.tga");
+        write_test_tga(&cursor_path, 32, 32, false);
+        let cursor_meta = "fileFormatVersion: 2\nguid: 88888888888888888888888888888888\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n  textureType: 7\n  textureShape: 1\n  npotScale: 0\n  isReadable: 1\n  sRGBTexture: 1\n  alphaSource: 1\n  alphaIsTransparency: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n";
+        fs::write(
+            PathBuf::from(format!("{}.meta", cursor_path.display())),
+            cursor_meta,
+        )
+        .unwrap();
+
+        for (target_name, target_id) in [
+            ("Android", BUILD_TARGET_ANDROID),
+            ("iPhone", BUILD_TARGET_IOS),
+        ] {
+            let imp = test_importer(target_name);
+            let (docs, payload) = synthesize_texture_and_sprites(
+                &cache,
+                &imp,
+                target_id,
+                &cursor_path,
+                "CAB-test/CAB-test.resS",
+            )
+            .unwrap();
+            let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+            assert_eq!(
+                tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+                Some("4"),
+                "Cursor must stay RGBA32 on {target_name}"
+            );
+            assert_eq!(payload.len(), 32 * 32 * 4);
+        }
+
+        // 2. SingleChannel Alpha8 (textureType: 10, singleChannelComponent: 0) with alpha
+        //    must not be forced into ETC2/ASTC on Android or iOS.
+        let alpha8_path = dir.join("alpha8_32.tga");
+        write_test_tga(&alpha8_path, 32, 32, true);
+        let alpha8_meta = "fileFormatVersion: 2\nguid: 99999999999999999999999999999999\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n  textureType: 10\n  singleChannelComponent: 0\n  textureShape: 1\n  npotScale: 0\n  isReadable: 0\n  sRGBTexture: 0\n  alphaSource: 1\n  alphaIsTransparency: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n";
+        fs::write(
+            PathBuf::from(format!("{}.meta", alpha8_path.display())),
+            alpha8_meta,
+        )
+        .unwrap();
+
+        for (target_name, target_id) in [
+            ("Android", BUILD_TARGET_ANDROID),
+            ("iPhone", BUILD_TARGET_IOS),
+        ] {
+            let imp = test_importer(target_name);
+            let (docs, payload) = synthesize_texture_and_sprites(
+                &cache,
+                &imp,
+                target_id,
+                &alpha8_path,
+                "CAB-test/CAB-test.resS",
+            )
+            .unwrap();
+            let tex_doc = docs.into_iter().find(|d| d.class_id == 28).unwrap();
+            assert_eq!(
+                tex_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+                Some("4"),
+                "SingleChannel Alpha8 must stay uncompressed RGBA32 on {target_name}"
+            );
+            assert_eq!(payload.len(), 32 * 32 * 4);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

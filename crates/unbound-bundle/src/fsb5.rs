@@ -753,6 +753,28 @@ mod tests {
             "expected IMA ADPCM SNR > 34 dB, got {snr_db:.2} dB"
         );
 
+        // Non-empty mono and boundary block frame counts (1, 64, 65).
+        for count in [1usize, 64, 65, 257] {
+            let mono: Vec<f32> = (0..count)
+                .map(|i| {
+                    let t = i as f32 / 22_050.0;
+                    (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.65
+                })
+                .collect();
+            let enc = encode_ima_adpcm(1, 22_050, &mono);
+            let info = parse(&enc, 0).unwrap();
+            assert_eq!(info.codec, Codec::ImaAdpcm);
+            assert_eq!(info.channels, 1);
+            assert_eq!(info.rate, 22_050);
+            assert_eq!(info.frames, count);
+            let dec = decode(&enc, 0).unwrap();
+            assert_eq!(dec.samples.len(), count);
+            assert!(
+                dec.samples.iter().all(|s| s.is_finite()),
+                "non-finite decoded sample for count={count}"
+            );
+        }
+
         // Empty clip edge case.
         let empty = encode_ima_adpcm(1, 22_050, &[]);
         let dec_empty = decode(&empty, 0).unwrap();
