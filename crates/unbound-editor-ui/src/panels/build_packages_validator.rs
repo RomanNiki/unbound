@@ -459,6 +459,11 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         });
 
     let mut select_target_path = None;
+    let selected_path = state
+        .active_selection_id
+        .as_deref()
+        .and_then(|id| state.find_gameobject(id))
+        .map(|go| go.path.trim_start_matches('/'));
     let filter = &state.validator_severity_filter;
     let matches = |issue: &&ValidationIssue| {
         filter.eq_ignore_ascii_case("all") || issue.severity.eq_ignore_ascii_case(filter)
@@ -480,8 +485,12 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
             if visible.peek().is_none(){
                 ui.weak("No issues match the selected severity filter.");
             }
+            if wide && visible.peek().is_some(){
+                validation_columns(ui,&theme,None,false);
+            }
             for issue in visible {
-                if issue_row(ui, &theme, issue, wide) {
+                let selected=selected_path.is_some_and(|path| !issue.game_object_path.is_empty() && path==issue.game_object_path.trim_start_matches('/'));
+                if issue_row(ui, &theme, issue, wide,selected) {
                     select_target_path = Some(issue.game_object_path.clone());
                 }
                 ui.separator();
@@ -535,50 +544,117 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
     }
 }
 
-fn issue_row(ui: &mut Ui, theme: &Theme, issue: &ValidationIssue, wide: bool) -> bool {
-    let (ink, icon) = if issue.severity.eq_ignore_ascii_case("error") {
+fn severity_style(theme: &Theme, issue: &ValidationIssue) -> (Color32, IconKind) {
+    if issue.severity.eq_ignore_ascii_case("error") {
         (theme.sem_err, IconKind::Error)
     } else if issue.severity.eq_ignore_ascii_case("warning") {
         (theme.sem_warn, IconKind::Warning)
     } else {
         (theme.sem_prefab, IconKind::Info)
+    }
+}
+fn validation_columns(
+    ui: &mut Ui,
+    theme: &Theme,
+    issue: Option<&ValidationIssue>,
+    selected: bool,
+) -> egui::Response {
+    let fill = if issue.is_none() {
+        theme.chrome
+    } else if selected {
+        theme.selected
+    } else {
+        Color32::TRANSPARENT
     };
-    let has_go = !issue.game_object_path.is_empty();
-    let body = egui::Frame::NONE
+    egui::Frame::NONE
+        .fill(fill)
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let w = (ui.available_width() - 152.).max(0.);
             ui.horizontal(|ui| {
-                widgets::icon_widget(ui, 16., icon, ink);
-                let code = RichText::new(&issue.code).monospace().color(ink);
-                ui.add_sized(
-                    [if wide { 160. } else { 92. }, 22.],
-                    egui::Label::new(code).truncate(),
-                )
-                .on_hover_text(&issue.code);
-                if wide {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let fields = if let Some(row) = issue {
+                    let (ink, icon) = severity_style(theme, row);
+                    widgets::icon_widget(ui, 16., icon, ink);
                     ui.add_sized(
-                        [ui.available_width() * 0.52, 22.],
-                        egui::Label::new(&issue.game_object_path).truncate(),
-                    )
-                    .on_hover_text(&issue.game_object_path);
+                        [92., 26.],
+                        egui::Label::new(RichText::new(&row.severity).color(ink)).truncate(),
+                    );
+                    [&row.message[..], &row.game_object_path, &row.component]
+                } else {
+                    ui.add_sized(
+                        [116., 26.],
+                        egui::Label::new(crate::theme::heading("Severity")),
+                    );
+                    ["Issue", "Object", "Component"]
+                };
+                for (name, ratio) in fields.into_iter().zip([0.4, 0.32, 0.28]) {
+                    let text = if issue.is_some() {
+                        RichText::new(name).color(theme.text)
+                    } else {
+                        crate::theme::heading(name)
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(w * ratio, 26.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(text).truncate())
+                                .on_hover_text(name);
+                        },
+                    );
                 }
-                ui.add(egui::Label::new(&issue.component).truncate())
-                    .on_hover_text(&issue.component);
             });
-            if !wide && has_go {
-                ui.weak(&issue.game_object_path);
-            }
+        })
+        .response
+}
+
+fn issue_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    issue: &ValidationIssue,
+    wide: bool,
+    selected: bool,
+) -> bool {
+    let (ink, icon) = severity_style(theme, issue);
+    let has_go = !issue.game_object_path.is_empty();
+    let body = if wide {
+        validation_columns(ui, theme, Some(issue), selected).on_hover_ui(|ui| {
+            ui.monospace(&issue.code);
             if !issue.field.is_empty() {
                 ui.monospace(&issue.field);
             }
             ui.label(&issue.message);
-        });
+        })
+    } else {
+        egui::Frame::NONE
+            .fill(if selected {
+                theme.selected
+            } else {
+                Color32::TRANSPARENT
+            })
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    widgets::icon_widget(ui, 16., icon, ink);
+                    ui.label(RichText::new(&issue.code).monospace().color(ink));
+                    ui.label(&issue.component);
+                });
+                if has_go {
+                    ui.weak(&issue.game_object_path);
+                }
+                if !issue.field.is_empty() {
+                    ui.monospace(&issue.field);
+                }
+                ui.label(&issue.message);
+            })
+            .response
+    };
     if !has_go {
         return false;
     }
     let resp = body
-        .response
         .interact(Sense::click())
         .on_hover_text("Select and frame object");
     if resp.hovered() {

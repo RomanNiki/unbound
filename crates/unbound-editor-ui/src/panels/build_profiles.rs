@@ -116,7 +116,7 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                 .auto_shrink([false, false])
                 .id_salt("platform_settings")
                 .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(900.));
+                    ui.set_max_width(ui.available_width().min(1380.));
                     ui.spacing_mut().item_spacing.y = 9.;
                     if !wide {
                         platform_select(ui, &t, &mut s.build_selected_platform);
@@ -152,11 +152,23 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge) {
                         ui.colored_label(t.text_2, "Return to Edit mode to change build settings.");
                     }
                     ui.add_enabled_ui(editable, |ui| {
-                        settings_card(ui, &t, "Scene List", |ui| scene_list(ui, &t, s, b));
-                        settings_card(ui, &t, "Player Settings", |ui| {
-                            platform_defines(ui, &t, s, b)
-                        });
-                        settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s));
+                        let scene_settings = |ui: &mut Ui, s: &mut EditorState| {
+                            settings_card(ui, &t, "Scene List", |ui| scene_list(ui, &t, s, b));
+                            settings_card(ui, &t, "Player Settings", |ui| {
+                                platform_defines(ui, &t, s, b)
+                            });
+                        };
+                        if ui.available_width() >= 960. {
+                            ui.columns(2, |cols| {
+                                scene_settings(&mut cols[0], s);
+                                settings_card(&mut cols[1], &t, "Build Settings", |ui| {
+                                    build_options(ui, &t, s)
+                                });
+                            });
+                        } else {
+                            scene_settings(ui, s);
+                            settings_card(ui, &t, "Build Settings", |ui| build_options(ui, &t, s));
+                        }
                     });
                     if s.build_job.is_some()
                         && ui

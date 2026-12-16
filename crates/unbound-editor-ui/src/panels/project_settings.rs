@@ -1066,7 +1066,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
         widgets::property_row(ui, theme, "Shadows", false, |ui| {
             egui::ComboBox::from_id_salt("ps_q_shadows")
                 .selected_text(&shadows_str)
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for opt in ["Disable", "HardOnly", "All"] {
                         if ui.selectable_label(shadows_str == opt, opt).clicked() {
@@ -1085,7 +1085,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
         widgets::property_row(ui, theme, "Shadow Resolution", false, |ui| {
             egui::ComboBox::from_id_salt("ps_q_shadow_res")
                 .selected_text(&shadow_res_str)
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for opt in ["Low", "Medium", "High", "VeryHigh"] {
                         if ui.selectable_label(shadow_res_str == opt, opt).clicked() {
@@ -1123,7 +1123,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
         widgets::property_row(ui, theme, "Shadow Cascades", false, |ui| {
             egui::ComboBox::from_id_salt("ps_q_cascades")
                 .selected_text(format!("{shadow_cascades}"))
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for opt in [1, 2, 4] {
                         if ui
@@ -1151,7 +1151,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
             };
             egui::ComboBox::from_id_salt("ps_q_vsync")
                 .selected_text(label)
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for (val, text) in [
                         (0, "Don't Sync"),
@@ -1181,7 +1181,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
             };
             egui::ComboBox::from_id_salt("ps_q_aa")
                 .selected_text(label)
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for (val, text) in [
                         (0, "Disabled"),
@@ -1205,7 +1205,7 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
         widgets::property_row(ui, theme, "Anisotropic Textures", false, |ui| {
             egui::ComboBox::from_id_salt("ps_q_aniso")
                 .selected_text(&aniso_str)
-                .width(160.0)
+                .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for opt in ["Disable", "Enable", "ForceEnable"] {
                         if ui.selectable_label(aniso_str == opt, opt).clicked() {
