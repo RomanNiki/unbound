@@ -4155,18 +4155,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn coreclr_signal_guard_restores_preempted_handler_and_skips_default() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static MOCK_TAG: AtomicUsize = AtomicUsize::new(0);
+
+        #[inline(never)]
         extern "C" fn mock_coreclr_handler(
             _sig: libc::c_int,
             _info: *mut libc::siginfo_t,
             _ctx: *mut libc::c_void,
         ) {
+            MOCK_TAG.fetch_add(1, Ordering::SeqCst);
         }
+        #[inline(never)]
         extern "C" fn mock_sdk_handler(
             _sig: libc::c_int,
             _info: *mut libc::siginfo_t,
             _ctx: *mut libc::c_void,
         ) {
+            MOCK_TAG.fetch_add(2, Ordering::SeqCst);
         }
+        assert_eq!(std::hint::black_box(MOCK_TAG.load(Ordering::SeqCst)), 0);
+        assert_ne!(
+            mock_coreclr_handler as *const () as usize,
+            mock_sdk_handler as *const () as usize
+        );
 
         struct RestoreSig(libc::c_int, libc::sigaction);
         impl Drop for RestoreSig {
