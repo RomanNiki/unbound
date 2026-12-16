@@ -634,7 +634,8 @@ namespace UnityEngine.Tests
             using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
             {
                 ScriptedImporterArtifactCache.RecordSourcePath(missingSubGraphPath);
-                ScriptedImporterArtifactCache.RecordImportError();
+                var ctx = new AssetImportContext(info.Path);
+                ctx.LogImportError("missing dependency");
                 ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             }
             Assert.Equal(1, ScriptedImporterArtifactCache.Saves);

@@ -552,7 +552,6 @@ namespace UnityEditor.AssetImporters
 
         public void LogImportError(string msg, Object obj = null)
         {
-            ScriptedImporterArtifactCache.RecordImportError();
             Debug.LogError($"{assetPath}: {msg}", obj);
         }
 

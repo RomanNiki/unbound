@@ -85,7 +85,6 @@ namespace Unbound.Runtime
             internal readonly HashSet<string> CustomDependencies = new HashSet<string>(StringComparer.Ordinal);
             internal readonly HashSet<string> OutputFiles = new HashSet<string>(StringComparer.Ordinal);
             internal readonly List<(string Message, Object Context)> Warnings = new List<(string, Object)>();
-            internal bool HasError;
             internal bool HasUnhandledException;
 
             internal DependencyRecorder(string selfGuid, string selfPath)
@@ -168,12 +167,6 @@ namespace Unbound.Runtime
         {
             if (!IsRecording || string.IsNullOrEmpty(fileName)) return;
             s_Recorders.Peek().OutputFiles.Add(fileName);
-        }
-
-        internal static void RecordImportError()
-        {
-            if (!IsRecording) return;
-            s_Recorders.Peek().HasError = true;
         }
 
         internal static void RecordUnhandledException()

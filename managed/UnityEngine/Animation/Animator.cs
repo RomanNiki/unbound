@@ -271,8 +271,6 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_runtimeAnimatorController"); return m_Controller; }
             set
             { MainThreadCheck.Check("set_runtimeAnimatorController");
-                Unbound.Runtime.MissingReferences.Clear(this, "m_Controller");
-                if (m_Controller == value) return;
                 // An override controller with nothing to override is refused; the Animator keeps
                 // its controller (Unity 6000.0.71f1, tests/projects/gameinterop animator.runtime_invalid.*).
                 if (value is AnimatorOverrideController empty && empty.runtimeAnimatorController == null)
@@ -280,6 +278,8 @@ namespace UnityEngine
                     Debug.LogError(AnimatorErrors.EmptyOverrideAssigned(empty.name), this);
                     return;
                 }
+                Unbound.Runtime.MissingReferences.Clear(this, "m_Controller");
+                if (m_Controller == value) return;
                 ResetBindings();
                 if (m_HasControllerGraph)
                 {

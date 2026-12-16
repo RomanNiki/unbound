@@ -2622,20 +2622,32 @@ namespace Unbound.Runtime
         {
             if (!s_AnyRecorded || source is null || dest is null || ReferenceEquals(source, dest))
                 return;
-            if (!s_Unresolved.TryGetValue(source, out var srcMap))
-                return;
-            KeyValuePair<string, ObjectRef>[] snapshot;
-            lock (srcMap)
+            KeyValuePair<string, ObjectRef>[] snapshot = null;
+            if (s_Unresolved.TryGetValue(source, out var srcMap))
             {
-                if (srcMap.Count == 0) return;
-                snapshot = new KeyValuePair<string, ObjectRef>[srcMap.Count];
-                int idx = 0;
-                foreach (var kv in srcMap) snapshot[idx++] = kv;
+                lock (srcMap)
+                {
+                    if (srcMap.Count > 0)
+                    {
+                        snapshot = new KeyValuePair<string, ObjectRef>[srcMap.Count];
+                        int idx = 0;
+                        foreach (var kv in srcMap) snapshot[idx++] = kv;
+                    }
+                }
+            }
+            if (snapshot == null)
+            {
+                if (s_Unresolved.TryGetValue(dest, out var existing))
+                    lock (existing) existing.Clear();
+                return;
             }
             var dstMap = s_Unresolved.GetOrCreateValue(dest);
             lock (dstMap)
+            {
+                dstMap.Clear();
                 for (int i = 0; i < snapshot.Length; i++)
                     dstMap[snapshot[i].Key] = snapshot[i].Value;
+            }
             s_AnyRecorded = true;
         }
     }

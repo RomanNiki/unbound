@@ -1288,6 +1288,44 @@ namespace UnityEngine.Tests
                 Assert.Contains($"m_Avatar: {{fileID: 9000000, guid: {missingAvatarGuid}, type: 3}}", animWritten);
                 Assert.Contains($"m_Controller: {{fileID: 9100000, guid: {missingCtrlGuid}, type: 2}}", animWritten);
 
+                // Control: refused assignment of an empty AnimatorOverrideController keeps m_Controller's missing ref.
+                var emptyOverride = new AnimatorOverrideController();
+                try
+                {
+                    animator.runtimeAnimatorController = emptyOverride;
+                    var animAfterRefused = new System.Text.StringBuilder();
+                    animator.WriteSerialized(new UnityYamlWriter.Writer(animAfterRefused, ids));
+                    Assert.Contains($"m_Controller: {{fileID: 9100000, guid: {missingCtrlGuid}, type: 2}}", animAfterRefused.ToString());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(emptyOverride);
+                }
+
+                // Control: CopyFrom onto an existing component clears stale missing refs when the source has none.
+                var cleanGo = new GameObject("CleanSource");
+                var targetGo = new GameObject("TargetComponent");
+                try
+                {
+                    var cleanMf = cleanGo.AddComponent<MeshFilter>();
+                    var targetMf = targetGo.AddComponent<MeshFilter>();
+                    targetMf.CopyFrom(mf, o => o);
+                    var copiedOut = new System.Text.StringBuilder();
+                    targetMf.WriteSerialized(new UnityYamlWriter.Writer(copiedOut, ids));
+                    Assert.Contains($"m_Mesh: {{fileID: 4300000, guid: {missingMeshGuid}, type: 3}}", copiedOut.ToString());
+
+                    targetMf.CopyFrom(cleanMf, o => o);
+                    var clearedOut = new System.Text.StringBuilder();
+                    targetMf.WriteSerialized(new UnityYamlWriter.Writer(clearedOut, ids));
+                    Assert.DoesNotContain(missingMeshGuid, clearedOut.ToString());
+                    Assert.Contains("m_Mesh: {fileID: 0}", clearedOut.ToString());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(targetGo);
+                    Object.DestroyImmediate(cleanGo);
+                }
+
                 // Controls: explicit programmatic mutation clears the preserved unresolved references.
                 mr.sharedMaterials = new Material[] { null };
                 mf.sharedMesh = null;

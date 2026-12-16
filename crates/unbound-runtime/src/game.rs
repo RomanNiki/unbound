@@ -625,7 +625,7 @@ impl Game {
     ) -> Result<Self> {
         let mut project = project.clone();
         apply_define_overrides(&mut project.settings);
-        let (plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
+        let (mut plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
         let runtime = ManagedRuntime::start()?;
         let runtime_state = state::initialize_with_db(&project, db)?;
         // Play-mode sessions pack the atlases (sprite_atlases); an Edit-mode session can enter
@@ -649,6 +649,7 @@ impl Game {
             state::set_backend(backend);
         }
         let db = runtime_state.db();
+        let pre_start_dll_stamp = plugin_dll_stamp(&db);
         let config = crate::config::prepare_with_scan(
             &project,
             &runtime,
@@ -678,7 +679,11 @@ impl Game {
         state::save_import_cache();
         let readonly_package_scripts = filter_readonly_package_scripts(&project, &scripts);
         let packages_manifest_stamp = packages_manifest_stamp(&project);
-        let plugin_dll_stamp = plugin_dll_stamp(&state::state().db());
+        let post_start_dll_stamp = plugin_dll_stamp(&state::state().db());
+        if post_start_dll_stamp != pre_start_dll_stamp {
+            plugins = crate::prepare_plugins(&project);
+        }
+        let plugin_dll_stamp = post_start_dll_stamp;
         Ok(Self {
             runtime,
             options: options.clone(),
@@ -1162,7 +1167,7 @@ impl Game {
     /// Refreshes the native asset table, rescans the project's script graph, builds the
     /// compilation request and assembly metadata, and invokes managed `mcp-compile-reload`.
     pub fn edit_compile_and_reload(&mut self, reload: bool, force: bool) -> Result<Json> {
-        let profile = std::env::var_os("UNBOUND_PLAY_MODE_PROFILE").is_some();
+        let profile = std::env::var_os("UNBOUND_PLAY_MODE_PROFILE").is_some_and(|v| v == "1");
         let t_all = Instant::now();
         let _ = state::refresh_assets();
         let ms_refresh = t_all.elapsed().as_secs_f64() * 1000.0;
