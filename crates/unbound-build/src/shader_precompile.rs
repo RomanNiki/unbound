@@ -55,6 +55,8 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Hidden/BlitCopyWithDepth",
     "Hidden/Internal-ScreenSpaceShadows",
     "Hidden/Internal-DepthNormalsTexture",
+    "Hidden/Internal-DeferredShading",
+    "Hidden/Internal-DeferredReflections",
     "Hidden/Internal-GUITexture",
     "Hidden/Internal-GUITextureClip",
     "Hidden/Internal-GUITextureClipText",
@@ -158,8 +160,31 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
     "Hidden/Shadow2DUnshadowSprite",
 ];
 
+/// Post-Processing Stack v2 shaders included automatically whenever `com.unity.postprocessing`
+/// is installed (referenced from `PostProcessResources.asset` outside any `Resources/` folder).
+const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
+    "Hidden/PostProcessing/CopyStd",
+    "Hidden/PostProcessing/Copy",
+    "Hidden/PostProcessing/CopyStdFromDoubleWide",
+    "Hidden/PostProcessing/Uber",
+    "Hidden/PostProcessing/FinalPass",
+    "Hidden/PostProcessing/Bloom",
+    "Hidden/PostProcessing/Lut2DBaker",
+    "Hidden/PostProcessing/GrainBaker",
+    "Hidden/PostProcessing/DiscardAlpha",
+    "Hidden/PostProcessing/DeferredFog",
+    "Hidden/PostProcessing/DepthOfField",
+    "Hidden/PostProcessing/AutoExposure",
+    "Hidden/PostProcessing/MotionBlur",
+    "Hidden/PostProcessing/ScalableAO",
+    "Hidden/PostProcessing/MultiScaleVO",
+    "Hidden/PostProcessing/ScreenSpaceReflections",
+    "Hidden/PostProcessing/SubpixelMorphologicalAntialiasing",
+    "Hidden/PostProcessing/TemporalAntialiasing",
+];
+
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 14;
+const PRECOMPILE_CACHE_VERSION: u32 = 15;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -171,6 +196,10 @@ pub fn precompile_project_shaders(
         .packages
         .iter()
         .any(|p| p.name == "com.unity.render-pipelines.universal");
+    let has_postprocessing = project
+        .packages
+        .iter()
+        .any(|p| p.name == "com.unity.postprocessing");
     let linear = project_uses_linear_color_space(project);
     let active_pipeline = detect_active_pipeline(project, has_urp);
 
@@ -230,6 +259,13 @@ pub fn precompile_project_shaders(
             }
         }
     }
+    if has_postprocessing {
+        for &name in ESSENTIAL_POSTPROCESSING_SHADERS {
+            if index.path_of(name).is_some() {
+                wanted.insert(name.to_string());
+            }
+        }
+    }
     // Include every `.shader` authored under Assets/, under any resolved package's `Resources/`
     // directory (excluding Editor/Tests/hidden `~` folders), generated from ShaderGraph, or
     // explicitly discovered.
@@ -278,7 +314,11 @@ pub fn precompile_project_shaders(
     cache_hasher.update(unbound_shaders::COMPILER.as_bytes());
     cache_hasher.update(target.target_name.as_bytes());
     cache_hasher.update(target.device.pragma_renderer().as_bytes());
-    cache_hasher.update(&[u8::from(linear), u8::from(has_urp)]);
+    cache_hasher.update(&[
+        u8::from(linear),
+        u8::from(has_urp),
+        u8::from(has_postprocessing),
+    ]);
     cache_hasher.update(active_pipeline.as_bytes());
     cache_hasher.update(project.version.to_string().as_bytes());
     let platform_defines = project
@@ -647,6 +687,77 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE"]);
         dynamic_extras.push(&["SHADOWS_SPLIT_SPHERES"]);
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE", "SHADOWS_SPLIT_SPHERES"]);
+        dynamic_extras.push(&["UNITY_HDR_ON"]);
+        dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["SHADOWS_SPLIT_SPHERES", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&[
+            "SHADOWS_SINGLE_CASCADE",
+            "SHADOWS_SPLIT_SPHERES",
+            "UNITY_HDR_ON",
+        ]);
+    }
+    if shader_name == "Hidden/Internal-DeferredShading"
+        || shader_name == "Hidden/Internal-DeferredReflections"
+    {
+        dynamic_extras.push(&["UNITY_HDR_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL"]);
+        dynamic_extras.push(&["DIRECTIONAL", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL_COOKIE"]);
+        dynamic_extras.push(&["DIRECTIONAL_COOKIE", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["POINT"]);
+        dynamic_extras.push(&["POINT", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["POINT", "SHADOWS_CUBE"]);
+        dynamic_extras.push(&["POINT", "SHADOWS_CUBE", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["SPOT"]);
+        dynamic_extras.push(&["SPOT", "UNITY_HDR_ON"]);
+        dynamic_extras.push(&["SPOT", "SHADOWS_DEPTH"]);
+        dynamic_extras.push(&["SPOT", "SHADOWS_DEPTH", "UNITY_HDR_ON"]);
+    }
+    if shader_name == "Hidden/PostProcessing/FinalPass" {
+        for aa in ["", "FXAA", "FXAA_LOW"] {
+            for alpha in ["", "FXAA_KEEP_ALPHA", "FXAA_NO_ALPHA"] {
+                let mut v = Vec::new();
+                if !aa.is_empty() {
+                    v.push(aa.to_string());
+                }
+                if !alpha.is_empty() {
+                    v.push(alpha.to_string());
+                }
+                push(v);
+            }
+        }
+    }
+    if shader_name == "Hidden/PostProcessing/Uber" {
+        for bloom in ["", "BLOOM", "BLOOM_LOW"] {
+            for grade in ["", "COLOR_GRADING_LDR_2D", "COLOR_GRADING_HDR_2D"] {
+                for final_pass in ["", "FINALPASS"] {
+                    let mut v = Vec::new();
+                    for k in [bloom, grade, final_pass] {
+                        if !k.is_empty() {
+                            v.push(k.to_string());
+                        }
+                    }
+                    push(v);
+                }
+            }
+        }
+        for extra in [
+            "VIGNETTE",
+            "CHROMATIC_ABERRATION",
+            "CHROMATIC_ABERRATION_LOW",
+            "GRAIN",
+            "DISTORT",
+        ] {
+            push(vec![extra.to_string()]);
+            push(vec![extra.to_string(), "FINALPASS".to_string()]);
+            push(vec![
+                extra.to_string(),
+                "BLOOM_LOW".to_string(),
+                "COLOR_GRADING_LDR_2D".to_string(),
+            ]);
+        }
     }
     if shader_name == "Skybox/Procedural" {
         dynamic_extras.push(&["_SUNDISK_NONE"]);
@@ -1949,5 +2060,39 @@ GraphicsSettings:
         let ui_sets = build_candidate_keyword_sets("UI/Default", None, &[], false);
         assert!(!ui_sets.contains(&vec!["UNDERLAY_ON".to_string()]));
         assert!(!ui_sets.contains(&vec!["OUTLINE_ON".to_string()]));
+    }
+
+    #[test]
+    fn deferred_and_postprocessing_shaders_include_hdr_and_effect_variants() {
+        assert!(ESSENTIAL_BUILTIN_SHADERS.contains(&"Hidden/Internal-DeferredShading"));
+        assert!(ESSENTIAL_BUILTIN_SHADERS.contains(&"Hidden/Internal-DeferredReflections"));
+        assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/CopyStd"));
+        assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/Uber"));
+        assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/FinalPass"));
+
+        let sss =
+            build_candidate_keyword_sets("Hidden/Internal-ScreenSpaceShadows", None, &[], false);
+        assert!(sss.contains(&vec![
+            "SHADOWS_SPLIT_SPHERES".to_string(),
+            "UNITY_HDR_ON".to_string()
+        ]));
+
+        let def = build_candidate_keyword_sets("Hidden/Internal-DeferredShading", None, &[], false);
+        assert!(def.contains(&vec![
+            "DIRECTIONAL".to_string(),
+            "SHADOWS_SCREEN".to_string(),
+            "UNITY_HDR_ON".to_string()
+        ]));
+
+        let final_pass =
+            build_candidate_keyword_sets("Hidden/PostProcessing/FinalPass", None, &[], false);
+        assert!(final_pass.contains(&vec!["FXAA_LOW".to_string()]));
+
+        let uber = build_candidate_keyword_sets("Hidden/PostProcessing/Uber", None, &[], false);
+        assert!(uber.contains(&vec![
+            "BLOOM_LOW".to_string(),
+            "COLOR_GRADING_LDR_2D".to_string(),
+            "FINALPASS".to_string()
+        ]));
     }
 }
