@@ -87,9 +87,10 @@ namespace Unbound.Runtime
 
         /// <summary>Adds the light (one of <see cref="s_Lights"/>, -1 the main one) to the candidates when its
         /// culling mask has the layer and it reaches the bounds (<see cref="LightImportance"/>).</summary>
-        static void AddCandidate(int index, Bounds bounds, int layer)
+        static void AddCandidate(int index, Bounds bounds, int layer, bool skipSubtractive = false)
         {
             var l = index < 0 ? s_Main : s_Lights[index];
+            if (skipSubtractive && index >= 0 && BakedLighting.MixesSubtractive(l)) return;
             if ((l.cullingMask & (1 << layer)) == 0) return;
             var t = l.transform;
             var position = t.position;
@@ -256,14 +257,14 @@ namespace Unbound.Runtime
         internal static List<Light> Lights => s_Lights;
 
         /// <summary>Sorts an object's lights into pixel, vertex and SH ones, with their fades.</summary>
-        internal static void Classify(Bounds bounds, int layer, ObjectLights into, Light baseLight = null)
+        internal static void Classify(Bounds bounds, int layer, ObjectLights into, Light baseLight = null, bool skipSubtractive = false)
         {
             into.Clear();
             if (s_Lights.Count == 0) return;
             s_Candidates.Clear();
             // The main light ranks with the others (its importance places the fades).
             if (s_Main != null) AddCandidate(-1, bounds, layer);
-            for (int i = 0; i < s_Lights.Count; i++) AddCandidate(i, bounds, layer);
+            for (int i = 0; i < s_Lights.Count; i++) AddCandidate(i, bounds, layer, skipSubtractive);
             LightImportance.Sort(s_Candidates);
             int limit = Math.Max(0, QualitySettings.pixelLightCount);
             // The place of the Auto light that fills the pixel lights.

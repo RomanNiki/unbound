@@ -6036,6 +6036,134 @@ fn extract_preserve_derived_attribute_names(source: &str) -> Vec<String> {
     names
 }
 
+/// Replaces C# comments (`//...`, `/*...*/`), string literals (`"..."`, `@"..."`, `@$"..."`,
+/// `$@"..."`), and char literals (`'...'`) with spaces while preserving line breaks so
+/// brace-depth tracking and keyword scanning are not fooled by unbalanced braces or `"class "`
+/// inside comments or literals.
+fn strip_csharp_comments_and_literals(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("//") {
+            out.push_str("  ");
+            rest = after;
+            if let Some(nl) = rest.find('\n') {
+                for _ in rest[..nl].chars() {
+                    out.push(' ');
+                }
+                out.push('\n');
+                rest = &rest[nl + 1..];
+            } else {
+                for _ in rest.chars() {
+                    out.push(' ');
+                }
+                rest = "";
+            }
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            out.push_str("  ");
+            rest = after;
+            let (body, tail) = match rest.find("*/") {
+                Some(end) => (&rest[..end], &rest[end + 2..]),
+                None => (rest, ""),
+            };
+            for c in body.chars() {
+                out.push(if c == '\n' { '\n' } else { ' ' });
+            }
+            if !tail.is_empty() || rest.ends_with("*/") {
+                out.push_str("  ");
+            }
+            rest = tail;
+        } else if let Some((prefix_len, after)) = rest
+            .strip_prefix("@$\"")
+            .or_else(|| rest.strip_prefix("$@\""))
+            .map(|a| (3, a))
+            .or_else(|| rest.strip_prefix("@\"").map(|a| (2, a)))
+        {
+            for _ in 0..prefix_len {
+                out.push(' ');
+            }
+            rest = after;
+            while let Some(c) = rest.chars().next() {
+                rest = &rest[c.len_utf8()..];
+                if c == '"' {
+                    out.push(' ');
+                    if let Some(after_esc) = rest.strip_prefix('"') {
+                        out.push(' ');
+                        rest = after_esc;
+                        continue;
+                    }
+                    break;
+                }
+                out.push(if c == '\n' { '\n' } else { ' ' });
+            }
+        } else if let Some(after) = rest.strip_prefix('"') {
+            out.push(' ');
+            rest = after;
+            while let Some(c) = rest.chars().next() {
+                rest = &rest[c.len_utf8()..];
+                if c == '\\' {
+                    out.push(' ');
+                    if let Some(esc) = rest.chars().next() {
+                        rest = &rest[esc.len_utf8()..];
+                        out.push(if esc == '\n' { '\n' } else { ' ' });
+                    }
+                    continue;
+                }
+                if c == '"' {
+                    out.push(' ');
+                    break;
+                }
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+                out.push(' ');
+            }
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            out.push(' ');
+            rest = after;
+            while let Some(c) = rest.chars().next() {
+                rest = &rest[c.len_utf8()..];
+                if c == '\\' {
+                    out.push(' ');
+                    if let Some(esc) = rest.chars().next() {
+                        rest = &rest[esc.len_utf8()..];
+                        out.push(if esc == '\n' { '\n' } else { ' ' });
+                    }
+                    continue;
+                }
+                if c == '\'' {
+                    out.push(' ');
+                    break;
+                }
+                if c == '\n' {
+                    out.push('\n');
+                    break;
+                }
+                out.push(' ');
+            }
+        } else if let Some(c) = rest.chars().next() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn strip_attribute_brackets(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len());
+    let mut depth: usize = 0;
+    for ch in prefix.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Extracts `(full_name, simple_name, is_instantiable, bases)` for every `class` declared in a
 /// C# source file (both primary file-stem classes and secondary or nested helper classes in
 /// multi-type files, such as pooled `MonoBehaviour` components declared alongside their pooler).
@@ -6043,74 +6171,81 @@ fn extract_all_class_bases(
     source: &str,
     namespace: &str,
 ) -> Vec<(String, String, bool, Vec<String>)> {
+    let cleaned = strip_csharp_comments_and_literals(source);
     let mut out = Vec::new();
     let mut brace_depth: usize = 0;
     let mut type_stack: Vec<(String, usize)> = Vec::new();
     let mut pending_push_type: Option<String> = None;
 
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        let trimmed = code.trim();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
         if !trimmed.is_empty()
             && let Some((prefix, after)) = trimmed.split_once("class ")
-            && !prefix.contains('"')
-            && !prefix.contains("where ")
+            && prefix
+                .as_bytes()
+                .last()
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_' && *b != b'@')
         {
-            let header = after.trim_start();
-            let raw_ident = header
-                .split(['<', ':', '{', ';', ' ', '\t', '('])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !raw_ident.is_empty()
-                && raw_ident
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            let prefix_no_attrs = strip_attribute_brackets(prefix);
+            if !prefix_no_attrs.contains("where ")
+                && !prefix_no_attrs.contains(['=', '(', ';', '?', ':'])
             {
-                let rest = &header[raw_ident.len()..];
-                let is_generic = rest.trim_start().starts_with('<');
-                let is_abstract = prefix
-                    .split_whitespace()
-                    .any(|tok| tok == "abstract" || tok == "static");
-                let is_instantiable = !is_generic && !is_abstract;
-                let qual_type = if let Some((parent, _)) = type_stack.last() {
-                    format!("{parent}/{raw_ident}")
-                } else if namespace.is_empty() {
-                    raw_ident.to_string()
-                } else {
-                    format!("{namespace}.{raw_ident}")
-                };
-                if let Some((_, base_part)) = rest.split_once(':') {
-                    let base_list = base_part.split(['{', ';']).next().unwrap_or(base_part);
-                    let base_list = base_list.split(" where ").next().unwrap_or(base_list);
-                    let mut bases = Vec::new();
-                    for raw in base_list.split(',') {
-                        let tok = raw.split('<').next().unwrap_or(raw).trim();
-                        let simple = tok.rsplit('.').next().unwrap_or(tok).trim();
-                        if !simple.is_empty()
-                            && simple
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        {
-                            bases.push(simple.to_string());
+                let header = after.trim_start();
+                let raw_ident = header
+                    .split(['<', ':', '{', ';', ' ', '\t', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !raw_ident.is_empty()
+                    && raw_ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    let rest = &header[raw_ident.len()..];
+                    let is_generic = rest.trim_start().starts_with('<');
+                    let is_abstract = prefix_no_attrs
+                        .split_whitespace()
+                        .any(|tok| tok == "abstract" || tok == "static");
+                    let is_instantiable = !is_generic && !is_abstract;
+                    let qual_type = if let Some((parent, _)) = type_stack.last() {
+                        format!("{parent}/{raw_ident}")
+                    } else if namespace.is_empty() {
+                        raw_ident.to_string()
+                    } else {
+                        format!("{namespace}.{raw_ident}")
+                    };
+                    if let Some((_, base_part)) = rest.split_once(':') {
+                        let base_list = base_part.split(['{', ';']).next().unwrap_or(base_part);
+                        let base_list = base_list.split(" where ").next().unwrap_or(base_list);
+                        let mut bases = Vec::new();
+                        for raw in base_list.split(',') {
+                            let tok = raw.split('<').next().unwrap_or(raw).trim();
+                            let simple = tok.rsplit('.').next().unwrap_or(tok).trim();
+                            if !simple.is_empty()
+                                && simple
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                bases.push(simple.to_string());
+                            }
+                        }
+                        if !bases.is_empty() {
+                            out.push((
+                                qual_type.clone(),
+                                raw_ident.to_string(),
+                                is_instantiable,
+                                bases,
+                            ));
                         }
                     }
-                    if !bases.is_empty() {
-                        out.push((
-                            qual_type.clone(),
-                            raw_ident.to_string(),
-                            is_instantiable,
-                            bases,
-                        ));
+                    if !trimmed.ends_with(';') {
+                        pending_push_type = Some(qual_type);
                     }
-                }
-                if !trimmed.ends_with(';') {
-                    pending_push_type = Some(qual_type);
                 }
             }
         }
 
-        for ch in code.chars() {
+        for ch in line.chars() {
             if ch == '{' {
                 brace_depth += 1;
                 if let Some(ty) = pending_push_type.take() {
@@ -6125,58 +6260,6 @@ fn extract_all_class_bases(
         }
     }
     out
-}
-
-/// Extracts simple base class/interface names declared after `:` on concrete, non-generic
-/// `class <class_name>` lines (skipping abstract/generic class definitions that cannot be
-/// instantiated directly via `AddComponent<T>` or `ScriptableObject.CreateInstance<T>`).
-#[cfg(test)]
-fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String>) {
-    let mut is_instantiable = false;
-    let mut bases = Vec::new();
-    let needle = format!("class {class_name}");
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        let Some(pos) = trimmed.find(&needle) else {
-            continue;
-        };
-        let prefix = &trimmed[..pos];
-        let rest = &trimmed[pos + needle.len()..];
-        if rest
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            continue;
-        }
-        let is_generic = rest.trim_start().starts_with('<');
-        let is_abstract = prefix
-            .split_whitespace()
-            .any(|tok| tok == "abstract" || tok == "static");
-        if !is_generic && !is_abstract {
-            is_instantiable = true;
-        }
-        let Some((_, base_part)) = rest.split_once(':') else {
-            continue;
-        };
-        let base_list = base_part.split(['{', ';']).next().unwrap_or(base_part);
-        let base_list = base_list.split(" where ").next().unwrap_or(base_list);
-        for raw in base_list.split(',') {
-            let tok = raw.split('<').next().unwrap_or(raw).trim();
-            let simple = tok.rsplit('.').next().unwrap_or(tok).trim();
-            if !simple.is_empty()
-                && simple
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                bases.push(simple.to_string());
-            }
-        }
-    }
-    (is_instantiable, bases)
 }
 
 fn extract_first_namespace(source: &str) -> Option<String> {
@@ -11239,27 +11322,39 @@ PluginImporter:
             &attrs
         ));
         assert_eq!(
-            extract_class_base_names(
+            extract_all_class_bases(
                 "public class DerivedKernel : BaseKernel, IDisposable {}",
-                "DerivedKernel"
+                ""
             ),
-            (
+            vec![(
+                "DerivedKernel".to_string(),
+                "DerivedKernel".to_string(),
                 true,
                 vec!["BaseKernel".to_string(), "IDisposable".to_string()]
-            )
+            )]
         );
         assert_eq!(
-            extract_class_base_names(
-                "public abstract class BaseKernel<T> : MonoBehaviour {}",
-                "BaseKernel"
-            ),
-            (false, vec!["MonoBehaviour".to_string()])
+            extract_all_class_bases("public abstract class BaseKernel<T> : MonoBehaviour {}", ""),
+            vec![(
+                "BaseKernel".to_string(),
+                "BaseKernel".to_string(),
+                false,
+                vec!["MonoBehaviour".to_string()]
+            )]
         );
         let multi = r#"
             namespace Demo.Pool {
                 public class PoolOwner : MonoBehaviour {
+                    string openBrace = "{";
+                    string verbatimBrace = @"{""{";
+                    char charBrace = '{';
+                    /* block comment with unbalanced { and class Fake : MonoBehaviour */
+                    void Check(bool flag, int a, int b) {
+                        Subclass x = flag ? a : b;
+                    }
                     public class NestedMarker : Component {}
                 }
+                [RequireComponent(typeof(Collider))] public class AttrComp : MonoBehaviour {}
                 public abstract class BasePool<T> : MonoBehaviour where T : class {}
                 public class PoolStorage : MonoBehaviour {}
             }
@@ -11278,6 +11373,12 @@ PluginImporter:
             vec!["MonoBehaviour".to_string()]
         )));
         assert!(all_bases.contains(&(
+            "Demo.Pool.AttrComp".to_string(),
+            "AttrComp".to_string(),
+            true,
+            vec!["MonoBehaviour".to_string()]
+        )));
+        assert!(all_bases.contains(&(
             "Demo.Pool.PoolOwner/NestedMarker".to_string(),
             "NestedMarker".to_string(),
             true,
@@ -11289,6 +11390,11 @@ PluginImporter:
             false,
             vec!["MonoBehaviour".to_string()]
         )));
+        assert!(
+            !all_bases
+                .iter()
+                .any(|(_, simple, _, _)| simple == "x" || simple == "Fake")
+        );
         assert_eq!(
             extract_serializable_type_names(
                 "[Serializable]\npublic class HelperStep {\n  public int count;\n}\n[System.Serializable]\npublic struct InnerItem {}",

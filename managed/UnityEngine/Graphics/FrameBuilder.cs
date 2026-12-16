@@ -8600,7 +8600,8 @@ namespace Unbound.Runtime
                 return;
             }
             var baseLight = otherBase ? ForwardLights.BaseLightFor(layer) : main;
-            ForwardLights.Classify(bounds, layer, s_ObjectLights, baseLight);
+            bool itemLightmapped = BakedLighting.IsLightmapped(item.Renderer);
+            ForwardLights.Classify(bounds, layer, s_ObjectLights, baseLight, skipSubtractive: itemLightmapped);
             DrawPropertyBuffer extra = null;
             string keyword = null;
             if (otherBase)
@@ -8612,7 +8613,10 @@ namespace Unbound.Runtime
                 {
                     var forward = baseLight.transform.forward;
                     extra.SetVector(s_WorldSpaceLightPos0Id, new Vector4(-forward.x, -forward.y, -forward.z, 0f));
-                    extra.SetVector(s_LightColor0Id, (Vector4)baseLight.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * BakedLighting.ProbeOcclusion(item.Renderer, baseLight));
+                    extra.SetVector(s_LightColor0Id,
+                        itemLightmapped && BakedLighting.MixesSubtractive(baseLight)
+                            ? Vector4.zero
+                            : (Vector4)baseLight.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * BakedLighting.ProbeOcclusion(item.Renderer, baseLight));
                 }
                 else
                 {
@@ -8683,12 +8687,10 @@ namespace Unbound.Runtime
             int addPass = ForwardAddPass(item.Material.shader);
             if (addPass < 0 || item.Material.PassDisabled("ForwardAdd")) return;
             bool receives = ReceivesShadows(item);
-            bool itemLightmapped = BakedLighting.IsLightmapped(item.Renderer);
             var addProperties = s_ForwardAddExtra;
             for (int p = 0; p < s_ObjectLights.Pixel.Count; p++)
             {
                 var light = s_ObjectLights.Pixel[p];
-                if (itemLightmapped && BakedLighting.MixesSubtractive(light)) continue;
                 addProperties.Clear();
                 string lightKeyword = ForwardLights.AddPassProperties(light, s_ObjectLights.PixelScale(p), addProperties);
                 AddPassShadow(light, receives, addProperties, out var shadowDepth, out var shadowSoft);

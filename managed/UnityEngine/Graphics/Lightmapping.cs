@@ -531,7 +531,7 @@ namespace UnityEngine
         /// built-in pipeline (<see cref="ShadowmaskLeavesOutLightmapped"/> and Subtractive mixed
         /// lights whose direct lighting and shadows are already baked into lightmaps).</summary>
         internal static bool CastsRealtimeShadow(Light light, Renderer renderer) =>
-            !((MixesSubtractive(light) || ShadowmaskLeavesOutLightmapped(light)) && Lightmapped(renderer));
+            !((MixesSubtractive(light) || (MixesShadowmask(light) && ShadowmaskLeavesOutLightmapped(light))) && Lightmapped(renderer));
 
         internal static int RealtimeContributors(JsonElement root)
         {

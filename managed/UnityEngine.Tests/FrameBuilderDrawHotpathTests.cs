@@ -1177,13 +1177,62 @@ namespace UnityEngine.Tests
                     Assert.Empty(keywords);
                     Assert.Null(props);
                 }
+
+                // Controls: null light and SRP pipeline active both preserve CastsRealtimeShadow == true.
+                Assert.True(BakedLighting.CastsRealtimeShadow(null, staticRenderer));
+                var shadowmaskLight = Track(new GameObject("MaskSun")).AddComponent<Light>();
+                shadowmaskLight.type = LightType.Directional;
+                shadowmaskLight.lightShadowCasterMode = LightShadowCasterMode.NonLightmappedOnly;
+                shadowmaskLight.bakingOutput = new LightBakingOutput
+                {
+                    isBaked = true,
+                    lightmapBakeType = LightmapBakeType.Mixed,
+                    mixedLightingMode = MixedLightingMode.Shadowmask,
+                };
+                Assert.False(BakedLighting.CastsRealtimeShadow(shadowmaskLight, staticRenderer));
+                var dummyPipe = Track(ScriptableObject.CreateInstance<DummySrpAsset>());
+                GraphicsSettings.defaultRenderPipeline = dummyPipe;
+                Assert.True(BakedLighting.CastsRealtimeShadow(shadowmaskLight, staticRenderer));
+                Assert.True(BakedLighting.CastsRealtimeShadow(sun, staticRenderer));
+                GraphicsSettings.defaultRenderPipeline = null;
+
+                // Control: ForwardLights.Classify skips Subtractive mixed point/vertex/SH lights for
+                // lightmapped renderers while keeping them for dynamic renderers.
+                var subPoint = Track(new GameObject("SubPoint")).AddComponent<Light>();
+                subPoint.type = LightType.Point;
+                subPoint.range = 20f;
+                subPoint.intensity = 2f;
+                subPoint.renderMode = LightRenderMode.ForceVertex;
+                subPoint.bakingOutput = new LightBakingOutput
+                {
+                    isBaked = true,
+                    lightmapBakeType = LightmapBakeType.Mixed,
+                    mixedLightingMode = MixedLightingMode.Subtractive,
+                };
+                var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+                ForwardLights.BeginCamera(cam);
+                var objLights = new ForwardLights.ObjectLights();
+                var bounds = new Bounds(Vector3.zero, Vector3.one);
+                ForwardLights.Classify(bounds, 0, objLights, baseLight: sun, skipSubtractive: true);
+                Assert.DoesNotContain(subPoint, objLights.Pixel);
+                Assert.DoesNotContain(subPoint, objLights.Vertex);
+                Assert.DoesNotContain(subPoint, objLights.Spherical);
+                Assert.Contains(shadowmaskLight, objLights.Pixel);
+                ForwardLights.Classify(bounds, 0, objLights, baseLight: sun, skipSubtractive: false);
+                Assert.Contains(subPoint, objLights.Vertex);
             }
             finally
             {
+                ForwardLights.ClearDomainState();
                 LightmapSettings.lightmaps = prevLightmaps;
                 GraphicsSettings.defaultRenderPipeline = prevDefaultPipeline;
                 QualitySettings.renderPipeline = prevQualityPipeline;
             }
+        }
+
+        sealed class DummySrpAsset : UnityEngine.Rendering.RenderPipelineAsset
+        {
+            protected override UnityEngine.Rendering.RenderPipeline CreatePipeline() => null;
         }
 
         [Fact]
