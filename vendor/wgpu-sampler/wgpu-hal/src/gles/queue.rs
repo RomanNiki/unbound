@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use arrayvec::ArrayVec;
 use glow::HasContext;
 
-use super::{conv::is_layered_target, lock, Command as C, PrivateCapabilities};
+use super::{Command as C, PrivateCapabilities, conv::is_layered_target, lock};
 
 const DEBUG_ID: u32 = 0;
 
@@ -18,11 +18,7 @@ fn to_debug_str(s: &str) -> &str {
     // the implementation will access the ptr and look for a null that terminates
     // the string but some implementations will try to access the ptr even if the
     // length is 0.
-    if s.is_empty() {
-        "<empty>"
-    } else {
-        s
-    }
+    if s.is_empty() { "<empty>" } else { s }
 }
 
 fn get_2d_target(target: u32, array_layer: u32) -> u32 {
@@ -1154,25 +1150,44 @@ impl super::Queue {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
+                    // Unbound: detach both renderbuffer and texture attachments when resetting
+                    // `draw_fbo`. Some OpenGL ES implementations (including Android's gfxstream
+                    // guest encoder) track renderbuffer and texture attachments separately and
+                    // leave a prior renderbuffer (such as the EGL swapchain's 1-sample color
+                    // renderbuffer or a renderbuffer depth target) bound when only
+                    // `glFramebufferTexture2D(..., 0, 0)` is called, causing subsequent
+                    // multisampled passes to fail with `GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE`.
                     unsafe {
+                        gl.framebuffer_renderbuffer(
+                            glow::DRAW_FRAMEBUFFER,
+                            glow::DEPTH_STENCIL_ATTACHMENT,
+                            glow::RENDERBUFFER,
+                            None,
+                        );
                         gl.framebuffer_texture_2d(
                             glow::DRAW_FRAMEBUFFER,
                             glow::DEPTH_STENCIL_ATTACHMENT,
                             glow::TEXTURE_2D,
                             None,
                             0,
-                        )
+                        );
                     };
                     for i in 0..self.shared.limits.max_color_attachments {
                         let target = glow::COLOR_ATTACHMENT0 + i;
                         unsafe {
+                            gl.framebuffer_renderbuffer(
+                                glow::DRAW_FRAMEBUFFER,
+                                target,
+                                glow::RENDERBUFFER,
+                                None,
+                            );
                             gl.framebuffer_texture_2d(
                                 glow::DRAW_FRAMEBUFFER,
                                 target,
                                 glow::TEXTURE_2D,
                                 None,
                                 0,
-                            )
+                            );
                         };
                     }
                 }

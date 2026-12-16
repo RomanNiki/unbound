@@ -856,6 +856,115 @@ fn a_sampled_multisampled_texture_renders_resolves_and_is_read() {
 }
 
 #[test]
+fn multisampled_pass_after_renderbuffer_only_pass_draws_cleanly() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+    // Pass 1: RENDER_ATTACHMENT-only 1x color and depth targets (allocated as GL renderbuffers).
+    let rbo_color = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        &[],
+    );
+    let rbo_depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    // Pass 2: 4x MSAA texture-backed color and depth targets resolving into a 1x texture.
+    let msaa_color = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        4,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        &[],
+    );
+    let msaa_depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let resolved = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let _pass1 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &rbo_color.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &rbo_depth.create_view(&Default::default()),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    {
+        let _pass2 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &msaa_color.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: Some(&resolved.create_view(&Default::default())),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &msaa_depth.create_view(&Default::default()),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.5),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    queue.submit([encoder.finish()]);
+    assert_eq!(read(&device, &queue, &resolved)[5], [0, 255, 0, 255]);
+}
+
+#[test]
 fn a_drawn_only_texture_with_view_formats_is_a_texture() {
     let _gpu_lock = crate::gpu_test_lock();
     let Some((device, _queue)) = gl_device() else {
