@@ -1943,3 +1943,56 @@ fn animation_views_track_the_same_ruler_position() {
         assert_eq!(count, 2, "ruler and chart in curves mode {curves}");
     }
 }
+
+#[test]
+fn mixer_source_actions_scroll_into_view_between_both_rails() {
+    let mut d = Dock::core(show_audio_mixer);
+    d.width = 930.;
+    let source = &mut d.app.state.audio_mixer_state.sources[0];
+    source.go_name = "Ambient sound for the entrance hall".into();
+    source.clip_name = "Outdoor ambience with footsteps and birds".into();
+    source.mixer_group = "Master/Environment/Outdoor/Ambience".into();
+    let id = source.go_id.clone();
+    let pos = label_rect(&d.stable(), "GameObject").center();
+    d.draw(vec![egui::Event::PointerMoved(pos)]);
+    d.draw(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(-3000., 0.),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    }]);
+    let out = d.stable();
+    let focus = label_rect(&out, "Focus");
+    assert!(focus.right() <= d.width - 252.);
+    d.click_at(focus.center());
+    assert!(
+        matches!(d.command(),NativeGuiCommand::EditorCameraFocus{target_id:Some(target)} if target==id)
+    );
+}
+
+#[test]
+fn scene_grid_overlay_toggles_from_the_chevron_and_label() {
+    let mut d = Dock::new(
+        |ui, s, b| {
+            crate::panels::gizmo_overlay::paint_scene_overlays(
+                ui,
+                ui.available_rect_before_wrap(),
+                s,
+                b,
+            )
+        },
+        460.,
+        1,
+    );
+    d.height = 320.;
+    d.app.state.scene_overlays.visible = true;
+    d.app.state.scene_overlays.grid_open = true;
+    d.app.state.scene_overlays.grid_collapsed = true;
+    let grid = label_rect(&d.stable(), "Grid");
+    d.click_at(grid.left_center() - vec2(9., 0.));
+    assert!(!d.app.state.scene_overlays.grid_collapsed);
+    d.click("Grid");
+    assert!(d.app.state.scene_overlays.grid_collapsed);
+    assert!(d.app.bridge.pop_native_command().is_none());
+}

@@ -368,23 +368,31 @@ fn paint_grid_overlay(
     child.spacing_mut().item_spacing = vec2(4.0, 3.0);
 
     child.horizontal(|ui| {
+        let (bounds, header) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 17.), Sense::click());
+        let header = header.on_hover_text("Toggle Grid & Snap overlay");
         let chevron = if state.scene_overlays.grid_collapsed {
-            "▸"
+            IconKind::ChevronRight
         } else {
-            "▾"
+            IconKind::ChevronDown
         };
-        let header = ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(format!("{chevron} Grid"))
-                        .size(10.5)
-                        .strong()
-                        .color(theme.text),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE),
-            )
-            .on_hover_text("Toggle Grid & Snap overlay");
+        if header.hovered() {
+            ui.painter()
+                .rect_filled(bounds, theme.small_radius(), theme.hover);
+        }
+        widgets::paint_icon(
+            ui.painter(),
+            Rect::from_center_size(bounds.left_center() + vec2(7., 0.), vec2(12., 12.)),
+            chevron,
+            theme.text_2,
+        );
+        ui.painter().text(
+            bounds.left_center() + vec2(16., 0.),
+            Align2::LEFT_CENTER,
+            "Grid",
+            FontId::new(11., crate::theme::heading_family()),
+            theme.text,
+        );
         if header.clicked() {
             state.scene_overlays.grid_collapsed = !state.scene_overlays.grid_collapsed;
         }
