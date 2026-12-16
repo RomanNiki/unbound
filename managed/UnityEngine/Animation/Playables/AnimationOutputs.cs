@@ -1167,6 +1167,7 @@ namespace Unbound.Runtime.Playables
                     s = AnimStream.Rent(bindings);
                     s.DeltaTime = e.DeltaTime;
                     s.CopyFrom(result);
+                    if (e.MotionMode == RootMotionMode.Compute) s.Motion = motion;
                     s.Owner = o.Source.Kind as AnimationKind;
                     e.PreviousInputs = result;
                     e.EvaluateInto(o.Source, o.SourcePort, 1f, s);
@@ -1327,13 +1328,10 @@ namespace Unbound.Runtime.Playables
                     var o = outputs[i].Output;
                     if (o.Destroyed) continue;
                     if ((o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.PreviousInputs)
-                    {
                         hasPreviousInputs = true;
-                        break;
-                    }
                     ClassifyHumanOutput(o.Source, ref hasHumanSource, ref hasGenericSource);
                 }
-                if (!hasPreviousInputs && (hasHumanSource || !hasGenericSource)) return RootMotionMode.Human;
+                if (hasHumanSource || (!hasPreviousInputs && !hasGenericSource)) return RootMotionMode.Human;
             }
             if (requested)
                 Stubs.Ignored(outputs.Count == 1 && outputs[0].Output.Source?.Kind is MixerKind

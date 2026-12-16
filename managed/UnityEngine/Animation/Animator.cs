@@ -38,21 +38,25 @@ namespace UnityEngine
             {
                 if (m_GameObject == null) return null;
                 var player = EnsurePlayer();
-                if (player != null) return player.Bindings;
-                return m_OutputBindings ??= new AnimationBindings(m_GameObject) { Owner = this };
+                var bindings = player != null ? player.Bindings : (m_OutputBindings ??= new AnimationBindings(m_GameObject) { Owner = this });
+                m_StreamHandles?.EnsureBound(bindings);
+                return bindings;
             }
         }
 
         /// <summary>The graph that plays the Animator's controller: an AnimatorControllerPlayable
-        /// on an animation output. The Animator updates it itself (AnimationSystem).</summary>
+        /// on an animation output. The Animator updates its controller output itself while any
+        /// additional outputs run through the playable graph passes.</summary>
         public UnityEngine.Playables.PlayableGraph playableGraph
         {
             get
             { MainThreadCheck.Check("GetCurrentGraph");
                 var player = EnsurePlayer();
                 if (player == null) return default;
-                if (m_ControllerGraph == null || m_ControllerGraph.Destroyed || m_ControllerGraph.ControllerPlayer != player)
+                if (m_ControllerGraph == null || m_ControllerGraph.Destroyed)
                     m_ControllerGraph = Unbound.Runtime.Playables.PlayableGraphData.CreateForAnimator(this, player);
+                else if (m_ControllerGraph.ControllerPlayer != player)
+                    m_ControllerGraph.RebindAnimatorPlayer(player);
                 return m_ControllerGraph.ToGraph();
             }
         }
@@ -290,6 +294,11 @@ namespace UnityEngine
                 m_Player = null;
                 if (m_GameObject != null && m_GameObject.activeInHierarchy) MakeControllerGraph();
                 if (isActiveAndEnabled) EnsurePlayer();
+                if (m_ControllerGraph != null && !m_ControllerGraph.Destroyed)
+                {
+                    if (m_Player != null) m_ControllerGraph.RebindAnimatorPlayer(m_Player);
+                    else m_ControllerGraph.ClearAnimatorPlayer();
+                }
             }
         }
 
@@ -374,6 +383,9 @@ namespace UnityEngine
             if (graph == null) return null;
             m_Player = new AnimatorPlayer(this, m_Controller, graph);
             m_Player.InstantiateBehaviours();
+            if (m_ControllerGraph != null && !m_ControllerGraph.Destroyed && m_ControllerGraph.ControllerPlayer != m_Player)
+                m_ControllerGraph.RebindAnimatorPlayer(m_Player);
+            m_StreamHandles?.EnsureBound(m_Player.Bindings);
             return m_Player;
         }
 
@@ -463,6 +475,9 @@ namespace UnityEngine
                 m_Registered = false;
                 AnimationSystem.Remove(this);
             }
+            if (m_ControllerGraph != null && !m_ControllerGraph.Destroyed)
+                m_ControllerGraph.Destroy();
+            m_ControllerGraph = null;
             m_Player = null;
             base.OnEngineDestroy();
         }

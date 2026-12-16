@@ -250,16 +250,36 @@ namespace Unbound.Runtime.Playables
         }
 
         /// <summary>The Animator a controller graph belongs to (Animator.playableGraph): the
-        /// Animator updates it, not the player loop.</summary>
+        /// Animator updates its own controller output while user-added outputs run through the
+        /// playable graph passes.</summary>
+        internal Animator ControllerAnimator;
         internal AnimatorPlayer ControllerPlayer;
+        internal PlayableNode ControllerNode;
+        internal PlayableOutputData ControllerOutput;
+
+        internal bool IsBuiltinControllerOutput(PlayableOutputData o) =>
+            o != null && o == ControllerOutput && o.Source == ControllerNode;
+
+        internal bool HasExternalPlayableOutputs()
+        {
+            if (ControllerAnimator == null) return true;
+            for (int i = 0; i < Outputs.Count; i++)
+            {
+                var o = Outputs[i];
+                if (!o.Destroyed && !IsBuiltinControllerOutput(o)) return true;
+            }
+            return false;
+        }
 
         internal static PlayableGraphData CreateForAnimator(Animator animator, AnimatorPlayer player)
         {
             var g = Create(animator.name);
             g.UpdateMode = animator.updateMode == AnimatorUpdateMode.UnscaledTime ? DirectorUpdateMode.UnscaledGameTime : DirectorUpdateMode.GameTime;
+            g.ControllerAnimator = animator;
             g.ControllerPlayer = player;
             g.Playing = true;
             g.EverStarted = true;
+            s_Playing.Add(g);
             var n = g.CreateNode(typeof(UnityEngine.Animations.AnimatorControllerPlayable));
             n.Kind = new ControllerKind { Controller = player.Controller, Player = player, Node = n };
             player.Playable = new UnityEngine.Animations.AnimatorControllerPlayable(n.ToHandle());
@@ -267,7 +287,32 @@ namespace Unbound.Runtime.Playables
             o.Engine = new AnimationOutputState { Target = animator, SortingOrder = 0 };
             o.Source = n;
             o.Connected = ++g.Connections;
+            g.ControllerNode = n;
+            g.ControllerOutput = o;
             return g;
+        }
+
+        /// <summary>Rebinds an Animator's controller graph to a newly created <see cref="AnimatorPlayer"/>
+        /// (for example after <see cref="Animator.runtimeAnimatorController"/> is replaced), preserving
+        /// any user-added playables and outputs on the graph.</summary>
+        internal void RebindAnimatorPlayer(AnimatorPlayer player)
+        {
+            ControllerPlayer = player;
+            if (ControllerNode == null || ControllerNode.Destroyed) return;
+            ControllerNode.Kind = new ControllerKind { Controller = player.Controller, Player = player, Node = ControllerNode };
+            player.Playable = new UnityEngine.Animations.AnimatorControllerPlayable(ControllerNode.ToHandle());
+        }
+
+        /// <summary>Detaches the controller player when <see cref="Animator.runtimeAnimatorController"/>
+        /// is cleared while keeping any user-added outputs alive on the graph.</summary>
+        internal void ClearAnimatorPlayer()
+        {
+            ControllerPlayer = null;
+            if (ControllerNode != null && !ControllerNode.Destroyed && ControllerNode.Kind is ControllerKind ck)
+            {
+                ck.Controller = null;
+                ck.Player = null;
+            }
         }
 
         internal static PlayableGraphData Get(PlayableGraph graph) => HandleTable.Get<PlayableGraphData>(graph.m_Handle, graph.m_Version);
@@ -764,6 +809,7 @@ namespace Unbound.Runtime.Playables
                 foreach (var o in Outputs)
                 {
                     if (o.Destroyed || o.Source == null) continue;
+                    if (!evaluate && IsBuiltinControllerOutput(o)) continue;
                     var mark = new Mark { Held = held, Advancing = advancing, Step = dt,
                         Reached = o.OutputType == typeof(ScriptPlayableOutput) ? scripted : o.Engine is AnimationOutputState ? animated : null };
                     if (o.Engine is AnimationOutputState animation)
@@ -1240,7 +1286,11 @@ namespace Unbound.Runtime.Playables
                 graphs.Clear();
                 graphs.AddRange(s_Playing);
                 foreach (var g in graphs)
-                    if (g.OnAutomaticClock) frame.Add((g, 0));
+                {
+                    if (!g.OnAutomaticClock) continue;
+                    if (g.ControllerAnimator != null && (!g.ControllerAnimator.isActiveAndEnabled || !g.HasExternalPlayableOutputs())) continue;
+                    frame.Add((g, 0));
+                }
                 foreach (var (g, _) in frame) g.RunPendingStart();
                 for (int i = 0; i < frame.Count; i++)
                 {
@@ -1294,7 +1344,7 @@ namespace Unbound.Runtime.Playables
                     if (g.Destroyed) continue;
                     var outputs = Scratch<PlayableOutputData>.Rent(g.Outputs);
                     foreach (var o in outputs)
-                        if (o.OutputType != typeof(ScriptPlayableOutput))
+                        if (o.OutputType != typeof(ScriptPlayableOutput) && !g.IsBuiltinControllerOutput(o))
                             OutputSystems.Process(o, dt, false);
                     Scratch<PlayableOutputData>.Return(outputs);
                 }

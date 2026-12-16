@@ -66,6 +66,7 @@ namespace Unbound.Runtime.Playables
             /// <summary>What the handle was bound to (AnimationUtility's stream bindings).</summary>
             internal string BoundPath, BoundProperty;
             internal Type BoundType;
+            internal bool IsCustom;
         }
 
         internal readonly Animator Animator;
@@ -90,13 +91,15 @@ namespace Unbound.Runtime.Playables
 
         internal static AnimatorHandles Of(Animator animator) => animator.m_StreamHandles ??= new AnimatorHandles(animator);
 
+        internal AnimationBindings BoundTo;
+
         /// <summary>What the handle's channels animate: a skeleton node while the hierarchy is
         /// optimized and the handle's path is a node's (its transform is then the node's exposed
         /// copy, or gone), else the transform at its path.</summary>
-        StreamTransform Target(StreamTransform handle)
+        StreamTransform Target(StreamTransform handle, AnimationBindings bindings = null)
         {
             int channel = handle.Position >= 0 ? handle.Position : handle.Rotation >= 0 ? handle.Rotation : handle.Scale;
-            var bindings = Animator.StreamBindings;
+            bindings ??= Animator.StreamBindings;
             var owner = channel >= 0 && channel < bindings.FloatCount ? bindings.FloatOwner[channel] : null;
             handle.Node = owner is SkeletonGroup node ? node.Node : -1;
             if (handle.Node < 0 && owner?.Transform != null) handle.Transform = owner.Transform;
@@ -193,10 +196,62 @@ namespace Unbound.Runtime.Playables
             return node > 0;
         }
 
-        internal void Bound(StreamTransform handle)
+        internal void Bound(StreamTransform handle, AnimationBindings bindings = null)
         {
-            Transforms.Add(Target(handle));
+            bindings ??= Animator.StreamBindings;
+            BoundTo = bindings;
+            Transforms.Add(Target(handle, bindings));
             m_OffSkeletonFor = null;
+        }
+
+        /// <summary>Rebinds stream transform and property handle channels when the Animator switches
+        /// to a new <see cref="AnimationBindings"/> instance (for example when its controller is
+        /// replaced after handles were bound).</summary>
+        internal void EnsureBound(AnimationBindings bindings)
+        {
+            if (bindings == null || ReferenceEquals(BoundTo, bindings)) return;
+            BoundTo = bindings;
+            StreamOwned.Clear();
+            m_NodeChannelsFor = -1;
+            m_OffSkeletonFor = null;
+            for (int i = 0; i < Transforms.Count; i++)
+            {
+                var h = Transforms[i];
+                string path = h.Transform != null ? PathOf(h.Transform) : h.Path;
+                if (path != null)
+                {
+                    h.Position = bindings.BindChannel(CurveBinding.ForType(path, "m_LocalPosition.x", typeof(Transform)), false);
+                    h.Rotation = bindings.BindChannel(CurveBinding.ForType(path, "m_LocalRotation.x", typeof(Transform)), false);
+                    h.Scale = bindings.BindChannel(CurveBinding.ForType(path, "m_LocalScale.x", typeof(Transform)), false);
+                }
+                else
+                {
+                    h.Position = h.Rotation = h.Scale = -1;
+                }
+                h = Target(h, bindings);
+                h.Resolved = false;
+                Transforms[i] = h;
+            }
+            for (int i = 0; i < Properties.Count; i++)
+            {
+                var p = Properties[i];
+                if (p.TransformPath != null)
+                {
+                    p.Channel = -1;
+                }
+                else if (p.IsCustom)
+                {
+                    p.Channel = bindings.BindCustom(Animator, p.BoundProperty);
+                    p.Discrete = false;
+                }
+                else if (p.BoundType != null && !string.IsNullOrEmpty(p.BoundProperty))
+                {
+                    p.Channel = bindings.BindChannel(CurveBinding.ForType(p.BoundPath ?? "", p.BoundProperty, p.BoundType), p.IsObject);
+                    p.Discrete = p.Channel >= 0 && !p.IsObject && bindings.FloatOwner[p.Channel] is FieldGroup { Discrete: true };
+                }
+                p.Resolved = false;
+                Properties[i] = p;
+            }
         }
 
         Unbound.Runtime.Humanoid.AvatarConstant m_OffSkeletonFor;
@@ -978,7 +1033,7 @@ namespace Unbound.Runtime.Playables
         /// correction, as the Animator applies it; none without root motion requested) per second, in the avatar root's frame and the
         /// clip's units (not scaled by the human scale), its rotation as an angular velocity (6000.0.71f1, tests/projects/humanoid stream.*). Where the root motion
         /// pose starts is not measured: the avatar's origin.</summary>
-        static StreamMotion Human(Unbound.Runtime.Humanoid.AnimatorHuman human, in Unbound.Runtime.Humanoid.HumanRootMotionSample sample, float deltaTime)
+        internal static StreamMotion Human(Unbound.Runtime.Humanoid.AnimatorHuman human, in Unbound.Runtime.Humanoid.HumanRootMotionSample sample, float deltaTime)
         {
             using var engine = MainThreadCheck.Engine();
             var animator = human.Animator;
@@ -1091,6 +1146,23 @@ namespace Unbound.Runtime.Playables
                 }
                 bool humanMode = e.MotionMode == RootMotionMode.Human;
                 bool hasRootMotion = e.HasRootMotion;
+                if (e.PreviousInputs != null && node.Inputs.Count == 0)
+                {
+                    if (humanMode && into.BodyMotion.HasMotion && e.Animator?.Human is { } prevHuman)
+                        context.Motion = StreamMotion.Human(prevHuman, into.BodyMotion, into.DeltaTime);
+                    else if (into.Motion.Known && e.Animator != null)
+                    {
+                        into.Motion.ToStream(e.Animator, into.DeltaTime, out var from, out var fromRotation, out var linear, out var turn);
+                        context.Motion = new StreamMotion
+                        {
+                            Computed = true,
+                            Velocity = linear,
+                            AngularVelocity = turn,
+                            StartPosition = from,
+                            StartRotation = fromRotation,
+                        };
+                    }
+                }
                 for (int i = 0; i < node.Inputs.Count; i++)
                 {
                     var input = node.Inputs[i];
@@ -2022,7 +2094,7 @@ namespace UnityEngine.Animations
                 Position = b.BindChannel(CurveBinding.ForType(path, "m_LocalPosition.x", typeof(Transform)), false),
                 Rotation = b.BindChannel(CurveBinding.ForType(path, "m_LocalRotation.x", typeof(Transform)), false),
                 Scale = b.BindChannel(CurveBinding.ForType(path, "m_LocalScale.x", typeof(Transform)), false),
-            });
+            }, b);
             return new TransformStreamHandle { m_AnimatorBindingsVersion = handles.Id, handleIndex = handles.Transforms.Count - 1 };
         }
 
@@ -2044,8 +2116,10 @@ namespace UnityEngine.Animations
                 handles.Properties.Add(new AnimatorHandles.StreamProperty { Channel = -1, TransformPath = path, TransformProperty = property, BoundPath = path, BoundType = type, BoundProperty = property });
                 return new PropertyStreamHandle { m_AnimatorBindingsVersion = handles.Id, handleIndex = handles.Properties.Count - 1 };
             }
-            int channel = animator.StreamBindings.BindChannel(CurveBinding.ForType(path, property, type), isObjectReference);
-            bool discrete = channel >= 0 && !isObjectReference && animator.StreamBindings.FloatOwner[channel] is FieldGroup { Discrete: true };
+            var bindings = animator.StreamBindings;
+            handles.BoundTo = bindings;
+            int channel = bindings.BindChannel(CurveBinding.ForType(path, property, type), isObjectReference);
+            bool discrete = channel >= 0 && !isObjectReference && bindings.FloatOwner[channel] is FieldGroup { Discrete: true };
             handles.Properties.Add(new AnimatorHandles.StreamProperty { Channel = channel, IsObject = isObjectReference, Discrete = discrete, BoundPath = path, BoundType = type, BoundProperty = property });
             return new PropertyStreamHandle { m_AnimatorBindingsVersion = handles.Id, handleIndex = handles.Properties.Count - 1 };
         }
@@ -2054,8 +2128,10 @@ namespace UnityEngine.Animations
         {
             if (animator == null) throw new ArgumentNullException(nameof(animator));
             var handles = AnimatorHandles.Of(animator);
-            int channel = animator.StreamBindings.BindCustom(animator, property);
-            handles.Properties.Add(new AnimatorHandles.StreamProperty { Channel = channel, BoundPath = "", BoundType = typeof(Animator), BoundProperty = property });
+            var bindings = animator.StreamBindings;
+            handles.BoundTo = bindings;
+            int channel = bindings.BindCustom(animator, property);
+            handles.Properties.Add(new AnimatorHandles.StreamProperty { Channel = channel, BoundPath = "", BoundType = typeof(Animator), BoundProperty = property, IsCustom = true });
             return new PropertyStreamHandle { m_AnimatorBindingsVersion = handles.Id, handleIndex = handles.Properties.Count - 1 };
         }
 

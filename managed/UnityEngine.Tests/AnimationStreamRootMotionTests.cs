@@ -525,5 +525,72 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(clip);
             }
         }
+
+        struct OffsetBoneJob : IAnimationJob
+        {
+            public TransformStreamHandle Bone;
+            public Vector3 Offset;
+            internal static Vector3 SeenVelocity;
+            public void ProcessRootMotion(AnimationStream stream) => SeenVelocity = stream.velocity;
+            public void ProcessAnimation(AnimationStream stream)
+            {
+                if (!Bone.IsValid(stream)) return;
+                Bone.SetLocalPosition(stream, Bone.GetLocalPosition(stream) + Offset);
+            }
+        }
+
+        [Fact]
+        public void AnimatorPlayableGraphExtraOutputRunsAndSurvivesControllerSwap()
+        {
+            var ctrl1 = Controller();
+            var ctrl2 = Controller();
+            var root = Rig("ControllerGraphRig", out var animator);
+            var child = new GameObject("Bone");
+            child.transform.SetParent(root.transform, false);
+            child.transform.localPosition = new Vector3(0f, 2f, 0f);
+            OffsetBoneJob.SeenVelocity = Vector3.zero;
+            try
+            {
+                animator.runtimeAnimatorController = ctrl1;
+                var boneHandle = animator.BindStreamTransform(child.transform);
+                var graph = animator.playableGraph;
+                Assert.True(graph.IsValid());
+                Assert.Equal(1, graph.GetOutputCount());
+
+                var job = new OffsetBoneJob { Bone = boneHandle, Offset = new Vector3(0f, 0f, 5f) };
+                var playable = AnimationScriptPlayable.Create(graph, job, 0);
+                var extra = AnimationPlayableOutput.Create(graph, "Procedural", animator);
+                extra.SetAnimationStreamSource(AnimationStreamSource.PreviousInputs);
+                extra.SetSourcePlayable(playable);
+                Assert.Equal(2, graph.GetOutputCount());
+
+                // Swapping runtimeAnimatorController must keep the existing playableGraph and its
+                // user-added outputs, and rebind stream handles onto the new controller's bindings.
+                animator.runtimeAnimatorController = ctrl2;
+                Assert.Equal(2, animator.playableGraph.GetOutputCount());
+                animator.Play("Move", 0, 0f);
+
+                Time.s_DeltaTime = 0.25f;
+                Unbound.Runtime.Playables.PlayableGraphData.UpdateAll();
+                AnimationSystem.UpdateAnimators(fixedStep: false);
+                AnimationPhases.WritePoses();
+
+                // Second frame advances controller root motion and feeds it to the PreviousInputs job.
+                Unbound.Runtime.Playables.PlayableGraphData.UpdateAll();
+                AnimationSystem.UpdateAnimators(fixedStep: false);
+                AnimationPhases.WritePoses();
+
+                Near.Equal(new Vector3(0f, 2f, 5f), child.transform.localPosition, 1e-4f);
+                Assert.True(OffsetBoneJob.SeenVelocity.sqrMagnitude > 0.01f,
+                    $"Expected non-zero controller velocity in PreviousInputs job, got {OffsetBoneJob.SeenVelocity}");
+                Near.Equal(animator.velocity, OffsetBoneJob.SeenVelocity, 1e-4f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(ctrl1);
+                Object.DestroyImmediate(ctrl2);
+            }
+        }
     }
 }
