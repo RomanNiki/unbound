@@ -4537,6 +4537,10 @@ fn workspace_gallery() {
         }
         match tab {
             PhysicsDebugger if name == "31-matrix" => {
+                let mut dock = DockState::new(vec![Scene, Game]);
+                dock.main_surface_mut()
+                    .split_right(NodeIndex::root(), 0.46, vec![PhysicsDebugger]);
+                app.layout.dock_state = dock;
                 s.physics_debug.active_tab = 1;
                 let names = [
                     "Default",
@@ -4583,6 +4587,7 @@ fn workspace_gallery() {
                 }
             }
             LightExplorer => {
+                s.active_selection_id = Some(s.light_explorer.lights[0].go_id.clone());
                 for i in 1..16 {
                     let mut light = s.light_explorer.lights[0].clone();
                     light.go_name = format!("Walkway {i:02}");
@@ -4624,6 +4629,16 @@ fn workspace_gallery() {
                 s.frame_debugger_step_limit = 1;
             }
             CustomWindow { window_id, title } => {
+                let mut dock = DockState::new(vec![Scene, Game]);
+                dock.main_surface_mut().split_right(
+                    NodeIndex::root(),
+                    0.68,
+                    vec![CustomWindow {
+                        window_id: window_id.clone(),
+                        title: title.clone(),
+                    }],
+                );
+                app.layout.dock_state = dock;
                 use crate::imgui_stream::{GuiCmd, GuiStreamSnapshot};
                 let commands = vec![
                     GuiCmd {

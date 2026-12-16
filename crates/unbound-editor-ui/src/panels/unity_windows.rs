@@ -67,14 +67,11 @@ pub fn show_lighting(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                 state.lighting_state.active_tab = idx;
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false)
-                .clicked()
-            {
-                bridge.request_native(NativeGuiRequest::RenderSettings);
-                bridge.request_native(NativeGuiRequest::LightingState);
-            }
-        });
+        if widgets::small_action(ui, &theme, widgets::IconKind::Refresh, "Refresh", false).clicked()
+        {
+            bridge.request_native(NativeGuiRequest::RenderSettings);
+            bridge.request_native(NativeGuiRequest::LightingState);
+        }
     });
 
     widgets::action_footer(ui, &theme, "lighting_actions", |ui| {
@@ -768,6 +765,53 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
 
     let needle = search.trim();
 
+    if tab_idx == 0
+        && ui.available_width() >= 1220.
+        && let Some(light) = state.light_explorer.lights.iter().find(|l| {
+            Some(l.go_id.as_str()) == state.active_selection_id.as_deref()
+                && (contains_name(&l.go_name, needle) || contains_name(&l.go_path, needle))
+        })
+    {
+        egui::Panel::right(ui.scope_id().with("active_light"))
+            .exact_size(328.)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.panel_alt)
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("light_summary")
+                    .show(ui, |ui| {
+                        section_heading(ui, &theme, &light.go_name);
+                        ui.label(&light.go_path);
+                        ui.add_space(8.);
+                        if let Some(texture) = state.scene_viewport_texture_id {
+                            ui.weak("Live Scene view");
+                            ui.image((
+                                texture,
+                                vec2(ui.available_width(), ui.available_width() * 0.5625),
+                            ));
+                        }
+                        section_heading(ui, &theme, "Light");
+                        kv_row(ui, &theme, "Type", &light.light_type);
+                        kv_row(ui, &theme, "Mode", &light.light_mode);
+                        kv_row(ui, &theme, "Intensity", &light.intensity.to_string());
+                        if light.light_type != "Directional" {
+                            kv_row(ui, &theme, "Range", &light.range.to_string());
+                        }
+                        kv_row(ui, &theme, "Shadows", &light.shadows);
+                        kv_row(ui, &theme, "Layer", &light.layer.to_string());
+                        kv_row(
+                            ui,
+                            &theme,
+                            "Static",
+                            if light.is_static { "Yes" } else { "No" },
+                        );
+                    });
+            });
+    }
     egui::ScrollArea::both()
         .id_salt("light_explorer_table")
         .show(ui, |ui| {
@@ -1579,6 +1623,21 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                 egui::Frame::NONE
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        let (texture, caption) = if snap.is_scene_view {
+                            (state.scene_viewport_texture_id, "Live Scene view")
+                        } else {
+                            (state.game_viewport_texture_id, "Live Game view")
+                        };
+                        if let Some(texture) = texture
+                            && snap.target_height > 0
+                            && snap.target_width > 0
+                        {
+                            let aspect = snap.target_width as f32 / snap.target_height as f32;
+                            let w = ui.available_width().min(320. * aspect);
+                            section_heading(ui, &theme, caption);
+                            ui.image((texture, vec2(w, w / aspect)));
+                            ui.add_space(6.);
+                        }
                         let selected = state
                             .frame_debugger_selected_event
                             .and_then(|idx| snap.events.iter().find(|e| e.event_index == idx))
@@ -2792,7 +2851,16 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
 
     let wide = ui.available_width() >= 930.;
     let selected_id = ui.scope_id().with(("mixer_group", sel_idx));
-    let mut selected = ui.data(|d| d.get_temp::<usize>(selected_id)).unwrap_or(0);
+    let mut selected = ui
+        .data(|d| d.get_temp::<usize>(selected_id))
+        .filter(|&index| {
+            state
+                .audio_mixer_state
+                .mixers
+                .get(sel_idx)
+                .is_some_and(|m| index < m.groups.len())
+        })
+        .unwrap_or(0);
     if wide {
         egui::Panel::left(ui.scope_id().with("mixers"))
             .exact_size(198.)
