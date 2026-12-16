@@ -4584,6 +4584,12 @@ fn workspace_gallery() {
                     s.profiler_history.push_back(sample.clone());
                 }
                 s.profiler_selected_idx = Some(164);
+                use crate::panels::profiler::Detail;
+                s.profiler_view.detail = match name {
+                    "29-hierarchy" => Detail::Hierarchy,
+                    "30-raw" => Detail::Raw,
+                    _ => Detail::Timeline,
+                };
             }
             FrameDebugger => {
                 seed_frame_debugger();

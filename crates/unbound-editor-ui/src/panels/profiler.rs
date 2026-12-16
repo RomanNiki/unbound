@@ -3,6 +3,7 @@ use crate::{
     bridge::{EditorBridge, NativeGuiRequest},
     state::{EditorState, ProfilerSample as Sample},
     theme::Theme,
+    widgets::{self, IconKind},
 };
 use egui::{Align2, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::{collections::VecDeque, sync::Arc};
@@ -84,6 +85,14 @@ const MODULES: [Module; 10] = [
     Module("Global Illumination", "", &[]),
 ];
 
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Detail {
+    #[default]
+    Timeline,
+    Hierarchy,
+    Raw,
+}
+
 #[derive(Default)]
 pub(crate) struct View {
     pub clear_on_play: bool,
@@ -92,7 +101,7 @@ pub(crate) struct View {
     hidden: u16,
     off: [u8; 10],
     module: usize,
-    hierarchy: bool,
+    pub detail: Detail,
     sort: Option<bool>,
     search: String,
 }
@@ -264,20 +273,50 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                         } else {
                             theme.text
                         };
-                        p.text(
-                            header.left_center() + vec2(6., 0.),
-                            Align2::LEFT_CENTER,
-                            if active { "−" } else { "›" },
-                            FontId::proportional(13.),
-                            fg,
+                        let icon = [
+                            IconKind::Profiler,
+                            IconKind::Desktop,
+                            IconKind::Cube,
+                            IconKind::Server,
+                            IconKind::Audio,
+                            IconKind::Gizmo,
+                            IconKind::Layers,
+                            IconKind::Layout,
+                            IconKind::Inspector,
+                            IconKind::Light,
+                        ][i];
+                        widgets::paint_icon(
+                            p,
+                            Rect::from_center_size(
+                                header.left_center() + vec2(14., 0.),
+                                vec2(15., 15.),
+                            ),
+                            icon,
+                            if active { theme.sem_prefab } else { fg },
                         );
                         p.text(
-                            header.left_center() + vec2(20., 0.),
+                            header.left_center() + vec2(28., 0.),
                             Align2::LEFT_CENTER,
                             module.0,
-                            FontId::proportional(12.),
+                            FontId::proportional(if rail < 200. { 11. } else { 13. }),
                             fg,
                         );
+                        if rail > 200. {
+                            widgets::paint_icon(
+                                p,
+                                Rect::from_center_size(
+                                    header.right_center() - vec2(14., 0.),
+                                    vec2(13., 13.),
+                                ),
+                                if active {
+                                    IconKind::ChevronDown
+                                } else {
+                                    IconKind::ChevronRight
+                                },
+                                fg,
+                            );
+                        }
+                        p.vline(plot.left(), plot.y_range(), Stroke::new(1., theme.border));
                         if active {
                             for (j, s) in module.2.iter().enumerate() {
                                 let w = labels.width() / columns as f32;
@@ -504,7 +543,15 @@ fn graph(
     if cpu {
         for (ms, label) in [(16.667, "60 FPS / 16.6 ms"), (33.333, "30 FPS / 33.3 ms")] {
             let at = rect.bottom() - 2. - (rect.height() - 4.) * ms / plot.peak;
-            p.hline(rect.x_range(), at, Stroke::new(1., t.border_strong));
+            let mut x = rect.left();
+            while x < rect.right() {
+                p.hline(
+                    x..=(x + 4.).min(rect.right()),
+                    at,
+                    Stroke::new(1., t.border_strong),
+                );
+                x += 8.;
+            }
             if rect.height() > 70. && rect.width() > 232. && plot.peak < 160. {
                 p.text(
                     pos2(rect.left() + 6., at + 1.),
@@ -568,9 +615,16 @@ fn details(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut view.hierarchy, false, "Timeline");
-                ui.selectable_value(&mut view.hierarchy, true, "Hierarchy");
-                unavailable(ui, "Raw Hierarchy");
+                for (mode, label) in [
+                    (Detail::Timeline, "Timeline"),
+                    (Detail::Hierarchy, "Hierarchy"),
+                    (Detail::Raw, "Raw Hierarchy"),
+                ] {
+                    if widgets::toolbar_text_btn(ui, t, view.detail == mode, label, label).clicked()
+                    {
+                        view.detail = mode;
+                    }
+                }
                 ui.separator();
                 let mut live = selected.is_none();
                 if ui
@@ -584,13 +638,22 @@ fn details(
                     };
                 }
                 unavailable(ui, "Collapse EditorLoop");
-                ui.add(
-                    egui::TextEdit::singleline(&mut view.search)
-                        .desired_width(160.)
-                        .hint_text("Search samples"),
-                );
+                if view.detail != Detail::Raw {
+                    ui.allocate_ui(vec2(180., 22.), |ui| {
+                        widgets::search_field(ui, t, &mut view.search, "Search samples");
+                    });
+                }
             });
         });
+    if view.detail == Detail::Raw {
+        ui.add_space(12.);
+        ui.horizontal_wrapped(|ui| {
+            widgets::icon_widget(ui, 16., IconKind::Info, t.sem_prefab);
+            ui.label("Raw markers unavailable in local capture");
+        });
+        ui.weak("Select Hierarchy to inspect aggregate frame timings.");
+        return;
+    }
     egui::ScrollArea::both()
         .id_salt("frame_details")
         .auto_shrink([false, false])
@@ -617,7 +680,11 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
     }
     let cpu = view.module == 0;
     ui.horizontal(|ui| {
-        ui.strong(if cpu { "CPU Frame Breakdown" } else { module.0 });
+        ui.label(crate::theme::heading(if cpu {
+            "CPU Frame Breakdown"
+        } else {
+            module.0
+        }));
         ui.monospace(format!(
             "Average  {:.2} ms   {:.1} FPS",
             sample.frame_ms, sample.fps
@@ -640,14 +707,20 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
         .fold(if cpu { sample.frame_ms } else { 0. }, f32::max)
         .max(0.001);
     let time = module.1 == "ms";
-    if view.hierarchy {
+    let number_right = ui.available_width() - if cpu { 115. } else { 14. };
+    if view.detail == Detail::Hierarchy {
         ui.horizontal(|ui| {
-            ui.add_sized([168., 22.], egui::Label::new("Overview"));
+            let left = ui.cursor().left();
+            ui.label("Overview");
+            ui.add_space((left + number_right - 72. - ui.cursor().left()).max(0.));
             if ui.button(if time { "Time ms" } else { "Value" }).clicked() {
                 view.sort = Some(!view.sort.unwrap_or(false));
             }
             if cpu {
-                ui.label("Total");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.);
+                    ui.label("Total");
+                });
             }
         });
         if let Some(desc) = view.sort {
@@ -697,7 +770,9 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
         let value = (s.value)(sample);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
         let p = ui.painter();
-        if shown % 2 == 0 {
+        if ui.rect_contains_pointer(r) {
+            p.rect_filled(r, 0, t.hover);
+        } else if shown % 2 == 0 {
             p.rect_filled(r, 0, t.panel_alt);
         }
         shown += 1;
@@ -718,9 +793,9 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
         } else {
             format!("{value:.2} {}", module.1)
         };
-        if view.hierarchy {
+        if view.detail == Detail::Hierarchy {
             p.text(
-                r.left_center() + vec2(235., 0.),
+                r.left_center() + vec2(number_right, 0.),
                 Align2::RIGHT_CENTER,
                 number,
                 FontId::monospace(12.),
@@ -728,7 +803,7 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
             );
             if cpu && sample.frame_ms > 0. {
                 p.text(
-                    r.left_center() + vec2(304., 0.),
+                    r.right_center() - vec2(14., 0.),
                     Align2::RIGHT_CENTER,
                     format!("{:.1}%", value / sample.frame_ms * 100.),
                     FontId::monospace(12.),
@@ -739,7 +814,7 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
             let bar = r
                 .with_min_x(r.left() + 138.)
                 .with_max_x(r.right() - 90.)
-                .shrink2(vec2(0., 5.));
+                .shrink2(vec2(0., 2.));
             for tick in 0..=4 {
                 p.vline(
                     bar.left() + bar.width() * tick as f32 / 4.,
