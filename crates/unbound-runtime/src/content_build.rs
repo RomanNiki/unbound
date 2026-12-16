@@ -596,6 +596,8 @@ struct ReferenceMapEntry {
 struct BundleAssetEntry {
     address: String,
     #[serde(default)]
+    internal_name: String,
+    #[serde(default)]
     included_indices: Vec<i64>,
     #[serde(default)]
     preload_indices: Vec<i64>,
@@ -699,6 +701,115 @@ fn guid_to_external_bytes(hex: &str) -> [u8; 16] {
         }
     }
     out
+}
+
+fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+    let raw = hex.as_bytes();
+    let nib = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        if let (Some(hi), Some(lo)) = (nib(pair[0]), nib(pair[1])) {
+            out.push((hi << 4) | lo);
+        }
+    }
+    out
+}
+
+fn strip_shared_assets_suffix(name: &str) -> Option<&str> {
+    const SUFFIX: &str = ".sharedassets";
+    if name.len() <= SUFFIX.len() {
+        return None;
+    }
+    let split = name.len() - SUFFIX.len();
+    if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(SUFFIX) {
+        Some(&name[..split])
+    } else {
+        None
+    }
+}
+
+fn normalize_scene_file_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    strip_shared_assets_suffix(base).unwrap_or(base)
+}
+
+/// Normalizes YAML-loaded `Texture2D`/`Cubemap` and `Mesh` documents for binary `SerializedFile`
+/// output:
+/// - YAML `Texture2D`/`Cubemap` stores pixel bytes in `_typelessdata` and a decimal byte count in
+///   `image data`; binary `SerializedFile` expects raw bytes under `image data` (`TypelessData`).
+/// - YAML `Mesh` stores inline vertex bytes in `m_VertexData._typelessdata` with a byte count in
+///   `m_DataSize`; moving those bytes into `.resS` via `m_StreamData` lets `inline_mesh` hydrate
+///   them identically to Unity-built bundles.
+fn normalize_yaml_doc_for_bundle(
+    doc: &mut Document,
+    res_s_internal: &str,
+    res_s_buf: &mut Vec<u8>,
+) {
+    let Value::Map(map) = &mut doc.body else {
+        return;
+    };
+    if matches!(doc.class_id, 28 | 89) {
+        if let Some(pos) = map.0.iter().position(|(k, _)| k == "_typelessdata") {
+            let (_, typeless) = map.0.remove(pos);
+            if let Some((_, img)) = map.0.iter_mut().find(|(k, _)| k == "image data") {
+                *img = typeless;
+            } else {
+                map.0.push(("image data".to_string(), typeless));
+            }
+        }
+        return;
+    }
+    if doc.class_id == 43 {
+        let has_stream_path = map
+            .get("m_StreamData")
+            .and_then(|s| s.get("path"))
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty());
+        if has_stream_path {
+            return;
+        }
+        let mut extracted_hex: Option<String> = None;
+        if let Some((_, Value::Map(vdata))) = map.0.iter_mut().find(|(k, _)| k == "m_VertexData")
+            && let Some(pos) = vdata.0.iter().position(|(k, _)| k == "_typelessdata")
+        {
+            let (_, val) = vdata.0.remove(pos);
+            if let Value::Scalar(h) = val {
+                extracted_hex = Some(h);
+            }
+            if let Some((_, sz)) = vdata.0.iter_mut().find(|(k, _)| k == "m_DataSize") {
+                *sz = scalar(0);
+            }
+        }
+        if let Some(hex) = extracted_hex {
+            let bytes = decode_hex_bytes(&hex);
+            let (offset, size, path) = if !bytes.is_empty() {
+                while !res_s_buf.len().is_multiple_of(16) {
+                    res_s_buf.push(0);
+                }
+                let off = res_s_buf.len();
+                res_s_buf.extend_from_slice(&bytes);
+                (off, bytes.len(), format!("archive:/{res_s_internal}"))
+            } else {
+                (0, 0, String::new())
+            };
+            let stream_val = Value::Map(Map::from(vec![
+                ("offset".to_string(), scalar(offset)),
+                ("size".to_string(), scalar(size)),
+                ("path".to_string(), scalar(path)),
+            ]));
+            if let Some((_, existing)) = map.0.iter_mut().find(|(k, _)| k == "m_StreamData") {
+                *existing = stream_val;
+            } else {
+                map.0.push(("m_StreamData".to_string(), stream_val));
+            }
+        }
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1593,10 +1704,28 @@ impl<'a> RemapContext<'a> {
     }
 
     fn remap_value(&mut self, value: &mut Value) {
+        self.remap_value_inner(value, None);
+    }
+
+    fn remap_scene_value(
+        &mut self,
+        value: &mut Value,
+        shared: &mut RemapContext<'_>,
+        shared_ext_path: &str,
+    ) {
+        self.remap_value_inner(value, Some((shared, shared_ext_path)));
+    }
+
+    fn remap_value_inner(
+        &mut self,
+        value: &mut Value,
+        mut synth_sink: Option<(&mut RemapContext<'_>, &str)>,
+    ) {
         match value {
             Value::Seq(items) => {
                 for item in items {
-                    self.remap_value(item);
+                    let sink = synth_sink.as_mut().map(|(s, p)| (&mut **s, *p));
+                    self.remap_value_inner(item, sink);
                 }
             }
             Value::Map(map) => {
@@ -1654,11 +1783,22 @@ impl<'a> RemapContext<'a> {
                         return;
                     }
 
-                    // Referenced MonoScript not in any MonoScript bundle: synthesize locally so
+                    // Referenced MonoScript not in any MonoScript bundle: synthesize locally (or in
+                    // the companion `.sharedAssets` file for a split streamed scene) so
                     // AssetBundles.BundleFiles.RegisterScripts always resolves m_Script.
                     if lookup_script_meta(self.scripts_meta, &target_guid, fid).is_some() {
-                        let synth_id = self.alloc_synth_script(&target_guid, fid);
-                        *value = make_pptr(0, synth_id);
+                        if let Some((shared, shared_ext_path)) = synth_sink {
+                            let synth_id = shared.alloc_synth_script(&target_guid, fid);
+                            let ext_id = self.get_or_add_external(
+                                shared_ext_path.to_string(),
+                                [0u8; 16],
+                                shared_ext_path.to_string(),
+                            );
+                            *value = make_pptr(ext_id, synth_id);
+                        } else {
+                            let synth_id = self.alloc_synth_script(&target_guid, fid);
+                            *value = make_pptr(0, synth_id);
+                        }
                         return;
                     }
 
@@ -1677,7 +1817,8 @@ impl<'a> RemapContext<'a> {
                     return;
                 }
                 for (_, v) in &mut map.0 {
-                    self.remap_value(v);
+                    let sink = synth_sink.as_mut().map(|(s, p)| (&mut **s, *p));
+                    self.remap_value_inner(v, sink);
                 }
             }
             _ => {}
@@ -1685,15 +1826,35 @@ impl<'a> RemapContext<'a> {
     }
 }
 
-fn build_asset_bundle_doc(info: &BundleInfoInput) -> Document {
+fn build_asset_bundle_doc(
+    info: &BundleInfoInput,
+    default_scene_file: Option<&str>,
+    path_id: i64,
+) -> Document {
     let mut preload_table = Vec::new();
     let mut container = Vec::new();
+    let mut scene_hashes = Vec::new();
     for asset in &info.assets {
         let preload_index = preload_table.len() as i32;
         for &idx in &asset.preload_indices {
             preload_table.push(make_pptr(0, idx));
         }
         let preload_size = (preload_table.len() as i32) - preload_index;
+        if info.is_scene_bundle && !asset.address.is_empty() {
+            let scene_file = if !asset.internal_name.is_empty() {
+                normalize_scene_file_name(&asset.internal_name)
+            } else {
+                default_scene_file
+                    .map(normalize_scene_file_name)
+                    .unwrap_or("")
+            };
+            if !scene_file.is_empty() {
+                scene_hashes.push(Value::Map(Map::from(vec![
+                    ("first".to_string(), scalar(&asset.address)),
+                    ("second".to_string(), scalar(scene_file)),
+                ])));
+            }
+        }
         if asset.included_indices.is_empty() {
             container.push(Value::Map(Map::from(vec![
                 ("first".to_string(), scalar(&asset.address)),
@@ -1724,7 +1885,7 @@ fn build_asset_bundle_doc(info: &BundleInfoInput) -> Document {
     }
     Document {
         class_id: 142,
-        file_id: 1,
+        file_id: path_id,
         stripped: false,
         type_name: "AssetBundle".to_string(),
         body: Value::Map(Map::from(vec![
@@ -1749,7 +1910,7 @@ fn build_asset_bundle_doc(info: &BundleInfoInput) -> Document {
             ("m_ExplicitDataLayout".to_string(), scalar(1)),
             // SBP stores exact explicit addresses (preserving case) rather than legacy lowercase.
             ("m_PathFlags".to_string(), scalar(0)),
-            ("m_SceneHashes".to_string(), Value::Seq(Vec::new())),
+            ("m_SceneHashes".to_string(), Value::Seq(scene_hashes)),
         ])),
     }
 }
@@ -1770,8 +1931,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             (entry.internal_file_name.clone(), entry.serialization_index),
         );
     }
-    let mut used_path_ids: HashSet<i64> = HashSet::with_capacity(req.serialize_objects.len() + 1);
-    used_path_ids.insert(1); // reserved for AssetBundle header
+    let mut used_path_ids: HashSet<i64> = HashSet::with_capacity(req.serialize_objects.len() + 2);
     for obj in &req.serialize_objects {
         ref_map.insert(
             (obj.guid.to_ascii_lowercase(), obj.local_id),
@@ -1779,6 +1939,21 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         );
         used_path_ids.insert(obj.serialization_index);
     }
+    let ab_path_id = if req.bundle_info.is_some() {
+        let preferred = if req.scene_path.as_deref().is_some_and(|p| !p.is_empty())
+            && !used_path_ids.contains(&2)
+        {
+            2
+        } else if !used_path_ids.contains(&1) {
+            1
+        } else {
+            (1i64..).find(|id| !used_path_ids.contains(id)).unwrap_or(1)
+        };
+        used_path_ids.insert(preferred);
+        preferred
+    } else {
+        1
+    };
 
     let res_s_alias = format!("{}.resS", req.file_name);
     let res_s_internal = format!("{}/{}", req.file_name, res_s_alias);
@@ -1857,8 +2032,12 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
 
     for (guid, file, ext) in resolved_non_tex {
         let docs: Vec<Document> = if is_serialized_asset_ext(&ext) {
-            load_yaml_or_binary_docs(s, &file)
-                .with_context(|| format!("loading serialized asset {}", file.display()))?
+            let mut loaded = load_yaml_or_binary_docs(s, &file)
+                .with_context(|| format!("loading serialized asset {}", file.display()))?;
+            for d in &mut loaded {
+                normalize_yaml_doc_for_bundle(d, &res_s_internal, &mut res_s_buf);
+            }
+            loaded
         } else if is_audio_ext(&ext) {
             vec![
                 synthesize_audio_doc(
@@ -1895,7 +2074,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         } else if is_model_ext(&ext) {
             let parsed_guid =
                 Guid::parse(&guid).with_context(|| format!("invalid model asset GUID '{guid}'"))?;
-            crate::state::model_documents_for_guid(parsed_guid)
+            crate::state::model_documents_for_bundle(parsed_guid, &res_s_internal, &mut res_s_buf)
                 .with_context(|| format!("loading model documents for {}", file.display()))?
         } else {
             Vec::new()
@@ -1920,12 +2099,31 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         scripts_meta: &req.scripts,
     };
 
+    let split_scene_file = req
+        .scene_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .and_then(|_| strip_shared_assets_suffix(&req.file_name).map(str::to_string));
+
     let mut out_docs: Vec<Document> = Vec::with_capacity(req.serialize_objects.len() + 2);
     if let Some(ref bundle_info) = req.bundle_info {
-        out_docs.push(build_asset_bundle_doc(bundle_info));
+        let default_scene = split_scene_file.as_deref().or_else(|| {
+            req.scene_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|_| req.file_name.as_str())
+        });
+        out_docs.push(build_asset_bundle_doc(
+            bundle_info,
+            default_scene,
+            ab_path_id,
+        ));
     }
 
     // Optional scene documents (WriteSceneSerializedFile).
+    // SBP scene bundles pair `CAB-<hash>.sharedAssets` (AssetBundle header + shared assets +
+    // MonoScripts) with a separate `CAB-<hash>` file holding the scene's own documents.
+    let mut split_scene_output: Option<(String, Vec<Document>, Vec<External>)> = None;
     if let Some(ref scene_path) = req.scene_path
         && !scene_path.is_empty()
     {
@@ -1933,17 +2131,53 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             .with_context(|| format!("resolving scene '{scene_path}'"))?;
         let scene_docs = load_yaml_or_binary_docs(s, &scene_file)
             .with_context(|| format!("loading scene {}", scene_file.display()))?;
-        remap.owner_guid = scene_guid;
-        for mut doc in scene_docs {
-            if doc.class_id == 1001 || doc.class_id == 1660057539 {
-                continue;
+        if let Some(ref scene_file_name) = split_scene_file {
+            let shared_ext_path = if req.internal_name.starts_with("archive:/") {
+                req.internal_name.clone()
+            } else {
+                format!("archive:/{}/{}", req.file_name, req.file_name)
+            };
+            let mut scene_remap = RemapContext {
+                owner_guid: scene_guid,
+                local_internal_name: scene_file_name,
+                ref_map: &ref_map,
+                external_index: HashMap::new(),
+                externals: Vec::new(),
+                synth_scripts: HashMap::new(),
+                synth_script_docs: Vec::new(),
+                next_synth_id: -1000,
+                used_path_ids: HashSet::new(),
+                scripts_meta: &req.scripts,
+            };
+            let mut scene_out_docs = Vec::with_capacity(scene_docs.len());
+            for mut doc in scene_docs {
+                if doc.class_id == 1001 || doc.class_id == 1660057539 {
+                    continue;
+                }
+                normalize_yaml_doc_for_bundle(&mut doc, &res_s_internal, &mut res_s_buf);
+                scene_remap.used_path_ids.insert(doc.file_id);
+                scene_remap.remap_scene_value(&mut doc.body, &mut remap, &shared_ext_path);
+                scene_out_docs.push(doc);
             }
-            if doc.file_id == 1 && req.bundle_info.is_some() {
-                continue;
+            split_scene_output = Some((
+                scene_file_name.clone(),
+                scene_out_docs,
+                scene_remap.externals,
+            ));
+        } else {
+            remap.owner_guid = scene_guid;
+            for mut doc in scene_docs {
+                if doc.class_id == 1001 || doc.class_id == 1660057539 {
+                    continue;
+                }
+                if doc.file_id == ab_path_id && req.bundle_info.is_some() {
+                    continue;
+                }
+                normalize_yaml_doc_for_bundle(&mut doc, &res_s_internal, &mut res_s_buf);
+                remap.used_path_ids.insert(doc.file_id);
+                remap.remap_value(&mut doc.body);
+                out_docs.push(doc);
             }
-            remap.used_path_ids.insert(doc.file_id);
-            remap.remap_value(&mut doc.body);
-            out_docs.push(doc);
         }
     }
 
@@ -1995,6 +2229,25 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         file_alias: req.file_name.clone(),
         serialized_file: true,
     }];
+    let mut extra_externals: Vec<External> = Vec::new();
+    if let Some((scene_file_name, scene_docs, scene_externals)) = split_scene_output {
+        let scene_written = write_serialized_file(
+            unity_ver,
+            req.target_platform,
+            &scene_docs,
+            &scene_externals,
+        )?;
+        let scene_out_path = out_dir.join(&scene_file_name);
+        fs::write(&scene_out_path, &scene_written.bytes).with_context(|| {
+            format!("writing scene serialized file {}", scene_out_path.display())
+        })?;
+        resource_files.push(ResourceFileOutput {
+            file_name: scene_out_path.to_string_lossy().into_owned(),
+            file_alias: scene_file_name,
+            serialized_file: true,
+        });
+        extra_externals = scene_externals;
+    }
     if !res_s_buf.is_empty() {
         let res_s_path = out_dir.join(&res_s_alias);
         fs::write(&res_s_path, &res_s_buf)
@@ -2050,15 +2303,18 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         });
     }
 
-    let external_file_references = remap
-        .externals
-        .iter()
-        .map(|ext| ExternalFileRefOutput {
-            file_path: ext.path.clone(),
-            ref_type: 0,
-            guid: ext.guid_hex(),
-        })
-        .collect();
+    let mut seen_externals: HashSet<(String, String)> = HashSet::new();
+    let mut external_file_references = Vec::new();
+    for ext in remap.externals.iter().chain(extra_externals.iter()) {
+        let guid = ext.guid_hex();
+        if seen_externals.insert((ext.path.clone(), guid.clone())) {
+            external_file_references.push(ExternalFileRefOutput {
+                file_path: ext.path.clone(),
+                ref_type: 0,
+                guid,
+            });
+        }
+    }
 
     Ok(serde_json::to_string(&WriteSerializedResponse {
         resource_files,
@@ -2743,5 +2999,164 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_asset_bundle_doc_populates_scene_hashes_for_streamed_scenes() {
+        let info = BundleInfoInput {
+            bundle_name: "sample_scenes.bundle".to_string(),
+            is_scene_bundle: true,
+            assets: vec![
+                BundleAssetEntry {
+                    address: "Assets/Scenes/StageA.unity".to_string(),
+                    internal_name: "archive:/CAB-aaa/CAB-aaa.sharedAssets".to_string(),
+                    included_indices: Vec::new(),
+                    preload_indices: Vec::new(),
+                },
+                BundleAssetEntry {
+                    address: "Assets/Scenes/StageB.unity".to_string(),
+                    internal_name: String::new(),
+                    included_indices: Vec::new(),
+                    preload_indices: Vec::new(),
+                },
+            ],
+        };
+        let doc = build_asset_bundle_doc(&info, Some("CAB-fallback.sharedAssets"), 2);
+        assert_eq!(doc.class_id, 142);
+        assert_eq!(doc.file_id, 2);
+        let hashes = doc
+            .body
+            .get("m_SceneHashes")
+            .and_then(Value::as_seq)
+            .expect("m_SceneHashes seq");
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(
+            hashes[0].get("first").and_then(Value::as_str),
+            Some("Assets/Scenes/StageA.unity")
+        );
+        assert_eq!(
+            hashes[0].get("second").and_then(Value::as_str),
+            Some("CAB-aaa")
+        );
+        assert_eq!(
+            hashes[1].get("first").and_then(Value::as_str),
+            Some("Assets/Scenes/StageB.unity")
+        );
+        assert_eq!(
+            hashes[1].get("second").and_then(Value::as_str),
+            Some("CAB-fallback")
+        );
+    }
+
+    #[test]
+    fn normalize_yaml_texture_and_bundle_mesh_round_trip_in_unityfs() {
+        let mut res_s_buf = Vec::new();
+        let res_s_internal = "CAB-mixed/CAB-mixed.resS";
+
+        // 1. Embedded YAML Alpha8 Texture2D (image data holds decimal length, _typelessdata holds hex).
+        let alpha_pixels = "00112233445566778899aabbccddeeff";
+        let mut tex_doc = Document {
+            class_id: 28,
+            file_id: 10,
+            stripped: false,
+            type_name: "Texture2D".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), scalar("FontAtlas")),
+                ("m_Width".to_string(), scalar(4)),
+                ("m_Height".to_string(), scalar(4)),
+                ("m_CompleteImageSize".to_string(), scalar(16)),
+                ("m_TextureFormat".to_string(), scalar(1)), // Alpha8
+                ("m_MipCount".to_string(), scalar(1)),
+                ("image data".to_string(), scalar(16)),
+                ("_typelessdata".to_string(), scalar(alpha_pixels)),
+                (
+                    "m_StreamData".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("offset".to_string(), scalar(0)),
+                        ("size".to_string(), scalar(0)),
+                        ("path".to_string(), scalar("")),
+                    ])),
+                ),
+            ])),
+        };
+        normalize_yaml_doc_for_bundle(&mut tex_doc, res_s_internal, &mut res_s_buf);
+        assert!(tex_doc.body.get("_typelessdata").is_none());
+        assert_eq!(
+            tex_doc.body.get("image data").and_then(Value::as_str),
+            Some(alpha_pixels)
+        );
+
+        // 2. Embedded YAML Mesh with inline _typelessdata moved into .resS stream.
+        let mut vert_bytes = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in p {
+                vert_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let vert_hex = hex_lower(&vert_bytes);
+        let mut mesh_doc = Document {
+            class_id: 43,
+            file_id: 11,
+            stripped: false,
+            type_name: "Mesh".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), scalar("InlineTri")),
+                ("m_IndexFormat".to_string(), scalar(0)),
+                ("m_IndexBuffer".to_string(), scalar("000001000200")),
+                (
+                    "m_VertexData".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("m_VertexCount".to_string(), scalar(3)),
+                        ("m_DataSize".to_string(), scalar(vert_bytes.len())),
+                        ("_typelessdata".to_string(), scalar(&vert_hex)),
+                    ])),
+                ),
+            ])),
+        };
+        normalize_yaml_doc_for_bundle(&mut mesh_doc, res_s_internal, &mut res_s_buf);
+        assert_eq!(res_s_buf, vert_bytes);
+
+        let written = write_serialized_file(
+            "6000.0.71f1",
+            BUILD_TARGET_ANDROID,
+            &[tex_doc, mesh_doc],
+            &[],
+        )
+        .unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![
+                BundleFile {
+                    path: "CAB-mixed".to_string(),
+                    flags: NODE_SERIALIZED,
+                    data: written.bytes,
+                },
+                BundleFile {
+                    path: "CAB-mixed.resS".to_string(),
+                    flags: 0,
+                    data: res_s_buf,
+                },
+            ],
+        };
+        let (packed, crc) = bundle.write_with_compression(2, false).unwrap();
+        let archive = unbound_assets::bundle::Archive::open_slice(&packed, crc).unwrap();
+        let decoded = archive.documents("CAB-mixed").unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded[0].body.get("image data").and_then(Value::as_str),
+            Some(alpha_pixels)
+        );
+        assert_eq!(
+            decoded[1].body.get("m_IndexBuffer").and_then(Value::as_str),
+            Some("000001000200")
+        );
+        assert_eq!(
+            decoded[1]
+                .body
+                .get("m_VertexData")
+                .and_then(|v| v.get("_typelessdata"))
+                .and_then(Value::as_str),
+            Some(vert_hex.as_str())
+        );
     }
 }

@@ -108,7 +108,7 @@ fn doc(class_id: i32, file_id: i64, type_name: &str, body: Value) -> Document {
 /// The documents of a model's prefab. `path` is the model's asset path; `db` finds the textures
 /// and external materials its materials name.
 pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) -> Vec<Document> {
-    documents_inner(guid, path, model, db, false)
+    documents_inner(guid, path, model, db, false, None)
 }
 
 /// Like [`documents`], but emits lightweight metadata stubs for model `AnimationClip` sub-assets
@@ -120,7 +120,334 @@ pub fn documents_for_runtime(
     model: &ImportedModel,
     db: &AssetDb,
 ) -> Vec<Document> {
-    documents_inner(guid, path, model, db, true)
+    documents_inner(guid, path, model, db, true, None)
+}
+
+/// Like [`documents`], but writes every `Mesh` sub-asset in Unity's serialized mesh layout
+/// (vertex streams appended 16-byte aligned into `res_s_buf` via `m_StreamData`, `m_IndexBuffer`,
+/// `m_SubMeshes`, `m_BindPose`, `m_Shapes`, and `m_LocalAABB`) and keeps `AnimationClip` curves
+/// eager so AssetBundle objects are self-contained with no source-model GUID lookup at runtime.
+pub fn documents_for_bundle(
+    guid: Guid,
+    path: &str,
+    model: &ImportedModel,
+    db: &AssetDb,
+    res_s_internal: &str,
+    res_s_buf: &mut Vec<u8>,
+) -> Vec<Document> {
+    documents_inner(
+        guid,
+        path,
+        model,
+        db,
+        false,
+        Some((res_s_internal, res_s_buf)),
+    )
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize]);
+        out.push(LUT[(b & 0x0f) as usize]);
+    }
+    // SAFETY: LUT is pure ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn serialized_mesh_body_for_bundle(
+    model: &ImportedModel,
+    mesh: &ModelMesh,
+    res_s_internal: &str,
+    res_s_buf: &mut Vec<u8>,
+) -> Vec<(&'static str, Value)> {
+    let vert_count = mesh.positions.len();
+    let has_pos = vert_count > 0;
+    let has_norm = vert_count > 0 && mesh.normals.len() == vert_count;
+    let has_tan = vert_count > 0 && mesh.tangents.len() == vert_count;
+    let has_col = vert_count > 0 && mesh.colors.len() == vert_count;
+    let mut uv_present = [false; 8];
+    for (u, slot) in uv_present.iter_mut().enumerate() {
+        *slot = vert_count > 0 && mesh.uvs.get(u).is_some_and(|uv| uv.len() == vert_count);
+    }
+    let has_skin = vert_count > 0 && mesh.bone_weights.len() == vert_count;
+
+    let channel = |stream: i32, offset: i32, format: i32, dimension: i32| {
+        map(vec![
+            ("stream", scalar(stream)),
+            ("offset", scalar(offset)),
+            ("format", scalar(format)),
+            ("dimension", scalar(dimension)),
+        ])
+    };
+    let mut stride: i32 = 0;
+    let mut channels = Vec::with_capacity(14);
+    let mut add_ch = |present: bool, format: i32, dim: i32, bytes: i32| {
+        if present {
+            let off = stride;
+            stride += bytes;
+            channels.push(channel(0, off, format, dim));
+        } else {
+            channels.push(channel(0, 0, 0, 0));
+        }
+    };
+    add_ch(has_pos, 0, 3, 12); // 0: Position (Float32 x3)
+    add_ch(has_norm, 0, 3, 12); // 1: Normal (Float32 x3)
+    add_ch(has_tan, 0, 4, 16); // 2: Tangent (Float32 x4)
+    add_ch(has_col, 2, 4, 4); // 3: Color (UNorm8 x4)
+    for &present in &uv_present {
+        add_ch(present, 0, 2, 8); // 4..=11: TexCoord0..7 (Float32 x2)
+    }
+    add_ch(has_skin, 0, 4, 16); // 12: BlendWeight (Float32 x4)
+    add_ch(has_skin, 10, 4, 16); // 13: BlendIndices (UInt32 x4)
+
+    let vert_bytes_len = (stride as usize) * vert_count;
+    let stream_offset = if vert_bytes_len > 0 {
+        while !res_s_buf.len().is_multiple_of(16) {
+            res_s_buf.push(0);
+        }
+        let offset = res_s_buf.len();
+        res_s_buf.reserve(vert_bytes_len);
+        for v in 0..vert_count {
+            if has_pos {
+                for f in mesh.positions[v] {
+                    res_s_buf.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            if has_norm {
+                for f in mesh.normals[v] {
+                    res_s_buf.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            if has_tan {
+                for f in mesh.tangents[v] {
+                    res_s_buf.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            if has_col {
+                for c in mesh.colors[v] {
+                    res_s_buf.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+            }
+            for (u, &present) in uv_present.iter().enumerate() {
+                if present {
+                    for f in mesh.uvs[u][v] {
+                        res_s_buf.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+            }
+            if has_skin {
+                let bw = &mesh.bone_weights[v];
+                for f in bw.weights {
+                    res_s_buf.extend_from_slice(&f.to_le_bytes());
+                }
+                for b in bw.bones {
+                    res_s_buf.extend_from_slice(&(u32::from(b)).to_le_bytes());
+                }
+            }
+        }
+        offset
+    } else {
+        0
+    };
+
+    let wide = vert_count > u16::MAX as usize
+        || mesh
+            .submeshes
+            .iter()
+            .flatten()
+            .any(|&idx| idx > u16::MAX as u32);
+    let total_indices: usize = mesh.submeshes.iter().map(Vec::len).sum();
+    let mut index_bytes = Vec::with_capacity(total_indices * if wide { 4 } else { 2 });
+    let mut submeshes_val = Vec::with_capacity(mesh.submeshes.len());
+    for indices in &mesh.submeshes {
+        let first_byte = index_bytes.len();
+        let mut min_v = u32::MAX;
+        let mut max_v = 0u32;
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        let mut any_valid = false;
+        for &idx in indices {
+            if wide {
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            } else {
+                index_bytes.extend_from_slice(&(idx as u16).to_le_bytes());
+            }
+            if let Some(&p) = mesh.positions.get(idx as usize) {
+                any_valid = true;
+                min_v = min_v.min(idx);
+                max_v = max_v.max(idx);
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
+        }
+        let (first_vertex, sub_vert_count, center, extent) = if any_valid {
+            (
+                min_v,
+                max_v - min_v + 1,
+                [
+                    (bmin[0] + bmax[0]) * 0.5,
+                    (bmin[1] + bmax[1]) * 0.5,
+                    (bmin[2] + bmax[2]) * 0.5,
+                ],
+                [
+                    ((bmax[0] - bmin[0]) * 0.5).max(0.0),
+                    ((bmax[1] - bmin[1]) * 0.5).max(0.0),
+                    ((bmax[2] - bmin[2]) * 0.5).max(0.0),
+                ],
+            )
+        } else {
+            (0, 0, [0.0; 3], [0.0; 3])
+        };
+        submeshes_val.push(map(vec![
+            ("firstByte", scalar(first_byte)),
+            ("indexCount", scalar(indices.len())),
+            ("topology", scalar(0)),
+            ("baseVertex", scalar(0)),
+            ("firstVertex", scalar(first_vertex)),
+            ("vertexCount", scalar(sub_vert_count)),
+            (
+                "localAABB",
+                map(vec![("m_Center", vec3(center)), ("m_Extent", vec3(extent))]),
+            ),
+        ]));
+    }
+
+    let bind_poses_val: Vec<Value> = mesh
+        .bind_poses
+        .iter()
+        .map(|pose| {
+            let mut entries = Vec::with_capacity(16);
+            for r in 0..4 {
+                for c in 0..4 {
+                    entries.push((format!("e{r}{c}"), scalar(pose[c * 4 + r])));
+                }
+            }
+            Value::Map(Map::from(entries))
+        })
+        .collect();
+
+    let mut shape_vertices = Vec::new();
+    let mut shape_frames = Vec::new();
+    let mut shape_channels = Vec::new();
+    let mut shape_weights = Vec::new();
+    for bs in &mesh.blend_shapes {
+        let frame_start = shape_frames.len();
+        for frame in &bs.frames {
+            let first_vert = shape_vertices.len();
+            let has_normals = frame.normals.len() == vert_count;
+            let has_tangents = frame.tangents.len() == vert_count;
+            let n = frame.vertices.len().min(vert_count);
+            for idx in 0..n {
+                let dv = frame.vertices[idx];
+                let dn = if has_normals {
+                    frame.normals[idx]
+                } else {
+                    [0.0; 3]
+                };
+                let dt = if has_tangents {
+                    frame.tangents[idx]
+                } else {
+                    [0.0; 3]
+                };
+                if dv != [0.0; 3] || dn != [0.0; 3] || dt != [0.0; 3] {
+                    shape_vertices.push(map(vec![
+                        ("vertex", vec3(dv)),
+                        ("normal", vec3(dn)),
+                        ("tangent", vec3(dt)),
+                        ("index", scalar(idx)),
+                    ]));
+                }
+            }
+            shape_frames.push(map(vec![
+                ("firstVertex", scalar(first_vert)),
+                ("vertexCount", scalar(shape_vertices.len() - first_vert)),
+                ("hasNormals", scalar(u8::from(has_normals))),
+                ("hasTangents", scalar(u8::from(has_tangents))),
+            ]));
+            shape_weights.push(scalar(frame.weight));
+        }
+        shape_channels.push(map(vec![
+            ("name", scalar(&bs.name)),
+            ("frameIndex", scalar(frame_start)),
+            ("frameCount", scalar(bs.frames.len())),
+        ]));
+    }
+
+    let (aabb_center, aabb_extent) = if vert_count > 0
+        && mesh.bounds_min[0].is_finite()
+        && mesh.bounds_max[0].is_finite()
+        && mesh.bounds_max[0] >= mesh.bounds_min[0]
+    {
+        (
+            [
+                (mesh.bounds_min[0] + mesh.bounds_max[0]) * 0.5,
+                (mesh.bounds_min[1] + mesh.bounds_max[1]) * 0.5,
+                (mesh.bounds_min[2] + mesh.bounds_max[2]) * 0.5,
+            ],
+            [
+                ((mesh.bounds_max[0] - mesh.bounds_min[0]) * 0.5).max(0.0),
+                ((mesh.bounds_max[1] - mesh.bounds_min[1]) * 0.5).max(0.0),
+                ((mesh.bounds_max[2] - mesh.bounds_min[2]) * 0.5).max(0.0),
+            ],
+        )
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+
+    vec![
+        ("m_Name", scalar(&mesh.name)),
+        ("m_SubMeshes", Value::Seq(submeshes_val)),
+        (
+            "m_Shapes",
+            map(vec![
+                ("vertices", Value::Seq(shape_vertices)),
+                ("shapes", Value::Seq(shape_frames)),
+                ("channels", Value::Seq(shape_channels)),
+                ("fullWeights", Value::Seq(shape_weights)),
+            ]),
+        ),
+        ("m_BindPose", Value::Seq(bind_poses_val)),
+        ("m_MeshCompression", scalar(0)),
+        ("m_IsReadable", scalar(u8::from(model.settings.is_readable))),
+        ("m_IndexFormat", scalar(if wide { 1 } else { 0 })),
+        ("m_IndexBuffer", scalar(hex_lower(&index_bytes))),
+        (
+            "m_VertexData",
+            map(vec![
+                ("m_VertexCount", scalar(vert_count)),
+                ("m_Channels", Value::Seq(channels)),
+                ("m_DataSize", scalar(0)),
+            ]),
+        ),
+        (
+            "m_LocalAABB",
+            map(vec![
+                ("m_Center", vec3(aabb_center)),
+                ("m_Extent", vec3(aabb_extent)),
+            ]),
+        ),
+        ("m_MeshMetrics[0]", scalar(1)),
+        ("m_MeshMetrics[1]", scalar(1)),
+        (
+            "m_StreamData",
+            map(vec![
+                ("offset", scalar(stream_offset)),
+                ("size", scalar(vert_bytes_len)),
+                (
+                    "path",
+                    scalar(if vert_bytes_len > 0 {
+                        format!("archive:/{res_s_internal}")
+                    } else {
+                        String::new()
+                    }),
+                ),
+            ]),
+        ),
+    ]
 }
 
 fn documents_inner(
@@ -129,6 +456,7 @@ fn documents_inner(
     model: &ImportedModel,
     db: &AssetDb,
     defer_clips: bool,
+    mut bundle_stream: Option<(&str, &mut Vec<u8>)>,
 ) -> Vec<Document> {
     let mut docs = Vec::new();
     let guid_text = guid.to_string();
@@ -185,14 +513,19 @@ fn documents_inner(
     };
 
     for (index, mesh) in model.meshes.iter().enumerate() {
-        let mut body = vec![
-            ("m_Name", scalar(&mesh.name)),
-            ("m_UnboundModel", scalar(&guid_text)),
-            ("m_UnboundMesh", scalar(index)),
-        ];
-        if can_defer_mesh(model, mesh) {
-            append_deferred_mesh_meta(&mut body, mesh);
-        }
+        let mut body = if let Some((res_s_internal, res_s_buf)) = bundle_stream.as_mut() {
+            serialized_mesh_body_for_bundle(model, mesh, res_s_internal, res_s_buf)
+        } else {
+            let mut stub = vec![
+                ("m_Name", scalar(&mesh.name)),
+                ("m_UnboundModel", scalar(&guid_text)),
+                ("m_UnboundMesh", scalar(index)),
+            ];
+            if can_defer_mesh(model, mesh) {
+                append_deferred_mesh_meta(&mut stub, mesh);
+            }
+            stub
+        };
         // A skinned mesh names its bones by their paths below the model's root (Unity's
         // bone name hashes): what skins it from an Animator's skeleton once the bones are gone.
         if let Some(skin) = model.nodes.iter().find_map(|n| {
@@ -2545,5 +2878,122 @@ mod tests {
                 .and_then(unbound_yaml::Value::as_i64),
             Some(0)
         );
+    }
+
+    #[test]
+    fn documents_for_bundle_serializes_self_contained_mesh_geometry() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            BoneWeight, FileId, ModelBlendFrame, ModelBlendShape, ModelMesh, ModelSettings,
+        };
+        let mut settings = ModelSettings::read(&Value::Null);
+        settings.is_readable = false;
+        let mesh = ModelMesh {
+            name: "BundleVessel".to_string(),
+            file_id: FileId {
+                id: 4300000,
+                source: FileIdSource::Fixed,
+            },
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
+            uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            colors: vec![[1.0, 0.5, 0.0, 1.0]; 3],
+            submeshes: vec![vec![0, 1, 2]],
+            bone_weights: vec![
+                BoneWeight {
+                    bones: [0, 1, 0, 0],
+                    weights: [0.75, 0.25, 0.0, 0.0],
+                };
+                3
+            ],
+            bind_poses: vec![[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0, 4.0, 1.0,
+            ]],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [1.0, 1.0, 0.0],
+            blend_shapes: vec![ModelBlendShape {
+                name: "Stretch".to_string(),
+                frames: vec![ModelBlendFrame {
+                    weight: 100.0,
+                    vertices: vec![[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                    normals: Vec::new(),
+                    tangents: Vec::new(),
+                }],
+            }],
+        };
+        let model = unbound_assets::ImportedModel {
+            name: "BundleVessel".to_string(),
+            settings,
+            nodes: Vec::new(),
+            meshes: vec![mesh],
+            materials: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let guid = unbound_yaml::Guid::parse("33333333333333333333333333333333").unwrap();
+        let db = unbound_project::AssetDb::default();
+        let mut res_s = vec![0xAAu8; 5]; // unaligned prefix to test 16-byte alignment
+        let docs = super::documents_for_bundle(
+            guid,
+            "Assets/BundleVessel.fbx",
+            &model,
+            &db,
+            "CAB-mesh/CAB-mesh.resS",
+            &mut res_s,
+        );
+        let mesh_doc = docs
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .expect("mesh doc");
+        assert!(mesh_doc.body.get("m_UnboundModel").is_none());
+        assert!(mesh_doc.body.get("m_UnboundDeferred").is_none());
+        assert_eq!(
+            mesh_doc.body.get("m_IndexBuffer").and_then(Value::as_str),
+            Some("000001000200")
+        );
+        assert_eq!(
+            mesh_doc.body.get("m_IsReadable").and_then(Value::as_i64),
+            Some(0)
+        );
+        let stream = mesh_doc.body.get("m_StreamData").unwrap();
+        assert_eq!(stream.get("offset").and_then(Value::as_i64), Some(16));
+        // Stride = 12 (pos) + 12 (norm) + 16 (tan) + 4 (col) + 8 (uv0) + 16 (bw) + 16 (bi) = 84
+        assert_eq!(stream.get("size").and_then(Value::as_i64), Some(84 * 3));
+        assert_eq!(
+            stream.get("path").and_then(Value::as_str),
+            Some("archive:/CAB-mesh/CAB-mesh.resS")
+        );
+        assert_eq!(res_s.len(), 16 + 84 * 3);
+        // Column-major bind pose translation (2, 3, 4) sits in column 3 (e03, e13, e23).
+        let pose = &mesh_doc
+            .body
+            .get("m_BindPose")
+            .and_then(Value::as_seq)
+            .unwrap()[0];
+        assert_eq!(pose.get("e03").and_then(Value::as_str), Some("2"));
+        assert_eq!(pose.get("e13").and_then(Value::as_str), Some("3"));
+        assert_eq!(pose.get("e23").and_then(Value::as_str), Some("4"));
+        // Blend shapes emit only the non-zero delta vertex (index 1).
+        let shape_verts = mesh_doc
+            .body
+            .get("m_Shapes")
+            .and_then(|s| s.get("vertices"))
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(shape_verts.len(), 1);
+        assert_eq!(shape_verts[0].get("index").and_then(Value::as_i64), Some(1));
     }
 }

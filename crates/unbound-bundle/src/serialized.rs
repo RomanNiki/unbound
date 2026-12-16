@@ -855,7 +855,7 @@ fn infer_schema(
     match value {
         Value::Null => FieldSchema::Null,
         Value::Scalar(_) => match field_name {
-            "image data" | "m_FontData" => FieldSchema::TypelessData,
+            "image data" | "m_FontData" | "m_IndexBuffer" => FieldSchema::TypelessData,
             "m_IsStreamedSceneAssetBundle" => FieldSchema::Bool,
             "m_PathFlags" | "preloadIndex" | "preloadSize" | "m_FileID" => FieldSchema::SInt32,
             "m_PathID" => FieldSchema::SInt64,
@@ -1315,6 +1315,73 @@ fn write_type_entry(
     }
 }
 
+fn is_yaml_kv_map_field(field_name: &str) -> bool {
+    matches!(
+        field_name,
+        "m_TexEnvs" | "m_Floats" | "m_Ints" | "m_Colors" | "m_RenderDataMap"
+    )
+}
+
+/// Converts Unity YAML map-as-sequence entries (`- _MainTex: { ... }`, `- _Color: { ... }`)
+/// into Unity's canonical binary `pair { first, second }` entries so `infer_schema` does not
+/// merge distinct property keys into one multi-key struct.
+fn normalize_yaml_maps_for_binary(field_name: &str, value: &Value) -> Value {
+    match value {
+        Value::Map(map) => Value::Map(Map::from(
+            map.0
+                .iter()
+                .map(|(k, v)| (k.clone(), normalize_yaml_maps_for_binary(k, v)))
+                .collect::<Vec<_>>(),
+        )),
+        Value::Seq(items) => {
+            let all_single_key = !items.is_empty()
+                && items.iter().all(
+                    |item| matches!(item, Value::Map(m) if m.0.len() == 1 && m.0[0].0 != "first"),
+                );
+            let distinct_keys = if all_single_key && items.len() >= 2 {
+                let first_key = match &items[0] {
+                    Value::Map(m) => m.0[0].0.as_str(),
+                    _ => "",
+                };
+                items[1..].iter().any(|item| match item {
+                    Value::Map(m) => m.0[0].0.as_str() != first_key,
+                    _ => false,
+                })
+            } else {
+                false
+            };
+            if all_single_key && (distinct_keys || is_yaml_kv_map_field(field_name)) {
+                Value::Seq(
+                    items
+                        .iter()
+                        .map(|item| match item {
+                            Value::Map(m) => {
+                                let (k, v) = &m.0[0];
+                                Value::Map(Map::from(vec![
+                                    ("first".to_string(), Value::Scalar(k.clone())),
+                                    (
+                                        "second".to_string(),
+                                        normalize_yaml_maps_for_binary("second", v),
+                                    ),
+                                ]))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                )
+            } else {
+                Value::Seq(
+                    items
+                        .iter()
+                        .map(|item| normalize_yaml_maps_for_binary("data", item))
+                        .collect(),
+                )
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 /// Serializes `docs` and `externals` into a Unity format-22 little-endian binary `SerializedFile`
 /// with full type trees (including polymorphic `[SerializeReference]` ref types), readable by
 /// [`SerializedFile::parse`] and [`documents_with`].
@@ -1326,10 +1393,15 @@ pub fn write_serialized_file(
 ) -> Result<WrittenSerializedFile> {
     const VERSION: u32 = 22;
 
+    let normalized_bodies: Vec<Value> = docs
+        .iter()
+        .map(|doc| normalize_yaml_maps_for_binary("Base", &doc.body))
+        .collect();
+
     let mut ref_schemas: Vec<(RefTypeKey, FieldSchema)> = Vec::new();
     let mut doc_schemas: Vec<FieldSchema> = Vec::with_capacity(docs.len());
-    for doc in docs {
-        let mut schema = infer_schema("Base", &doc.body, &mut ref_schemas);
+    for body in &normalized_bodies {
+        let mut schema = infer_schema("Base", body, &mut ref_schemas);
         if !matches!(schema, FieldSchema::Map(ref f) if !f.is_empty()) {
             schema = FieldSchema::Map(vec![("m_Name".to_string(), FieldSchema::String)]);
         }
@@ -1363,7 +1435,7 @@ pub fn write_serialized_file(
         let start = data_section.len() as u64;
         write_value_by_schema(
             &doc_schemas[idx],
-            &doc.body,
+            &normalized_bodies[idx],
             &ref_schemas,
             true,
             &mut data_section,
@@ -1829,6 +1901,163 @@ mod tests {
                 .unwrap()
                 .as_str(),
             Some("ok")
+        );
+    }
+
+    #[test]
+    fn write_serialized_file_normalizes_material_maps_and_mesh_index_buffer() {
+        let mat_doc = unbound_yaml::Document {
+            class_id: 21,
+            file_id: 10,
+            stripped: false,
+            type_name: "Material".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), Value::Scalar("SampleFontMat".into())),
+                (
+                    "m_SavedProperties".to_string(),
+                    Value::Map(Map::from(vec![
+                        (
+                            "m_TexEnvs".to_string(),
+                            Value::Seq(vec![
+                                Value::Map(Map::from(vec![(
+                                    "_MainTex".to_string(),
+                                    Value::Map(Map::from(vec![
+                                        (
+                                            "m_Texture".to_string(),
+                                            Value::Map(Map::from(vec![
+                                                ("m_FileID".to_string(), Value::Scalar("0".into())),
+                                                (
+                                                    "m_PathID".to_string(),
+                                                    Value::Scalar("42".into()),
+                                                ),
+                                            ])),
+                                        ),
+                                        (
+                                            "m_Scale".to_string(),
+                                            Value::Map(Map::from(vec![
+                                                ("x".to_string(), Value::Scalar("1".into())),
+                                                ("y".to_string(), Value::Scalar("1".into())),
+                                            ])),
+                                        ),
+                                    ])),
+                                )])),
+                                Value::Map(Map::from(vec![(
+                                    "_FaceTex".to_string(),
+                                    Value::Map(Map::from(vec![
+                                        (
+                                            "m_Texture".to_string(),
+                                            Value::Map(Map::from(vec![
+                                                ("m_FileID".to_string(), Value::Scalar("0".into())),
+                                                ("m_PathID".to_string(), Value::Scalar("0".into())),
+                                            ])),
+                                        ),
+                                        (
+                                            "m_Scale".to_string(),
+                                            Value::Map(Map::from(vec![
+                                                ("x".to_string(), Value::Scalar("2".into())),
+                                                ("y".to_string(), Value::Scalar("2".into())),
+                                            ])),
+                                        ),
+                                    ])),
+                                )])),
+                            ]),
+                        ),
+                        (
+                            "m_Floats".to_string(),
+                            Value::Seq(vec![
+                                Value::Map(Map::from(vec![(
+                                    "_GradientScale".to_string(),
+                                    Value::Scalar("10".into()),
+                                )])),
+                                Value::Map(Map::from(vec![(
+                                    "_ScaleRatioA".to_string(),
+                                    Value::Scalar("0.9".into()),
+                                )])),
+                            ]),
+                        ),
+                        (
+                            "m_Colors".to_string(),
+                            Value::Seq(vec![Value::Map(Map::from(vec![(
+                                "_FaceColor".to_string(),
+                                Value::Map(Map::from(vec![
+                                    ("r".to_string(), Value::Scalar("1".into())),
+                                    ("g".to_string(), Value::Scalar("0.5".into())),
+                                    ("b".to_string(), Value::Scalar("0.25".into())),
+                                    ("a".to_string(), Value::Scalar("1".into())),
+                                ])),
+                            )]))]),
+                        ),
+                    ])),
+                ),
+            ])),
+        };
+        let mesh_doc = unbound_yaml::Document {
+            class_id: 43,
+            file_id: 11,
+            stripped: false,
+            type_name: "Mesh".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), Value::Scalar("Tri".into())),
+                ("m_IndexFormat".to_string(), Value::Scalar("0".into())),
+                (
+                    "m_IndexBuffer".to_string(),
+                    Value::Scalar("000001000200".into()),
+                ),
+            ])),
+        };
+
+        let written = write_serialized_file("6000.0.71f1", 13, &[mat_doc, mesh_doc], &[])
+            .expect("write_serialized_file");
+        let decoded =
+            documents_with(&written.bytes, |ext| ext.path.clone()).expect("documents_with");
+        assert_eq!(decoded.len(), 2);
+
+        let saved = decoded[0].body.get("m_SavedProperties").unwrap();
+        let tex_envs = saved.get("m_TexEnvs").and_then(Value::as_seq).unwrap();
+        assert_eq!(tex_envs.len(), 2);
+        assert_eq!(
+            tex_envs[0].get("first").and_then(Value::as_str),
+            Some("_MainTex")
+        );
+        assert_eq!(
+            tex_envs[0]
+                .get("second")
+                .and_then(|s| s.get("m_Texture"))
+                .and_then(|r| r.get("fileID"))
+                .and_then(Value::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            tex_envs[1].get("first").and_then(Value::as_str),
+            Some("_FaceTex")
+        );
+        let floats = saved.get("m_Floats").and_then(Value::as_seq).unwrap();
+        assert_eq!(
+            floats[0].get("first").and_then(Value::as_str),
+            Some("_GradientScale")
+        );
+        assert_eq!(floats[0].get("second").and_then(Value::as_str), Some("10"));
+        assert_eq!(
+            floats[1].get("first").and_then(Value::as_str),
+            Some("_ScaleRatioA")
+        );
+        assert_eq!(floats[1].get("second").and_then(Value::as_str), Some("0.9"));
+        let colors = saved.get("m_Colors").and_then(Value::as_seq).unwrap();
+        assert_eq!(colors.len(), 1);
+        assert_eq!(
+            colors[0].get("first").and_then(Value::as_str),
+            Some("_FaceColor")
+        );
+        assert_eq!(
+            colors[0]
+                .get("second")
+                .and_then(|c| c.get("g"))
+                .and_then(Value::as_str),
+            Some("0.5")
+        );
+        assert_eq!(
+            decoded[1].body.get("m_IndexBuffer").and_then(Value::as_str),
+            Some("000001000200")
         );
     }
 }

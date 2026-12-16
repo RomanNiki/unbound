@@ -5596,6 +5596,27 @@ pub(crate) fn model_documents_for_guid(guid: Guid) -> Result<Vec<unbound_yaml::D
     model_documents(guid)
 }
 
+/// Self-contained documents of a model's prefab for AssetBundle serialization (serialized `Mesh`
+/// vertex streams written into `res_s_buf` and eager `AnimationClip` curves).
+pub(crate) fn model_documents_for_bundle(
+    guid: Guid,
+    res_s_internal: &str,
+    res_s_buf: &mut Vec<u8>,
+) -> Result<Vec<unbound_yaml::Document>> {
+    let model = imported_model(guid)?;
+    let s = state();
+    let db = s.db();
+    let path = db.by_guid(guid).map_or("", |a| a.path.as_str());
+    Ok(crate::models::documents_for_bundle(
+        guid,
+        path,
+        &model,
+        &db,
+        res_s_internal,
+        res_s_buf,
+    ))
+}
+
 fn model_documents(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
     let model = imported_model(guid)?;
     let s = state();

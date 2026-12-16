@@ -1580,6 +1580,7 @@ namespace UnityEditor.Build.Content
                         scenesPayload.Add(new
                         {
                             address = sc.address ?? "",
+                            internalName = sc.internalName ?? "",
                             includedIndices = Array.Empty<long>(),
                             preloadIndices = Array.Empty<long>(),
                         });
