@@ -6682,6 +6682,7 @@ fn extract_di_bound_type_names(source: &str) -> Vec<String> {
         ".AddSingleton<",
         ".AddTransient<",
         ".AddScoped<",
+        ".AddService<",
         ".DeserializeObject<",
         ".Deserialize<",
         ".FromJson<",
@@ -11785,6 +11786,7 @@ PluginImporter:
                     public void Install(DiContainer c) {
                         c.BindInterfacesAndSelfTo<ScoreTracker>().AsSingle();
                         c.Bind<IShopService>().To<ShopServiceImpl>().AsSingle();
+                        di.AddService<TelemetryMetricsService>();
                         var cfg = JsonConvert.DeserializeObject<NestedPriceConfig>(json);
                         var save = JsonUtility.FromJson<PlayerSaveData>(raw);
                     }
@@ -11796,6 +11798,7 @@ PluginImporter:
         let di = extract_di_bound_type_names(src);
         assert!(di.contains(&"ScoreTracker".to_string()));
         assert!(di.contains(&"ShopServiceImpl".to_string()));
+        assert!(di.contains(&"TelemetryMetricsService".to_string()));
         assert!(di.contains(&"NestedPriceConfig".to_string()));
         assert!(di.contains(&"PlayerSaveData".to_string()));
 
