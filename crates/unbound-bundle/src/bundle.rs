@@ -472,6 +472,17 @@ impl Layout {
         }
     }
 
+    /// Whether the blocks are read on demand instead of decompressed all at once (see
+    /// [`Archive::open_bytes`]): only LZ4 and uncompressed blocks can be looked up by offset.
+    fn reads_on_demand(&self, total_uncompressed: u64, crc: u32) -> bool {
+        crc == 0
+            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+            && self
+                .blocks
+                .iter()
+                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3))
+    }
+
     /// Validates block compression methods, stored byte bounds against `archive_len`, and
     /// directory node ranges, returning `(total_stored_bytes, total_uncompressed_bytes)`.
     pub fn validate(&self, archive_len: u64) -> Result<(u64, u64)> {
@@ -648,7 +659,7 @@ enum ChunkSource {
         file: File,
         base_offset: u64,
     },
-    Memory(Arc<[u8]>),
+    Memory(Vec<u8>),
 }
 
 impl ChunkSource {
@@ -896,7 +907,7 @@ impl ChunkedArchive {
 
 enum ArchiveStorage {
     /// Single contiguous decompressed stream shared across all nodes with zero per-file copies.
-    Eager(Arc<[u8]>),
+    Eager(Vec<u8>),
     /// On-demand chunked UnityFS reader (LZ4/uncompressed, `crc == 0`) with bounded block cache.
     Chunked(ChunkedArchive),
 }
@@ -906,7 +917,7 @@ enum ArchiveStorage {
 /// For chunk-based archives (uncompressed / LZ4 / LZ4HC) opened with `crc == 0`, only the header
 /// and block/directory info table are read and validated at open time; data blocks decompress on
 /// demand as files or streams are accessed. For LZMA archives or nonzero `crc`, all blocks are
-/// decompressed once into a single contiguous `Arc<[u8]>` buffer (without copying individual files).
+/// decompressed once into a single contiguous buffer (without copying individual files).
 pub struct Archive {
     pub unity_version: String,
     pub nodes: Vec<Node>,
@@ -951,15 +962,10 @@ fn verify_crc_slice(content: &[u8], crc: u32) -> Result<()> {
 
 impl Archive {
     /// Opens a UnityFS archive from an owned byte buffer (`LoadFromMemory` / `LoadFromStream`).
-    pub fn open_bytes(data: Arc<[u8]>, crc: u32) -> Result<Self> {
+    pub fn open_bytes(data: Vec<u8>, crc: u32) -> Result<Self> {
         let layout = Layout::read(&data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = crc == 0
-            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
-            && layout
-                .blocks
-                .iter()
-                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
         if can_lazy {
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(data));
@@ -973,7 +979,7 @@ impl Archive {
         Ok(Self {
             unity_version: layout.unity_version,
             nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(Arc::from(stream)),
+            storage: ArchiveStorage::Eager(stream),
         })
     }
 
@@ -981,14 +987,9 @@ impl Archive {
     pub fn open_slice(data: &[u8], crc: u32) -> Result<Self> {
         let layout = Layout::read(data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = crc == 0
-            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
-            && layout
-                .blocks
-                .iter()
-                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
         if can_lazy {
-            let owned: Arc<[u8]> = Arc::from(data);
+            let owned: Vec<u8> = data.to_vec();
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(owned));
             return Ok(Self {
@@ -1001,7 +1002,7 @@ impl Archive {
         Ok(Self {
             unity_version: layout.unity_version,
             nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(Arc::from(stream)),
+            storage: ArchiveStorage::Eager(stream),
         })
     }
 
@@ -1020,12 +1021,7 @@ impl Archive {
         let (total_stored, total_uncompressed) = layout.validate(archive_len)?;
 
         #[cfg(unix)]
-        let can_lazy = crc == 0
-            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
-            && layout
-                .blocks
-                .iter()
-                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
         #[cfg(not(unix))]
         let can_lazy = {
             let _ = total_uncompressed;
@@ -1068,7 +1064,7 @@ impl Archive {
         Ok(Self {
             unity_version: layout.unity_version,
             nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(Arc::from(stream)),
+            storage: ArchiveStorage::Eager(stream),
         })
     }
 
@@ -1091,7 +1087,7 @@ impl Archive {
         Self {
             unity_version: bundle.unity_version,
             nodes,
-            storage: ArchiveStorage::Eager(Arc::from(content)),
+            storage: ArchiveStorage::Eager(content),
         }
     }
 
@@ -2401,7 +2397,7 @@ mod crc_tests {
 
         let lazy_file = Archive::open_file(&file_path, offset, 0).unwrap();
         let eager_file = Archive::open_file(&file_path, offset, crc).unwrap();
-        let lazy_mem = Archive::open_bytes(Arc::from(raw_archive.as_slice()), 0).unwrap();
+        let lazy_mem = Archive::open_bytes(raw_archive.clone(), 0).unwrap();
         #[cfg(unix)]
         assert!(matches!(lazy_file.storage, ArchiveStorage::Chunked(_)));
         #[cfg(not(unix))]
