@@ -829,5 +829,57 @@ public static class BuildCallbackCatalogMagicProbe
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void ContentBuildInterface_GetTypeForObject_ResolvesGameObjectAndCoreClassIds()
+        {
+            var prevOverride = Unbound.Runtime.Native.CallOverride;
+            const string prefabGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            const string sceneGuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            try
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.Native.CallOverride = (method, req) =>
+                {
+                    if (method != "content-build-inspect-asset") return null;
+                    if (req.Contains(prefabGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "{\"guid\":\"" + prefabGuid + "\",\"fileType\":2,\"objects\":[" +
+                               "{\"localId\":100,\"classId\":1,\"isMain\":true,\"isRepresentation\":true}," +
+                               "{\"localId\":200,\"classId\":4,\"isMain\":false,\"isRepresentation\":false}," +
+                               "{\"localId\":300,\"classId\":224,\"isMain\":false,\"isRepresentation\":false}," +
+                               "{\"localId\":400,\"classId\":142,\"isMain\":false,\"isRepresentation\":false}" +
+                               "],\"references\":[]}";
+                    }
+                    if (req.Contains(sceneGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "{\"guid\":\"" + sceneGuid + "\",\"fileType\":2,\"objects\":[" +
+                               "{\"localId\":103200000,\"classId\":1032,\"isMain\":true,\"isRepresentation\":true}" +
+                               "],\"references\":[]}";
+                    }
+                    return null;
+                };
+
+                var goId = new ObjectIdentifier { m_GUID = new GUID(prefabGuid), m_LocalIdentifierInFile = 100, m_FileType = FileType.MetaAssetType };
+                var trId = new ObjectIdentifier { m_GUID = new GUID(prefabGuid), m_LocalIdentifierInFile = 200, m_FileType = FileType.MetaAssetType };
+                var rtId = new ObjectIdentifier { m_GUID = new GUID(prefabGuid), m_LocalIdentifierInFile = 300, m_FileType = FileType.MetaAssetType };
+                var abId = new ObjectIdentifier { m_GUID = new GUID(prefabGuid), m_LocalIdentifierInFile = 400, m_FileType = FileType.MetaAssetType };
+                var scId = new ObjectIdentifier { m_GUID = new GUID(sceneGuid), m_LocalIdentifierInFile = 103200000, m_FileType = FileType.MetaAssetType };
+
+                Assert.Equal(typeof(GameObject), ContentBuildInterface.GetTypeForObject(goId));
+                Assert.Equal(typeof(Transform), ContentBuildInterface.GetTypeForObject(trId));
+                Assert.Equal(typeof(RectTransform), ContentBuildInterface.GetTypeForObject(rtId));
+                Assert.Equal(typeof(AssetBundle), ContentBuildInterface.GetTypeForObject(abId));
+                Assert.Equal(typeof(SceneAsset), ContentBuildInterface.GetTypeForObject(scId));
+
+                var batch = ContentBuildInterface.GetTypeForObjects(new[] { goId, trId, scId });
+                Assert.Equal(new[] { typeof(GameObject), typeof(Transform), typeof(SceneAsset) }, batch);
+            }
+            finally
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.Native.CallOverride = prevOverride;
+            }
+        }
     }
 }

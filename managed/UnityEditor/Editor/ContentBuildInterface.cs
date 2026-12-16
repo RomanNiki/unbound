@@ -1257,8 +1257,16 @@ namespace UnityEditor.Build.Content
                         }
                         return typeof(MonoBehaviour);
                     }
+                    if (obj.ClassId == 1) return typeof(GameObject);
+                    if (obj.ClassId == 2) return typeof(Component);
+                    if (obj.ClassId == 4) return typeof(Transform);
+                    if (obj.ClassId == 8) return typeof(Behaviour);
+                    if (obj.ClassId == 25) return typeof(Renderer);
                     if (obj.ClassId == 115) return typeof(MonoScript);
+                    if (obj.ClassId == 142) return typeof(AssetBundle);
+                    if (obj.ClassId == 224) return typeof(RectTransform);
                     if (obj.ClassId == 1029) return typeof(DefaultAsset);
+                    if (obj.ClassId == 1032) return typeof(SceneAsset);
                     var et = EngineTypes.ForClassId(obj.ClassId, "", warn: false);
                     if (et != null) return et;
                     return typeof(Object);
