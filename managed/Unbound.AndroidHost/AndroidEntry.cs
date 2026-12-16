@@ -1490,8 +1490,12 @@ public static unsafe class AndroidEntry
             BuiltinObjects.ExtraClasses[10758] = materialClassId;
             BuiltinShaders.ExtraNames[10303] = "Default-Material";
             BuiltinObjects.ExtraClasses[10303] = materialClassId;
+            BuiltinShaders.ExtraNames[10304] = "Default-Skybox";
+            BuiltinObjects.ExtraClasses[10304] = materialClassId;
             BuiltinShaders.ExtraNames[46] = "Standard";
             BuiltinObjects.ExtraClasses[46] = shaderClassId;
+            BuiltinShaders.ExtraNames[106] = "Skybox/Procedural";
+            BuiltinObjects.ExtraClasses[106] = shaderClassId;
             BuiltinShaders.ExtraNames[10753] = "Sprites/Default";
             BuiltinObjects.ExtraClasses[10753] = shaderClassId;
             BuiltinShaders.ExtraNames[10770] = "UI/Default";

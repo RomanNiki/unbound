@@ -195,14 +195,26 @@ namespace Unbound.Runtime
                 if (s_StandaloneMaterials.TryGetValue(key, out var cached) && cached != null)
                     return cached;
                 bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";
+                bool isDefaultSkybox = name == "Default-Skybox"
+                    || (fileId == 10304 && string.Equals(guid, BuiltinShaders.ExtraGuid, StringComparison.OrdinalIgnoreCase));
                 string shaderName = name switch
                 {
+                    "Default-Skybox" => "Skybox/Procedural",
                     "Sprites-Default" or "Default-Line" => "Sprites/Default",
                     "Sprites-Mask" => "Sprites/Mask",
                     "Default-Particle" or "Default-ParticleSystem" => "Mobile/Particles/Alpha Blended",
                     "Default-Diffuse" => "Legacy Shaders/Diffuse",
                     "Default-UI-Material" or "UI-Default" => "UI/Default",
-                    _ => fileId == 10754 ? "Sprites/Default" : "Standard",
+                    "Default-Terrain-Diffuse" => "Nature/Terrain/Diffuse",
+                    "Default-Terrain-Specular" => "Nature/Terrain/Specular",
+                    "Default-Terrain-Standard" => "Nature/Terrain/Standard",
+                    _ => fileId switch
+                    {
+                        10304 when string.Equals(guid, BuiltinShaders.ExtraGuid, StringComparison.OrdinalIgnoreCase) => "Skybox/Procedural",
+                        10754 => "Sprites/Default",
+                        10758 => "Sprites/Mask",
+                        _ => "Standard",
+                    },
                 };
                 var shader = Shader.Find(shaderName)
                     ?? (isDefaultParticle ? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default") : null)
@@ -210,9 +222,26 @@ namespace Unbound.Runtime
                     ?? Shader.Find("Sprites/Default")
                     ?? Shader.Find("Standard");
                 var mat = shader != null ? new Material(shader) { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name } : new Material { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name };
-                mat.SetColor("_Color", Color.white);
-                if (isDefaultParticle)
-                    mat.mainTexture = StandaloneDefaultParticleTexture();
+                if (isDefaultSkybox)
+                {
+                    // Matches Unity 6000.0.71f1's Default-Skybox (unity_builtin_extra fileID 10304,
+                    // tests/projects/builtinresources): Skybox/Procedural with simple sun disk
+                    // (_SunDisk = 1, _SUNDISK_SIMPLE) and Unity's procedural skybox defaults.
+                    mat.SetFloat("_SunDisk", 1f);
+                    mat.SetFloat("_SunSize", 0.04f);
+                    mat.SetFloat("_SunSizeConvergence", 5f);
+                    mat.SetFloat("_AtmosphereThickness", 1f);
+                    mat.SetColor("_SkyTint", new Color(0.5f, 0.5f, 0.5f, 1f));
+                    mat.SetColor("_GroundColor", new Color(0.369f, 0.349f, 0.341f, 1f));
+                    mat.SetFloat("_Exposure", 1.3f);
+                    mat.EnableKeyword("_SUNDISK_SIMPLE");
+                }
+                else
+                {
+                    mat.SetColor("_Color", Color.white);
+                    if (isDefaultParticle)
+                        mat.mainTexture = StandaloneDefaultParticleTexture();
+                }
                 mat.IsPersistentAsset = true;
                 s_StandaloneMaterials[key] = mat;
                 return mat;

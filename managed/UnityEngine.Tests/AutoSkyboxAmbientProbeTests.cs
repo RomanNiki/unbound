@@ -145,5 +145,48 @@ namespace Unbound.Tests
                 SceneManagerInternal.Close(data, remove: true);
             }
         }
+
+        [Fact]
+        public void StandaloneDefaultSkyboxMaterialUsesProceduralShaderAndDefaults()
+        {
+            ProjectInfo.IsAndroidPlayer = true;
+            bool hadSky = BuiltinShaders.ExtraNames.TryGetValue(106L, out var prevSkyName);
+            bool hadSkyCls = BuiltinObjects.ExtraClasses.TryGetValue(106L, out var prevSkyCls);
+            bool hadStd = BuiltinShaders.ExtraNames.TryGetValue(46L, out var prevStdName);
+            bool hadStdCls = BuiltinObjects.ExtraClasses.TryGetValue(46L, out var prevStdCls);
+            BuiltinShaders.ExtraNames[106L] = "Skybox/Procedural";
+            BuiltinObjects.ExtraClasses[106L] = 48;
+            BuiltinShaders.ExtraNames[46L] = "Standard";
+            BuiltinObjects.ExtraClasses[46L] = 48;
+            try
+            {
+                var sky = BuiltinSpriteData.LoadMaterial(BuiltinShaders.ExtraGuid, 10304L, "Default-Skybox");
+                Assert.NotNull(sky);
+                Assert.Equal("Default-Skybox", sky.name);
+                Assert.NotNull(sky.shader);
+                Assert.Equal("Skybox/Procedural", sky.shader.name);
+                Assert.True(sky.IsKeywordEnabled("_SUNDISK_SIMPLE"));
+                Assert.Equal(1f, sky.GetFloat("_SunDisk"));
+                Assert.Equal(0.04f, sky.GetFloat("_SunSize"));
+                Assert.Equal(5f, sky.GetFloat("_SunSizeConvergence"));
+                Assert.Equal(1f, sky.GetFloat("_AtmosphereThickness"));
+                Assert.Equal(1.3f, sky.GetFloat("_Exposure"));
+                Assert.Equal(new Color(0.5f, 0.5f, 0.5f, 1f), sky.GetColor("_SkyTint"));
+                Assert.Equal(new Color(0.369f, 0.349f, 0.341f, 1f), sky.GetColor("_GroundColor"));
+
+                // Control: Default-Material still resolves to Standard.
+                var std = BuiltinSpriteData.LoadMaterial(BuiltinShaders.ExtraGuid, 10303L, "Default-Material");
+                Assert.NotNull(std);
+                Assert.NotNull(std.shader);
+                Assert.Equal("Standard", std.shader.name);
+            }
+            finally
+            {
+                if (hadSky) BuiltinShaders.ExtraNames[106L] = prevSkyName; else BuiltinShaders.ExtraNames.Remove(106L);
+                if (hadSkyCls) BuiltinObjects.ExtraClasses[106L] = prevSkyCls; else BuiltinObjects.ExtraClasses.Remove(106L);
+                if (hadStd) BuiltinShaders.ExtraNames[46L] = prevStdName; else BuiltinShaders.ExtraNames.Remove(46L);
+                if (hadStdCls) BuiltinObjects.ExtraClasses[46L] = prevStdCls; else BuiltinObjects.ExtraClasses.Remove(46L);
+            }
+        }
     }
 }
