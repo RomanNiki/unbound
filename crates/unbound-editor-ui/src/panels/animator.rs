@@ -552,6 +552,7 @@ impl Panel {
             self.set_layer(0, &mut state.animator_selected_state);
         }
         let side_width = (body.width() * 0.29).clamp(214., 264.).min(body.width());
+        let split_inspector = sidebar && body.width() >= 1120.;
         let mut canvas = body;
         let mut next_layer = self.layer;
         if sidebar {
@@ -560,7 +561,13 @@ impl Panel {
             ui.painter().rect_filled(side, 0., theme.panel);
             let mut sidebar_ui =
                 child(ui, side.shrink2(vec2(8., 6.)), Layout::top_down(Align::Min));
-            self.sidebar(&mut sidebar_ui, state, bridge, &mut next_layer);
+            self.sidebar(
+                &mut sidebar_ui,
+                state,
+                bridge,
+                &mut next_layer,
+                split_inspector,
+            );
             ui.painter()
                 .vline(side.right(), side.y_range(), Stroke::new(1., theme.border));
         }
@@ -595,6 +602,24 @@ impl Panel {
                     state.animator_selected_state = None;
                 }
             }
+        }
+        if split_inspector {
+            let side = body.with_min_x(body.right() - 296.);
+            canvas.max.x = side.left();
+            ui.painter().rect_filled(side, 0, theme.panel_alt);
+            ui.painter()
+                .vline(side.left(), side.y_range(), Stroke::new(1., theme.border));
+            let mut details = child(
+                ui,
+                side.shrink2(vec2(10., 8.)),
+                Layout::top_down(Align::Min),
+            );
+            super::section_heading(&mut details, theme, "Inspector");
+            egui::ScrollArea::vertical()
+                .id_salt(("animator_inspector", self.layer))
+                .show(&mut details, |ui| {
+                    self.state_details(ui, state, &editor, layer);
+                });
         }
         self.canvas(
             ui,
@@ -931,6 +956,7 @@ impl Panel {
         state: &EditorState,
         bridge: &EditorBridge,
         next_layer: &mut usize,
+        split_inspector: bool,
     ) {
         let theme = &state.theme;
         let raw = &state.animator_controller_raw;
@@ -978,6 +1004,10 @@ impl Panel {
                     self.params(ui, theme, params, &editor);
                 } else {
                     self.layers(ui, state, &editor, next_layer);
+                    if !split_inspector && let Some(layer) = list(raw, "layers").get(self.layer) {
+                        ui.separator();
+                        self.state_details(ui, state, &editor, layer);
+                    }
                 }
             });
     }
@@ -1046,9 +1076,16 @@ impl Panel {
                 }
             });
         });
-        let Some(layer) = layer else { return };
-        ui.add_space(4.);
-        ui.separator();
+    }
+
+    fn state_details(
+        &mut self,
+        ui: &mut Ui,
+        state: &EditorState,
+        editor: &Editor<'_>,
+        layer: &Value,
+    ) {
+        let theme = &state.theme;
         let Some(node) = self.selected else {
             ui.label(
                 RichText::new("Select a state to inspect its motion and transitions.")

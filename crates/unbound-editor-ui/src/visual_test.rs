@@ -4413,7 +4413,10 @@ fn workspace_gallery() {
         let s = &mut app.state;
         s.scene_viewport_texture_id = texture.as_ref().map(|t| t.id());
         s.game_viewport_texture_id = s.scene_viewport_texture_id;
-        s.game_viewport_texture_size = (1440, 900);
+        if let Some(image) = view {
+            s.scene_viewport_texture_size = (image.width() as u32, image.height() as u32);
+            s.game_viewport_texture_size = s.scene_viewport_texture_size;
+        }
         s.game_show_stats = true;
         match &tab {
             Scene => {
@@ -4504,8 +4507,8 @@ fn workspace_gallery() {
                     } else {
                         if let Some(image) = preview.as_ref() {
                             s.asset_preview.egui_texture_id = Some(image.id());
-                            s.asset_preview.info.width = image.size()[0] as _;
-                            s.asset_preview.info.height = image.size()[1] as _;
+                            s.asset_preview.info.width = image.resolution()[0] as _;
+                            s.asset_preview.info.height = image.resolution()[1] as _;
                         }
                     }
                 }
@@ -4734,6 +4737,18 @@ fn workspace_gallery() {
             let mut raw = input(1);
             raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.)));
             raw.time = Some(1. + i as f64 * 0.1);
+            if name == "16-animator" && (i == 2 || i == 3) {
+                let pos = label_rect(&out, "Run").center();
+                raw.events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: i == 2,
+                        modifiers: Default::default(),
+                    },
+                ];
+            }
             out.append(app.ui_frame(raw));
         }
         capture(&mut app, out, 1440, 900, &dir.join(format!("{name}.png")));

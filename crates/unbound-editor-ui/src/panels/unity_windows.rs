@@ -787,13 +787,13 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                         section_heading(ui, &theme, &light.go_name);
                         ui.label(&light.go_path);
                         ui.add_space(8.);
-                        if let Some(texture) = state.scene_viewport_texture_id {
-                            ui.weak("Live Scene view");
-                            ui.image((
-                                texture,
-                                vec2(ui.available_width(), ui.available_width() * 0.5625),
-                            ));
-                        }
+                        viewport_preview(
+                            ui,
+                            &theme,
+                            state.scene_viewport_texture_id,
+                            state.scene_viewport_texture_size,
+                            "Live Scene view",
+                        );
                         section_heading(ui, &theme, "Light");
                         kv_row(ui, &theme, "Type", &light.light_type);
                         kv_row(ui, &theme, "Mode", &light.light_mode);
@@ -1324,6 +1324,24 @@ fn show_light_explorer_emissives(
 // 3. Frame Debugger Window
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 
+fn viewport_preview(
+    ui: &mut Ui,
+    theme: &Theme,
+    texture: Option<egui::TextureId>,
+    (width, height): (u32, u32),
+    caption: &str,
+) {
+    let Some(texture) = texture else { return };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let aspect = width as f32 / height as f32;
+    let w = ui.available_width().min(320. * aspect);
+    section_heading(ui, theme, caption);
+    ui.image((texture, vec2(w, w / aspect)));
+    ui.add_space(6.);
+}
+
 pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
     let total_draws = state
@@ -1623,20 +1641,22 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                 egui::Frame::NONE
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        let (texture, caption) = if snap.is_scene_view {
-                            (state.scene_viewport_texture_id, "Live Scene view")
+                        if snap.is_scene_view {
+                            viewport_preview(
+                                ui,
+                                &theme,
+                                state.scene_viewport_texture_id,
+                                state.scene_viewport_texture_size,
+                                "Live Scene view",
+                            );
                         } else {
-                            (state.game_viewport_texture_id, "Live Game view")
-                        };
-                        if let Some(texture) = texture
-                            && snap.target_height > 0
-                            && snap.target_width > 0
-                        {
-                            let aspect = snap.target_width as f32 / snap.target_height as f32;
-                            let w = ui.available_width().min(320. * aspect);
-                            section_heading(ui, &theme, caption);
-                            ui.image((texture, vec2(w, w / aspect)));
-                            ui.add_space(6.);
+                            viewport_preview(
+                                ui,
+                                &theme,
+                                state.game_viewport_texture_id,
+                                state.game_viewport_texture_size,
+                                "Live Game view",
+                            );
                         }
                         let selected = state
                             .frame_debugger_selected_event
@@ -1889,6 +1909,59 @@ fn binding_color(theme: &Theme, property: &str) -> Color32 {
         Some("y") => theme.sem_ok,
         Some("z") => theme.sem_prefab,
         _ => theme.text,
+    }
+}
+
+// Related vector components share time and value axes. Leave unrelated
+// tracks out, even if they have the same property on a different transform.
+fn paint_binding_curves(
+    painter: &egui::Painter,
+    inner: Rect,
+    theme: &Theme,
+    length: f32,
+    curves: &[CurveItem],
+    selected: &CurveItem,
+) {
+    let vector = |name: &str| {
+        name.rsplit_once('.')
+            .is_some_and(|(_, axis)| matches!(axis, "x" | "y" | "z" | "w"))
+    };
+    let channels = curves.iter().filter(|c| {
+        std::ptr::eq(*c, selected)
+            || (c.relative_path == selected.relative_path
+                && c.component_type == selected.component_type
+                && vector(&selected.property_name)
+                && vector(&c.property_name)
+                && c.property_name.rsplit_once('.').map(|v| v.0)
+                    == selected.property_name.rsplit_once('.').map(|v| v.0))
+    });
+    let peak = channels
+        .clone()
+        .flat_map(|c| &c.keys)
+        .filter_map(|&(_, v)| v.is_finite().then_some(v.abs()))
+        .fold(0.001f32, f32::max);
+    for track in channels {
+        let active = std::ptr::eq(track, selected);
+        let ink = binding_color(theme, &track.property_name);
+        let mut previous = None;
+        for &(time, value) in &track.keys {
+            if !time.is_finite() || !value.is_finite() {
+                previous = None;
+                continue;
+            }
+            let point = pos2(
+                inner.left() + inner.width() * (time / length).clamp(0., 1.),
+                inner.center().y - inner.height() * 0.5 * (value / peak),
+            );
+            if let Some(start) = previous {
+                painter.line_segment(
+                    [start, point],
+                    Stroke::new(if active { 1.75 } else { 1. }, ink),
+                );
+            }
+            painter.circle_filled(point, if active { 3.5 } else { 2.5 }, ink);
+            previous = Some(point);
+        }
     }
 }
 
@@ -2584,29 +2657,14 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                             ),
                                         );
                                     }
-                                    let peak = curve
-                                        .keys
-                                        .iter()
-                                        .map(|&(_, v)| v.abs())
-                                        .fold(0.001f32, f32::max);
-                                    let ink = binding_color(&theme, &curve.property_name);
-                                    let mut previous = None;
-                                    for &(time, value) in &curve.keys {
-                                        let point = pos2(
-                                            inner.left()
-                                                + inner.width()
-                                                    * (time / clip_length).clamp(0., 1.),
-                                            inner.center().y - inner.height() * 0.5 * value / peak,
-                                        );
-                                        if let Some(start) = previous {
-                                            painter.line_segment(
-                                                [start, point],
-                                                Stroke::new(1.5, ink),
-                                            );
-                                        }
-                                        painter.circle_filled(point, 3., ink);
-                                        previous = Some(point);
-                                    }
+                                    paint_binding_curves(
+                                        &painter,
+                                        inner,
+                                        &theme,
+                                        clip_length,
+                                        curves,
+                                        curve,
+                                    );
                                     painter.vline(
                                         ph_x,
                                         chart.y_range(),
