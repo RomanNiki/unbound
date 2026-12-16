@@ -1384,6 +1384,8 @@ pub fn merge_manifest_strings(
     let mut activities: Vec<String> = Vec::new();
     let mut custom_launcher_activity: Option<String> = None;
     let mut custom_app_icon: Option<String> = None;
+    let mut app_extra_attrs: BTreeMap<String, String> = BTreeMap::new();
+    let mut app_tools_list_attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut uses_tools_ns = false;
 
     for raw in plugin_manifest_texts {
@@ -1423,8 +1425,9 @@ pub fn merge_manifest_strings(
         // Extract `<application>` children so nested `<meta-data>` inside `<activity>`/`<provider>`/`<service>`
         // stays attached to its parent element rather than being duplicated at `<application>` level.
         for app_block in extract_xml_elements(&prepared, "application") {
+            let app_header = opening_tag_slice(&app_block);
             if custom_app_icon.is_none()
-                && let Some(icon) = extract_xml_attr(opening_tag_slice(&app_block), "android:icon")
+                && let Some(icon) = extract_xml_attr(app_header, "android:icon")
                 && !icon.trim().is_empty()
                 // Unity's template manifests declare `@drawable/app_icon` or `@mipmap/app_icon`
                 // expecting the player builder to generate icons from ProjectSettings.asset;
@@ -1432,6 +1435,56 @@ pub fn merge_manifest_strings(
                 && !matches!(icon.trim(), "@drawable/app_icon" | "@mipmap/app_icon")
             {
                 custom_app_icon = Some(icon);
+            }
+            for (attr_name, attr_val) in extract_xml_attrs(app_header) {
+                let val_trimmed = attr_val.trim();
+                if val_trimmed.is_empty() || attr_name.starts_with("xmlns:") {
+                    continue;
+                }
+                if matches!(
+                    attr_name.as_str(),
+                    "android:label"
+                        | "android:icon"
+                        | "android:hasCode"
+                        | "android:extractNativeLibs"
+                        | "android:appCategory"
+                        | "android:debuggable"
+                ) {
+                    continue;
+                }
+                if attr_name == "android:roundIcon"
+                    && matches!(
+                        val_trimmed,
+                        "@drawable/app_icon_round" | "@mipmap/app_icon_round"
+                    )
+                {
+                    continue;
+                }
+                if attr_name.starts_with("tools:") {
+                    if !opts.for_gradle_agp8 {
+                        continue;
+                    }
+                    uses_tools_ns = true;
+                    if matches!(
+                        attr_name.as_str(),
+                        "tools:replace" | "tools:remove" | "tools:ignore"
+                    ) {
+                        let items = app_tools_list_attrs.entry(attr_name).or_default();
+                        for part in val_trimmed
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !items.iter().any(|existing| existing == part) {
+                                items.push(part.to_string());
+                            }
+                        }
+                    } else {
+                        app_extra_attrs.insert(attr_name, val_trimmed.to_string());
+                    }
+                    continue;
+                }
+                app_extra_attrs.insert(attr_name, val_trimmed.to_string());
             }
             let app_inner = strip_outer_tag(&app_block);
             for child in extract_direct_child_elements(&app_inner) {
@@ -1563,6 +1616,18 @@ pub fn merge_manifest_strings(
     } else {
         String::new()
     };
+    let mut app_extra_attr_xml = String::new();
+    for (k, v) in &app_extra_attrs {
+        app_extra_attr_xml.push_str(&format!("\n        {k}=\"{}\"", xml_escape(v)));
+    }
+    for (k, items) in &app_tools_list_attrs {
+        if !items.is_empty() {
+            app_extra_attr_xml.push_str(&format!(
+                "\n        {k}=\"{}\"",
+                xml_escape(&items.join(","))
+            ));
+        }
+    }
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -1573,7 +1638,7 @@ pub fn merge_manifest_strings(
     <application
         android:label="@string/app_name"{app_icon}
         android:hasCode="true"
-        android:extractNativeLibs="true"{app_category}>
+        android:extractNativeLibs="true"{app_category}{app_extra_attr_xml}>
 {app_children}    </application>
 </manifest>
 "#
@@ -1991,14 +2056,29 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         )?;
     }
 
-    // Parse optional `mainTemplate.gradle` once so `:unbound_compat` (Crashlytics detection) and
-    // `:app` (`build.gradle` extra dependencies) share the exact same result without redundant I/O.
+    // Parse optional `mainTemplate.gradle` and `launcherTemplate.gradle` once so `:unbound_compat`,
+    // `.androidlib` subprojects, and `:app` share the exact same extracted metadata without redundant I/O.
     let main_template_content = cfg
         .plugins
         .main_template_gradle
         .as_ref()
         .map(fs::read_to_string)
         .transpose()?;
+    let launcher_template_content = cfg
+        .plugins
+        .launcher_template_gradle
+        .as_ref()
+        .map(fs::read_to_string)
+        .transpose()?;
+    let compile_sdk = [
+        main_template_content.as_deref(),
+        launcher_template_content.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(extract_template_compile_sdk)
+    .max()
+    .map_or(cfg.target_sdk, |sdk| sdk.max(cfg.target_sdk));
     let main_template_extra_deps = main_template_content
         .as_deref()
         .map(extract_main_template_extra_dependencies)
@@ -2007,12 +2087,12 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     // 3. Generate `:unbound_compat` library subproject (`com.unity3d.player.*` + `com.unbound.android.*`)
     //    so both `:app` and Unity `.androidlib` subprojects (e.g. `mobilenotifications.androidlib`)
     //    can compile against `com.unity3d.player.UnityPlayer` without duplicating classes.
-    emit_unbound_compat_subproject(out_dir, cfg, &main_template_extra_deps)?;
+    emit_unbound_compat_subproject(out_dir, cfg, compile_sdk, &main_template_extra_deps)?;
 
     // 4. Generate `.androidlib` library subprojects
     let mut subproject_names = Vec::new();
     for lib in &cfg.plugins.androidlibs {
-        emit_androidlib_subproject(out_dir, lib, cfg)?;
+        emit_androidlib_subproject(out_dir, lib, cfg, compile_sdk)?;
         subproject_names.push(lib.module_name.clone());
     }
 
@@ -2023,14 +2103,51 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     let settings_gradle = generate_settings_gradle(cfg, &subproject_names, &staged_repos)?;
     fs::write(out_dir.join("settings.gradle"), settings_gradle)?;
 
-    // 5. Root `build.gradle`
+    // 5. Stage standalone `.jar` and raw `.aar` files into `app/libs/` before generating
+    //    `app/build.gradle` so every staged `.aar` is wired as a named `flatDir` module dependency
+    //    (`implementation(name: '...', ext: 'aar')`), matching Unity's `mainTemplate.gradle`.
+    let mut staged_aar_stems: Vec<String> = Vec::new();
+    if !cfg.plugins.direct_jars.is_empty() || !cfg.plugins.aars.is_empty() {
+        let libs_out = app_dir.join("libs");
+        fs::create_dir_all(&libs_out)?;
+        let mut used_names: BTreeSet<String> = BTreeSet::new();
+        for (idx, src) in cfg
+            .plugins
+            .direct_jars
+            .iter()
+            .chain(cfg.plugins.aars.iter())
+            .enumerate()
+        {
+            if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+                let target_name = if used_names.insert(name.to_string()) {
+                    name.to_string()
+                } else {
+                    format!("{idx}_{name}")
+                };
+                fs::copy(src, libs_out.join(&target_name))?;
+                if Path::new(&target_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("aar"))
+                    && let Some(stem) = Path::new(&target_name).file_stem().and_then(|s| s.to_str())
+                {
+                    staged_aar_stems.push(stem.to_string());
+                }
+            }
+        }
+        staged_aar_stems.sort();
+    }
+
+    // 6. Root `build.gradle`
     let root_gradle = generate_root_build_gradle(cfg, &agp_version, &kotlin_version)?;
     fs::write(out_dir.join("build.gradle"), root_gradle)?;
 
-    // 6. `:app` `build.gradle`
+    // 7. `:app` `build.gradle`
     let app_gradle = generate_app_build_gradle(
         cfg,
+        compile_sdk,
         &subproject_names,
+        &staged_aar_stems,
         main_template_content.as_deref(),
         &main_template_extra_deps,
     )?;
@@ -2098,29 +2215,6 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     copy_dir_recursive(cfg.assets_stage, &app_main.join("assets"))?;
     for proj_assets in &cfg.plugins.project_asset_dirs {
         copy_dir_recursive(proj_assets, &app_main.join("assets"))?;
-    }
-
-    // 12. Standalone `.jar` and raw `.aar` files -> `app/libs/` (full AGP AAR resolution!)
-    if !cfg.plugins.direct_jars.is_empty() || !cfg.plugins.aars.is_empty() {
-        let libs_out = app_dir.join("libs");
-        fs::create_dir_all(&libs_out)?;
-        let mut used_names: BTreeSet<String> = BTreeSet::new();
-        for (idx, src) in cfg
-            .plugins
-            .direct_jars
-            .iter()
-            .chain(cfg.plugins.aars.iter())
-            .enumerate()
-        {
-            if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-                let target_name = if used_names.insert(name.to_string()) {
-                    name.to_string()
-                } else {
-                    format!("{idx}_{name}")
-                };
-                fs::copy(src, libs_out.join(target_name))?;
-            }
-        }
     }
 
     Ok(())
@@ -2207,6 +2301,7 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
 fn emit_unbound_compat_subproject(
     gradle_root: &Path,
     cfg: &GradleProjectConfig<'_>,
+    compile_sdk: u32,
     main_template_extra_deps: &[(String, String, String, String)],
 ) -> Result<()> {
     let mod_dir = gradle_root.join("unbound_compat");
@@ -2239,7 +2334,7 @@ fn emit_unbound_compat_subproject(
 
 android {{
     namespace "com.unbound.compat"
-    compileSdk {target_sdk}
+    compileSdk {compile_sdk}
 
     defaultConfig {{
         minSdk {min_sdk}
@@ -2251,7 +2346,7 @@ android {{
     }}
 }}
 "#,
-        target_sdk = cfg.target_sdk,
+        compile_sdk = compile_sdk,
         min_sdk = cfg.min_sdk,
     );
     fs::write(mod_dir.join("build.gradle"), build_gradle)?;
@@ -2269,6 +2364,7 @@ fn emit_androidlib_subproject(
     gradle_root: &Path,
     lib: &AndroidLibModule,
     cfg: &GradleProjectConfig<'_>,
+    compile_sdk: u32,
 ) -> Result<()> {
     let mod_dir = gradle_root.join(&lib.module_name);
     let main_dir = mod_dir.join("src/main");
@@ -2334,7 +2430,7 @@ fn emit_androidlib_subproject(
 
 android {{
     namespace "{namespace}"
-    compileSdk {target_sdk}
+    compileSdk {compile_sdk}
 
     defaultConfig {{
         minSdk {min_sdk}
@@ -2356,7 +2452,7 @@ dependencies {{
 }}
 "#,
         namespace = lib.namespace,
-        target_sdk = cfg.target_sdk,
+        compile_sdk = compile_sdk,
         min_sdk = cfg.min_sdk,
         ignore_assets_pattern = ANDROID_IGNORE_ASSETS_PATTERN,
     );
@@ -2514,10 +2610,10 @@ dependencyResolutionManagement {{
     repositories {{
         google()
         mavenCentral()
-        flatDir {{
+{extra_repos}        flatDir {{
             dirs "${{rootDir}}/app/libs"
         }}
-{extra_repos}    }}
+    }}
 }}
 
 rootProject.name = "{product_name}"
@@ -2555,7 +2651,9 @@ fn generate_root_build_gradle(
 
 fn generate_app_build_gradle(
     cfg: &GradleProjectConfig<'_>,
+    compile_sdk: u32,
     subprojects: &[String],
+    staged_aar_stems: &[String],
     main_template_content: Option<&str>,
     main_template_extra_deps: &[(String, String, String, String)],
 ) -> Result<String> {
@@ -2615,8 +2713,11 @@ fn generate_app_build_gradle(
         ""
     };
 
-    let mut deps =
-        String::from("    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n");
+    // Match Unity's `mainTemplate.gradle` ordering: standalone `.jar` plugins first, then
+    // `.androidlib` subprojects and Maven/EDM4U dependencies, then local `.aar` plugins (so AGP's
+    // manifest merger applies the same library precedence as Unity when Maven SDKs declare
+    // `tools:replace` over local `.aar` manifests), and finally `:unbound_compat`.
+    let mut deps = String::from("    implementation fileTree(dir: 'libs', include: ['*.jar'])\n");
     for sub in subprojects {
         deps.push_str(&format!("    implementation project(':{sub}')\n"));
     }
@@ -2662,6 +2763,12 @@ fn generate_app_build_gradle(
             groovy_escape(&format!("{group}:{artifact}:{version}"))
         ));
     }
+    for stem in staged_aar_stems {
+        deps.push_str(&format!(
+            "    implementation(name: '{}', ext: 'aar')\n",
+            groovy_escape(stem)
+        ));
+    }
     // Emit `:unbound_compat` last so project `.androidlib` subprojects, `.aar` plugins, and EDM4U
     // dependencies take higher AGP resource-merge precedence over our fallback styles/resources.
     deps.push_str("    implementation project(':unbound_compat')\n");
@@ -2673,7 +2780,7 @@ fn generate_app_build_gradle(
 
 android {{
     namespace "{package_name}"
-    compileSdk {target_sdk}
+    compileSdk {compile_sdk}
 
     defaultConfig {{
         applicationId "{package_name}"
@@ -2739,6 +2846,7 @@ dependencies {{
 {deps}}}
 "#,
         package_name = groovy_escape(cfg.package_name),
+        compile_sdk = compile_sdk,
         target_sdk = cfg.target_sdk,
         min_sdk = cfg.min_sdk,
         version_code = cfg.version_code,
@@ -2798,6 +2906,96 @@ fn strip_groovy_comments(line: &str, in_block_comment: &mut bool) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Extracts an explicit numeric `compileSdk` / `compileSdkVersion` from top-level `android { ... }`
+/// blocks in Unity's `mainTemplate.gradle` or `launcherTemplate.gradle` (ignoring comments and
+/// Unity template macros such as `**APIVERSION**`).
+fn extract_template_compile_sdk(content: &str) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut in_block_comment = false;
+    let mut in_android = false;
+    let mut android_depth: usize = 0;
+
+    let parse_stmt = |stmt: &str| -> Option<u32> {
+        let s = stmt.trim();
+        for kw in ["compileSdkVersion", "compileSdk"] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                if rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                let mut val = rest.trim();
+                if let Some(after_eq) = val.strip_prefix('=') {
+                    val = after_eq.trim();
+                }
+                if let Some(inner) = val.strip_prefix('(') {
+                    val = inner.split(')').next().unwrap_or("").trim();
+                }
+                val = val.trim_end_matches(';').trim();
+                if (val.starts_with('\'') && val.ends_with('\''))
+                    || (val.starts_with('"') && val.ends_with('"'))
+                {
+                    val = &val[1..val.len() - 1];
+                }
+                if let Some(api) = val.strip_prefix("android-") {
+                    val = api;
+                }
+                if let Ok(sdk) = val.parse::<u32>()
+                    && sdk > 0
+                {
+                    return Some(sdk);
+                }
+            }
+        }
+        None
+    };
+
+    for raw_line in content.lines() {
+        let stripped = strip_groovy_comments(raw_line, &mut in_block_comment);
+        let code = stripped.trim();
+        if code.is_empty() {
+            continue;
+        }
+        let (opens, closes) = count_braces_outside_quotes(code);
+
+        if !in_android {
+            if let Some(rest) = code.strip_prefix("android") {
+                let rest = rest.trim_start();
+                if let Some(after_open) = rest.strip_prefix('{') {
+                    // Check inline statements on the same line (e.g. `android { compileSdk 36 }`).
+                    let inline_body = after_open.split('}').next().unwrap_or("");
+                    for stmt in inline_body.split(';') {
+                        if let Some(sdk) = parse_stmt(stmt) {
+                            best = Some(best.map_or(sdk, |prev| prev.max(sdk)));
+                        }
+                    }
+                    android_depth = opens.saturating_sub(closes);
+                    if android_depth > 0 {
+                        in_android = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if android_depth == 1 {
+            for stmt in code.split(';') {
+                if let Some(sdk) = parse_stmt(stmt) {
+                    best = Some(best.map_or(sdk, |prev| prev.max(sdk)));
+                }
+            }
+        }
+
+        android_depth = android_depth.saturating_add(opens).saturating_sub(closes);
+        if android_depth == 0 {
+            in_android = false;
+        }
+    }
+    best
 }
 
 fn extract_main_template_extra_dependencies(
@@ -3408,6 +3606,68 @@ fn extract_first_tag_text(xml: &str, tag: &str) -> Option<String> {
     els.first()
         .map(|e| inner_xml_text(e).trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn extract_xml_attrs(tag_header: &str) -> Vec<(String, String)> {
+    let bytes = tag_header.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    // Skip `<tagname`.
+    while i < bytes.len() && bytes[i] != b'<' {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag_header[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if !name.is_empty() {
+                    attrs.push((name.to_string(), tag_header[val_start..i].to_string()));
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    attrs
 }
 
 pub(crate) fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
@@ -4934,5 +5194,293 @@ dependencyResolutionManagement {
         assert!(!blocks.iter().any(|b| b.contains("resolver.example.com")));
         assert!(!blocks.iter().any(|b| b.contains("unityProjectPath")));
         assert!(!blocks.iter().any(|b| b.contains("CUSTOM_UNEXPANDED_REPO")));
+    }
+
+    #[test]
+    fn template_compile_sdk_override_applies_to_gradle_modules_without_changing_target_sdk() {
+        assert_eq!(
+            extract_template_compile_sdk(
+                r#"
+android {
+    // compileSdk 99
+    /* compileSdkVersion 98 */
+    compileSdk **APIVERSION**
+    compileSdkPreview "UpsideDownCake"
+    compileSdkExtension 12
+    defaultConfig {
+        compileSdk 97
+        targetSdk **TARGETSDK**
+    }
+}
+"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_template_compile_sdk("android { compileSdk 36 }"),
+            Some(36)
+        );
+        assert_eq!(
+            extract_template_compile_sdk("android {\n    compileSdk = 36\n}\n"),
+            Some(36)
+        );
+        assert_eq!(
+            extract_template_compile_sdk("android {\n    compileSdkVersion 'android-36'\n}\n"),
+            Some(36)
+        );
+        assert_eq!(
+            extract_template_compile_sdk("android {\n    compileSdkVersion(36);\n}\n"),
+            Some(36)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_compile_sdk_override_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage_res");
+        let stage_java = dir.join("stage_java");
+        let stage_libs = dir.join("stage_libs");
+        let stage_assets = dir.join("stage_assets");
+        let lib_src = dir.join("sample_lib");
+        for d in [
+            &stage_res,
+            &stage_java,
+            &stage_libs,
+            &stage_assets,
+            &lib_src,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            lib_src.join("AndroidManifest.xml"),
+            "<manifest package=\"com.example.samplelib\" />",
+        )
+        .unwrap();
+        let launcher_tpl = dir.join("launcherTemplate.gradle");
+        fs::write(
+            &launcher_tpl,
+            r#"
+apply plugin: 'com.android.application'
+android {
+    compileSdk 36
+    defaultConfig {
+        targetSdk **TARGETSDK**
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.launcher_template_gradle = Some(launcher_tpl);
+        plugins.androidlibs.push(AndroidLibModule {
+            module_name: "androidlib_sample".to_string(),
+            namespace: "com.example.samplelib".to_string(),
+            manifest: Some(lib_src.join("AndroidManifest.xml")),
+            res_dir: None,
+            assets_dir: None,
+            java_sources: Vec::new(),
+            kotlin_sources: Vec::new(),
+            jars: Vec::new(),
+            aars: Vec::new(),
+            native_libs: BTreeMap::new(),
+        });
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: PathBuf::new(),
+            ndk_llvm_bin: PathBuf::new(),
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let out = dir.join("gradle_out");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out,
+            package_name: "com.example.app",
+            product_name: "App",
+            version_name: "1.0.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 26,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            signing: None,
+        })
+        .unwrap();
+
+        let app_gradle = fs::read_to_string(out.join("app/build.gradle")).unwrap();
+        assert!(app_gradle.contains("compileSdk 36"), "{app_gradle}");
+        assert!(app_gradle.contains("targetSdk 35"), "{app_gradle}");
+        for sub in [
+            "unbound_compat/build.gradle",
+            "androidlib_sample/build.gradle",
+        ] {
+            let sub_gradle = fs::read_to_string(out.join(sub)).unwrap();
+            assert!(sub_gradle.contains("compileSdk 36"), "{sub}:\n{sub_gradle}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merged_manifest_preserves_application_attributes_and_aar_deps_follow_maven_deps() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_manifest_attrs_and_aar_order_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage_res");
+        let stage_java = dir.join("stage_java");
+        let stage_libs = dir.join("stage_libs");
+        let stage_assets = dir.join("stage_assets");
+        for d in [&stage_res, &stage_java, &stage_libs, &stage_assets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let manifest_path = dir.join("AndroidManifest.xml");
+        fs::write(
+            &manifest_path,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+  <application
+      android:icon="@drawable/app_icon"
+      android:label="@string/app_name"
+      android:debuggable="false"
+      android:networkSecurityConfig="@xml/network_security_config"
+      android:fullBackupContent="@xml/merged_backup_rules"
+      tools:replace="android:fullBackupContent">
+    <activity android:name="com.unity3d.player.UnityPlayerActivity">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"#,
+        )
+        .unwrap();
+
+        let sample_aar = dir.join("sample-plugin.aar");
+        fs::write(
+            &sample_aar,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        )
+        .unwrap();
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.project_manifests.push(manifest_path);
+        plugins.aars.push(sample_aar);
+        plugins.edm.packages.insert(
+            "com.example:sdk".to_string(),
+            EdmAndroidPackage {
+                group: "com.example".to_string(),
+                artifact: "sdk".to_string(),
+                version: "1.0.0".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: PathBuf::new(),
+            ndk_llvm_bin: PathBuf::new(),
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let out = dir.join("gradle_out");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out,
+            package_name: "com.example.app",
+            product_name: "App",
+            version_name: "1.0.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 26,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: true,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            signing: None,
+        })
+        .unwrap();
+
+        let merged = fs::read_to_string(out.join("app/src/main/AndroidManifest.xml")).unwrap();
+        assert!(
+            merged.contains(r#"android:networkSecurityConfig="@xml/network_security_config""#),
+            "{merged}"
+        );
+        assert!(
+            merged.contains(r#"android:fullBackupContent="@xml/merged_backup_rules""#),
+            "{merged}"
+        );
+        assert!(
+            merged.contains(r#"tools:replace="android:fullBackupContent""#),
+            "{merged}"
+        );
+        assert!(!merged.contains("android:debuggable"), "{merged}");
+
+        let app_gradle = fs::read_to_string(out.join("app/build.gradle")).unwrap();
+        let jar_pos = app_gradle
+            .find("implementation fileTree(dir: 'libs', include: ['*.jar'])")
+            .unwrap();
+        let maven_pos = app_gradle
+            .find(r#"implementation("com.example:sdk:1.0.0")"#)
+            .unwrap();
+        let aar_pos = app_gradle
+            .find("implementation(name: 'sample-plugin', ext: 'aar')")
+            .unwrap();
+        let compat_pos = app_gradle
+            .find("implementation project(':unbound_compat')")
+            .unwrap();
+        assert!(
+            jar_pos < maven_pos && maven_pos < aar_pos && aar_pos < compat_pos,
+            "{app_gradle}"
+        );
+        assert!(
+            !app_gradle.contains("include: ['*.aar']"),
+            "AARs must use named flatDir deps so AGP preserves declaration order:\n{app_gradle}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
