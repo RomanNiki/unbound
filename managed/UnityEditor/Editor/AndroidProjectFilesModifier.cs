@@ -12,6 +12,7 @@ namespace UnityEditor.Android
     {
         protected AndroidProjectFilesModifier() { }
 
+        [Unbound.EditorFaithful("Unity's base AndroidProjectFilesModifier.callbackOrder returns 0")]
         public virtual int callbackOrder => 0;
 
         public virtual AndroidProjectFilesModifierContext Setup()
