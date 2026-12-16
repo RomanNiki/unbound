@@ -724,5 +724,111 @@ namespace Unbound.Tests
                 }
             });
         }
+
+        [Fact]
+        public void UpdateEnvironmentDefersWhenSkyReadbackUnavailableThenFlushes()
+        {
+            var sky = new Material(Shader.Create("Skybox/Procedural", 1000));
+            var saved = GfxStream.Current;
+            var active = RenderTexture.ActiveTarget;
+            try
+            {
+                WithAmbient(() =>
+                {
+                    RenderSettings.skybox = sky;
+                    RenderSettings.ambientMode = AmbientMode.Skybox;
+                    RenderSettings.s_EnvironmentProbe = null;
+                    DynamicGI.s_PendingEnvironmentUpdate = false;
+                    DynamicGI.s_SkyReadableForTests = () => false;
+
+                    DynamicGI.UpdateEnvironment();
+                    Assert.True(DynamicGI.s_PendingEnvironmentUpdate);
+                    Assert.False(RenderSettings.s_EnvironmentProbe.HasValue);
+
+                    // Flushing while still unreadable keeps the update pending.
+                    DynamicGI.FlushPendingEnvironmentUpdate();
+                    Assert.True(DynamicGI.s_PendingEnvironmentUpdate);
+                    Assert.False(RenderSettings.s_EnvironmentProbe.HasValue);
+
+                    // Once readable, flushing computes the probe and clears the pending flag.
+                    DynamicGI.s_SkyReadableForTests = () => true;
+                    DynamicGI.FlushPendingEnvironmentUpdate();
+                    Assert.False(DynamicGI.s_PendingEnvironmentUpdate);
+                    Assert.True(RenderSettings.s_EnvironmentProbe.HasValue);
+                });
+            }
+            finally
+            {
+                DynamicGI.s_SkyReadableForTests = null;
+                DynamicGI.s_PendingEnvironmentUpdate = false;
+                UnityEngine.Object.DestroyImmediate(sky);
+                RenderTexture.SetActiveQuietly(active);
+                GfxStream.Restore(saved);
+            }
+        }
+
+        [Fact]
+        public void EnvironmentCaptureDoesNotTriggerSceneStaticBatching()
+        {
+            var sky = new Material(Shader.Create("Skybox/Procedural", 1000));
+            var mat = new Material(Shader.Create("Standard", 1001));
+            var mesh = new Mesh();
+            mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+            mesh.triangles = new[] { 0, 1, 2 };
+            var go1 = new GameObject("static-a") { isStatic = true };
+            var go2 = new GameObject("static-b") { isStatic = true };
+            var camGo = new GameObject("game-cam");
+            var saved = GfxStream.Current;
+            var active = RenderTexture.ActiveTarget;
+            try
+            {
+                go1.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr1 = go1.AddComponent<MeshRenderer>();
+                mr1.sharedMaterial = mat;
+                go2.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr2 = go2.AddComponent<MeshRenderer>();
+                mr2.sharedMaterial = mat;
+
+                WithAmbient(() =>
+                {
+                    RenderSettings.skybox = sky;
+                    RenderSettings.ambientMode = AmbientMode.Skybox;
+                    DynamicGI.UpdateEnvironment();
+                });
+
+                // Skybox environment capture (cullingMask == 0, m_EnvironmentCapture) must not
+                // combine static meshes prematurely (scripts in Awake may still assign lightmap STs).
+                Assert.False(mr1.isPartOfStaticBatch);
+                Assert.False(mr2.isPartOfStaticBatch);
+
+                // Control: a regular game camera does trigger automatic scene static batching.
+                var cam = camGo.AddComponent<Camera>();
+                cam.enabled = false;
+                var rt = new RenderTexture(8, 8, 24);
+                try
+                {
+                    cam.targetTexture = rt;
+                    cam.Render();
+                    Assert.True(mr1.isPartOfStaticBatch);
+                    Assert.True(mr2.isPartOfStaticBatch);
+                }
+                finally
+                {
+                    cam.targetTexture = null;
+                    UnityEngine.Object.DestroyImmediate(rt);
+                }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camGo);
+                UnityEngine.Object.DestroyImmediate(go1);
+                UnityEngine.Object.DestroyImmediate(go2);
+                UnityEngine.Object.DestroyImmediate(mesh);
+                UnityEngine.Object.DestroyImmediate(mat);
+                UnityEngine.Object.DestroyImmediate(sky);
+                RenderTexture.SetActiveQuietly(active);
+                GfxStream.Restore(saved);
+            }
+        }
     }
 }

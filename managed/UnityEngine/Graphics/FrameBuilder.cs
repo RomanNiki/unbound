@@ -1165,6 +1165,7 @@ namespace Unbound.Runtime
                 LightingGlobals.UseSceneHeadlight = !EditModeView.SceneLighting;
                 LightingGlobals.SceneHeadlightDirection = -editCamera.transform.forward;
                 LightingGlobals.SuppressFog = !EditModeView.ShowFog;
+                DynamicGI.FlushPendingEnvironmentUpdate();
                 EmitLightingGlobals();
                 EmitFrameGlobals();
                 if (!EditModeView.ShowAnimatedMaterials)
@@ -1303,6 +1304,7 @@ namespace Unbound.Runtime
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
+                DynamicGI.FlushPendingEnvironmentUpdate();
                 RenderSettings.ResolvePendingAutoSkyboxProbe();
                 EmitLightingGlobals();
                 EmitFrameGlobals();
@@ -1594,6 +1596,7 @@ namespace Unbound.Runtime
             }
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
             GfxStream.SyncDefaultRenderingLayer();
+            DynamicGI.FlushPendingEnvironmentUpdate();
             RenderSettings.ResolvePendingAutoSkyboxProbe();
             if (GraphicsSettings.currentRenderPipeline == null) EmitLightingGlobals();
             EmitFrameGlobals();
@@ -2372,7 +2375,8 @@ namespace Unbound.Runtime
         internal static void DrawRendererList(CullingData data, DrawingSettings drawing, FilteringSettings filtering, List<ShaderTagId> passNames, ShadowObjectsFilter? shadows = null,
             RendererLists.TaggedStates tagged = null, int shadowLight = -1, int shadowSplit = -1, ShadowSplitData shadowCulling = default)
         {
-            StaticBatchingUtility.CombineSceneStaticIfNeeded();
+            if (data.Camera == null || (!data.Camera.m_EnvironmentCapture && data.Camera.cullingMask != 0))
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
             // The draws' merged properties live until the list is written.
             using var pooled = DrawPropertyPool.Begin();
             var sorting = drawing.sortingSettings;
@@ -7541,7 +7545,8 @@ namespace Unbound.Runtime
                     // Visibility callbacks see this camera but keep the GL matrices set in pre-cull.
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
-                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                if (!camera.m_EnvironmentCapture && camera.cullingMask != 0)
+                    StaticBatchingUtility.CombineSceneStaticIfNeeded();
                 using var contextScope = RentContext();
                 var context = CullCamera(camera, contextScope.Context);
                 CollectCameraItems(context);

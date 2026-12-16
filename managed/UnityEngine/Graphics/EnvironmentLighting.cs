@@ -62,19 +62,60 @@ namespace UnityEngine
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("DynamicGI.UpdateMaterials(Renderer) is deprecated; instead, use extension method from RendererExtensions: 'renderer.UpdateGIMaterials()' (UnityUpgradable).", true)]
         public static void UpdateMaterials(Renderer renderer) => RealtimeGI.MaterialsChanged(renderer);
 
+        /// <summary>True when <see cref="UpdateEnvironment"/> ran while the graphics device was
+        /// not yet ready to read back the skybox (for example during scene <c>Awake</c> before the
+        /// window/backend comes up), so the first rendered frame retries the capture.</summary>
+        internal static bool s_PendingEnvironmentUpdate;
+
+        /// <summary>Test hook to override skybox readback readiness without a native host.</summary>
+        internal static Func<bool> s_SkyReadableForTests;
+
+        /// <summary>Whether skybox readback must be deferred because a native host is active (or
+        /// simulated by tests) without a graphics device ready to read back the sky capture.</summary>
+        static bool IsSkyCaptureDeferred => s_SkyReadableForTests != null
+            ? !s_SkyReadableForTests()
+            : (Native.IsReady && !SkyReadable());
+
         /// <summary>A scene loaded alone (not additively) with <paramref name="settings"/>; additive
         /// loads keep the value, and a scene without Lighting Settings gives 1 (both unmeasured).</summary>
-        internal static void SceneLoaded(LightingSettings settings) =>
+        internal static void SceneLoaded(LightingSettings settings)
+        {
             s_IndirectScale = s_SceneIndirectScale = settings != null ? settings.indirectScale : 1f;
+            s_PendingEnvironmentUpdate = false;
+        }
 
         /// <summary>Derives the ambient probe from the skybox again, and precomputed realtime GI
         /// makes its environment again from the ambient source.</summary>
         public static void UpdateEnvironment()
         {
             var sh = SkyboxProbe();
-            if (sh.HasValue) RenderSettings.SetEnvironmentProbe(sh.Value);
+            if (sh.HasValue)
+            {
+                s_PendingEnvironmentUpdate = false;
+                RenderSettings.SetEnvironmentProbe(sh.Value);
+            }
+            else if (RenderSettings.skybox != null && IsSkyCaptureDeferred)
+            {
+                s_PendingEnvironmentUpdate = true;
+            }
             RenderSettings.AmbientChanged();
             RealtimeGI.EnvironmentChanged();
+        }
+
+        /// <summary>Completes an <see cref="UpdateEnvironment"/> requested before the graphics
+        /// device could read back the skybox capture.</summary>
+        internal static void FlushPendingEnvironmentUpdate()
+        {
+            if (!s_PendingEnvironmentUpdate) return;
+            var sh = SkyboxProbe();
+            if (!sh.HasValue)
+            {
+                if (RenderSettings.skybox == null) s_PendingEnvironmentUpdate = false;
+                return;
+            }
+            s_PendingEnvironmentUpdate = false;
+            RenderSettings.SetEnvironmentProbe(sh.Value);
+            RenderSettings.AmbientChanged();
         }
 
         /// <summary>Sets the environment of precomputed realtime GI: a cube of six faces of 8 x 8
@@ -89,7 +130,7 @@ namespace UnityEngine
         internal static SphericalHarmonicsL2? SkyboxProbe()
         {
             var sky = RenderSettings.skybox;
-            if (sky == null) return null;
+            if (sky == null || IsSkyCaptureDeferred) return null;
             int n = EnvironmentSize;
             bool gamma = SkyIsGammaEncoded;
             var readback = new Texture2D(n, n, TextureFormat.RGBAFloat, false, true);
