@@ -881,6 +881,23 @@ fn rewrite_pod_local_path(line: &str, new_path: &str) -> Option<String> {
     None
 }
 
+fn rewrite_platform_ios_version(line: &str, new_version: &str) -> Option<String> {
+    let code = strip_ruby_comment(line);
+    let trimmed = code.trim();
+    let old_ver = parse_platform_ios_version(trimmed)?;
+    if compare_version_strings(new_version, old_ver) != std::cmp::Ordering::Greater {
+        return None;
+    }
+    let indent_len = code.len() - code.trim_start().len();
+    let indent = &code[..indent_len];
+    let comment = &line[code.len()..];
+    Some(format!(
+        "{indent}platform :ios, '{}'{}",
+        ruby_escape(new_version),
+        comment
+    ))
+}
+
 /// Reconciles a postprocess-modified `Podfile` against `Unity-iPhone.xcodeproj/project.pbxproj`.
 ///
 /// Third-party iOS build postprocessors (such as EDM4U's iOS resolver) target `UnityFramework`
@@ -921,17 +938,30 @@ pub(crate) fn reconcile_postprocess_podfile(
     }
 
     let need_target_merge = !has_unity_framework_target && has_unity_framework_directive;
+    let need_platform_bump = podfile_platform.as_deref().is_some_and(|p| {
+        compare_version_strings(deployment_target, p) == std::cmp::Ordering::Greater
+    });
     if !need_target_merge {
         // Even without a target rewrite, restore staged relative `:path` overrides for portable
-        // Xcode exports if a postprocess callback replaced them with host paths.
-        let Some(overrides) = local_pod_overrides.filter(|m| !m.is_empty()) else {
+        // Xcode exports and enforce the EDM4U minimum deployment target if a postprocess callback
+        // downgraded `platform :ios` below a pod's `minTargetSdk`.
+        let overrides = local_pod_overrides.filter(|m| !m.is_empty());
+        if overrides.is_none() && !need_platform_bump {
             return None;
-        };
+        }
         let mut changed = false;
         let mut out_lines = Vec::new();
         for raw_line in podfile.lines() {
+            if need_platform_bump
+                && let Some(rewritten) = rewrite_platform_ios_version(raw_line, deployment_target)
+            {
+                out_lines.push(rewritten);
+                changed = true;
+                continue;
+            }
             let code = strip_ruby_comment(raw_line);
-            if let Some(pod_name) = parse_pod_declaration_name(code)
+            if let Some(overrides) = overrides
+                && let Some(pod_name) = parse_pod_declaration_name(code)
                 && let Some(rel) = overrides.get(pod_name)
                 && let Some(rewritten) = rewrite_pod_local_path(raw_line, rel)
             {
@@ -1093,7 +1123,13 @@ pub(crate) fn reconcile_postprocess_podfile(
     for item in top_items {
         match item {
             TopItem::Line(l) => {
-                out.push_str(&l);
+                if need_platform_bump
+                    && let Some(rewritten) = rewrite_platform_ios_version(&l, deployment_target)
+                {
+                    out.push_str(&rewritten);
+                } else {
+                    out.push_str(&l);
+                }
                 out.push('\n');
             }
             TopItem::MergedTarget => {
@@ -12514,7 +12550,30 @@ use_frameworks! :linkage => :static
         assert!(reconciled.contains("post_install do |installer|"));
         assert!(reconciled.contains("ENABLE_BITCODE"));
         // Higher platform version from Podfile ('13.0') wins over base '12.0'.
+        assert!(reconciled.contains("platform :ios, '13.0'"));
         assert!(reconciled.contains("IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'"));
+
+        // Higher EDM4U deployment_target ('15.0') must raise a downgraded postprocess Podfile
+        // `platform :ios, '13.0'` line (both with target merge and without target merge).
+        let raised = reconcile_postprocess_podfile(edm_podfile, single_target_pbx, "15.0", None)
+            .expect("should raise downgraded platform :ios during target merge");
+        assert!(raised.contains("platform :ios, '15.0'"), "{raised}");
+        assert!(!raised.contains("platform :ios, '13.0'"), "{raised}");
+        assert!(raised.contains("IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'"));
+
+        let single_target_podfile = "platform :ios, '13.0'\ntarget 'Unity-iPhone' do\n  pod 'Firebase/Core', '12.6.0'\nend\n";
+        let raised_only =
+            reconcile_postprocess_podfile(single_target_podfile, single_target_pbx, "15.0", None)
+                .expect("should raise downgraded platform :ios without target merge");
+        assert!(
+            raised_only.contains("platform :ios, '15.0'"),
+            "{raised_only}"
+        );
+        assert!(
+            reconcile_postprocess_podfile(single_target_podfile, single_target_pbx, "13.0", None)
+                .is_none(),
+            "matching platform :ios should require no rewrite"
+        );
     }
 
     #[test]
