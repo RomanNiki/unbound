@@ -53,21 +53,21 @@ namespace UnityEditor.Android
 
         public unsafe partial class AdditionalDependencies
         {
-            string[] m_DependencyFiles = Array.Empty<string>();
-            string[] m_DependencyFilesAsGUIDs = Array.Empty<string>();
+            string[] m_DependencyFiles;
+            string[] m_DependencyFilesAsGUIDs;
 
             internal AdditionalDependencies() { }
 
             public string[] DependencyFiles
             {
                 get => m_DependencyFiles;
-                set => m_DependencyFiles = value ?? Array.Empty<string>();
+                set => m_DependencyFiles = value;
             }
 
             public string[] DependencyFilesAsGUIDs
             {
                 get => m_DependencyFilesAsGUIDs;
-                set => m_DependencyFilesAsGUIDs = value ?? Array.Empty<string>();
+                set => m_DependencyFilesAsGUIDs = value;
             }
         }
 

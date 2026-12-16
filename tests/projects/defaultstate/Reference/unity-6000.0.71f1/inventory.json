@@ -194,6 +194,174 @@
     },
     {
       "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Action"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Action+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Activity"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Activity+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.AndroidManifestFile"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Application"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Application+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.AttributeBoolean"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.AttributeInteger"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.AttributeString"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "abstract",
+      "type": "Unity.Android.Gradle.Manifest.BaseAttribute"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "abstract",
+      "type": "Unity.Android.Gradle.Manifest.BaseAttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.BaseElement"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Category"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Category+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "open-generic",
+      "type": "Unity.Android.Gradle.Manifest.ElementsList`1"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.IntentFilter"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.IntentFilter+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Manifest"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Manifest+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.MetaData"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.MetaData+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.Receiver"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.Receiver+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.UsesPermission"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.UsesPermission+AttributesContainer"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "candidate",
+      "type": "Unity.Android.Gradle.Manifest.UsesPermissionSdk23"
+    },
+    {
+      "category": "class",
+      "module": "Unity.Android.Gradle",
+      "status": "no-public-parameterless-constructor",
+      "type": "Unity.Android.Gradle.Manifest.UsesPermissionSdk23+AttributesContainer"
+    },
+    {
+      "category": "class",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
       "type": "Unity.Burst.BurstAuthorizedExternalMethodAttribute"
@@ -959,6 +1127,36 @@
       "module": "UnityEditor.Android.Extensions",
       "status": "static",
       "type": "UnityEditor.Android.AndroidExternalToolsSettings"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.Android.Extensions",
+      "status": "candidate",
+      "type": "UnityEditor.Android.AndroidProjectFiles"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.Android.Extensions",
+      "status": "abstract",
+      "type": "UnityEditor.Android.AndroidProjectFilesModifier"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.Android.Extensions",
+      "status": "candidate",
+      "type": "UnityEditor.Android.AndroidProjectFilesModifierContext"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.Android.Extensions",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.Android.AndroidProjectFilesModifierContext+AdditionalDependencies"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.Android.Extensions",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.Android.AndroidProjectFilesModifierContext+AdditionalOutputs"
     },
     {
       "category": "class",

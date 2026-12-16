@@ -1,5 +1,19 @@
 # Default state of implemented API types
 
+The Unity 6 `AndroidProjectFilesModifier` and `Unity.Android.Gradle.Manifest` slice adds 89 rows
+and 33 inventory entries for newly hand-written `UnityEditor.Android.AndroidProjectFiles`,
+`AndroidProjectFilesModifier` (`abstract`), `AndroidProjectFilesModifierContext` (and its nested
+`AdditionalDependencies`/`AdditionalOutputs`), and the 28 `Unity.Android.Gradle.Manifest` model
+types (`Action`, `Activity`, `AndroidManifestFile`, `Application`, `AttributeBoolean`,
+`AttributeInteger`, `AttributeString`, `BaseAttribute`, `BaseAttributesContainer`, `BaseElement`,
+`Category`, `ElementsList\`1`, `IntentFilter`, `Manifest`, `MetaData`, `Receiver`,
+`UsesPermission`, `UsesPermissionSdk23`, and their nested `AttributesContainer` types), appended
+before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`, `a037-r1`
+and `a037-r2`) that agree byte for byte; every earlier row and inventory entry is unchanged,
+`AdditionalDependencies` matches Unity's `null` default directly, and the 33 secondary properties
+referencing stub-generated Gradle/manifest types are recorded with their exact raw discrepancies in
+`debt.json`.
+
 The UPM package `EditorWindow` host slice adds 163 rows and 6 inventory entries for newly
 hand-written `UnityEditor.Overlays.OverlayToolbar` (`class`, 42 rows),
 `UnityEditor.PreviewRenderUtility` (`class`, 8 rows), `UnityEditor.Toolbars.EditorToolbarButton`
