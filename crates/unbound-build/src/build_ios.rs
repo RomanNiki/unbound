@@ -2803,22 +2803,36 @@ fn for_each_ar_member(
     true
 }
 
+/// Returns `true` when `bytes` begins with an LLVM bitcode wrapper (`0x0B17C0DE` little-endian)
+/// or raw LLVM bitcode (`"BC\xC0\xDE"`) header.
+fn is_llvm_bitcode_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && (bytes[0..4] == [0xDE, 0xC0, 0x17, 0x0B] || bytes[0..4] == [b'B', b'C', 0xC0, 0xDE])
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MachoArm64Check {
     NotMacho,
     OtherArch,
+    LlvmBitcode,
     Arm64 { has_sim: bool, has_device: bool },
 }
 
 fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) -> MachoArm64Check {
     use std::io::{Read, Seek, SeekFrom};
 
-    if size < 28 || file.seek(SeekFrom::Start(offset)).is_err() {
+    if size < 4 || file.seek(SeekFrom::Start(offset)).is_err() {
         return MachoArm64Check::NotMacho;
     }
     let mut hdr = [0u8; 32];
     let to_read = (size as usize).min(32);
     if file.read_exact(&mut hdr[..to_read]).is_err() {
+        return MachoArm64Check::NotMacho;
+    }
+    if is_llvm_bitcode_magic(&hdr[..to_read]) {
+        return MachoArm64Check::LlvmBitcode;
+    }
+    if to_read < 28 {
         return MachoArm64Check::NotMacho;
     }
     let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -2894,6 +2908,11 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
             MachoArm64Check::OtherArch => {
                 found_macho = true;
             }
+            MachoArm64Check::LlvmBitcode => {
+                found_macho = true;
+                has_device_only = true;
+                return false;
+            }
             MachoArm64Check::Arm64 {
                 has_sim: s,
                 has_device: d,
@@ -2921,7 +2940,7 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
 
     match inspect_macho_arm64_sim_support(file, offset, size) {
         MachoArm64Check::NotMacho => true,
-        MachoArm64Check::OtherArch => false,
+        MachoArm64Check::OtherArch | MachoArm64Check::LlvmBitcode => false,
         MachoArm64Check::Arm64 {
             has_sim,
             has_device,
@@ -3309,11 +3328,21 @@ fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool
 fn inspect_macho_arm64_retaggable(file: &mut fs::File, offset: u64, size: u64) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
-    if size < 32 || file.seek(SeekFrom::Start(offset)).is_err() {
+    if size < 4 || file.seek(SeekFrom::Start(offset)).is_err() {
         return None;
     }
     let mut hdr = [0u8; 32];
-    if file.read_exact(&mut hdr).is_err() {
+    let to_read = (size as usize).min(32);
+    if file.read_exact(&mut hdr[..to_read]).is_err() {
+        return None;
+    }
+    if is_llvm_bitcode_magic(&hdr[..to_read]) {
+        // Legacy iOS static plugins compiled with `-fembed-bitcode` / `-flto` store LLVM bitcode
+        // members with an `arm64-apple-ios*` triple; on macOS, Xcode's `clang -x ir` can compile
+        // them cleanly to native `arm64` iOS Simulator Mach-O objects.
+        return Some(cfg!(target_os = "macos"));
+    }
+    if to_read < 32 {
         return None;
     }
     let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -3557,7 +3586,8 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
     }
 
     let mut pos = 8usize;
-    let mut retagged_members = 0usize;
+    let mut member_spans: Vec<(usize, usize)> = Vec::new();
+    let mut has_bitcode = false;
     while pos.checked_add(60).is_some_and(|end| end <= data.len()) {
         let hdr = &data[pos..pos + 60];
         if hdr[58] != b'`' || hdr[59] != b'\n' {
@@ -3597,8 +3627,10 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
             )
         };
         if !is_symtab && data_start < payload_end {
-            retagged_members +=
-                retag_macho64_arm64_member_in_place(&mut data[data_start..payload_end]);
+            if is_llvm_bitcode_magic(&data[data_start..payload_end]) {
+                has_bitcode = true;
+            }
+            member_spans.push((data_start, payload_end));
         }
         let aligned = member_size.saturating_add(member_size & 1);
         let Some(next_pos) = payload_start.checked_add(aligned) else {
@@ -3607,9 +3639,123 @@ fn copy_and_retag_archive_for_ios_simulator(src: &Path, dest: &Path) -> Result<u
         pos = next_pos;
     }
 
+    if has_bitcode {
+        return recompile_bitcode_arm64_archive_for_ios_simulator(src, dest, &data, &member_spans);
+    }
+
+    let mut retagged_members = 0usize;
+    for (start, end) in member_spans {
+        retagged_members += retag_macho64_arm64_member_in_place(&mut data[start..end]);
+    }
+
     fs::write(dest, &data)
         .with_context(|| format!("writing retagged simulator archive {}", dest.display()))?;
     Ok(retagged_members)
+}
+
+/// Recompiles LLVM bitcode members (and retags any Mach-O members) from an `arm64` static archive
+/// into native `arm64-apple-ios15.0-simulator` Mach-O objects and repacks them with `libtool`.
+fn recompile_bitcode_arm64_archive_for_ios_simulator(
+    src: &Path,
+    dest: &Path,
+    ar_data: &[u8],
+    member_spans: &[(usize, usize)],
+) -> Result<usize> {
+    use rayon::prelude::*;
+
+    if member_spans.is_empty() {
+        bail!(
+            "no archive members found while recompiling LLVM bitcode archive {}",
+            src.display()
+        );
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_ios_bc_retag_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+
+    let result = (|| -> Result<usize> {
+        let mut work_items: Vec<(usize, PathBuf, PathBuf, bool)> =
+            Vec::with_capacity(member_spans.len());
+        for (idx, &(start, end)) in member_spans.iter().enumerate() {
+            let member = &ar_data[start..end];
+            let is_bc = is_llvm_bitcode_magic(member);
+            let in_path = tmp_dir.join(format!("m_{idx:04}.in"));
+            let out_path = tmp_dir.join(format!("m_{idx:04}.o"));
+            if is_bc {
+                fs::write(&in_path, member)?;
+            } else {
+                let mut buf = member.to_vec();
+                retag_macho64_arm64_member_in_place(&mut buf);
+                fs::write(&out_path, &buf)?;
+            }
+            work_items.push((idx, in_path, out_path, is_bc));
+        }
+
+        let bc_errors: Vec<String> = work_items
+            .par_iter()
+            .filter(|(_, _, _, is_bc)| *is_bc)
+            .filter_map(|(idx, in_path, out_path, _)| {
+                let status = Command::new("xcrun")
+                    .args([
+                        "--sdk",
+                        "iphonesimulator",
+                        "clang",
+                        "-x",
+                        "ir",
+                        "-target",
+                        "arm64-apple-ios15.0-simulator",
+                        "-O2",
+                        "-Wno-override-module",
+                        "-c",
+                    ])
+                    .arg(in_path)
+                    .arg("-o")
+                    .arg(out_path)
+                    .output();
+                match status {
+                    Ok(out) if out.status.success() => None,
+                    Ok(out) => Some(format!(
+                        "member #{idx}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )),
+                    Err(e) => Some(format!("member #{idx}: failed to spawn xcrun clang: {e}")),
+                }
+            })
+            .collect();
+        if !bc_errors.is_empty() {
+            bail!(
+                "failed to recompile LLVM bitcode archive {} for iOS Simulator: {}",
+                src.display(),
+                bc_errors.join("; ")
+            );
+        }
+
+        let mut cmd = Command::new("xcrun");
+        cmd.args(["libtool", "-static", "-o"]).arg(dest);
+        for (_, _, out_path, _) in &work_items {
+            cmd.arg(out_path);
+        }
+        let out = cmd
+            .output()
+            .with_context(|| format!("running xcrun libtool for {}", dest.display()))?;
+        if !out.status.success() {
+            bail!(
+                "xcrun libtool failed for {}: {}",
+                dest.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(work_items.len())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
 }
 
 // =============================================================================
@@ -4332,6 +4478,18 @@ pub(crate) fn generate_ios_xcode_project(
         )?
     };
     dedup_baked_ios_scenes(&unbound_data_dir, &mut packed_scenes);
+
+    // Remove redundant raw `.unity` scene copies whenever the binary `.udoc` scene was emitted,
+    // avoiding shipping duplicate multi-hundred-MiB YAML text scenes in the iOS app bundle.
+    for scene_rel in &mut packed_scenes {
+        if let Some(stem) = scene_rel.strip_suffix(".unity") {
+            let udoc_rel = format!("{stem}.udoc");
+            if unbound_data_dir.join(&udoc_rel).is_file() {
+                let _ = fs::remove_file(unbound_data_dir.join(&*scene_rel));
+                *scene_rel = udoc_rel;
+            }
+        }
+    }
 
     let manifest = IosRuntimeManifest {
         product_name: product_name.clone(),
@@ -8206,6 +8364,7 @@ fn compile_ios_scripts(
             "Unity.Addressables",
             "Unity.ResourceManager",
             "Unity.Localization",
+            "Unity.InputSystem",
             "Zenject",
             "Extenject",
             "VContainer",
@@ -13612,5 +13771,53 @@ ld: unresolved entries not found for architecture arm64
                 "/proj/Packages/com.unity.2d.spriteshape/Runtime/Unity.2D.SpriteShape.Runtime.asmdef"
             )
         ));
+    }
+
+    #[test]
+    fn detects_llvm_bitcode_arm64_static_archive_for_simulator_recompilation() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_bitcode_detect_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Synthetic LLVM bitcode wrapper header (`0x0B17C0DE` LE + `"BC\xC0\xDE"` payload).
+        let bc_wrapper = [
+            0xDE, 0xC0, 0x17, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, b'B', b'C', 0xC0, 0xDE, 0x35, 0x14, 0x00, 0x00,
+        ];
+        let bc_ar = make_synthetic_ar_archive(&[("bitcode_unit.o", &bc_wrapper)]);
+        let bc_path = dir.join("libBitcodePlugin.a");
+        fs::write(&bc_path, &bc_ar).unwrap();
+
+        // Bitcode archive must NOT be accepted directly for arm64 iOS Simulator.
+        assert!(!binary_supports_ios_simulator_arm64(
+            &bc_path,
+            IosPluginKind::StaticLib
+        ));
+        // On macOS it is recognized as retaggable/recompilable via `xcrun clang -x ir`;
+        // on non-macOS hosts it is not retaggable so cross-OS export stubs/skips cleanly.
+        assert_eq!(
+            archive_has_retaggable_iphoneos_arm64(&bc_path),
+            cfg!(target_os = "macos")
+        );
+
+        // Control: regular arm64 iOS Simulator Mach-O archive is still accepted directly.
+        let sim_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("_sim_entry", 0x0E | 0x01)],
+        );
+        let sim_ar = make_synthetic_ar_archive(&[("sim_unit.o", &sim_obj)]);
+        let sim_path = dir.join("libSimPlugin.a");
+        fs::write(&sim_path, &sim_ar).unwrap();
+        assert!(binary_supports_ios_simulator_arm64(
+            &sim_path,
+            IosPluginKind::StaticLib
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
