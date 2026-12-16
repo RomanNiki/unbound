@@ -1982,15 +1982,17 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
     {
         match read_asset_bytes(&pack_path, &local_file) {
-            Some(bytes) if bytes.len() >= 4 && &bytes[..4] == unbound_scene::BINARY_MAGIC => {
-                unsafe { *out_buf = NativeBuffer::from_vec(bytes) };
-                return 0;
-            }
-            Some(_) => {
-                let err = format!("invalid .udoc header in {}", local_file.display());
-                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-                return 1;
-            }
+            Some(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+                Ok(decoded) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
+                    return 0;
+                }
+                Err(e) => {
+                    let err = format!("invalid .udoc in {}: {e:#}", local_file.display());
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    return 1;
+                }
+            },
             None => {
                 let err = format!("failed reading .udoc {}", local_file.display());
                 unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
@@ -2009,15 +2011,17 @@ pub unsafe extern "C" fn unbound_android_load_documents(
         .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
     {
         match std::fs::read(&local) {
-            Ok(bytes) if bytes.len() >= 4 && &bytes[..4] == unbound_scene::BINARY_MAGIC => {
-                unsafe { *out_buf = NativeBuffer::from_vec(bytes) };
-                return 0;
-            }
-            Ok(_) => {
-                let err = format!("invalid .udoc header in {}", local.display());
-                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-                return 1;
-            }
+            Ok(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+                Ok(decoded) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
+                    return 0;
+                }
+                Err(e) => {
+                    let err = format!("invalid .udoc in {}: {e:#}", local.display());
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    return 1;
+                }
+            },
             Err(e) => {
                 let err = format!("failed reading .udoc {}: {e:#}", local.display());
                 unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
@@ -3730,6 +3734,26 @@ mod tests {
         let got = unsafe { std::slice::from_raw_parts(out.data, out.length as usize) };
         assert_eq!(got, udoc_bytes.as_slice());
         unsafe { unbound_android_free_buffer(out) };
+
+        // LZ4-compressed UDZ1 .udoc must also decompress transparently back to UYB2.
+        let mut big_uyb2 = udoc_bytes.clone();
+        for _ in 0..32 {
+            big_uyb2.extend_from_slice(b"Transform\0m_LocalPosition\0m_LocalRotation\0");
+        }
+        let compressed_udoc = unbound_bundle::udoc::encode(&big_uyb2).unwrap();
+        assert_eq!(&compressed_udoc[..4], unbound_bundle::udoc::UDOC_LZ4_MAGIC);
+        let comp_path = dir.join("Compressed.asset.udoc");
+        std::fs::write(&comp_path, &compressed_udoc).unwrap();
+        let comp_str = comp_path.to_string_lossy().into_owned();
+        let mut comp_out = NativeBuffer::empty();
+        let comp_rc = unsafe {
+            unbound_android_load_documents(comp_str.as_ptr(), comp_str.len() as i32, &mut comp_out)
+        };
+        assert_eq!(comp_rc, 0, "expected compressed UDZ1 udoc load to succeed");
+        let comp_got =
+            unsafe { std::slice::from_raw_parts(comp_out.data, comp_out.length as usize) };
+        assert_eq!(comp_got, big_uyb2.as_slice());
+        unsafe { unbound_android_free_buffer(comp_out) };
 
         // Reject corrupt .udoc header cleanly.
         let bad_path = dir.join("Corrupt.asset.udoc");

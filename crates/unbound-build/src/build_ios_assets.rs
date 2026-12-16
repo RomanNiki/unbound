@@ -13,7 +13,7 @@ use unbound_project::Project;
 use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 2;
-const IOS_UMESH_CACHE_VERSION: u32 = 2;
+const IOS_UMESH_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -650,7 +650,7 @@ pub fn pack_ios_assets_with_scenes(
             if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
                 && !docs.is_empty()
             {
-                let bin = unbound_scene::encode_documents(&docs);
+                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 let out_file = docs_out.join(format!("{guid}.udoc"));
                 fs::write(&out_file, bin)?;
                 doc_rel = format!("docs/{guid}.udoc");
@@ -662,7 +662,7 @@ pub fn pack_ios_assets_with_scenes(
                 && !docs.is_empty()
             {
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_scene::encode_documents(&docs);
+                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 let out_file = docs_out.join(format!("{guid}.udoc"));
                 fs::write(&out_file, bin)?;
                 doc_rel = format!("docs/{guid}.udoc");
@@ -674,7 +674,7 @@ pub fn pack_ios_assets_with_scenes(
                 && !docs.is_empty()
             {
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_scene::encode_documents(&docs);
+                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 let out_file = docs_out.join(format!("{guid}.udoc"));
                 fs::write(&out_file, bin)?;
                 doc_rel = format!("docs/{guid}.udoc");
@@ -791,7 +791,7 @@ pub fn pack_ios_assets_with_scenes(
                         .insert(eg.to_string().to_ascii_lowercase());
                 }
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_scene::encode_documents(&docs);
+                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
                 doc_rel = format!("docs/{guid}.udoc");
                 main_file_id = *fid;
@@ -841,7 +841,7 @@ pub fn pack_ios_assets_with_scenes(
             && !docs.is_empty()
         {
             collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-            let bin = unbound_scene::encode_documents(&docs);
+            let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
             let rel_doc = format!("scenes/{idx}.udoc");
             fs::write(unbound_data_dir.join(&rel_doc), bin)?;
             let name = src

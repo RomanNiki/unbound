@@ -746,6 +746,11 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
     if doc_rel.to_ascii_lowercase().ends_with(".umesh") {
         return crate::bundles::load_documents(&format!("umesh:{doc_rel}"));
     }
-    std::fs::read(&full_path)
-        .with_context(|| format!("reading packed document {}", full_path.display()))
+    let raw = std::fs::read(&full_path)
+        .with_context(|| format!("reading packed document {}", full_path.display()))?;
+    if raw.len() >= 4 && &raw[..4] == unbound_bundle::udoc::UDOC_LZ4_MAGIC {
+        return unbound_bundle::udoc::decode(&raw)
+            .with_context(|| format!("decompressing packed document {}", full_path.display()));
+    }
+    Ok(raw)
 }

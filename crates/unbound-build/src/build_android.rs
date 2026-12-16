@@ -3042,7 +3042,7 @@ fn bake_android_models(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 1;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 2;
 
     struct ModelJob {
         index: usize,
@@ -3272,7 +3272,8 @@ fn bake_android_yaml_documents(
             if docs.is_empty() {
                 return None;
             }
-            let encoded = unbound_scene::encode_documents(&docs);
+            let encoded =
+                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
             let new_pack = format!("{}.udoc", scene.pack_path);
             Some((idx, scene.pack_path.clone(), new_pack, encoded))
         })
@@ -3319,7 +3320,8 @@ fn bake_android_yaml_documents(
             }) {
                 return None;
             }
-            let encoded = unbound_scene::encode_documents(&docs);
+            let encoded =
+                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
             let new_pack = format!("{old_pack}.udoc");
             Some((idx, old_pack, new_pack, encoded))
         })
@@ -5590,7 +5592,9 @@ mod tests {
 
         assert_eq!(packed_scenes[0].pack_path, "scenes/0.unity.udoc");
         let scene_bytes = fs::read(unbound_assets.join("scenes/0.unity.udoc")).unwrap();
-        assert_eq!(&scene_bytes[..4], unbound_scene::BINARY_MAGIC);
+        assert!(unbound_bundle::udoc::is_udoc(&scene_bytes));
+        let scene_raw = unbound_bundle::udoc::decode(&scene_bytes).unwrap();
+        assert_eq!(&scene_raw[..4], unbound_scene::BINARY_MAGIC);
         assert!(!unbound_assets.join("scenes/0.unity").exists());
 
         assert_eq!(
@@ -5599,7 +5603,9 @@ mod tests {
         );
         let cfg_bytes =
             fs::read(unbound_assets.join("assets/Assets/Data/Config.asset.udoc")).unwrap();
-        assert_eq!(&cfg_bytes[..4], unbound_scene::BINARY_MAGIC);
+        assert!(unbound_bundle::udoc::is_udoc(&cfg_bytes));
+        let cfg_raw = unbound_bundle::udoc::decode(&cfg_bytes).unwrap();
+        assert_eq!(&cfg_raw[..4], unbound_scene::BINARY_MAGIC);
 
         // LightingDataAsset and StreamingAssets must remain unbaked YAML.
         assert_eq!(

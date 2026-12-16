@@ -926,6 +926,17 @@ mod tests {
         std::fs::create_dir_all(&unbound_dir).unwrap();
         let doc_bytes = b"YDOC_TEST_PAYLOAD";
         std::fs::write(unbound_dir.join("scene0.udoc"), doc_bytes).unwrap();
+        let mut raw_uyb2 = b"UYB2".to_vec();
+        for _ in 0..64 {
+            raw_uyb2.extend_from_slice(b"Transform\0m_LocalPosition\0m_LocalRotation\0");
+        }
+        let compressed_udoc = unbound_bundle::udoc::encode(&raw_uyb2).unwrap();
+        assert_eq!(
+            &compressed_udoc[..4],
+            unbound_bundle::udoc::UDOC_LZ4_MAGIC,
+            "expected UDZ1 compression"
+        );
+        std::fs::write(unbound_dir.join("scene1.udoc"), &compressed_udoc).unwrap();
         let res_json = serde_json::json!({
             "resources": [
                 { "resource_path": "UI/HUD", "guid": "aaaa1111bbbb2222cccc3333dddd4444", "asset_path": "Assets/Resources/UI/HUD.prefab", "kind": "prefab" }
@@ -940,7 +951,8 @@ mod tests {
                 }
             },
             "scenes": [
-                { "name": "Main", "path": "Assets/Scenes/Main.unity", "guid": "99998888777766665555444433332222", "build_index": 0, "doc_path": "scene0.udoc" }
+                { "name": "Main", "path": "Assets/Scenes/Main.unity", "guid": "99998888777766665555444433332222", "build_index": 0, "doc_path": "scene0.udoc" },
+                { "name": "Compressed", "path": "Assets/Scenes/Compressed.unity", "guid": "88887777666655554444333322221111", "build_index": 1, "doc_path": "scene1.udoc" }
             ],
             "shader_guids": {
                 "12341234123412341234123412341234": "Custom/TestShader"
@@ -1004,6 +1016,17 @@ mod tests {
         let loaded = unsafe { std::slice::from_raw_parts(doc_buf.data, doc_buf.length as usize) };
         assert_eq!(loaded, doc_bytes);
         unsafe { unbound_ios_free_buffer(doc_buf) };
+
+        let mut comp_buf = NativeBuffer::empty();
+        let comp_key = "Assets/Scenes/Compressed.unity";
+        let comp_rc = unsafe {
+            unbound_ios_load_documents(comp_key.as_ptr(), comp_key.len() as i32, &mut comp_buf)
+        };
+        assert_eq!(comp_rc, 0);
+        let comp_loaded =
+            unsafe { std::slice::from_raw_parts(comp_buf.data, comp_buf.length as usize) };
+        assert_eq!(comp_loaded, raw_uyb2.as_slice());
+        unsafe { unbound_ios_free_buffer(comp_buf) };
 
         // Reject path traversal and absolute paths on direct and raw: document keys.
         assert!(resources::load_documents("../escape.udoc").is_err());

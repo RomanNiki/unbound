@@ -4210,7 +4210,8 @@ pub(crate) fn generate_ios_xcode_project(
     }
     fs::create_dir_all(&scenes_out_dir)?;
 
-    let (packed_scenes, clear_color) = pack_ios_scenes(&project, &scenes_out_dir, &args.scenes)?;
+    let (mut packed_scenes, clear_color) =
+        pack_ios_scenes(&project, &scenes_out_dir, &args.scenes)?;
     let streaming_src = project_root.join("Assets/StreamingAssets");
     let raw_dst = data_dir.join("Raw");
     if streaming_src.is_dir() {
@@ -4330,6 +4331,7 @@ pub(crate) fn generate_ios_xcode_project(
             &mut managed_runtime,
         )?
     };
+    dedup_baked_ios_scenes(&unbound_data_dir, &mut packed_scenes);
 
     let manifest = IosRuntimeManifest {
         product_name: product_name.clone(),
@@ -7299,6 +7301,27 @@ fn pack_ios_scenes(
         packed.push(format!("scenes/{dest_name}"));
     }
     Ok((packed, clear_color))
+}
+
+/// Removes raw `.unity` scene copies under `Data/unbound/scenes/` once their baked `.udoc`
+/// counterparts exist (and after script GUID discovery has scanned them), updating `packed_scenes`
+/// to point at the `.udoc` files so standalone iOS `.app` bundles do not ship duplicate scene YAML.
+fn dedup_baked_ios_scenes(unbound_data_dir: &Path, packed_scenes: &mut [String]) -> usize {
+    let mut removed = 0usize;
+    for entry in packed_scenes.iter_mut() {
+        let Some(stem) = entry.strip_suffix(".unity") else {
+            continue;
+        };
+        let udoc_rel = format!("{stem}.udoc");
+        if unbound_data_dir.join(&udoc_rel).is_file() {
+            let unity_file = unbound_data_dir.join(&*entry);
+            if unity_file.is_file() && fs::remove_file(&unity_file).is_ok() {
+                removed += 1;
+            }
+            *entry = udoc_rel;
+        }
+    }
+    removed
 }
 
 fn find_first_unity_scene(project_root: &Path) -> Option<PathBuf> {
@@ -10503,6 +10526,26 @@ PluginImporter:
             unbound_bundle::umesh::read_mesh_json(&umesh, 0).unwrap(),
             mesh_json
         );
+    }
+
+    #[test]
+    fn dedup_baked_ios_scenes_removes_duplicate_unity_only_when_udoc_exists() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let scenes_dir = dir.join("scenes");
+        fs::create_dir_all(&scenes_dir).unwrap();
+        fs::write(scenes_dir.join("0.unity"), "%YAML 1.1\n").unwrap();
+        fs::write(scenes_dir.join("0.udoc"), b"UDZ1baked").unwrap();
+        fs::write(scenes_dir.join("1.unity"), "%YAML 1.1\n").unwrap();
+
+        let mut packed = vec!["scenes/0.unity".to_string(), "scenes/1.unity".to_string()];
+        let removed = dedup_baked_ios_scenes(&dir, &mut packed);
+        assert_eq!(removed, 1);
+        assert_eq!(packed, vec!["scenes/0.udoc", "scenes/1.unity"]);
+        assert!(!scenes_dir.join("0.unity").exists());
+        assert!(scenes_dir.join("0.udoc").is_file());
+        assert!(scenes_dir.join("1.unity").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
