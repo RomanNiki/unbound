@@ -792,7 +792,7 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                             &theme,
                             state.scene_viewport_texture_id,
                             state.scene_viewport_texture_size,
-                            "Live Scene view",
+                            "Scene viewport preview",
                         );
                         section_heading(ui, &theme, "Light");
                         kv_row(ui, &theme, "Type", &light.light_type);
@@ -1647,7 +1647,7 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                 &theme,
                                 state.scene_viewport_texture_id,
                                 state.scene_viewport_texture_size,
-                                "Live Scene view",
+                                "Scene viewport preview",
                             );
                         } else {
                             viewport_preview(
@@ -1655,7 +1655,7 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                 &theme,
                                 state.game_viewport_texture_id,
                                 state.game_viewport_texture_size,
-                                "Live Game view",
+                                "Game viewport preview",
                             );
                         }
                         let selected = state
@@ -2631,45 +2631,47 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
 
                                     let (chart, _) =
                                         ui.allocate_exact_size(vec2(ruler_w, 300.), Sense::hover());
-                                    let painter = ui.painter().with_clip_rect(chart);
-                                    painter.rect_filled(chart, 3, theme.bg);
-                                    for tick in 0..=ticks {
-                                        let x = ruler_rect.left()
-                                            + ruler_rect.width() * tick as f32 / ticks as f32;
+                                    if ui.is_rect_visible(chart) {
+                                        let painter = ui.painter().with_clip_rect(chart);
+                                        painter.rect_filled(chart, 3, theme.bg);
+                                        for tick in 0..=ticks {
+                                            let x = ruler_rect.left()
+                                                + ruler_rect.width() * tick as f32 / ticks as f32;
+                                            painter.vline(
+                                                x,
+                                                chart.y_range(),
+                                                Stroke::new(1., theme.border_subtle),
+                                            );
+                                        }
+                                        let inner = chart.shrink2(vec2(6., 12.));
+                                        for tick in 0..=8 {
+                                            painter.hline(
+                                                inner.x_range(),
+                                                inner.top() + inner.height() * tick as f32 / 8.,
+                                                Stroke::new(
+                                                    1.,
+                                                    if tick == 4 {
+                                                        theme.border_strong
+                                                    } else {
+                                                        theme.border_subtle
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        paint_binding_curves(
+                                            &painter,
+                                            inner,
+                                            &theme,
+                                            clip_length,
+                                            curves,
+                                            curve,
+                                        );
                                         painter.vline(
-                                            x,
+                                            ph_x,
                                             chart.y_range(),
-                                            Stroke::new(1., theme.border_subtle),
+                                            Stroke::new(1.5, theme.sem_prefab),
                                         );
                                     }
-                                    let inner = chart.shrink2(vec2(6., 12.));
-                                    for tick in 0..=8 {
-                                        painter.hline(
-                                            inner.x_range(),
-                                            inner.top() + inner.height() * tick as f32 / 8.,
-                                            Stroke::new(
-                                                1.,
-                                                if tick == 4 {
-                                                    theme.border_strong
-                                                } else {
-                                                    theme.border_subtle
-                                                },
-                                            ),
-                                        );
-                                    }
-                                    paint_binding_curves(
-                                        &painter,
-                                        inner,
-                                        &theme,
-                                        clip_length,
-                                        curves,
-                                        curve,
-                                    );
-                                    painter.vline(
-                                        ph_x,
-                                        chart.y_range(),
-                                        Stroke::new(1.5, theme.sem_prefab),
-                                    );
                                     ui.add_space(8.0);
 
                                     let mut edit = None;
@@ -3261,95 +3263,99 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                 .color(theme.text_3),
                         );
                     } else {
-                        egui::Grid::new("audio_sources_grid")
-                            .num_columns(7)
-                            .striped(true)
-                            .spacing([12.0, 6.0])
+                        egui::ScrollArea::horizontal()
+                            .id_salt("audio_sources_scroll")
                             .show(ui, |ui| {
-                                for hdr in [
-                                    "On",
-                                    "GameObject",
-                                    "Clip",
-                                    "Group",
-                                    "Vol",
-                                    "Status",
-                                    "Actions",
-                                ] {
-                                    ui.label(
-                                        crate::theme::heading(hdr).size(12.).color(theme.text_3),
-                                    );
-                                }
-                                ui.end_row();
-                                for row in sources {
-                                    let mut en = row.enabled;
-                                    if ui.checkbox(&mut en, "").changed() {
-                                        bridge.send_command(
-                                            NativeGuiCommand::ComponentSetEnabled {
-                                                id: row.comp_id.clone(),
-                                                enabled: en,
-                                            },
-                                            format!("Toggle AudioSource {}", row.go_name),
-                                            RefreshFlags::HIERARCHY_AND_INSPECTOR,
-                                        );
-                                    }
-                                    let is_sel =
-                                        state.active_selection_id.as_deref() == Some(&row.go_id);
-                                    if ui.selectable_label(is_sel, &row.go_name).clicked() {
-                                        state.active_selection_id = Some(row.go_id.clone());
-                                        state.selected_ids = vec![row.go_id.clone()];
-                                        bridge.send_command(
-                                            NativeGuiCommand::EditorSelectionSet {
-                                                clear: false,
-                                                ids: vec![row.go_id.clone()],
-                                                active_id: Some(row.go_id.clone()),
-                                            },
-                                            format!("Select {}", row.go_name),
-                                            RefreshFlags::INSPECTOR,
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new(&row.clip_name)
-                                            .size(10.5)
-                                            .color(theme.text_2),
-                                    );
-                                    ui.label(
-                                        RichText::new(&row.mixer_group)
-                                            .size(10.5)
-                                            .color(theme.text_3),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", row.volume))
-                                            .size(10.5)
-                                            .monospace(),
-                                    );
-                                    ui.label(
-                                        RichText::new(if row.is_playing {
-                                            "Playing"
-                                        } else if row.mute {
-                                            "Muted"
-                                        } else {
-                                            "Idle"
-                                        })
-                                        .size(10.0)
-                                        .color(
-                                            if row.is_playing {
-                                                theme.sem_ok
-                                            } else {
-                                                theme.text_3
-                                            },
-                                        ),
-                                    );
-                                    if ui.small_button("Focus").clicked() {
-                                        bridge.send_command(
-                                            NativeGuiCommand::EditorCameraFocus {
-                                                target_id: Some(row.go_id.clone()),
-                                            },
-                                            format!("Focus {}", row.go_name),
-                                            RefreshFlags::NONE,
-                                        );
-                                    }
-                                    ui.end_row();
-                                }
+                                egui::Grid::new("audio_sources_grid")
+                                    .num_columns(7)
+                                    .striped(true)
+                                    .spacing([12.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for hdr in [
+                                            "On",
+                                            "GameObject",
+                                            "Clip",
+                                            "Group",
+                                            "Vol",
+                                            "Status",
+                                            "Actions",
+                                        ] {
+                                            ui.label(
+                                                crate::theme::heading(hdr)
+                                                    .size(12.)
+                                                    .color(theme.text_3),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        for row in sources {
+                                            let mut en = row.enabled;
+                                            if ui.checkbox(&mut en, "").changed() {
+                                                bridge.send_command(
+                                                    NativeGuiCommand::ComponentSetEnabled {
+                                                        id: row.comp_id.clone(),
+                                                        enabled: en,
+                                                    },
+                                                    format!("Toggle AudioSource {}", row.go_name),
+                                                    RefreshFlags::HIERARCHY_AND_INSPECTOR,
+                                                );
+                                            }
+                                            let is_sel = state.active_selection_id.as_deref()
+                                                == Some(&row.go_id);
+                                            if ui.selectable_label(is_sel, &row.go_name).clicked() {
+                                                state.active_selection_id = Some(row.go_id.clone());
+                                                state.selected_ids = vec![row.go_id.clone()];
+                                                bridge.send_command(
+                                                    NativeGuiCommand::EditorSelectionSet {
+                                                        clear: false,
+                                                        ids: vec![row.go_id.clone()],
+                                                        active_id: Some(row.go_id.clone()),
+                                                    },
+                                                    format!("Select {}", row.go_name),
+                                                    RefreshFlags::INSPECTOR,
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(&row.clip_name)
+                                                    .size(10.5)
+                                                    .color(theme.text_2),
+                                            );
+                                            ui.label(
+                                                RichText::new(&row.mixer_group)
+                                                    .size(10.5)
+                                                    .color(theme.text_3),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}", row.volume))
+                                                    .size(10.5)
+                                                    .monospace(),
+                                            );
+                                            ui.label(
+                                                RichText::new(if row.is_playing {
+                                                    "Playing"
+                                                } else if row.mute {
+                                                    "Muted"
+                                                } else {
+                                                    "Idle"
+                                                })
+                                                .size(10.0)
+                                                .color(if row.is_playing {
+                                                    theme.sem_ok
+                                                } else {
+                                                    theme.text_3
+                                                }),
+                                            );
+                                            if ui.small_button("Focus").clicked() {
+                                                bridge.send_command(
+                                                    NativeGuiCommand::EditorCameraFocus {
+                                                        target_id: Some(row.go_id.clone()),
+                                                    },
+                                                    format!("Focus {}", row.go_name),
+                                                    RefreshFlags::NONE,
+                                                );
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     }
                 });

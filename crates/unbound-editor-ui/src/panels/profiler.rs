@@ -697,7 +697,7 @@ fn frame_rows(ui: &mut Ui, t: &Theme, view: &mut View, sample: &Sample, module: 
             module.0
         }));
         ui.monospace(format!(
-            "Frame  {:.2} ms   {:.1} FPS",
+            "Frame avg  {:.2} ms   {:.1} FPS",
             sample.frame_ms, sample.fps
         ));
     });

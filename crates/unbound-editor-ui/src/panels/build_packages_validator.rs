@@ -470,11 +470,6 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
         });
 
     let mut select_target_path = None;
-    let selected_path = state
-        .active_selection_id
-        .as_deref()
-        .and_then(|id| state.find_gameobject(id))
-        .map(|go| go.path.trim_start_matches('/'));
     let filter = &state.validator_severity_filter;
     let matches = |issue: &&ValidationIssue| {
         filter.eq_ignore_ascii_case("all") || issue.severity.eq_ignore_ascii_case(filter)
@@ -490,7 +485,7 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                 return;
             }
             if issues.is_empty() {
-                ui.colored_label(theme.sem_ok,"Scene Valid — 0 issues found.");
+                ui.colored_label(theme.sem_ok, "Scene Valid — 0 issues found.");
                 return;
             }
             let wide = ui.available_width() >= 640.;
@@ -499,6 +494,11 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                 ui.weak("No issues match the selected severity filter.");
                 return;
             }
+            let selected_path = state
+                .active_selection_id
+                .as_deref()
+                .and_then(|id| state.find_gameobject(id))
+                .map(|go| go.path.trim_start_matches('/'));
             if wide {
                 validation_columns(ui, &theme, None, false);
             }
