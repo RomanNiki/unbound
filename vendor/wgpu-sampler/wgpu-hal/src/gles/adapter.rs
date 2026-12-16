@@ -225,6 +225,242 @@ impl super::Adapter {
         complete
     }
 
+    /// Unbound: whether `TEXTURE_2D_MULTISAMPLE` color + depth attachments at `samples` form a
+    /// complete framebuffer on this driver without GL errors (including checking `glDrawArrays`
+    /// so guest GLES encoders that validate attachment completeness on draw rather than
+    /// `glCheckFramebufferStatus` are detected accurately).
+    unsafe fn multisample_texture_fbo_complete(
+        gl: &glow::Context,
+        color_internal: u32,
+        depth_internal: u32,
+        depth_attachment: u32,
+        samples: i32,
+    ) -> bool {
+        let (Ok(color_tex), Ok(depth_tex), Ok(fbo)) = (
+            unsafe { gl.create_texture() },
+            unsafe { gl.create_texture() },
+            unsafe { gl.create_framebuffer() },
+        ) else {
+            return false;
+        };
+        unsafe {
+            while gl.get_error() != glow::NO_ERROR {}
+            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, Some(color_tex));
+            gl.tex_storage_2d_multisample(
+                glow::TEXTURE_2D_MULTISAMPLE,
+                samples,
+                color_internal,
+                4,
+                4,
+                true,
+            );
+            let color_ok = gl.get_error() == glow::NO_ERROR;
+            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, Some(depth_tex));
+            gl.tex_storage_2d_multisample(
+                glow::TEXTURE_2D_MULTISAMPLE,
+                samples,
+                depth_internal,
+                4,
+                4,
+                true,
+            );
+            let depth_ok = gl.get_error() == glow::NO_ERROR;
+            let complete = if color_ok && depth_ok {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D_MULTISAMPLE,
+                    Some(color_tex),
+                    0,
+                );
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    depth_attachment,
+                    glow::TEXTURE_2D_MULTISAMPLE,
+                    Some(depth_tex),
+                    0,
+                );
+                let attach_ok = gl.get_error() == glow::NO_ERROR;
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                let mut draw_ok = attach_ok && status == glow::FRAMEBUFFER_COMPLETE;
+                if draw_ok {
+                    // Some GLES drivers/translators report FRAMEBUFFER_COMPLETE from
+                    // glCheckFramebufferStatus for TEXTURE_2D_MULTISAMPLE depth attachments
+                    // but fail with GL_INVALID_FRAMEBUFFER_OPERATION (0x506) on draw calls.
+                    // Issue a real 0-vertex draw call against the FBO so guest GLES encoders
+                    // validate all attachments before we advertise MSAA support.
+                    gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+                    gl.clear(glow::DEPTH_BUFFER_BIT);
+                    let mut err = gl.get_error();
+                    if err == glow::NO_ERROR {
+                        gl.draw_arrays(glow::TRIANGLES, 0, 0);
+                        err = gl.get_error();
+                    }
+                    draw_ok = err == glow::NO_ERROR;
+                }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                draw_ok
+            } else {
+                false
+            };
+            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(depth_tex);
+            gl.delete_texture(color_tex);
+            while gl.get_error() != glow::NO_ERROR {}
+            complete
+        }
+    }
+
+    /// Unbound: whether `TEXTURE_2D_MULTISAMPLE` color + `RENDERBUFFER` depth (and vice versa)
+    /// at `samples` form a complete framebuffer on this driver without GL errors.
+    unsafe fn multisample_mixed_fbo_complete(
+        gl: &glow::Context,
+        color_internal: u32,
+        depth_internal: u32,
+        depth_attachment: u32,
+        samples: i32,
+    ) -> bool {
+        let (Ok(color_tex), Ok(depth_rbo), Ok(fbo)) = (
+            unsafe { gl.create_texture() },
+            unsafe { gl.create_renderbuffer() },
+            unsafe { gl.create_framebuffer() },
+        ) else {
+            return false;
+        };
+        unsafe {
+            while gl.get_error() != glow::NO_ERROR {}
+            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, Some(color_tex));
+            gl.tex_storage_2d_multisample(
+                glow::TEXTURE_2D_MULTISAMPLE,
+                samples,
+                color_internal,
+                4,
+                4,
+                true,
+            );
+            let color_ok = gl.get_error() == glow::NO_ERROR;
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(depth_rbo));
+            gl.renderbuffer_storage_multisample(
+                glow::RENDERBUFFER,
+                samples,
+                depth_internal,
+                4,
+                4,
+            );
+            let depth_ok = gl.get_error() == glow::NO_ERROR;
+            let complete = if color_ok && depth_ok {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D_MULTISAMPLE,
+                    Some(color_tex),
+                    0,
+                );
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    depth_attachment,
+                    glow::RENDERBUFFER,
+                    Some(depth_rbo),
+                );
+                let attach_ok = gl.get_error() == glow::NO_ERROR;
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                let mut draw_ok = attach_ok && status == glow::FRAMEBUFFER_COMPLETE;
+                if draw_ok {
+                    gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+                    gl.clear(glow::DEPTH_BUFFER_BIT);
+                    let mut err = gl.get_error();
+                    if err == glow::NO_ERROR {
+                        gl.draw_arrays(glow::TRIANGLES, 0, 0);
+                        err = gl.get_error();
+                    }
+                    draw_ok = err == glow::NO_ERROR;
+                }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                draw_ok
+            } else {
+                false
+            };
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D_MULTISAMPLE, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_renderbuffer(depth_rbo);
+            gl.delete_texture(color_tex);
+            while gl.get_error() != glow::NO_ERROR {}
+            complete
+        }
+    }
+
+    /// Unbound: bitmask of sample counts (`2 | 4 | 8 | 16`) supported for `TEXTURE_2D_MULTISAMPLE`
+    /// color + depth framebuffers on OpenGL ES drivers across standard color and depth-stencil
+    /// formats (`DEPTH24_STENCIL8`, `DEPTH32F_STENCIL8`, and `DEPTH_COMPONENT32F`).
+    unsafe fn multisample_texture_sample_mask(
+        gl: &glow::Context,
+        has_tex_storage_ms: bool,
+        max_samples: i32,
+    ) -> u8 {
+        if !has_tex_storage_ms {
+            return 0;
+        }
+        let mut mask = 0u8;
+        for s in [2i32, 4, 8, 16] {
+            if max_samples > 0 && s > max_samples {
+                continue;
+            }
+            let d24s8 = unsafe {
+                Self::multisample_texture_fbo_complete(
+                    gl,
+                    glow::RGBA8,
+                    glow::DEPTH24_STENCIL8,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    s,
+                )
+            };
+            let d32fs8 = unsafe {
+                Self::multisample_texture_fbo_complete(
+                    gl,
+                    glow::RGBA8,
+                    glow::DEPTH32F_STENCIL8,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    s,
+                )
+            };
+            let d32f = unsafe {
+                Self::multisample_texture_fbo_complete(
+                    gl,
+                    glow::RGBA8,
+                    glow::DEPTH_COMPONENT32F,
+                    glow::DEPTH_ATTACHMENT,
+                    s,
+                )
+            };
+            let mixed_d32fs8 = unsafe {
+                Self::multisample_mixed_fbo_complete(
+                    gl,
+                    glow::RGBA8,
+                    glow::DEPTH32F_STENCIL8,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    s,
+                )
+            };
+            let srgb_d32fs8 = unsafe {
+                Self::multisample_texture_fbo_complete(
+                    gl,
+                    glow::SRGB8_ALPHA8,
+                    glow::DEPTH32F_STENCIL8,
+                    glow::DEPTH_STENCIL_ATTACHMENT,
+                    s,
+                )
+            };
+            if d24s8 && d32fs8 && d32f && mixed_d32fs8 && srgb_d32fs8 {
+                mask |= s as u8;
+            }
+        }
+        mask
+    }
+
     pub(super) unsafe fn expose(
         context: super::AdapterContext,
         backend_options: wgt::GlBackendOptions,
@@ -1091,6 +1327,13 @@ impl super::Adapter {
 
         let downlevel_defaults = wgt::DownlevelLimits {};
         let max_samples = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
+        let has_tex_storage_ms =
+            supported((3, 1), (4, 3)) || extensions.contains("GL_ARB_texture_storage_multisample");
+        let multisample_texture_mask = if es_ver.is_some() {
+            unsafe { Self::multisample_texture_sample_mask(&gl, has_tex_storage_ms, max_samples) }
+        } else {
+            0
+        };
 
         // Drop the GL guard so we can move the context into AdapterShared
         // ( on Wasm the gl handle is just a ref so we tell clippy to allow
@@ -1112,6 +1355,7 @@ impl super::Adapter {
                     program_cache: Default::default(),
                     es: es_ver.is_some(),
                     max_msaa_samples: max_samples,
+                    multisample_texture_mask,
                     texture_view,
                     copy_image,
                     desktop_image_formats,
@@ -1307,7 +1551,23 @@ impl crate::Adapter for super::Adapter {
         use crate::TextureFormatCapabilities as Tfc;
         use wgt::TextureFormat as Tf;
 
-        let sample_count = {
+        let sample_count = if self.shared.es {
+            let mask = self.shared.multisample_texture_mask;
+            let mut flags = Tfc::empty();
+            if (mask & 2) != 0 {
+                flags |= Tfc::MULTISAMPLE_X2;
+            }
+            if (mask & 4) != 0 {
+                flags |= Tfc::MULTISAMPLE_X4;
+            }
+            if (mask & 8) != 0 {
+                flags |= Tfc::MULTISAMPLE_X8;
+            }
+            if (mask & 16) != 0 {
+                flags |= Tfc::MULTISAMPLE_X16;
+            }
+            flags
+        } else {
             let max_samples = self.shared.max_msaa_samples;
             if max_samples >= 16 {
                 Tfc::MULTISAMPLE_X2

@@ -305,6 +305,9 @@ struct AdapterShared {
     /// Cached here so it doesn't need to be queried every time texture format capabilities are requested.
     /// (this has been shown to be a significant enough overhead)
     max_msaa_samples: i32,
+    /// Unbound: bitmask of sample counts (`2 | 4 | 8 | 16`) where `TEXTURE_2D_MULTISAMPLE` color
+    /// and depth attachments form a `GL_FRAMEBUFFER_COMPLETE` FBO on OpenGL ES.
+    multisample_texture_mask: u8,
 
     /// Unbound: `glTextureView` (OpenGL 4.3), when the context has it: views of another format,
     /// dimension, level or layer range are textures of their own.
@@ -366,6 +369,7 @@ impl fmt::Debug for AdapterShared {
             specialize_shader: _,
             patch_parameter_i: _,
             max_msaa_samples,
+            multisample_texture_mask,
         } = self;
         f.debug_struct("AdapterShared")
             .field("private_caps", private_caps)
@@ -377,6 +381,7 @@ impl fmt::Debug for AdapterShared {
             .field("next_shader_id", next_shader_id)
             .field("es", es)
             .field("max_msaa_samples", max_msaa_samples)
+            .field("multisample_texture_mask", multisample_texture_mask)
             .finish_non_exhaustive()
     }
 }

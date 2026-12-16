@@ -116,6 +116,9 @@ pub struct GpuCapabilities {
     /// Effective simultaneous RGBA color render target count bounded by both
     /// `max_color_attachments` and `max_color_attachment_bytes_per_sample / 8`.
     pub max_color_targets: u32,
+    /// Bitmask of supported MSAA sample counts (`1 | 2 | 4 | 8`) across standard color and depth
+    /// render-target formats (`0` when not populated from a live adapter).
+    pub msaa_sample_mask: u8,
 }
 
 #[cfg(feature = "gpu")]
@@ -129,6 +132,7 @@ impl Default for GpuCapabilities {
             astc: false,
             etc2: false,
             max_color_targets: 8,
+            msaa_sample_mask: 0,
         }
     }
 }
@@ -149,6 +153,7 @@ impl GpuCapabilities {
             astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
             etc2: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
             max_color_targets,
+            msaa_sample_mask: 0,
         }
     }
 
@@ -158,6 +163,7 @@ impl GpuCapabilities {
     /// - bit 1: tessellation shaders
     /// - bit 2: conservative rasterization
     /// - bits 16..=19: effective simultaneous color render target count (`1..=8`)
+    /// - bits 20..=23: supported MSAA sample count mask (`1 | 2 | 4 | 8`, `0` = unspecified)
     pub fn encode_shader_caps(self) -> u32 {
         let mut bits = 1u32 << 31;
         if self.geometry_shaders {
@@ -170,6 +176,7 @@ impl GpuCapabilities {
             bits |= 1 << 2;
         }
         bits |= (self.max_color_targets.clamp(1, 8) & 0xF) << 16;
+        bits |= u32::from(self.msaa_sample_mask & 0xF) << 20;
         bits
     }
 }
@@ -260,12 +267,14 @@ pub fn install_unity_renderer_with_editor_slots(
     metal_packed_measured: bool,
 ) -> GpuCapabilities {
     let resolver = backend.take_resolver(shader_roots);
-    let caps = GpuCapabilities::from_device(&resources.device);
-    resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
+    let mut caps = GpuCapabilities::from_device(&resources.device);
+    let norm_caps = resources::NormFormatCaps::query_with_swizzle(
         &resources.adapter,
         resources.device.features(),
         resources.device.supports_texture_view_swizzle(),
-    ));
+    );
+    caps.msaa_sample_mask = norm_caps.msaa_sample_mask;
+    resources::set_norm_format_caps(norm_caps);
     let gfx_device = unbound_graphics::current_device();
     let conventions = device::DeviceConventions::of(gfx_device).with_metal_measured(
         gfx_device,
@@ -314,6 +323,7 @@ mod gpu_caps_tests {
             tessellation_shaders: true,
             conservative_raster: false,
             max_color_targets: 4,
+            msaa_sample_mask: 1 | 4,
             ..Default::default()
         };
         let encoded = low_mrt.encode_shader_caps();
@@ -322,6 +332,13 @@ mod gpu_caps_tests {
         assert_ne!(encoded & (1u32 << 1), 0);
         assert_eq!(encoded & (1u32 << 2), 0);
         assert_eq!((encoded >> 16) & 0xF, 4);
+        assert_eq!((encoded >> 20) & 0xF, 1 | 4);
+
+        let no_msaa = GpuCapabilities {
+            msaa_sample_mask: 1,
+            ..Default::default()
+        };
+        assert_eq!((no_msaa.encode_shader_caps() >> 20) & 0xF, 1);
 
         let clamped_low = GpuCapabilities {
             max_color_targets: 0,

@@ -270,7 +270,16 @@ impl AndroidUnifiedRenderer {
         let h = size.height.max(1);
         let cache_dir = android_app.internal_data_path();
 
-        let backend_order = select_backend_order(&manifest.graphics_apis);
+        let mut backend_order = select_backend_order(&manifest.graphics_apis);
+        // Prefer Vulkan before OpenGL ES when both are listed in the project's graphics APIs:
+        // Android's precompiled shader bundle and renderer conventions are native Vulkan
+        // (reversed-Z, native MSAA, direct SPIR-V without GLES translation overhead).
+        if backend_order.contains(&wgpu::Backends::VULKAN)
+            && backend_order.first() != Some(&wgpu::Backends::VULKAN)
+        {
+            backend_order.retain(|b| *b != wgpu::Backends::VULKAN);
+            backend_order.insert(0, wgpu::Backends::VULKAN);
+        }
         let mut last_err = None;
         let mut created = None;
         for backends in backend_order {
@@ -346,13 +355,14 @@ impl AndroidUnifiedRenderer {
             }
             GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
             crate::android_log_info(&format!(
-                "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={})",
+                "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={}, msaa_mask=0x{:x})",
                 caps.max_color_targets,
                 resources
                     .device
                     .limits()
                     .max_color_attachment_bytes_per_sample,
                 snorm_renderable,
+                caps.msaa_sample_mask,
             ));
             global.latest.clone()
         };

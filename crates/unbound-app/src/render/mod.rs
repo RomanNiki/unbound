@@ -137,6 +137,7 @@ pub fn install_renderer(
         caps.tessellation_shaders,
         caps.conservative_raster,
         caps.max_color_targets,
+        caps.msaa_sample_mask,
     );
     captures
 }

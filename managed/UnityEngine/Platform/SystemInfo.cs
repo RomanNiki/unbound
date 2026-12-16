@@ -411,7 +411,19 @@ namespace UnityEngine
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsSeparatedRenderTargetsBlend => true;
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
-        public static int supportsMultisampledTextures => 1;
+        public static int supportsMultisampledTextures
+        {
+            get
+            {
+                uint caps = Unbound.Runtime.Native.GpuShaderCaps();
+                if ((caps & 0x80000000u) != 0)
+                {
+                    int mask = (int)((caps >> 20) & 0xFu);
+                    if (mask != 0 && (mask & ~1) == 0) return 0;
+                }
+                return 1;
+            }
+        }
         /// <summary>The Editor's device's answer (1 on OpenGL Core and Vulkan, tests/projects/graphicsgaps
         /// context.*; 0 on Metal). The renderer samples MirrorOnce with the device's
         /// mirror-clamp-to-edge addressing (tests/projects/samplerstates), and warns once where the
@@ -525,8 +537,21 @@ namespace UnityEngine
         // Measured on the reference device in cameramsaa: non-power-of-two requests round
         // down, independently of whether a camera chooses quality or target samples.
         // The device's most samples bound it (8; Metal 4: tests/projects/urp CapsProbe).
-        public static int GetRenderTextureSupportedMSAASampleCount(RenderTextureDescriptor desc) =>
-            Math.Min(Device.MaxMsaaSamples, desc.msaaSamples >= 8 ? 8 : desc.msaaSamples >= 4 ? 4 : desc.msaaSamples >= 2 ? 2 : 1);
+        public static int GetRenderTextureSupportedMSAASampleCount(RenderTextureDescriptor desc)
+        {
+            int target = Math.Min(Device.MaxMsaaSamples, desc.msaaSamples >= 8 ? 8 : desc.msaaSamples >= 4 ? 4 : desc.msaaSamples >= 2 ? 2 : 1);
+            uint caps = Unbound.Runtime.Native.GpuShaderCaps();
+            if ((caps & 0x80000000u) != 0)
+            {
+                int mask = (int)((caps >> 20) & 0xFu);
+                if (mask != 0)
+                {
+                    while (target > 1 && (mask & target) == 0)
+                        target >>= 1;
+                }
+            }
+            return target;
+        }
 
         [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe (the Editor's OpenGLCore device)")]
         public static bool supportsMultisampleResolveDepth => true;

@@ -1239,10 +1239,14 @@ namespace Unbound.Runtime
             return s_Ready && fn != null ? fn() : 0;
         }
 
-        /// <summary>Live GPU shader-stage and conservative rasterization capability bitmask
-        /// (bit 0: geometry, bit 1: tessellation, bit 2: conservative raster, bit 31: ready).</summary>
+        /// <summary>Optional test override for <see cref="GpuShaderCaps"/>.</summary>
+        internal static uint? GpuShaderCapsOverride;
+
+        /// <summary>Live GPU shader-stage, MRT, MSAA, and conservative rasterization capability
+        /// bitmask (bit 31: ready).</summary>
         internal static uint GpuShaderCaps()
         {
+            if (GpuShaderCapsOverride is uint ov) return ov;
             var fn = s_Api.GpuShaderCaps;
             return s_Ready && fn != null ? fn() : 0;
         }

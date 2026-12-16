@@ -1399,6 +1399,9 @@ impl NormFormatCaps {
             & format_msaa_mask(wgpu::TextureFormat::Rgba16Float)
             & format_msaa_mask(wgpu::TextureFormat::Depth24PlusStencil8)
             & format_msaa_mask(wgpu::TextureFormat::Depth32Float);
+        if device_features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+            msaa_sample_mask &= format_msaa_mask(wgpu::TextureFormat::Depth32FloatStencil8);
+        }
         if packed_float_target {
             msaa_sample_mask &= format_msaa_mask(wgpu::TextureFormat::Rg11b10Ufloat);
         }

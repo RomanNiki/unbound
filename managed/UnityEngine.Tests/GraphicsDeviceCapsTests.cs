@@ -406,5 +406,30 @@ namespace Unbound.Tests
             Assert.False(stencilObs?.IsError ?? true);
 #pragma warning restore CS0618
         }
+
+        [Fact]
+        public void LiveGpuShaderCapsClampMsaaSampleCountsAndMultisampledSupport()
+        {
+            var prev = Native.GpuShaderCapsOverride;
+            try
+            {
+                // Ready bit set + msaa_mask = 1 (no MSAA > 1): clamp all requests to 1 and report 0.
+                Native.GpuShaderCapsOverride = 0x80000000u | (4u << 16) | (1u << 20);
+                Assert.Equal(0, SystemInfo.supportsMultisampledTextures);
+                Assert.Equal(1, SystemInfo.GetRenderTextureSupportedMSAASampleCount(new RenderTextureDescriptor(64, 64) { msaaSamples = 4 }));
+                Assert.Equal(1, SystemInfo.GetRenderTextureSupportedMSAASampleCount(new RenderTextureDescriptor(64, 64) { msaaSamples = 8 }));
+
+                // Ready bit set + msaa_mask = 1 | 4 (e.g. Metal / 4x-only): 2 -> 1, 4 -> 4, 8 -> 4.
+                Native.GpuShaderCapsOverride = 0x80000000u | (8u << 16) | ((1u | 4u) << 20);
+                Assert.Equal(1, SystemInfo.supportsMultisampledTextures);
+                Assert.Equal(1, SystemInfo.GetRenderTextureSupportedMSAASampleCount(new RenderTextureDescriptor(64, 64) { msaaSamples = 2 }));
+                Assert.Equal(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(new RenderTextureDescriptor(64, 64) { msaaSamples = 4 }));
+                Assert.Equal(4, SystemInfo.GetRenderTextureSupportedMSAASampleCount(new RenderTextureDescriptor(64, 64) { msaaSamples = 8 }));
+            }
+            finally
+            {
+                Native.GpuShaderCapsOverride = prev;
+            }
+        }
     }
 }

@@ -7277,13 +7277,15 @@ pub const GPU_CAP_READY: u32 = 1 << 31;
 
 static GPU_SHADER_CAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Publishes the live GPU's geometry shader, tessellation shader, conservative raster support, and
-/// effective simultaneous color render target count (`1..=8`, packed in bits `16..=19`).
+/// Publishes the live GPU's geometry shader, tessellation shader, conservative raster support,
+/// effective simultaneous color render target count (`1..=8`, packed in bits `16..=19`), and
+/// supported MSAA sample mask (`1 | 2 | 4 | 8`, packed in bits `20..=23`).
 pub fn set_gpu_shader_caps(
     geometry: bool,
     tessellation: bool,
     conservative_raster: bool,
     max_color_targets: u32,
+    msaa_sample_mask: u8,
 ) {
     let mut bits = GPU_CAP_READY;
     if geometry {
@@ -7296,6 +7298,7 @@ pub fn set_gpu_shader_caps(
         bits |= GPU_CAP_CONSERVATIVE_RASTER;
     }
     bits |= (max_color_targets.clamp(1, 8) & 0xF) << 16;
+    bits |= u32::from(msaa_sample_mask & 0xF) << 20;
     GPU_SHADER_CAPS.store(bits, std::sync::atomic::Ordering::Relaxed);
 }
 

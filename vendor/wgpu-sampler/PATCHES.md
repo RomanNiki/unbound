@@ -644,5 +644,23 @@ after 5 s of total quiet, starving during continuous shader compilation bursts.
   - Updates `disk_library_cache_roundtrip_and_corrupt_fallback` to pass explicit opt-in and adds
     unit tests for env parsing and max-dirty-age flush scheduling.
 
+## GLES multisample texture FBO completeness probe (`gles-msaa-texture-fbo-probe.patch`)
+
+Some OpenGL ES 3.0+ drivers (including virtualized/translated GLES drivers) advertise
+`GL_MAX_COLOR_TEXTURE_SAMPLES` / `GL_MAX_DEPTH_TEXTURE_SAMPLES` >= 4 while failing
+`glCheckFramebufferStatus` or returning `GL_INVALID_FRAMEBUFFER_OPERATION` (`0x506`) /
+`GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE` (`0x8D56`) when attaching `GL_TEXTURE_2D_MULTISAMPLE`
+color and depth/stencil textures (or mixed RBO/texture attachments) and issuing a draw call.
+
+- `wgpu-hal/src/gles/mod.rs`, `wgpu-hal/src/gles/adapter.rs`:
+  - Probes real `GL_TEXTURE_2D_MULTISAMPLE` FBO completeness (including color-only, paired
+    `DEPTH24_STENCIL8` / `DEPTH32F_STENCIL8` / `DEPTH_COMPONENT32F`, `SRGB8_ALPHA8`, mixed
+    renderbuffer+texture, and a 0-vertex `glDrawArrays` error check) for sample counts 2, 4, 8, 16
+    and stores the verified bitmask in `AdapterShared::multisample_texture_mask`.
+  - Intersects `texture_format_capabilities` `MULTISAMPLE_X*` flags with
+    `multisample_texture_mask` so `wgpu` and `SystemInfo.GetRenderTextureSupportedMSAASampleCount`
+    only report MSAA sample counts the active GLES driver can actually render into.
+
+
 
 
