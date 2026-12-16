@@ -452,6 +452,25 @@ public static unsafe class Game
     /// <summary>Installs the shared Editor/runtime assembly adaptation filter and cache identity
     /// so <c>unbound run</c>, <c>unbound edit</c>, and <c>unbound build</c>/<c>--execute-method</c>
     /// share identical IL compatibility semantics and <c>AdaptedAssemblies</c> cache entries.</summary>
+    internal static void ApplyBuiltinResources(Dictionary<string, Dictionary<string, BuiltinConfig>>? builtins)
+    {
+        if (builtins == null || builtins.Count == 0) return;
+        foreach (var (kind, table) in builtins)
+        {
+            if (table == null) continue;
+            var names = kind == "extra" ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
+            var classes = kind == "extra" ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
+            var paths = kind == "extra" ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
+            foreach (var (id, entry) in table)
+            {
+                if (!long.TryParse(id, out var fileId)) continue;
+                names[fileId] = entry.Name;
+                classes[fileId] = entry.Class;
+                if (!string.IsNullOrEmpty(entry.Path)) paths[(entry.Path, entry.Class)] = fileId;
+            }
+        }
+    }
+
     internal static void InstallImageFilter(string facadeDir)
     {
         GameDomain.ImageFilter = (image, pdb) =>
@@ -572,19 +591,7 @@ public static unsafe class Game
             });
         }
         Input.ConfigureAxes(axes);
-        foreach (var (kind, table) in c.Builtins)
-        {
-            var names = kind == "extra" ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
-            var classes = kind == "extra" ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
-            var paths = kind == "extra" ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
-            foreach (var (id, entry) in table)
-            {
-                if (!long.TryParse(id, out var fileId)) continue;
-                names[fileId] = entry.Name;
-                classes[fileId] = entry.Class;
-                if (entry.Path.Length > 0) paths[(entry.Path, entry.Class)] = fileId;
-            }
-        }
+        ApplyBuiltinResources(c.Builtins);
         BuiltinResources.RemovedPaths.Clear();
         foreach (var (path, removed) in c.BuiltinRemovedPaths)
         {

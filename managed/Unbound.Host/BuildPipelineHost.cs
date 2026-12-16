@@ -38,6 +38,7 @@ internal sealed class ConfigureBuildSessionRequest
     public Dictionary<string, List<string>> ScriptingDefinesByGroup { get; set; } = new();
     public List<EditorSceneConfig> EditorScenes { get; set; } = new();
     public Dictionary<string, AssetRefConfig> ConfigObjects { get; set; } = new();
+    public Dictionary<string, Dictionary<string, BuiltinConfig>> Builtins { get; set; } = new();
     public int ActiveBuildTarget { get; set; }
     public bool Development { get; set; }
     public string? LocationPathName { get; set; }
@@ -228,6 +229,7 @@ public static unsafe class BuildPipelineHost
         {
             EditorBuildSettings.Reset();
         }
+        Game.ApplyBuiltinResources(req.Builtins);
 
         EnsureTempDirectory(s_SessionWorkingDirectory);
         EnsureTempDirectory(ProjectInfo.ProjectPath);

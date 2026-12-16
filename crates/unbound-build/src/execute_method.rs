@@ -866,6 +866,8 @@ fn prepare_editor_build_domain(
         })
         .collect();
 
+    let builtins = builtin_resources_tables(project.profile.builtin_resources());
+
     let session: ConfigureBuildSessionResponse = runtime.call(
         "configure-build-session",
         &json!({
@@ -880,6 +882,7 @@ fn prepare_editor_build_domain(
             "scriptingDefinesByGroup": settings.scripting_defines,
             "editorScenes": editor_scenes,
             "configObjects": config_objects,
+            "builtins": builtins,
             "activeBuildTarget": unity_build_target,
             "development": development,
             "locationPathName": location_path_name.map(|p| p.to_string_lossy().into_owned()),
@@ -1117,6 +1120,16 @@ fn compute_path_size(path: &Path) -> u64 {
     0
 }
 
+fn builtin_resources_tables(raw_json: &str) -> serde_json::Value {
+    let mut table: serde_json::Value =
+        serde_json::from_str(raw_json).unwrap_or(serde_json::Value::Null);
+    if let Some(map) = table.as_object_mut() {
+        map.remove("source");
+        map.remove("removed");
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,5 +1180,21 @@ mod tests {
             Some("iOS".to_string())
         );
         assert_eq!(extract_unity_build_target_arg(&["-quit".into()]), None);
+    }
+
+    #[test]
+    fn builtin_resources_tables_strips_metadata_keys_and_keeps_extra_and_default() {
+        let profile = unbound_compat::Profile::for_version(
+            "6000.0.71f1".parse().expect("valid Unity version"),
+        )
+        .expect("profile for 6000.0.71f1");
+        let tables = builtin_resources_tables(profile.builtin_resources());
+        let obj = tables.as_object().expect("builtin tables object");
+        assert!(!obj.contains_key("source"));
+        assert!(!obj.contains_key("removed"));
+        let extra = obj["extra"].as_object().expect("extra table");
+        assert_eq!(extra["10752"]["class"].as_i64(), Some(48));
+        assert_eq!(extra["10753"]["class"].as_i64(), Some(48));
+        assert!(obj["default"].is_object());
     }
 }

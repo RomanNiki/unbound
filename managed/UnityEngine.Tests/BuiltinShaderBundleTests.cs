@@ -23,6 +23,10 @@ namespace UnityEngine.Tests
         {
             var savedExtra = new Dictionary<long, int>(BuiltinObjects.ExtraClasses);
             var savedDefault = new Dictionary<long, int>(BuiltinObjects.DefaultClasses);
+            var savedExtraNames = new Dictionary<long, string>(BuiltinShaders.ExtraNames);
+            var savedDefaultNames = new Dictionary<long, string>(BuiltinShaders.DefaultNames);
+            var savedExtraPaths = new Dictionary<(string, int), long>(BuiltinResources.ExtraPaths);
+            var savedDefaultPaths = new Dictionary<(string, int), long>(BuiltinResources.DefaultPaths);
             try
             {
                 BuiltinObjects.ExtraClasses[46] = 48;    // Standard (Shader)
@@ -48,6 +52,19 @@ namespace UnityEngine.Tests
                 Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10770)));
                 Assert.Equal(typeof(Material), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10754)));
                 Assert.Equal(typeof(Mesh), ContentBuildInterface.GetTypeForObject(Id(defaultGuid, 10202)));
+
+                // Verify build-pipeline session builtin resource seeding populates ExtraClasses cleanly.
+                BuiltinObjects.ExtraClasses.Clear();
+                Unbound.Host.Game.ApplyBuiltinResources(new Dictionary<string, Dictionary<string, Unbound.Host.BuiltinConfig>>
+                {
+                    ["extra"] = new Dictionary<string, Unbound.Host.BuiltinConfig>
+                    {
+                        ["10752"] = new Unbound.Host.BuiltinConfig { Class = 48, Name = "Unlit/Texture", Path = "Unlit/Unlit-Normal.shader" },
+                        ["10753"] = new Unbound.Host.BuiltinConfig { Class = 48, Name = "Sprites/Default", Path = "Sprites-Default.shader" },
+                    }
+                });
+                Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10752)));
+                Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10753)));
             }
             finally
             {
@@ -55,6 +72,14 @@ namespace UnityEngine.Tests
                 foreach (var kv in savedExtra) BuiltinObjects.ExtraClasses[kv.Key] = kv.Value;
                 BuiltinObjects.DefaultClasses.Clear();
                 foreach (var kv in savedDefault) BuiltinObjects.DefaultClasses[kv.Key] = kv.Value;
+                BuiltinShaders.ExtraNames.Clear();
+                foreach (var kv in savedExtraNames) BuiltinShaders.ExtraNames[kv.Key] = kv.Value;
+                BuiltinShaders.DefaultNames.Clear();
+                foreach (var kv in savedDefaultNames) BuiltinShaders.DefaultNames[kv.Key] = kv.Value;
+                BuiltinResources.ExtraPaths.Clear();
+                foreach (var kv in savedExtraPaths) BuiltinResources.ExtraPaths[kv.Key] = kv.Value;
+                BuiltinResources.DefaultPaths.Clear();
+                foreach (var kv in savedDefaultPaths) BuiltinResources.DefaultPaths[kv.Key] = kv.Value;
             }
         }
 
