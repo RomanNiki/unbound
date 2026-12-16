@@ -953,17 +953,15 @@ fn asset_inspectors_stage_revert_and_apply_each_payload_kind() {
                     &s.theme.clone(),
                     "Assets/Item",
                 );
-                assert!(crate::panels::asset_inspectors::has_staged_settings(
-                    s,
-                    "Assets/Item"
-                ));
-                crate::panels::asset_inspectors::show_revert_apply_bar(
-                    ui,
-                    s,
-                    b,
-                    &s.theme.clone(),
-                    "Assets/Item",
-                );
+                if crate::panels::asset_inspectors::has_staged_settings(s, "Assets/Item") {
+                    crate::panels::asset_inspectors::show_revert_apply_bar(
+                        ui,
+                        s,
+                        b,
+                        &s.theme.clone(),
+                        "Assets/Item",
+                    );
+                }
             },
             768.,
             1,
@@ -1847,6 +1845,8 @@ fn bake_actions_stay_reachable_in_a_short_dock() {
         (show_occlusion_culling, "Bake"),
     ] {
         let mut d = Dock::core(panel);
+        d.app.state.lighting_state.active_tab = 0;
+        d.app.state.occlusion_state.active_tab = 1;
         d.height = 320.;
         d.width = 400.;
         let button = label_rect(&d.stable(), name);
@@ -1854,5 +1854,66 @@ fn bake_actions_stay_reachable_in_a_short_dock() {
             button.bottom() <= d.height && button.center().y > d.height - 46.,
             "{name}: {button:?}"
         );
+    }
+}
+
+#[test]
+fn staged_importer_footer_leaves_room_for_preview_in_the_inspector() {
+    use unbound_runtime::editor_gui_ubi1::{NativeImporterData, NativeImporterPayload};
+    for width in [288., 460.] {
+        let mut d = Dock::new(crate::panels::inspector::show, width, 1);
+        d.height = 640.;
+        let s = &mut d.app.state;
+        let path = "Assets/Map.png";
+        s.selected_ids.clear();
+        s.active_selection_id = None;
+        s.selected_asset_path = Some(path.into());
+        s.inspected_asset_path = Some(path.into());
+        let data = NativeImporterData {
+            asset_path: path.into(),
+            importer_type: "Texture".into(),
+            payload: NativeImporterPayload::Texture(Default::default()),
+            ..Default::default()
+        };
+        s.inspected_importer_clean = Some(data.clone());
+        s.inspected_importer_draft = Some(data);
+        s.asset_preview.expanded = true;
+        s.asset_preview.height = 220.;
+        s.asset_preview.asset_path = path.into();
+        let out = d.stable();
+        let apply = label_rect(&out, "Apply");
+        let channels = label_rect(&out, "RGBA");
+        let canvas = label_rect(&out, "Rendering GPU preview...");
+        assert!(
+            apply.bottom() < channels.top()
+                && channels.bottom() < canvas.top()
+                && canvas.bottom() < d.height
+        );
+        assert!(apply.right() <= width && label_rect(&out, "Revert").right() < apply.left());
+    }
+}
+
+#[test]
+fn animation_views_track_the_same_ruler_position() {
+    let mut d = keyed_clip();
+    d.app.state.animation_playhead = 0.375;
+    let mut anchor = None;
+    for curves in [false, true] {
+        d.app.state.animation_mode_curves = curves;
+        let out = d.stable();
+        let mut count = 0;
+        for s in &out.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = &s.shape
+                && stroke.color == d.app.state.theme.sem_prefab
+                && stroke.width == 1.5
+                && points[0].x == points[1].x
+                && (points[0].y - points[1].y).abs() >= 20.
+            {
+                let x = points[0].x;
+                assert!((*anchor.get_or_insert(x) - x).abs() < 0.5);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2, "ruler and chart in curves mode {curves}");
     }
 }

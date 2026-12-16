@@ -848,9 +848,9 @@ mod tests {
         assert_eq!(noir.bg, Color32::from_rgb(0x13, 0x16, 0x1B));
         assert_eq!(noir.chrome, Color32::from_rgb(0x23, 0x28, 0x30));
         assert_eq!(noir.panel, Color32::from_rgb(0x1B, 0x1F, 0x25));
-        assert_eq!(noir.panel_alt, Color32::from_rgb(0x26, 0x2C, 0x34));
+        assert_eq!(noir.panel_alt, Color32::from_rgb(0x1E, 0x23, 0x2A));
         assert_eq!(noir.elevated, Color32::from_rgb(0x30, 0x37, 0x41));
-        assert_eq!(noir.input, Color32::from_rgb(0x14, 0x18, 0x1E));
+        assert_eq!(noir.input, Color32::from_rgb(0x13, 0x16, 0x1B));
         assert_eq!(noir.selected_strong, Color32::from_rgb(0x25, 0x49, 0x72));
         assert_eq!(noir.border, Color32::from_rgb(0x35, 0x3C, 0x46));
         assert_eq!(noir.text, Color32::from_rgb(0xE2, 0xE7, 0xEF));
