@@ -648,7 +648,8 @@ namespace UnityEngine
             // A block-compressed texture's levels are its blocks: nothing regenerates them.
             if (updateMipmaps && !SourceBlocks && m_MipCount > 1) GenerateMipChain();
             // The store, when views were handed out, is the raw data itself: kept, not copied.
-            var rawCopy = makeNoLongerReadable && !SourceBlocks
+            // Standalone players drop CPU copies when made unreadable to match Unity's memory model.
+            var rawCopy = makeNoLongerReadable && !SourceBlocks && KeepUnreadableCpuCopy
                 ? m_Store ?? (stayCompactRaw ? RawExactOrSlice(m_Raw) : EncodeMipChain())
                 : null;
             // Unreadable by a script's Apply, it is not uploaded again: it keeps the mips this upload
@@ -680,6 +681,7 @@ namespace UnityEngine
                 m_MipHdr = null;
                 m_GpuTexels = null;
                 m_UnreadableRaw = rawCopy;
+                if (!KeepUnreadableCpuCopy && m_NativeHandle != 0) m_SourceRaw = null;
                 m_IsReadable = false;
             }
         }
@@ -1145,14 +1147,27 @@ namespace UnityEngine
             return raw.Length == chainSize ? raw : raw.AsSpan(0, chainSize).ToArray();
         }
 
+        /// <summary>True when a non-readable texture must retain CPU-side raw bytes after GPU
+        /// upload: Editor sessions support byte-array <c>GetRawTextureData</c> on non-readable
+        /// textures, whereas standalone players drop CPU copies to save RAM (matching Unity).</summary>
+        static bool KeepUnreadableCpuCopy => !ProjectInfo.IsStandalonePlayer;
+
         void DropIfNotReadable()
         {
             if (m_IsReadable) return;
-            // A block-compressed texture keeps its blocks (GetRawTextureData answers them).
-            if (!SourceBlocks)
-                m_UnreadableRaw ??= m_Raw != null
-                    ? (m_Raw.Length > RawChainSize() ? RawExactOrSlice(m_Raw) : m_Raw)
-                    : EncodeMipChain();
+            if (KeepUnreadableCpuCopy)
+            {
+                // A block-compressed texture keeps its blocks (GetRawTextureData answers them).
+                if (!SourceBlocks)
+                    m_UnreadableRaw ??= m_Raw != null
+                        ? (m_Raw.Length > RawChainSize() ? RawExactOrSlice(m_Raw) : m_Raw)
+                        : EncodeMipChain();
+            }
+            else
+            {
+                m_UnreadableRaw = null;
+                if (m_NativeHandle != 0) m_SourceRaw = null;
+            }
             ReleaseLiveStore();
             m_Pixels = null;
             m_Hdr = null;
@@ -1536,10 +1551,10 @@ namespace UnityEngine
             m_MipHdr = null;
             m_SourceFormat = body.Get("m_SourceTextureFormat") is YNode source ? (TextureFormat)source.AsInt() : null;
             m_SourceMips = body.Int("m_SourceMipCount", body.Int("m_MipCount", 1));
-            string encoded = body.Str("m_SourceTextureData");
+            var sourceBytes = body.HexBytes("m_SourceTextureData");
             ResetCrunch();
             m_BlockCellsDirty = false;
-            m_SourceRaw = encoded.Length > 0 ? Convert.FromHexString(encoded) : null;
+            m_SourceRaw = sourceBytes.Length > 0 ? sourceBytes : null;
             m_IsReadable = body.Bool("m_IsReadable");
             m_FrozenMipmapLimit = -1;
             // Files written before the setting's rename keep its former name.
@@ -1560,8 +1575,8 @@ namespace UnityEngine
                 EmitSamplerMetadata();
             }
             // The YAML form's pixels, else a binary asset's (`image data`, every mip level).
-            var hex = body.Str("_typelessdata");
-            if (hex.Length == 0) hex = body.Str("image data");
+            var bytes = body.HexBytes("_typelessdata");
+            if (bytes.Length == 0) bytes = body.HexBytes("image data");
             m_Pixels = null;
             m_Hdr = null;
             m_Raw = null;
@@ -1569,10 +1584,9 @@ namespace UnityEngine
             m_AssetGuid = null;
             m_ImportedFrom = null;
             int count = Math.Max(0, m_Width * m_Height);
-            if (hex.Length == 0 || count == 0) m_Pixels = new Color32[count];
+            if (bytes.Length == 0 || count == 0) m_Pixels = new Color32[count];
             else
             {
-                var bytes = Convert.FromHexString(hex.Length % 2 == 0 ? hex : hex.Substring(0, hex.Length - 1));
                 int levelSize = Texture2DTexels.Size(m_Format, m_Width, m_Height);
                 if (levelSize > 0 && bytes.Length >= levelSize)
                 {
@@ -1584,7 +1598,7 @@ namespace UnityEngine
                     // What GetRawTextureData answers of a texture that is not readable, in a format
                     // Unbound cannot encode: the file's bytes (short data of a format it encodes keeps
                     // the encoded chain, made when it becomes unreadable).
-                    if (!m_IsReadable && levelSize == 0) m_UnreadableRaw = bytes;
+                    if (!m_IsReadable && levelSize == 0 && KeepUnreadableCpuCopy) m_UnreadableRaw = bytes;
                     Debug.LogWarning($"Unbound: texture '{m_Name}' has pixel data in {m_Format}, which is not supported.");
                 }
             }

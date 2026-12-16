@@ -2723,6 +2723,13 @@ mod android_coreclr {
                 CString::new("NATIVE_DLL_SEARCH_DIRECTORIES")?,
                 CString::new("System.Globalization.Invariant")?,
                 CString::new("System.Globalization.PredefinedCulturesOnly")?,
+                // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
+                // release unused GC segments back to Android OS (`RetainVM=false`), and favor
+                // memory conservation (`ConserveMemory=9`) to keep PSS close to Unity IL2CPP.
+                CString::new("System.GC.Server")?,
+                CString::new("System.GC.RetainVM")?,
+                CString::new("System.GC.ConserveMemory")?,
+                CString::new("System.GC.HeapCount")?,
             ];
             let vals_c = [
                 CString::new(tpa_str)?,
@@ -2731,6 +2738,10 @@ mod android_coreclr {
                 CString::new(native_search)?,
                 CString::new("true")?,
                 CString::new("false")?,
+                CString::new("false")?,
+                CString::new("false")?,
+                CString::new("9")?,
+                CString::new("1")?,
             ];
             let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
             let val_ptrs: Vec<*const c_char> = vals_c.iter().map(|s| s.as_ptr()).collect();

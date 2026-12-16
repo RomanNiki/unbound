@@ -24,6 +24,11 @@ namespace Unbound.Runtime
 
         internal YKind Kind;
         internal string Scalar;
+        /// <summary>Optional pre-decoded bytes for large hex-encoded scalar blobs (such as
+        /// <c>_typelessdata</c> / <c>image data</c>), avoiding multi-megabyte UTF-16 LOH strings
+        /// during binary document decoding. <see cref="AsString"/> reconstructs lowercase hex lazily
+        /// if a generic caller ever asks for the string form.</summary>
+        internal byte[] RawBytes;
         internal YNode[] Items;
         internal string[] Keys;
         internal YNode[] Values;
@@ -61,7 +66,14 @@ namespace Unbound.Runtime
 
         internal int Count => Kind == YKind.Seq ? Items.Length : Kind == YKind.Map ? Keys.Length : 0;
 
-        internal string AsString() { if (CoverageOn) CoverageRead = true; return Kind == YKind.Scalar ? Scalar : ""; }
+        internal string AsString()
+        {
+            if (CoverageOn) CoverageRead = true;
+            if (Kind != YKind.Scalar) return "";
+            if (Scalar != null) return Scalar;
+            if (RawBytes != null) return Scalar = Convert.ToHexString(RawBytes).ToLowerInvariant();
+            return "";
+        }
 
         internal long AsLong(long fallback = 0)
         {
@@ -120,7 +132,26 @@ namespace Unbound.Runtime
         internal int Int(string key, int fallback = 0) => Get(key)?.AsInt(fallback) ?? fallback;
         internal long Long(string key, long fallback = 0) => Get(key)?.AsLong(fallback) ?? fallback;
         internal bool Bool(string key, bool fallback = false) => Get(key)?.AsBool(fallback) ?? fallback;
-        internal string Str(string key, string fallback = "") => Get(key) is YNode n && n.Kind == YKind.Scalar ? n.Scalar : fallback;
+        internal string Str(string key, string fallback = "") => Get(key) is YNode n && n.Kind == YKind.Scalar ? n.AsString() : fallback;
+
+        /// <summary>Returns decoded bytes for a hex-encoded scalar child (or empty array when
+        /// missing/empty). Uses <see cref="RawBytes"/> directly when <see cref="YBinary"/> decoded
+        /// the UTF-8 hex bytes without allocating an intermediate UTF-16 string.</summary>
+        internal byte[] HexBytes(string key)
+        {
+            var n = Get(key);
+            if (n == null || n.Kind != YKind.Scalar) return Array.Empty<byte>();
+            return n.AsHexBytes();
+        }
+
+        internal byte[] AsHexBytes()
+        {
+            if (CoverageOn) CoverageRead = true;
+            if (Kind != YKind.Scalar) return Array.Empty<byte>();
+            if (RawBytes != null) return RawBytes;
+            if (string.IsNullOrEmpty(Scalar) || Scalar.Length < 2) return Array.Empty<byte>();
+            return Convert.FromHexString(Scalar.Length % 2 == 0 ? Scalar : Scalar.Substring(0, Scalar.Length - 1));
+        }
 
         internal UnityEngine.Vector2 Vector2(string key) =>
             Get(key) is YNode n ? new UnityEngine.Vector2(n.Float("x"), n.Float("y")) : default;
@@ -163,7 +194,7 @@ namespace Unbound.Runtime
             switch (Kind)
             {
                 case YKind.Null: sb.Append("~"); break;
-                case YKind.Scalar: sb.Append(Scalar); break;
+                case YKind.Scalar: sb.Append(AsString()); break;
                 case YKind.Seq:
                     sb.Append('[');
                     for (int i = 0; i < Items.Length; i++) { if (i > 0) sb.Append(", "); Items[i].Write(sb, depth + 1); }
@@ -365,7 +396,60 @@ namespace Unbound.Runtime
                 return table[idx];
             }
 
-            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes)
+            /// <summary>Keys whose large inline hex-string values (e.g. TMP SDF font atlases,
+            /// serialized textures, mesh buffers) are decoded straight from UTF-8 bytes into
+            /// <see cref="YNode.RawBytes"/> instead of allocating a 4x-larger UTF-16 string on the LOH.</summary>
+            static bool IsHexBlobKey(string key) =>
+                key == "_typelessdata"
+                || key == "image data"
+                || key == "m_SourceTextureData"
+                || key == "m_IndexBuffer";
+
+            static int HexNibble(byte b)
+            {
+                if ((uint)(b - '0') <= 9u) return b - '0';
+                uint lower = (uint)(b | 0x20) - 'a';
+                return lower <= 5u ? (int)lower + 10 : -1;
+            }
+
+            /// <summary>Attempts to decode an inline UTF-8 hex string directly into <c>byte[]</c>
+            /// when it is large enough to matter (&gt;= 1024 hex chars) and contains pure hex digits.
+            /// Falls back to a normal string (e.g., when <c>image data</c> is an integer length in
+            /// YAML Texture2D rather than hex bytes).</summary>
+            internal YNode ReadInlineScalar(bool preferHexBytes)
+            {
+                uint length = ReadU32();
+                Need(length);
+                byte* src = m_Data + m_Position;
+                m_Position += length;
+                if (length == 0)
+                    return new YNode { Kind = YKind.Scalar, Scalar = "" };
+                if (preferHexBytes && length >= 1024)
+                {
+                    int pairs = (int)(length >> 1);
+                    // Validate all bytes are ASCII hex digits before committing to RawBytes
+                    // (a trailing odd hex char is allowed and ignored by callers, matching
+                    // Convert.FromHexString truncation behavior).
+                    var decoded = new byte[pairs];
+                    bool allHex = true;
+                    for (int i = 0; i < pairs; i++)
+                    {
+                        int hi = HexNibble(src[i << 1]);
+                        int lo = HexNibble(src[(i << 1) + 1]);
+                        if ((hi | lo) < 0)
+                        {
+                            allHex = false;
+                            break;
+                        }
+                        decoded[i] = (byte)((hi << 4) | lo);
+                    }
+                    if (allHex && ((length & 1) == 0 || HexNibble(src[length - 1]) >= 0))
+                        return new YNode { Kind = YKind.Scalar, RawBytes = decoded };
+                }
+                return new YNode { Kind = YKind.Scalar, Scalar = Encoding.UTF8.GetString(src, (int)length) };
+            }
+
+            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes, bool preferHexBytes = false)
             {
                 var kind = ReadU8();
                 switch (kind)
@@ -379,7 +463,7 @@ namespace Unbound.Runtime
                         return scalarNodes[idx] ??= new YNode { Kind = YKind.Scalar, Scalar = table[idx] };
                     }
                     case 4:
-                        return new YNode { Kind = YKind.Scalar, Scalar = ReadString() };
+                        return ReadInlineScalar(preferHexBytes);
                     case (byte)YKind.Seq:
                     {
                         uint n = ReadU32();
@@ -394,8 +478,9 @@ namespace Unbound.Runtime
                         var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
                         for (uint i = 0; i < n; i++)
                         {
-                            keys[i] = ReadTableString(table);
-                            values[i] = ReadIndexedNode(table, scalarNodes);
+                            string key = ReadTableString(table);
+                            keys[i] = key;
+                            values[i] = ReadIndexedNode(table, scalarNodes, IsHexBlobKey(key));
                         }
                         return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
                     }
@@ -404,7 +489,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            internal YNode ReadNode()
+            internal YNode ReadNode(bool preferHexBytes = false)
             {
                 var kind = (YKind)ReadU8();
                 switch (kind)
@@ -412,7 +497,7 @@ namespace Unbound.Runtime
                     case YKind.Null:
                         return YNode.Null;
                     case YKind.Scalar:
-                        return new YNode { Kind = YKind.Scalar, Scalar = ReadString() };
+                        return ReadInlineScalar(preferHexBytes);
                     case YKind.Seq:
                     {
                         uint n = ReadU32();
@@ -427,8 +512,9 @@ namespace Unbound.Runtime
                         var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
                         for (uint i = 0; i < n; i++)
                         {
-                            keys[i] = ReadString();
-                            values[i] = ReadNode();
+                            string key = ReadString();
+                            keys[i] = key;
+                            values[i] = ReadNode(IsHexBlobKey(key));
                         }
                         return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
                     }

@@ -591,12 +591,10 @@ namespace UnityEngine
                 texture.SetSamplerQuietly((FilterMode)settings.Int("m_FilterMode", 1), (TextureWrapMode)settings.Int("m_WrapU"),
                     (TextureWrapMode)settings.Int("m_WrapV"), (TextureWrapMode)settings.Int("m_WrapW"), settings.Int("m_Aniso", 1),
                     settings.Float("m_MipBias"));
-            var hex = body.Str("_typelessdata");
-            if (hex.Length == 0) hex = body.Str("image data");
-            byte[] data = null;
-            if (hex.Length >= 2)
-                data = Convert.FromHexString(hex.Length % 2 == 0 ? hex : hex.Substring(0, hex.Length - 1));
-            else if (body.Get("m_StreamData") is YNode stream && stream.Str("path").Length > 0)
+            var rawBytes = body.HexBytes("_typelessdata");
+            if (rawBytes.Length == 0) rawBytes = body.HexBytes("image data");
+            byte[] data = rawBytes.Length > 0 ? rawBytes : null;
+            if (data == null && body.Get("m_StreamData") is YNode stream && stream.Str("path").Length > 0)
                 Debug.LogWarning($"Unbound: {texture.GetType().Name} '{texture.name}' keeps its pixels in a stream file ({stream.Str("path")}), which is not read yet: it has no pixels.");
             if (data != null && !LayeredPixels.Keeps(format, width, height))
             {

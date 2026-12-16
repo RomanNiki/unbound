@@ -50,7 +50,7 @@ namespace UnityEngine
             if (m_MeshCompression != 0)
                 Debug.LogWarning($"Unbound: mesh '{m_Name}' is stored compressed (Mesh Compression), which is not supported yet; it stays empty.");
             int count = vertexData.Int("m_VertexCount");
-            var data = Hex(vertexData.Str("_typelessdata"));
+            var data = vertexData.HexBytes("_typelessdata");
             var channels = new List<(int Stream, int Offset, int Format, int Dimension)>();
             foreach (var c in vertexData.Get("m_Channels")?.Seq() ?? Array.Empty<YNode>())
                 channels.Add((c.Int("stream"), c.Int("offset"), c.Int("format"), c.Int("dimension") & 0xF));
@@ -217,7 +217,7 @@ namespace UnityEngine
             }
 
             // Indices and submeshes.
-            var indexBytes = Hex(body.Str("m_IndexBuffer"));
+            var indexBytes = body.HexBytes("m_IndexBuffer");
             bool wide = body.Int("m_IndexFormat") == 1;
             int indexSize = wide ? 4 : 2;
             var submeshes = new List<YNode>(body.Get("m_SubMeshes")?.Seq() ?? Array.Empty<YNode>());

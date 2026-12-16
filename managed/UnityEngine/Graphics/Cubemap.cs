@@ -708,9 +708,8 @@ namespace UnityEngine
             }
             // The YAML form keeps its pixels in _typelessdata (`image data` is their size there); a binary
             // asset, in `image data`.
-            var hex = body.Str("_typelessdata");
-            if (hex.Length == 0) hex = body.Str("image data");
-            var data = hex.Length >= 2 ? Convert.FromHexString(hex.Length % 2 == 0 ? hex : hex.Substring(0, hex.Length - 1)) : Array.Empty<byte>();
+            var data = body.HexBytes("_typelessdata");
+            if (data.Length == 0) data = body.HexBytes("image data");
             m_SerializedData = FirstLevels(data, m_Width, m_MipCount);
             if (m_Readable && m_Width > 0)
             {

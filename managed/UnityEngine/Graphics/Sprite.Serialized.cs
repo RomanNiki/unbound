@@ -298,14 +298,16 @@ namespace UnityEngine
 
         static YNode Need(YNode node, string key) => node?.Get(key) ?? throw new FormatException($"Sprite has no `{key}`");
         static string Scalar(YNode node, string key) => Need(node, key) is var n && n.Kind == YKind.Scalar
-            ? n.Scalar : throw new FormatException($"Sprite `{key}` is not a scalar");
+            ? n.AsString() : throw new FormatException($"Sprite `{key}` is not a scalar");
         static float Number(YNode node, string key)
         {
             float value = float.Parse(Scalar(node, key), NumberStyles.Float, CultureInfo.InvariantCulture);
             return float.IsFinite(value) ? value : throw new FormatException($"Sprite `{key}` is not finite");
         }
         static int Integer(YNode node, string key) => int.Parse(Scalar(node, key), NumberStyles.Integer, CultureInfo.InvariantCulture);
-        static byte[] Bytes(YNode node, string key) => Convert.FromHexString(Scalar(node, key));
+        static byte[] Bytes(YNode node, string key) => Need(node, key) is var n && n.Kind == YKind.Scalar
+            ? (n.RawBytes ?? Convert.FromHexString(n.AsString()))
+            : throw new FormatException($"Sprite `{key}` is not a scalar");
         static Vector2 V2(YNode node) => new Vector2(Number(node, "x"), Number(node, "y"));
         static Vector4 V4(YNode node) => new Vector4(Number(node, "x"), Number(node, "y"), Number(node, "z"), Number(node, "w"));
         static Rect Rectangle(YNode node)
