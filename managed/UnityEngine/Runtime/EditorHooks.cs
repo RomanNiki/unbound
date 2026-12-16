@@ -536,9 +536,11 @@ namespace Unbound.Runtime
         public string[] UnsupportedAssetPostprocessorMessages => Array.Empty<string>();
         public Type AssetPostprocessorType => null;
 
-        public void ApplyModelMaterialImport(Material mat, YNode import, IReferenceResolver resolver) { }
+        public void ApplyModelMaterialImport(Material mat, YNode import, IReferenceResolver resolver) =>
+            ModelMaterialImportRuntime.Apply(mat, import, resolver);
         public IDisposable DeferModelMaterialImport(string path) => null;
-        public void UsePipelineDefaultModelMaterial(LoadedFile file) { }
+        public void UsePipelineDefaultModelMaterial(LoadedFile file) =>
+            ModelMaterialImportRuntime.UsePipelineDefault(file);
         public bool MaterialUsesBuiltinEditor(Shader shader) => false;
         public void ValidateMaterial(Material mat, bool editorsOfTheEditor = true) { }
         public void ValidateLoadedMaterials(LoadedFile file) { }

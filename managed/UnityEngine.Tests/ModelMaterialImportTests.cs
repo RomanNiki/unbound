@@ -287,5 +287,125 @@ namespace UnityEngine.Tests
             var m = Import(floats: new[] { "roughness: 0.3" }, strings: Interactive_);
             Assert.Same(lit, m.shader);
         }
+
+        [Fact]
+        public void StandaloneRuntimeFallbackAppliesPipelineShaderAndProperties()
+        {
+            var lit = Make("StandaloneLit",
+                "[MainColor] _BaseColor (\"Base\", Color) = (1, 1, 1, 1) [MainTexture] _BaseMap (\"Base\", 2D) = \"white\" {}"
+                + " _Color (\"Color\", Color) = (1, 1, 1, 1) _MainTex (\"Albedo\", 2D) = \"white\" {}"
+                + " _Surface (\"Surface\", Float) = 0 _SrcBlend (\"Src\", Float) = 1 _DstBlend (\"Dst\", Float) = 0"
+                + " _ZWrite (\"ZWrite\", Float) = 1 _Smoothness (\"Smoothness\", Float) = 0.5"
+                + " _BumpMap (\"Normal\", 2D) = \"bump\" {} _BumpScale (\"Scale\", Float) = 1"
+                + " _EmissionMap (\"Emission\", 2D) = \"white\" {} _EmissionColor (\"Emission\", Color) = (0, 0, 0, 1)");
+            Use(lit);
+
+            var yaml = @"Material:
+  m_Name: M_Embedded
+  m_Shader: {fileID: 4800000, guid: " + PlaceholderGuid + @", type: 3}
+  m_UnboundMaterialImport:
+    importer: description
+    assetPath: Assets/Models/Props.fbx
+    floats:
+      DiffuseFactor: 0.8
+      TransparencyFactor: 0
+      Shininess: 25
+      BumpFactor: 1.5
+    vectors:
+      DiffuseColor:
+        x: 0.5
+        y: 0.4
+        z: 0.3
+        w: 1
+    strings: {}
+    textures:
+      DiffuseColor:
+        path: atlas.png
+        relativePath: atlas.png
+        texture: {fileID: 2800000, guid: " + TextureGuid + @", type: 3}
+        offset:
+          x: 0.1
+          y: 0.2
+        scale:
+          x: 2
+          y: 3
+      Bump:
+        path: normal.png
+        relativePath: normal.png
+        texture: {fileID: 2800000, guid: " + TextureGuid + @", type: 3}
+        offset:
+          x: 0
+          y: 0
+        scale:
+          x: 1
+          y: 1
+";
+            var resolver = new Resolver(new Dictionary<string, Object>
+            {
+                [PlaceholderGuid] = m_Placeholder,
+                [TextureGuid] = m_Texture,
+            });
+
+            var mat = Own(new Material());
+            var body = TestYaml.DocumentBody(yaml);
+            mat.shader = m_Placeholder;
+            ModelMaterialImportRuntime.Apply(mat, body.Get("m_UnboundMaterialImport"), resolver);
+
+            Assert.Same(lit, mat.shader);
+            Assert.Same(m_Texture, mat.GetTexture("_BaseMap"));
+            Assert.Same(m_Texture, mat.GetTexture("_MainTex"));
+            Assert.Equal(new Vector2(0.1f, 0.2f), mat.GetTextureOffset("_BaseMap"));
+            Assert.Equal(new Vector2(2f, 3f), mat.GetTextureScale("_BaseMap"));
+            Near(new Color(0.8f, 0.8f, 0.8f, 1f), mat.GetColor("_BaseColor"));
+            Assert.Same(m_Texture, mat.GetTexture("_BumpMap"));
+            Assert.True(mat.IsKeywordEnabled("_NORMALMAP"));
+            Assert.Equal(1.5f, mat.GetFloat("_BumpScale"), 3);
+            Assert.Equal(0.5f, mat.GetFloat("_Smoothness"), 3);
+            Assert.Equal(0f, mat.GetFloat("_Surface"));
+            Assert.False(mat.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"));
+            Assert.Equal(-1, mat.rawRenderQueue);
+
+            // Transparent embedded material sets _Surface=1 and Transparent queue.
+            var transYaml = @"Material:
+  m_Name: M_Glass
+  m_Shader: {fileID: 4800000, guid: " + PlaceholderGuid + @", type: 3}
+  m_UnboundMaterialImport:
+    importer: description
+    assetPath: Assets/Models/Glass.fbx
+    floats:
+      TransparencyFactor: 0.5
+    vectors:
+      DiffuseColor:
+        x: 0.2
+        y: 0.6
+        z: 0.9
+        w: 1
+    strings: {}
+    textures: {}
+";
+            var trans = Own(new Material());
+            trans.shader = m_Placeholder;
+            ModelMaterialImportRuntime.Apply(trans, TestYaml.DocumentBody(transYaml).Get("m_UnboundMaterialImport"), resolver);
+            Assert.Same(lit, trans.shader);
+            Assert.Equal(1f, trans.GetFloat("_Surface"));
+            Assert.True(trans.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"));
+            Assert.True(trans.IsKeywordEnabled("_ALPHAPREMULTIPLY_ON"));
+            Assert.Equal((int)RenderQueue.Transparent, trans.rawRenderQueue);
+            Assert.Equal(0.5f, trans.GetColor("_BaseColor").a, 3);
+
+            // Stripped precompiled SRP shader with no declared ShaderLab properties must still
+            // receive _BaseMap, _BaseColor, _Smoothness, and _Surface.
+            var stripped = Make("StrippedSrp", "");
+            Use(stripped);
+            var strippedMat = Own(new Material());
+            strippedMat.shader = m_Placeholder;
+            ModelMaterialImportRuntime.Apply(strippedMat, body.Get("m_UnboundMaterialImport"), resolver);
+            Assert.Same(stripped, strippedMat.shader);
+            Assert.Same(m_Texture, strippedMat.SlotTexture(Shader.PropertyToID("_BaseMap")));
+            Assert.Same(m_Texture, strippedMat.SlotTexture(Shader.PropertyToID("_MainTex")));
+            Near(new Color(0.8f, 0.8f, 0.8f, 1f), strippedMat.GetColor("_BaseColor"));
+            Assert.Equal(0.5f, strippedMat.GetFloat("_Smoothness"), 3);
+            Assert.Equal(0f, strippedMat.GetFloat("_Surface"));
+        }
     }
 }
