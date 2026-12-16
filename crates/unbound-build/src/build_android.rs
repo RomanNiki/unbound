@@ -2992,20 +2992,12 @@ fn extract_packed_shader_metadata(
         return None;
     }
     let text = fs::read_to_string(asset_path).ok()?;
-    let name = text
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .find_map(|line| {
-            let trimmed = line.trim().trim_start_matches('\u{feff}');
-            let rest = trimmed.strip_prefix("Shader")?;
-            if !rest.starts_with(|c: char| c.is_whitespace() || c == '"') {
-                return None;
-            }
-            let start = rest.find('"')?;
-            let end = rest[start + 1..].find('"')?;
-            let name = rest[start + 1..start + 1 + end].trim();
-            (!name.is_empty()).then(|| name.to_string())
-        })?;
+    let name = unbound_shaders::shader_tags::declared_shader_name(&text)?
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
     shader_headers
         .entry(name.clone())
         .or_insert_with(|| crate::build_ios_assets::compact_shaderlab_header(&text));

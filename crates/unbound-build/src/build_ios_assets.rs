@@ -915,28 +915,20 @@ pub fn pack_ios_assets_with_scenes(
         if ext_lower != "shader" {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(shader_path) {
-            for line in text.lines().take(32) {
-                let trimmed = line.trim().trim_start_matches('\u{feff}');
-                if let Some(rest) = trimmed.strip_prefix("Shader")
-                    && rest.starts_with(|c: char| c.is_whitespace() || c == '"')
-                    && let Some(start) = rest.find('"')
-                    && let Some(end) = rest[start + 1..].find('"')
+        if let Ok(text) = fs::read_to_string(shader_path)
+            && let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text)
+        {
+            let name = name.trim();
+            if !name.is_empty() {
+                shader_names.insert(name.to_string());
+                shader_headers
+                    .entry(name.to_string())
+                    .or_insert_with(|| compact_shaderlab_header(&text));
+                let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
+                if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                    && let Some(guid) = extract_meta_guid(&meta_text)
                 {
-                    let name = rest[start + 1..start + 1 + end].trim();
-                    if !name.is_empty() {
-                        shader_names.insert(name.to_string());
-                        shader_headers
-                            .entry(name.to_string())
-                            .or_insert_with(|| compact_shaderlab_header(&text));
-                        let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
-                        if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                            && let Some(guid) = extract_meta_guid(&meta_text)
-                        {
-                            shader_guids.insert(guid, name.to_string());
-                        }
-                    }
-                    break;
+                    shader_guids.insert(guid, name.to_string());
                 }
             }
         }
@@ -1687,7 +1679,86 @@ pub fn collect_serialize_reference_types(
         out.insert((asm_clean.to_string(), full));
     }
 
+    fn try_extract_assembly_qualified_type(s: &str, out: &mut BTreeSet<(String, String)>) {
+        if !s.contains("Version=") {
+            return;
+        }
+        let s = s.trim();
+        // Split at the first top-level comma (outside generic `[...]` brackets).
+        let mut depth = 0usize;
+        let mut first_comma = None;
+        for (i, b) in s.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    first_comma = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(c1) = first_comma else {
+            return;
+        };
+        let type_raw = s[..c1].trim();
+        let after_type = s[c1 + 1..].trim_start();
+        let Some(c2) = after_type.find(',') else {
+            return;
+        };
+        let asm_raw = after_type[..c2].trim();
+        let rest = after_type[c2 + 1..].trim_start();
+        if !rest.starts_with("Version=") {
+            return;
+        }
+        let asm_clean =
+            if asm_raw.len() >= 4 && asm_raw[asm_raw.len() - 4..].eq_ignore_ascii_case(".dll") {
+                &asm_raw[..asm_raw.len() - 4]
+            } else {
+                asm_raw
+            };
+        if asm_clean.is_empty()
+            || !asm_clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return;
+        }
+        let type_base = type_raw.split('[').next().unwrap_or(type_raw).trim();
+        if type_base.is_empty()
+            || !type_base
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !type_base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'`'))
+        {
+            return;
+        }
+        let type_norm = type_base.replace('+', "/");
+        out.insert((asm_clean.to_string(), type_norm));
+    }
+
+    fn walk_value_for_aqn(val: &unbound_yaml::Value, out: &mut BTreeSet<(String, String)>) {
+        match val {
+            unbound_yaml::Value::Null => {}
+            unbound_yaml::Value::Scalar(s) => try_extract_assembly_qualified_type(s, out),
+            unbound_yaml::Value::Seq(items) => {
+                for item in items {
+                    walk_value_for_aqn(item, out);
+                }
+            }
+            unbound_yaml::Value::Map(map) => {
+                for (_, v) in map.iter() {
+                    walk_value_for_aqn(v, out);
+                }
+            }
+        }
+    }
+
     for doc in docs {
+        walk_value_for_aqn(&doc.body, out);
         let Some(refs) = doc.body.get("references") else {
             continue;
         };
@@ -2524,6 +2595,34 @@ MonoBehaviour:
             "Game.Core".to_string(),
             "Game.Legacy.LegacyEntry".to_string(),
         )));
+
+        // Also extracts .NET assembly-qualified type names serialized in plain YAML string fields
+        // (e.g. reflection-based service queues and polymorphic config assets).
+        let aqn_yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: ServiceConfig
+  serviceBindings:
+  - serviceClass: Sample.Core.StateService, Sample.Core, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
+  - serviceClass: Sample.Core.Outer+NestedService, Sample.Core.dll, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null
+  - serviceClass: Sample.Core.Box`1[[System.Int32, mscorlib]], Sample.Core, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null
+  - label: Not a type, just a note, Version=1
+  - empty: ""
+"#;
+        let aqn_docs = unbound_yaml::parse_documents(aqn_yaml).unwrap();
+        let mut aqn_out = BTreeSet::new();
+        collect_serialize_reference_types(&aqn_docs, &mut aqn_out);
+        assert_eq!(aqn_out.len(), 3);
+        assert!(aqn_out.contains(&(
+            "Sample.Core".to_string(),
+            "Sample.Core.StateService".to_string(),
+        )));
+        assert!(aqn_out.contains(&(
+            "Sample.Core".to_string(),
+            "Sample.Core.Outer/NestedService".to_string(),
+        )));
+        assert!(aqn_out.contains(&("Sample.Core".to_string(), "Sample.Core.Box`1".to_string(),)));
     }
 
     #[test]
