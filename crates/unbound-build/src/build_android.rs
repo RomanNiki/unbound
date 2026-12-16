@@ -1450,6 +1450,20 @@ fn find_workspace_root() -> Result<PathBuf> {
     )
 }
 
+fn default_android_target_dir(workspace_root: &Path, cache_base: Option<&Path>) -> PathBuf {
+    let canonical =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let ws_hash = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
+    let short_hash = &ws_hash.as_str()[..16];
+    cache_base
+        .map(|cache| {
+            cache
+                .join("unbound/builds/android-targets")
+                .join(short_hash)
+        })
+        .unwrap_or_else(|| workspace_root.join("target"))
+}
+
 fn build_unbound_android_so(
     workspace_root: &Path,
     toolchain: &AndroidToolchain,
@@ -1468,9 +1482,8 @@ fn build_unbound_android_so(
         .unwrap_or_else(|| {
             let cache = std::env::var_os("XDG_CACHE_HOME")
                 .map(PathBuf::from)
-                .or_else(|| home_dir().map(|h| h.join(".cache")))
-                .unwrap_or_else(|| workspace_root.join("target"));
-            cache.join("unbound/builds/android-target")
+                .or_else(|| home_dir().map(|h| h.join(".cache")));
+            default_android_target_dir(workspace_root, cache.as_deref())
         });
 
     println!(
@@ -5807,5 +5820,19 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_android_target_dir_isolates_distinct_workspaces() {
+        let cache = Path::new("/tmp/unbound-cache-test");
+        let ws_a = Path::new("/tmp/unbound-ws-a");
+        let ws_b = Path::new("/tmp/unbound-ws-b");
+        let dir_a1 = default_android_target_dir(ws_a, Some(cache));
+        let dir_a2 = default_android_target_dir(ws_a, Some(cache));
+        let dir_b = default_android_target_dir(ws_b, Some(cache));
+        assert_eq!(dir_a1, dir_a2);
+        assert_ne!(dir_a1, dir_b);
+        assert!(dir_a1.starts_with(cache.join("unbound/builds/android-targets")));
+        assert_eq!(default_android_target_dir(ws_a, None), ws_a.join("target"));
     }
 }
