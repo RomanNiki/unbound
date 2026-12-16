@@ -170,6 +170,25 @@ fn shared_globals_split_from_per_draw_within_budget() {
     assert_eq!(gl.binding("urp_TileBuffer"), Some(3));
     assert_eq!(gl.bindings[0].size, 944);
 
+    // Disambiguated duplicate per-material blocks (`UnityPerMaterial__unbound_cb1`) are also
+    // classified as per-draw/per-material and stay in binding 0 rather than the shared binding.
+    let dup_mat = layout(&[
+        ("UnityPerDraw", 720),
+        ("$Global", 2048),
+        ("UnityPerMaterial", 128),
+        ("UnityPerMaterial__unbound_cb1", 64),
+    ]);
+    assert!(is_per_draw_block(
+        "UnityPerMaterial__unbound_cb1",
+        &[],
+        None
+    ));
+    assert_eq!(dup_mat.bindings.len(), 2);
+    assert_eq!(dup_mat.binding("UnityPerDraw"), Some(0));
+    assert_eq!(dup_mat.binding("UnityPerMaterial"), Some(0));
+    assert_eq!(dup_mat.binding("UnityPerMaterial__unbound_cb1"), Some(0));
+    assert_eq!(dup_mat.binding("$Global"), Some(1));
+
     // Vulkan Forward+ layout: AdditionalLights is >= 16 KB so it gets its own binding too
     // (total 5 <= MAX_SPLIT_BINDINGS).
     let vk = layout(&[

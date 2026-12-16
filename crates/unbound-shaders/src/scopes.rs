@@ -84,7 +84,10 @@ pub(crate) fn flatten_scopes_with_tokens(
             must_rewrite = true;
         }
     }
-    if source.contains("cbuffer") {
+    if source
+        .find("cbuffer")
+        .is_some_and(|i| source[i + 7..].contains("cbuffer"))
+    {
         let t = toks.get_or_insert_with(|| tokens(source));
         if let Some(next) = merge_duplicate_cbuffers_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
@@ -165,13 +168,32 @@ fn hoist_cbuffer_statics_with_tokens(source: &str, toks: &[Token]) -> Option<Str
 
 struct CbufferDecl<'a> {
     name: &'a str,
-    register: Option<String>,
     kw: usize,
     name_tok: usize,
     open: usize,
     close: usize,
     end: usize,
-    has_packoffset: bool,
+}
+
+fn cbuffer_registers_equal(
+    source: &str,
+    toks: &[Token],
+    a: &CbufferDecl<'_>,
+    b: &CbufferDecl<'_>,
+) -> bool {
+    let ra = &toks[a.name_tok + 1..a.open];
+    let rb = &toks[b.name_tok + 1..b.open];
+    ra.len() == rb.len()
+        && ra
+            .iter()
+            .zip(rb.iter())
+            .all(|(ta, tb)| text(source, ta) == text(source, tb))
+}
+
+fn cbuffer_has_packoffset(source: &str, toks: &[Token], d: &CbufferDecl<'_>) -> bool {
+    toks[d.open + 1..d.close]
+        .iter()
+        .any(|t| t.kind == Kind::Word && text(source, t) == "packoffset")
 }
 
 /// Merges duplicate top-level `cbuffer` declarations that share a name into the first declaration
@@ -180,7 +202,6 @@ struct CbufferDecl<'a> {
 fn merge_duplicate_cbuffers_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
     let mut decls: Vec<CbufferDecl<'_>> = Vec::new();
-    let mut seen_names: HashSet<&str> = HashSet::new();
     let mut has_duplicate = false;
 
     let mut k = 0usize;
@@ -205,30 +226,16 @@ fn merge_duplicate_cbuffers_with_tokens(source: &str, toks: &[Token]) -> Option<
             continue;
         };
         let end = if is(close + 1, ";") { close + 1 } else { close };
-        let register = if k + 2 < open {
-            let mut reg = String::new();
-            for t in &toks[k + 2..open] {
-                reg.push_str(text(source, t));
-            }
-            Some(reg)
-        } else {
-            None
-        };
-        let has_packoffset = toks[open + 1..close]
-            .iter()
-            .any(|t| t.kind == Kind::Word && text(source, t) == "packoffset");
-        if !seen_names.insert(name) {
+        if !has_duplicate && decls.iter().any(|d| d.name == name) {
             has_duplicate = true;
         }
         decls.push(CbufferDecl {
             name,
-            register,
             kw: k,
             name_tok: k + 1,
             open,
             close,
             end,
-            has_packoffset,
         });
         k = end + 1;
     }
@@ -257,17 +264,18 @@ fn merge_duplicate_cbuffers_with_tokens(source: &str, toks: &[Token]) -> Option<
             continue;
         }
         let first = &decls[indices[0]];
+        let first_has_packoffset = cbuffer_has_packoffset(source, toks, first);
         let mut merged_bodies = String::new();
         let mut rename_idx = 0usize;
 
         for &dup_idx in &indices[1..] {
             let dup = &decls[dup_idx];
             let dup_is_empty = dup.open + 1 == dup.close;
-            let same_register = first.register == dup.register;
+            let same_register = cbuffer_registers_equal(source, toks, first, dup);
             let can_merge = same_register
                 && (dup_is_empty
-                    || (!first.has_packoffset
-                        && !dup.has_packoffset
+                    || (!first_has_packoffset
+                        && !cbuffer_has_packoffset(source, toks, dup)
                         && !cbuffer_body_uses_intervening_decl(
                             source,
                             toks,
@@ -312,6 +320,30 @@ fn merge_duplicate_cbuffers_with_tokens(source: &str, toks: &[Token]) -> Option<
         return None;
     }
     Some(edit(source, removed, inserts))
+}
+
+fn enum_body_uses_word(
+    source: &str,
+    toks: &[Token],
+    open: usize,
+    close: usize,
+    body_words: &HashSet<&str>,
+) -> bool {
+    let enum_depth = toks[open].depth + 1;
+    let mut expect_ident = true;
+    for t in &toks[open + 1..close] {
+        if t.depth == enum_depth {
+            if expect_ident && t.kind == Kind::Word {
+                if body_words.contains(text(source, t)) {
+                    return true;
+                }
+                expect_ident = false;
+            } else if text(source, t) == "," {
+                expect_ident = true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns true if any identifier in `toks[body_start..body_end]` matches a top-level type,
@@ -377,22 +409,8 @@ fn cbuffer_body_uses_intervening_decl(
                 && is(j, "{")
                 && let Some(close) = matching(source, toks, j)
             {
-                // Check enumerator identifiers inside `{ A, B = 2, ... }`.
-                let enum_depth = toks[j].depth + 1;
-                let mut expect_ident = true;
-                let mut m = j + 1;
-                while m < close {
-                    if toks[m].depth == enum_depth {
-                        if expect_ident && toks[m].kind == Kind::Word {
-                            if body_words.contains(text(source, &toks[m])) {
-                                return true;
-                            }
-                            expect_ident = false;
-                        } else if is(m, ",") {
-                            expect_ident = true;
-                        }
-                    }
-                    m += 1;
+                if enum_body_uses_word(source, toks, j, close, &body_words) {
+                    return true;
                 }
                 k = (close + 1).min(between_end);
             } else {
@@ -417,7 +435,33 @@ fn cbuffer_body_uses_intervening_decl(
             let mut bracket_depth = 0usize;
             while j < between_end && !(toks[j].depth == 0 && is(j, ";")) {
                 if toks[j].depth == 0 {
-                    if (is(j, "struct") || is(j, "class") || is(j, "enum") || is(j, "interface"))
+                    if is(j, "enum") {
+                        let mut ej = j + 1;
+                        if ej < between_end && is(ej, "class") {
+                            ej += 1;
+                        }
+                        if ej < between_end
+                            && toks[ej].kind == Kind::Word
+                            && body_words.contains(text(source, &toks[ej]))
+                        {
+                            return true;
+                        }
+                        while ej < between_end
+                            && !(toks[ej].depth == 0 && (is(ej, "{") || is(ej, ";")))
+                        {
+                            ej += 1;
+                        }
+                        if ej < between_end
+                            && is(ej, "{")
+                            && let Some(close) = matching(source, toks, ej)
+                        {
+                            if enum_body_uses_word(source, toks, ej, close, &body_words) {
+                                return true;
+                            }
+                            j = close + 1;
+                            continue;
+                        }
+                    } else if (is(j, "struct") || is(j, "class") || is(j, "interface"))
                         && let Some(tag) = toks.get(j + 1).filter(|t| t.kind == Kind::Word)
                         && body_words.contains(text(source, tag))
                     {
@@ -456,30 +500,52 @@ fn cbuffer_body_uses_intervening_decl(
             continue;
         }
         // Other top-level item: either a function or a variable/const declaration.
+        // Track `(`/`[` nesting so default parameter values (`float x = 1.0`) or attributes
+        // (`[attr(1)]`) do not confuse function bodies with variable initializers.
         let mut j = k;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
         let mut saw_eq = false;
         let mut is_func = false;
         let mut item_end = between_end;
         while j < between_end {
             if toks[j].depth == 0 {
-                if is(j, ";") {
-                    item_end = j + 1;
-                    break;
-                }
-                if is(j, "=") {
-                    saw_eq = true;
-                } else if is(j, "(") && !saw_eq {
-                    is_func = true;
-                } else if is(j, "{") {
-                    if let Some(close) = matching(source, toks, j) {
-                        if !saw_eq && !is(close + 1, ";") {
-                            is_func = true;
-                            item_end = (close + 1).min(between_end);
+                if is(j, "(") {
+                    if paren == 0 && bracket == 0 && !saw_eq {
+                        is_func = true;
+                    }
+                    paren += 1;
+                } else if is(j, ")") {
+                    paren = paren.saturating_sub(1);
+                } else if is(j, "[") {
+                    bracket += 1;
+                } else if is(j, "]") {
+                    bracket = bracket.saturating_sub(1);
+                } else if paren == 0 && bracket == 0 {
+                    if is(j, ";") {
+                        item_end = j + 1;
+                        break;
+                    }
+                    if is(j, "=") {
+                        if !is_func {
+                            saw_eq = true;
+                        }
+                    } else if is(j, "{") {
+                        if let Some(close) = matching(source, toks, j) {
+                            if is_func || (!saw_eq && !is(close + 1, ";")) {
+                                is_func = true;
+                                let after = if is(close + 1, ";") {
+                                    close + 2
+                                } else {
+                                    close + 1
+                                };
+                                item_end = after.min(between_end);
+                                break;
+                            }
+                            j = close;
+                        } else {
                             break;
                         }
-                        j = close;
-                    } else {
-                        break;
                     }
                 }
             }
@@ -1578,6 +1644,44 @@ cbuffer UnityPerMaterial { };
             fixed_empty.matches("cbuffer UnityPerMaterial").count(),
             1,
             "{fixed_empty}"
+        );
+
+        // 7. Function with default parameter value (`= 1.0` inside `(...)`) followed by struct,
+        //    static const, attributed const, or typedef enum -> declarations after the function
+        //    must still be detected so the second block is disambiguated rather than hoisted above.
+        let after_default_param_fn = "\
+cbuffer UnityPerMaterial { float4 _BaseColor; };
+float4 Helper(float x = 1.0) { return _BaseColor * x; }
+struct CustomParams { float4 tint; };
+cbuffer UnityPerMaterial { CustomParams _Extra; };
+";
+        let fixed_fn_struct = merge_duplicate_cbuffers(after_default_param_fn);
+        assert!(
+            fixed_fn_struct.contains("cbuffer UnityPerMaterial__unbound_cb1 {"),
+            "{fixed_fn_struct}"
+        );
+
+        let after_default_param_const = "\
+cbuffer MyBuf { float4 _A; };
+float Helper(float x = 0.5) { return x; }
+[allow_uav_condition] static const int COUNT = 4;
+cbuffer MyBuf { float4 _Arr[COUNT]; };
+";
+        let fixed_fn_const = merge_duplicate_cbuffers(after_default_param_const);
+        assert!(
+            fixed_fn_const.contains("cbuffer MyBuf__unbound_cb1 {"),
+            "{fixed_fn_const}"
+        );
+
+        let with_typedef_enum = "\
+cbuffer MyBuf { float4 _A; };
+typedef enum { ENUM_COUNT = 4 } MyEnum;
+cbuffer MyBuf { float4 _Arr[ENUM_COUNT]; };
+";
+        let fixed_td_enum = merge_duplicate_cbuffers(with_typedef_enum);
+        assert!(
+            fixed_td_enum.contains("cbuffer MyBuf__unbound_cb1 {"),
+            "{fixed_td_enum}"
         );
     }
 }
