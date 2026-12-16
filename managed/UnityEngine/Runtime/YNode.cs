@@ -464,6 +464,16 @@ namespace Unbound.Runtime
                     }
                     case 4:
                         return ReadInlineScalar(preferHexBytes);
+                    case 5:
+                    {
+                        uint n = ReadU32();
+                        Need(n);
+                        var bytes = n == 0 ? Array.Empty<byte>() : new byte[n];
+                        if (n > 0)
+                            new ReadOnlySpan<byte>(m_Data + m_Position, (int)n).CopyTo(bytes);
+                        m_Position += n;
+                        return new YNode { Kind = YKind.Scalar, RawBytes = bytes };
+                    }
                     case (byte)YKind.Seq:
                     {
                         uint n = ReadU32();

@@ -8,11 +8,15 @@
 //!        | u8:2 u32:n value*
 //!        | u8:3 u32:n (u32:key_idx value)*
 //!        | u8:4 u32:length utf8 (inline scalar)
+//!        | u8:5 u32:length raw_bytes (compact binary blob decoded from lowercase hex)
 //! str   := u32:length utf8
 //! ```
 //! Little endian. All type names, map keys, and scalars up to [`INTERN_MAX_BYTES`] bytes are
 //! interned once in the leading string table so repeated YAML keys (`fileID`, `guid`, `x`, `y`,
-//! ...) and short values are encoded and decoded once per buffer.
+//! ...) and short values are encoded and decoded once per buffer. Large lowercase hex blobs under
+//! binary payload keys (`_typelessdata`, `m_IndexBuffer`, `image data`) are packed as raw bytes
+//! (tag 5) so managed readers decode them directly into `byte[]` without intermediate UTF-16 hex
+//! strings on the LOH.
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use unbound_yaml::{Document, Map, Value};
@@ -20,9 +24,11 @@ use unbound_yaml::{Document, Map, Value};
 /// Magic header of the `YBinary` wire format (`encode_documents`).
 pub const BINARY_MAGIC: &[u8; 4] = b"UYB2";
 /// Bump whenever the `YBinary` encoding layout changes so cached encoded documents invalidate.
-pub const BINARY_FORMAT_VERSION: u32 = 2;
+pub const BINARY_FORMAT_VERSION: u32 = 3;
 /// Maximum byte length of a scalar value interned in the `UYB2` string table.
 const INTERN_MAX_BYTES: usize = 64;
+/// Minimum hex string length (32 raw bytes) required before packing a hex blob as tag 5.
+const COMPACT_HEX_MIN_LEN: usize = 64;
 
 struct StringTable<'a> {
     index: HashMap<&'a str, u32>,
@@ -84,6 +90,51 @@ fn string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
+fn is_compact_hex_key(key: &str) -> bool {
+    matches!(
+        key,
+        "_typelessdata" | "m_IndexBuffer" | "image data" | "m_SourceTextureData"
+    )
+}
+
+#[inline]
+fn lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn is_lower_hex_blob(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= COMPACT_HEX_MIN_LEN
+        && bytes.len().is_multiple_of(2)
+        && bytes.iter().all(|&b| lower_hex_nibble(b).is_some())
+}
+
+fn write_compact_hex_blob(out: &mut Vec<u8>, s: &str) {
+    let raw_len = s.len() / 2;
+    out.push(5);
+    out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+    out.reserve(raw_len);
+    for pair in s.as_bytes().chunks_exact(2) {
+        let hi = lower_hex_nibble(pair[0]).unwrap_or(0);
+        let lo = lower_hex_nibble(pair[1]).unwrap_or(0);
+        out.push((hi << 4) | lo);
+    }
+}
+
+fn encode_lower_hex(raw: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(raw.len() * 2);
+    for &b in raw {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn value_indexed<'a>(out: &mut Vec<u8>, v: &'a Value, table: &mut StringTable<'a>) {
     match v {
         Value::Null => out.push(0),
@@ -110,7 +161,14 @@ fn value_indexed<'a>(out: &mut Vec<u8>, v: &'a Value, table: &mut StringTable<'a
             for (k, item) in map.iter() {
                 let key_idx = table.intern(k);
                 out.extend_from_slice(&key_idx.to_le_bytes());
-                value_indexed(out, item, table);
+                if is_compact_hex_key(k)
+                    && let Value::Scalar(s) = item
+                    && is_lower_hex_blob(s)
+                {
+                    write_compact_hex_blob(out, s);
+                } else {
+                    value_indexed(out, item, table);
+                }
             }
         }
     }
@@ -226,6 +284,11 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
                     Ok(Value::Map(Map::from(entries)))
                 }
                 4 => Ok(Value::Scalar(self.read_str()?.to_owned())),
+                5 => {
+                    let len = self.read_u32()? as usize;
+                    let raw = self.read_bytes(len)?;
+                    Ok(Value::Scalar(encode_lower_hex(raw)))
+                }
                 tag => bail!("unknown UYB2 value tag {tag}"),
             }
         }
@@ -293,6 +356,33 @@ mod tests {
             ])),
         }];
         let encoded = encode_documents(&docs);
+        let decoded = decode_documents(&encoded).unwrap();
+        assert_eq!(decoded, docs);
+    }
+
+    #[test]
+    fn compact_binary_hex_blobs_halve_payload_and_round_trip() {
+        let hex_blob = "0123456789abcdef".repeat(32); // 512 hex chars -> 256 raw bytes
+        let uppercase_hex = "0123456789ABCDEF".repeat(8); // uppercase must stay string to preserve case
+        let docs = vec![Document {
+            class_id: 28,
+            file_id: 2800000,
+            stripped: false,
+            type_name: "Texture2D".into(),
+            body: Value::Map(Map::from(vec![
+                ("image data".into(), Value::Scalar("256".into())),
+                ("_typelessdata".into(), Value::Scalar(hex_blob.clone())),
+                ("m_IndexBuffer".into(), Value::Scalar(hex_blob.clone())),
+                ("m_UpperKeep".into(), Value::Scalar(uppercase_hex)),
+            ])),
+        }];
+        let encoded = encode_documents(&docs);
+        // Compact binary encoding saves ~512 bytes across the two 512-char hex fields.
+        assert!(
+            encoded.len() < hex_blob.len() * 2,
+            "expected compact binary encoding smaller than raw hex strings, got {}",
+            encoded.len()
+        );
         let decoded = decode_documents(&encoded).unwrap();
         assert_eq!(decoded, docs);
     }

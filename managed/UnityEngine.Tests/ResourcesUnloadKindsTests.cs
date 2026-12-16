@@ -1217,5 +1217,61 @@ Font:
             Assert.Null(nameNode.RawBytes);
             Assert.Equal(hexLower, nameNode.Scalar);
         }
+
+        [Fact]
+        public unsafe void YBinary_Tag5_DecodesCompactBinaryBytesDirectlyAndFallsBackToLowerHex()
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v) => WriteU32(ms, unchecked((uint)v));
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                System.Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+                WriteU32(ms, (uint)utf8.Length);
+                ms.Write(utf8);
+            }
+
+            var payload = new byte[] { 0x00, 0x11, 0xab, 0xcd, 0xef, 0x42, 0x99, 0xff };
+            byte[] uyb2;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write("UYB2"u8);
+                WriteU32(ms, 2);
+                WriteStr(ms, "Texture2D");
+                WriteStr(ms, "_typelessdata");
+                WriteU32(ms, 1);
+                WriteI32(ms, 28);
+                WriteI64(ms, 2800000);
+                ms.WriteByte(0);
+                WriteU32(ms, 0);
+                ms.WriteByte(3); // Map
+                WriteU32(ms, 1);
+                WriteU32(ms, 1); // "_typelessdata"
+                ms.WriteByte(5); // Tag 5: raw binary bytes
+                WriteU32(ms, (uint)payload.Length);
+                ms.Write(payload);
+                uyb2 = ms.ToArray();
+            }
+
+            List<YDocument> docs;
+            fixed (byte* ptr = uyb2) docs = YBinary.DecodeDocuments(ptr, uyb2.Length);
+            Assert.Single(docs);
+            var blobNode = docs[0].Body.Get("_typelessdata");
+            Assert.NotNull(blobNode);
+            Assert.Equal(YKind.Scalar, blobNode.Kind);
+            Assert.Null(blobNode.Scalar);
+            Assert.Equal(payload, docs[0].Body.HexBytes("_typelessdata"));
+            Assert.Equal("0011abcdef4299ff", docs[0].Body.Str("_typelessdata"));
+        }
     }
 }
