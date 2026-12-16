@@ -16,7 +16,7 @@ pub const DIVIDER: f32 = 1.;
 pub const LABEL_FONT: f32 = 13.;
 pub const BAR_HEIGHT: f32 = 33.;
 pub const FIELD_HEIGHT: f32 = 22.;
-pub const SETTINGS_RAIL: f32 = 204.;
+pub const SETTINGS_RAIL: f32 = 240.;
 pub const SETTINGS_BREAKPOINT: f32 = 590.;
 pub const FIELD_FONT: f32 = 12.;
 pub const PROPERTY_PITCH: f32 = 27.;
@@ -111,9 +111,9 @@ impl ThemeSpec {
                 bg: "#13161B".into(),
                 chrome: "#232830".into(),
                 panel: "#1B1F25".into(),
-                panel_alt: "#262C34".into(),
+                panel_alt: "#1E232A".into(),
                 elevated: "#303741".into(),
-                input: "#14181E".into(),
+                input: "#13161B".into(),
                 hover: "#FFFFFF0F".into(),
                 selected: "#233F60".into(),
                 selected_strong: "#254972".into(),
@@ -490,7 +490,7 @@ impl Theme {
         visuals.dark_mode = self.dark_mode;
         // Preserve the font's original coverage. Boosting edge alpha thickens small labels.
         visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
-        visuals.override_text_color = Some(self.text);
+        visuals.override_text_color = Some(self.text_2);
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.elevated;
         visuals.extreme_bg_color = self.input;
@@ -570,13 +570,13 @@ impl Theme {
             .insert(TextStyle::Body, FontId::proportional(LABEL_FONT));
         style
             .text_styles
-            .insert(TextStyle::Button, FontId::proportional(12.5));
+            .insert(TextStyle::Button, FontId::proportional(13.));
         style
             .text_styles
-            .insert(TextStyle::Heading, FontId::proportional(15.0));
+            .insert(TextStyle::Heading, FontId::new(19., heading_family()));
         style
             .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(11.5));
+            .insert(TextStyle::Monospace, FontId::monospace(12.));
 
         let egui_theme = if self.dark_mode {
             egui::Theme::Dark
@@ -649,9 +649,8 @@ impl Theme {
     }
 }
 
-/// Installs crisp regular-weight OS system proportional and monospace fonts into `ctx`
-/// exactly once per `egui::Context`, preserving egui's built-in fonts as fallbacks so
-/// special glyphs never break.
+/// Match the editor's text metrics across platforms. Keep system and egui
+/// fallbacks for scripts and glyphs outside the embedded Latin subsets.
 pub fn install_editor_fonts(ctx: &egui::Context) {
     let installed_id = egui::Id::NULL.with("unbound_editor_fonts_installed");
     let already_installed = ctx.data_mut(|d| {
@@ -725,28 +724,6 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
             .insert(0, key);
     }
 
-    #[cfg(target_os = "macos")]
-    let bold = load_first_system_font(&[("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0)]);
-    #[cfg(target_os = "linux")]
-    let bold = load_first_system_font(&[
-        ("/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf", 0),
-        ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", 0),
-        (
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            0,
-        ),
-    ]);
-    #[cfg(target_os = "windows")]
-    let bold = load_first_system_font(&[("C:\\Windows\\Fonts\\segoeuib.ttf", 0)]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let bold: Option<FontData> = None;
-    let mut headings = fonts.families[&FontFamily::Proportional].clone();
-    if let Some(face) = bold {
-        let name = "unbound_bold".to_owned();
-        fonts.font_data.insert(name.clone(), Arc::new(face));
-        headings.insert(0, name);
-    }
-    fonts.families.insert(heading_family(), headings);
     if let Some(mono) = load_first_system_font(MONOSPACE_CANDIDATES) {
         let key = "unbound_system_mono".to_owned();
         fonts.font_data.insert(key.clone(), Arc::new(mono));
@@ -757,6 +734,34 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
             .insert(0, key);
     }
 
+    let headings = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(heading_family(), headings);
+    for (family, name, bytes) in [
+        (
+            FontFamily::Proportional,
+            "Plex Sans",
+            &include_bytes!("../fonts/PlexSans.ttf")[..],
+        ),
+        (
+            heading_family(),
+            "Plex Sans Semibold",
+            &include_bytes!("../fonts/PlexSans-SemiBold.ttf")[..],
+        ),
+        (
+            FontFamily::Monospace,
+            "Plex Mono",
+            &include_bytes!("../fonts/PlexMono.ttf")[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
     ctx.set_fonts(fonts);
 }
 
