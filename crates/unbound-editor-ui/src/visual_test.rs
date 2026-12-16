@@ -345,8 +345,8 @@ fn capture(
         output,
         None,
     );
-    let stride = width * 4;
-    assert!(stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+    let row = width * 4;
+    let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(stride) * u64::from(height),
@@ -373,14 +373,12 @@ fn capture(
         .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv().unwrap().unwrap();
-    image::save_buffer(
-        path,
-        &buffer.slice(..).get_mapped_range().unwrap(),
-        width,
-        height,
-        image::ColorType::Rgba8,
-    )
-    .unwrap();
+    let mapped = buffer.slice(..).get_mapped_range().unwrap();
+    let pixels: Vec<_> = mapped
+        .chunks_exact(stride as usize)
+        .flat_map(|line| line[..row as usize].iter().copied())
+        .collect();
+    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8).unwrap();
 }
 
 #[test]
@@ -3839,41 +3837,10 @@ fn seed_core_windows(app: &mut EditorApp) {
     }
 }
 
-#[test]
-fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
+fn seed_frame_debugger() {
     use unbound_runtime::frame_debugger::{
         self, FrameDebugDrawEvent, FrameDebugPassInfo, FrameDebuggerSnapshot,
     };
-
-    let mut app = fixture();
-
-    // 1. Default workspace: heavy live telemetry gates are OFF when core windows are closed.
-    app.dispatch_bridge_requests();
-    let _ = stable_frame(&mut app);
-    assert!(
-        !frame_debugger::is_enabled(),
-        "Frame Debugger capture must stay disabled when closed"
-    );
-    assert!(
-        !app.last_profiler_detailed_synced,
-        "Profiler detailed timing must stay off when Profiler is closed"
-    );
-
-    // 2. Quick Search & env-name discovery for the two new built-in core windows.
-    assert_eq!(
-        EditorTab::from_env_name("physicsdebugger"),
-        Some(EditorTab::PhysicsDebugger)
-    );
-    assert_eq!(
-        EditorTab::from_env_name("occlusionculling"),
-        Some(EditorTab::OcclusionCulling)
-    );
-    assert_eq!(EditorTab::PhysicsDebugger.title(), "Physics Debugger");
-    assert_eq!(EditorTab::OcclusionCulling.title(), "Occlusion Culling");
-
-    // 3. Populate live typed data for all 8 built-in core windows via NativeGuiResponse.
-    seed_core_windows(&mut app);
-
     // Seed Frame Debugger live snapshot & enable it.
     frame_debugger::publish_snapshot(FrameDebuggerSnapshot {
         frame_number: 42,
@@ -3955,6 +3922,42 @@ fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
             },
         ],
     });
+}
+
+#[test]
+fn core_builtin_windows_live_render_zero_overhead_gates_and_popout() {
+    use unbound_runtime::frame_debugger;
+
+    let mut app = fixture();
+
+    // 1. Default workspace: heavy live telemetry gates are OFF when core windows are closed.
+    app.dispatch_bridge_requests();
+    let _ = stable_frame(&mut app);
+    assert!(
+        !frame_debugger::is_enabled(),
+        "Frame Debugger capture must stay disabled when closed"
+    );
+    assert!(
+        !app.last_profiler_detailed_synced,
+        "Profiler detailed timing must stay off when Profiler is closed"
+    );
+
+    // 2. Quick Search & env-name discovery for the two new built-in core windows.
+    assert_eq!(
+        EditorTab::from_env_name("physicsdebugger"),
+        Some(EditorTab::PhysicsDebugger)
+    );
+    assert_eq!(
+        EditorTab::from_env_name("occlusionculling"),
+        Some(EditorTab::OcclusionCulling)
+    );
+    assert_eq!(EditorTab::PhysicsDebugger.title(), "Physics Debugger");
+    assert_eq!(EditorTab::OcclusionCulling.title(), "Occlusion Culling");
+
+    // 3. Populate live typed data for all 8 built-in core windows via NativeGuiResponse.
+    seed_core_windows(&mut app);
+
+    seed_frame_debugger();
 
     // 4. Open and render every one of the 8 built-in core windows (including sub-tabs) and assert live output.
     app.state.animation_clip_path = "Assets/Gameplay/Walk.anim".into();
@@ -4320,3 +4323,371 @@ fn shortcuts_manager_renders_keyboard_map_conflict_badge_rebind_and_popout() {
 
 #[path = "window_tests.rs"]
 mod window_tests;
+
+/// Optional full-window gallery. Run this test alone because the frame debugger
+/// snapshot is shared with the renderer and other debugger tests.
+#[test]
+fn workspace_gallery() {
+    let Some(dir) = std::env::var_os("UNBOUND_UI_GALLERY").map(std::path::PathBuf::from) else {
+        return;
+    };
+    use EditorTab::*;
+    use egui_dock::{DockState, NodeIndex};
+    use unbound_runtime::editor_gui_ubi1::{NativeImporterData, NativeImporterPayload as Payload};
+    let scene = std::env::var_os("UNBOUND_UI_SCENE").map(|path| {
+        let p = image::open(path).unwrap().into_rgba8();
+        ColorImage::from_rgba_unmultiplied([p.width() as usize, p.height() as usize], p.as_raw())
+    });
+    for (name, tab) in [
+        ("01-scene", Scene),
+        ("02-preferences", Preferences),
+        ("03-shortcuts", ShortcutsManager),
+        ("04-profiler", Profiler),
+        ("05-frame", FrameDebugger),
+        ("06-mixer", AudioMixer),
+        ("07-physics", PhysicsDebugger),
+        ("08-occlusion", OcclusionCulling),
+        ("09-bake", OcclusionCulling),
+        ("10-objects", OcclusionCulling),
+        ("11-navigation", Navigation),
+        ("12-lighting", Lighting),
+        ("13-lights", LightExplorer),
+        ("14-animation", Animation),
+        ("15-curves", Animation),
+        ("16-animator", Animator),
+        ("17-settings", ProjectSettings),
+        ("18-build", BuildSettings),
+        ("19-packages", PackageManager),
+        ("20-validator", SceneValidator),
+        ("21-asset", Inspector),
+        ("22-search", Scene),
+        ("23-prewarm", Scene),
+        (
+            "24-host",
+            CustomWindow {
+                window_id: "tool".into(),
+                title: "Material Window".into(),
+            },
+        ),
+        ("25-game", Game),
+        ("26-environment", Lighting),
+        ("27-texture", Inspector),
+        ("28-audio", Inspector),
+        ("29-hierarchy", Profiler),
+        ("30-raw", Profiler),
+        ("31-matrix", PhysicsDebugger),
+        ("32-console", Console),
+        ("33-maps", Lighting),
+    ] {
+        let mut app = match tab {
+            ProjectSettings | BuildSettings | Animator => profile_fixture(tab.clone()),
+            _ => fixture(),
+        };
+        seed_core_windows(&mut app);
+        let texture = scene.as_ref().map(|im| {
+            app.ctx
+                .load_texture("viewport", im.clone(), TextureOptions::LINEAR)
+        });
+        let s = &mut app.state;
+        s.scene_viewport_texture_id = texture.as_ref().map(|t| t.id());
+        s.game_viewport_texture_id = s.scene_viewport_texture_id;
+        s.game_viewport_texture_size = (1440, 900);
+        s.game_show_stats = true;
+        match &tab {
+            Scene => {
+                if name == "22-search" {
+                    s.quick_search_open = true;
+                    s.quick_search_query = "player".into();
+                }
+                if name == "23-prewarm" {
+                    use std::sync::atomic::Ordering::Release;
+                    use unbound_runtime::prewarm::{PrewarmPhase, PrewarmProgress};
+                    let handle = PrewarmProgress::new();
+                    handle
+                        .phase
+                        .store(PrewarmPhase::TexturesAndAtlases as u8, Release);
+                    handle.total.store(1024, Release);
+                    handle.completed.store(642, Release);
+                    *handle.current_asset.lock().unwrap() = "Assets/Gameplay/Floor.png".into();
+                    app.prewarm_modal =
+                        crate::panels::prewarm_modal::PrewarmModalState::new(Some(handle))
+                            .with_show_delay(Duration::ZERO);
+                }
+            }
+            Inspector | Lighting | Navigation | OcclusionCulling | PhysicsDebugger
+                if name != "31-matrix" =>
+            {
+                let mut dock = DockState::new(vec![Scene, Game]);
+                let surface = dock.main_surface_mut();
+                let [left, _] = surface.split_right(NodeIndex::root(), 0.68, vec![tab.clone()]);
+                surface.split_below(left, 0.77, vec![Project, Console]);
+                app.layout.dock_state = dock;
+                s.lighting_state.active_tab = match name {
+                    "26-environment" => 1,
+                    "33-maps" => 2,
+                    _ => 0,
+                };
+                s.occlusion_state.active_tab = match name {
+                    "08-occlusion" => 2,
+                    "09-bake" => 1,
+                    _ => 0,
+                };
+                if tab == Inspector {
+                    let (path, kind, payload) = match name {
+                        "21-asset" => (
+                            "Assets/Gameplay/Tower.fbx",
+                            "Model",
+                            Payload::Model(Default::default()),
+                        ),
+                        "27-texture" => (
+                            "Assets/Gameplay/Floor.png",
+                            "Texture",
+                            Payload::Texture(Default::default()),
+                        ),
+                        _ => (
+                            "Assets/Gameplay/Footsteps.wav",
+                            "Audio",
+                            Payload::Audio(Default::default()),
+                        ),
+                    };
+                    s.selected_ids.clear();
+                    s.active_selection_id = None;
+                    s.selected_asset_path = Some(path.into());
+                    s.inspected_asset_path = Some(path.into());
+                    let data = NativeImporterData {
+                        asset_path: path.into(),
+                        importer_type: kind.into(),
+                        payload,
+                        ..Default::default()
+                    };
+                    s.inspected_importer_draft = Some(data.clone());
+                    s.inspected_importer_clean = Some(data);
+                    s.asset_preview.expanded = true;
+                    s.asset_preview.asset_path = path.into();
+                    if kind == "Audio" {
+                        let values: Vec<_> = (0..256)
+                            .map(|i| 0.25 + 0.6 * (i as f32 / 23.).sin().abs())
+                            .collect();
+                        s.asset_preview.audio_waveform =
+                            Some(unbound_runtime::editor_gui_ubi1::NativeAudioWaveform {
+                                path: path.into(),
+                                channels: 1,
+                                duration: 2.,
+                                frequency: 44100,
+                                samples: 88200,
+                                mins: values.iter().map(|v| -v).collect(),
+                                maxs: values,
+                                ..Default::default()
+                            });
+                    } else {
+                        s.asset_preview.egui_texture_id = s.scene_viewport_texture_id;
+                        s.asset_preview.info.width = 1440;
+                        s.asset_preview.info.height = 900;
+                    }
+                }
+            }
+            Console => {
+                app.layout.focus_or_open(Console);
+                s.console_entries = (1..=8)
+                    .map(|seq| unbound_mcp::ConsoleEntry {
+                        seq,
+                        timestamp_ms: seq * 1000,
+                        level: if seq == 6 {
+                            unbound_mcp::ConsoleLevel::Warning
+                        } else {
+                            unbound_mcp::ConsoleLevel::Log
+                        },
+                        message: format!("Loaded scene section {seq}"),
+                        stack_trace: Some("Loader.Start () (at Assets/Loader.cs:42)".into()),
+                    })
+                    .collect();
+                s.console_selected_seq = Some(6);
+                s.console_counts.logs = 7;
+                s.console_counts.warnings = 1;
+            }
+            Animator | BuildSettings | ProjectSettings => {
+                s.settings_active_section = crate::state::ProjectSettingsSection::Quality;
+                s.quality_settings_raw = json!({"levelNames":["Low","Medium","High","Ultra"],"currentLevelIndex":2,"settings":{"softParticles":true,"realtimeReflectionProbes":true}});
+            }
+            _ => app.layout.dock_state = DockState::new(vec![tab.clone()]),
+        }
+        match tab {
+            PhysicsDebugger if name == "31-matrix" => {
+                s.physics_debug.active_tab = 1;
+                let names = [
+                    "Default",
+                    "TransparentFX",
+                    "Ignore Raycast",
+                    "Water",
+                    "UI",
+                    "Player",
+                    "Terrain",
+                    "Geometry",
+                    "Props",
+                    "Trigger",
+                    "FX",
+                    "Audio",
+                    "Camera",
+                    "Foliage",
+                    "Glass",
+                    "Volume",
+                ];
+                let masks: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        json!({
+                            "layer":i,"name":n,"mask":if i==4{0}else{-17}
+                        })
+                    })
+                    .collect();
+                s.physics_settings_raw = json!({"physics3d":{"layerCollisionMasks":masks}});
+            }
+            AudioMixer => {
+                let mixer = &mut s.audio_mixer_state.mixers[0];
+                for (i, name) in ["Music", "Ambience", "Foley", "Dialogue", "Wind", "UI"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut group = mixer.groups[0].clone();
+                    group.name = name.into();
+                    group.path = format!("Master/{name}");
+                    group.volume_db = -2. * i as f32;
+                    group.peak_left = 0.32 / (i + 1) as f32;
+                    group.peak_right = 0.27 / (i + 1) as f32;
+                    mixer.groups.push(group);
+                }
+            }
+            LightExplorer => {
+                for i in 1..16 {
+                    let mut light = s.light_explorer.lights[0].clone();
+                    light.go_name = format!("Walkway {i:02}");
+                    light.go_id = light.go_name.clone();
+                    light.comp_id = format!("Light {i}");
+                    s.light_explorer.lights.push(light);
+                }
+            }
+            Lighting if name == "33-maps" => {
+                for i in 1..6 {
+                    let mut map = s.lighting_state.lightmaps[0].clone();
+                    map.index = i;
+                    s.lighting_state.lightmaps.push(map);
+                }
+                s.lighting_state.lightmap_count = 6;
+            }
+            Profiler => {
+                let mut sample = s.profiler_history[0].clone();
+                for i in 12..240 {
+                    sample.rendering_ms = 3.2 + ((i * 37 % 101) as f32) * 0.03;
+                    sample.scripts_ms = if i % 29 == 0 { 10. } else { 2. };
+                    sample.frame_ms = sample.rendering_ms + sample.scripts_ms + 5.;
+                    s.profiler_history.push_back(sample.clone());
+                }
+                s.profiler_selected_idx = Some(164);
+            }
+            FrameDebugger => {
+                seed_frame_debugger();
+                s.frame_debugger_enabled = true;
+                s.frame_debugger_step_limit = 1;
+            }
+            CustomWindow { window_id, title } => {
+                use crate::imgui_stream::{GuiCmd, GuiStreamSnapshot};
+                let commands = vec![
+                    GuiCmd {
+                        id: "label".into(),
+                        kind: "label".into(),
+                        text: "Material properties".into(),
+                        ..Default::default()
+                    },
+                    GuiCmd {
+                        id: "rough".into(),
+                        kind: "float".into(),
+                        label: "Roughness".into(),
+                        value: json!(0.5),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    GuiCmd {
+                        id: "metal".into(),
+                        kind: "toggle".into(),
+                        label: "Metallic".into(),
+                        value: json!(true),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ];
+                s.custom_windows.push(crate::state::CustomWindowEntry {
+                    window_id,
+                    title,
+                    stream: GuiStreamSnapshot {
+                        commands,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            Animation => {
+                s.animation_clip_path = "Assets/Gameplay/Walk.anim".into();
+                s.animation_mode_curves = name == "15-curves";
+                s.animation_playhead = 0.4;
+                let curves:Vec<_>=(0..15).map(|k|{let axis=["x","y","z"][k%3];
+                    let keys:Vec<_>=(0..=8).map(|i|json!({"time":i as f32/8.,"value":((i+k) as f32).sin()})).collect();
+                    json!({"relativePath":format!("Joint {}",k/3),"componentType":"Transform","propertyName":format!("m_LocalPosition.{axis}"),"keys":keys})
+                }).collect();
+                let path = s.animation_clip_path.clone();
+                app.apply_native_response(NativeGuiResponse::AnimationClip {
+                    path,
+                    data: json!({"name":"Walk","length":1.,"sampleRate":60.,"curves":curves}),
+                });
+            }
+            SceneValidator => {
+                let issues:Vec<_>=s.scenes[0].roots.iter().map(|node|json!({
+                    "severity":"warning","objectPath":node.name,"code":"Missing","message":"Missing script"
+                })).collect();
+                app.apply_native_response(NativeGuiResponse::SceneValidate {
+                    report: json!({
+                        "warningCount":issues.len(),"issues":issues
+                    }),
+                });
+            }
+            PackageManager => {
+                let names = [
+                    "inputsystem",
+                    "cinemachine",
+                    "collections",
+                    "burst",
+                    "mathematics",
+                    "timeline",
+                    "ugui",
+                    "test-framework",
+                    "visualscripting",
+                    "local-tools",
+                    "navigation",
+                    "probuilder",
+                ];
+                let packages: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        json!({
+                            "name":format!("com.example.{n}"),"version":"1.2.3","direct":i%3!=1,
+                            "source":match i {8=>"git",9=>"local",_=>"registry"}
+                        })
+                    })
+                    .collect();
+                app.apply_native_response(NativeGuiResponse::PackagesList {
+                    data: json!({"packages":packages}),
+                });
+            }
+            _ => {}
+        }
+        let mut out = egui::FullOutput::default();
+        for i in 0..5 {
+            let mut raw = input(1);
+            raw.screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.)));
+            raw.time = Some(1. + i as f64 * 0.1);
+            out.append(app.ui_frame(raw));
+        }
+        capture(&mut app, out, 1440, 900, &dir.join(format!("{name}.png")));
+    }
+}
