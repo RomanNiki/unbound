@@ -61,8 +61,8 @@
     <type fullname="UnityEngine.MonoBehaviour" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.ScriptableObject" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.GameObject" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.Transform" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.RectTransform" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Transform" preserve="all" />
+    <type fullname="UnityEngine.RectTransform" preserve="all" />
     <type fullname="UnityEngine.Camera" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Light" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.AudioListener" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -74,7 +74,7 @@
     <type fullname="UnityEngine.SpriteMask" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Canvas" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.CanvasRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.CanvasGroup" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.CanvasGroup" preserve="all" />
     <type fullname="UnityEngine.Mesh" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Material" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Texture2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>

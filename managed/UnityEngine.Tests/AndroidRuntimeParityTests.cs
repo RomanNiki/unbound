@@ -480,6 +480,18 @@ public static class HashShimProbe
             Assert.Contains("Unbound.FrameworkCompat", preservedCoreTypes);
             Assert.Contains("Unbound.MonoAppDomain", preservedCoreTypes);
             Assert.Contains("Unbound.MonoType", preservedCoreTypes);
+
+            var preserveModeByType = rootsDoc
+                .Descendants("assembly")
+                .Where(a => string.Equals(a.Attribute("fullname")?.Value, "UnityEngine.CoreModule", StringComparison.Ordinal))
+                .Descendants("type")
+                .ToDictionary(
+                    t => t.Attribute("fullname")?.Value ?? "",
+                    t => t.Attribute("preserve")?.Value ?? "",
+                    StringComparer.Ordinal);
+            Assert.Equal("all", preserveModeByType["UnityEngine.Transform"]);
+            Assert.Equal("all", preserveModeByType["UnityEngine.RectTransform"]);
+            Assert.Equal("all", preserveModeByType["UnityEngine.CanvasGroup"]);
         }
 
         [Fact]

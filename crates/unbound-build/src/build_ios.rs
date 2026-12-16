@@ -6000,9 +6000,101 @@ fn extract_preserve_derived_attribute_names(source: &str) -> Vec<String> {
     names
 }
 
+/// Extracts `(full_name, simple_name, is_instantiable, bases)` for every `class` declared in a
+/// C# source file (both primary file-stem classes and secondary or nested helper classes in
+/// multi-type files, such as pooled `MonoBehaviour` components declared alongside their pooler).
+fn extract_all_class_bases(
+    source: &str,
+    namespace: &str,
+) -> Vec<(String, String, bool, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut type_stack: Vec<(String, usize)> = Vec::new();
+    let mut pending_push_type: Option<String> = None;
+
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let trimmed = code.trim();
+        if !trimmed.is_empty()
+            && let Some((prefix, after)) = trimmed.split_once("class ")
+            && !prefix.contains('"')
+            && !prefix.contains("where ")
+        {
+            let header = after.trim_start();
+            let raw_ident = header
+                .split(['<', ':', '{', ';', ' ', '\t', '('])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !raw_ident.is_empty()
+                && raw_ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let rest = &header[raw_ident.len()..];
+                let is_generic = rest.trim_start().starts_with('<');
+                let is_abstract = prefix
+                    .split_whitespace()
+                    .any(|tok| tok == "abstract" || tok == "static");
+                let is_instantiable = !is_generic && !is_abstract;
+                let qual_type = if let Some((parent, _)) = type_stack.last() {
+                    format!("{parent}/{raw_ident}")
+                } else if namespace.is_empty() {
+                    raw_ident.to_string()
+                } else {
+                    format!("{namespace}.{raw_ident}")
+                };
+                if let Some((_, base_part)) = rest.split_once(':') {
+                    let base_list = base_part.split(['{', ';']).next().unwrap_or(base_part);
+                    let base_list = base_list.split(" where ").next().unwrap_or(base_list);
+                    let mut bases = Vec::new();
+                    for raw in base_list.split(',') {
+                        let tok = raw.split('<').next().unwrap_or(raw).trim();
+                        let simple = tok.rsplit('.').next().unwrap_or(tok).trim();
+                        if !simple.is_empty()
+                            && simple
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            bases.push(simple.to_string());
+                        }
+                    }
+                    if !bases.is_empty() {
+                        out.push((
+                            qual_type.clone(),
+                            raw_ident.to_string(),
+                            is_instantiable,
+                            bases,
+                        ));
+                    }
+                }
+                if !trimmed.ends_with(';') {
+                    pending_push_type = Some(qual_type);
+                }
+            }
+        }
+
+        for ch in code.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                if let Some(ty) = pending_push_type.take() {
+                    type_stack.push((ty, brace_depth));
+                }
+            } else if ch == '}' {
+                while type_stack.last().is_some_and(|(_, d)| *d == brace_depth) {
+                    type_stack.pop();
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+    }
+    out
+}
+
 /// Extracts simple base class/interface names declared after `:` on concrete, non-generic
 /// `class <class_name>` lines (skipping abstract/generic class definitions that cannot be
 /// instantiated directly via `AddComponent<T>` or `ScriptableObject.CreateInstance<T>`).
+#[cfg(test)]
 fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String>) {
     let mut is_instantiable = false;
     let mut bases = Vec::new();
@@ -8032,12 +8124,13 @@ fn compile_ios_scripts(
                     for di_ref in extract_di_bound_type_names(text) {
                         di_bound_type_refs.insert(di_ref);
                     }
-                    let (instantiable, bases) = extract_class_base_names(text, &class_name);
-                    if !bases.is_empty() {
+                    for (decl_full, decl_simple, instantiable, bases) in
+                        extract_all_class_bases(text, &namespace)
+                    {
                         player_class_bases.push((
                             asm.name.clone(),
-                            full_name.clone(),
-                            class_name.clone(),
+                            decl_full,
+                            decl_simple,
                             instantiable,
                             bases,
                         ));
@@ -11123,6 +11216,40 @@ PluginImporter:
             ),
             (false, vec!["MonoBehaviour".to_string()])
         );
+        let multi = r#"
+            namespace Demo.Pool {
+                public class PoolOwner : MonoBehaviour {
+                    public class NestedMarker : Component {}
+                }
+                public abstract class BasePool<T> : MonoBehaviour where T : class {}
+                public class PoolStorage : MonoBehaviour {}
+            }
+        "#;
+        let all_bases = extract_all_class_bases(multi, "Demo.Pool");
+        assert!(all_bases.contains(&(
+            "Demo.Pool.PoolOwner".to_string(),
+            "PoolOwner".to_string(),
+            true,
+            vec!["MonoBehaviour".to_string()]
+        )));
+        assert!(all_bases.contains(&(
+            "Demo.Pool.PoolStorage".to_string(),
+            "PoolStorage".to_string(),
+            true,
+            vec!["MonoBehaviour".to_string()]
+        )));
+        assert!(all_bases.contains(&(
+            "Demo.Pool.PoolOwner/NestedMarker".to_string(),
+            "NestedMarker".to_string(),
+            true,
+            vec!["Component".to_string()]
+        )));
+        assert!(all_bases.contains(&(
+            "Demo.Pool.BasePool".to_string(),
+            "BasePool".to_string(),
+            false,
+            vec!["MonoBehaviour".to_string()]
+        )));
         assert_eq!(
             extract_serializable_type_names(
                 "[Serializable]\npublic class HelperStep {\n  public int count;\n}\n[System.Serializable]\npublic struct InnerItem {}",
