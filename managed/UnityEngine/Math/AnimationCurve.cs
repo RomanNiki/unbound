@@ -144,6 +144,7 @@ namespace UnityEngine
         private readonly List<Keyframe> m_Keys = new List<Keyframe>();
         private WrapMode m_PreWrapMode = WrapMode.ClampForever;
         private WrapMode m_PostWrapMode = WrapMode.ClampForever;
+        internal int m_RotationOrder = 4;
 
         public AnimationCurve(params Keyframe[] keys)
         {
@@ -195,6 +196,7 @@ namespace UnityEngine
             m_Keys.AddRange(other.m_Keys);
             m_PreWrapMode = other.m_PreWrapMode;
             m_PostWrapMode = other.m_PostWrapMode;
+            m_RotationOrder = other.m_RotationOrder;
         }
 
         public void ClearKeys() => m_Keys.Clear();

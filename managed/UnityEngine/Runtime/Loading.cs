@@ -934,6 +934,7 @@ namespace Unbound.Runtime
                     if (placeholder != null)
                     {
                         ReadName(placeholder, doc.Body);
+                        placeholder.m_MissingScriptPlaceholder = true;
                         placeholder.m_Destroyed = true;
                         if (editorRule) MissingScripts.Mark(placeholder, empty ? MissingScripts.EmptyMessage : MissingScripts.UnknownMessage);
                     }

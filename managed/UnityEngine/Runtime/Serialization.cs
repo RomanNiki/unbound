@@ -2243,7 +2243,9 @@ namespace Unbound.Runtime
             var keys = new List<Keyframe>();
             foreach (var k in node.Get("m_Curve")?.Seq() ?? Array.Empty<YNode>())
                 keys.Add(Keyframe(k.Float));
-            return AnimationCurve(keys, node.Int("m_PreInfinity", 2), node.Int("m_PostInfinity", 2));
+            var curve = AnimationCurve(keys, node.Int("m_PreInfinity", 2), node.Int("m_PostInfinity", 2));
+            curve.m_RotationOrder = node.Int("m_RotationOrder", 4);
+            return curve;
         }
 
         /// <summary>A curve key from its stored members (the same in YAML and JSON text).</summary>
@@ -2589,6 +2591,52 @@ namespace Unbound.Runtime
             if (!s_AnyRecorded || owner is null || string.IsNullOrEmpty(fieldName) || !s_Unresolved.TryGetValue(owner, out var map))
                 return;
             lock (map) map.Remove(fieldName);
+        }
+
+        internal static void RecordOrClear(Object owner, string fieldName, ObjectRef reference, Object resolved)
+        {
+            if (resolved == null && !reference.IsNull && !string.IsNullOrEmpty(reference.Guid))
+                Record(owner, fieldName, reference);
+            else if (HasAny(owner))
+                Clear(owner, fieldName);
+        }
+
+        internal static void ClearPrefix(Object owner, string prefix)
+        {
+            if (!s_AnyRecorded || owner is null || string.IsNullOrEmpty(prefix) || !s_Unresolved.TryGetValue(owner, out var map))
+                return;
+            lock (map)
+            {
+                if (map.Count == 0) return;
+                List<string> remove = null;
+                foreach (var key in map.Keys)
+                    if (key.StartsWith(prefix, StringComparison.Ordinal))
+                        (remove ??= new List<string>()).Add(key);
+                if (remove != null)
+                    for (int i = 0; i < remove.Count; i++)
+                        map.Remove(remove[i]);
+            }
+        }
+
+        internal static void CopyAll(Object source, Object dest)
+        {
+            if (!s_AnyRecorded || source is null || dest is null || ReferenceEquals(source, dest))
+                return;
+            if (!s_Unresolved.TryGetValue(source, out var srcMap))
+                return;
+            KeyValuePair<string, ObjectRef>[] snapshot;
+            lock (srcMap)
+            {
+                if (srcMap.Count == 0) return;
+                snapshot = new KeyValuePair<string, ObjectRef>[srcMap.Count];
+                int idx = 0;
+                foreach (var kv in srcMap) snapshot[idx++] = kv;
+            }
+            var dstMap = s_Unresolved.GetOrCreateValue(dest);
+            lock (dstMap)
+                for (int i = 0; i < snapshot.Length; i++)
+                    dstMap[snapshot[i].Key] = snapshot[i].Value;
+            s_AnyRecorded = true;
         }
     }
 }

@@ -103,7 +103,20 @@ namespace Unbound.Runtime
                 Key(key, level);
                 Block(value, Shape.Rect, level + 1);
             }
-            internal void Ref(string key, Object value, int level = 1) => Line(level, key, Reference(value));
+            internal void Ref(string key, Object value, int level = 1, Object missingOwner = null)
+            {
+                if (missingOwner != null && MissingReferences.HasAny(missingOwner))
+                {
+                    if (value != null)
+                        MissingReferences.Clear(missingOwner, key);
+                    else if (MissingReferences.TryGet(missingOwner, key, out var unresolved))
+                    {
+                        Line(level, key, ReferenceText(unresolved));
+                        return;
+                    }
+                }
+                Line(level, key, Reference(value));
+            }
             internal void Mask(string key, int bits, int level = 1)
             {
                 Indent(level);
@@ -114,16 +127,39 @@ namespace Unbound.Runtime
 
             /// <summary>A list of references (<c>m_Materials</c>, <c>m_Children</c>): flow items at
             /// the key's indentation.</summary>
-            internal void RefList<T>(string key, IEnumerable<T> values, int level = 1) where T : Object
+            internal void RefList<T>(string key, IEnumerable<T> values, int level = 1, Object missingOwner = null) where T : Object
             {
                 int start = m_Out.Length;
                 Indent(level);
                 m_Out.Append(key).Append(":\n");
+                bool checkMissing = missingOwner != null && MissingReferences.HasAny(missingOwner);
                 int items = 0;
                 foreach (var value in values)
                 {
                     Indent(level);
-                    m_Out.Append("- ").Append(Reference(value)).Append('\n');
+                    string text;
+                    if (checkMissing)
+                    {
+                        string path = key + ".Array.data[" + items.ToString(CultureInfo.InvariantCulture) + "]";
+                        if (value != null)
+                        {
+                            MissingReferences.Clear(missingOwner, path);
+                            text = Reference(value);
+                        }
+                        else if (MissingReferences.TryGet(missingOwner, path, out var unresolved))
+                        {
+                            text = ReferenceText(unresolved);
+                        }
+                        else
+                        {
+                            text = Reference(value);
+                        }
+                    }
+                    else
+                    {
+                        text = Reference(value);
+                    }
+                    m_Out.Append("- ").Append(text).Append('\n');
                     items++;
                 }
                 if (items == 0)
@@ -767,7 +803,7 @@ namespace Unbound.Runtime
                 }
                 Line(level, "m_PreInfinity", Infinity(curve.preWrapMode).ToString(CultureInfo.InvariantCulture));
                 Line(level, "m_PostInfinity", Infinity(curve.postWrapMode).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_RotationOrder", "4");
+                Line(level, "m_RotationOrder", curve.m_RotationOrder.ToString(CultureInfo.InvariantCulture));
             }
 
             const int GradientSlots = BuiltinLayout.GradientSlots;
@@ -850,7 +886,8 @@ namespace Unbound.Runtime
 
             internal string Reference(Object o)
             {
-                if (o == null) return "{fileID: 0}";
+                if ((object)o == null) return "{fileID: 0}";
+                if (o.m_Destroyed && !o.m_MissingScriptPlaceholder) return "{fileID: 0}";
                 if (m_References?.Invoke(o) is string overridden) return overridden;
                 if (m_Ids.TryGetValue(o, out var local)) return $"{{fileID: {local}}}";
                 if (m_Assets != null && m_Assets.TryGetValue(o, out var asset)) return $"{{fileID: {asset.FileId}, guid: {asset.Guid}, type: 3}}";

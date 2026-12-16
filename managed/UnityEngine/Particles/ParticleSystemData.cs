@@ -76,6 +76,8 @@ namespace UnityEngine
             internal ModuleCurve rateOverTime = C(10f, CurveRange.NonNegative);
             internal ModuleCurve rateOverDistance = C(0f, CurveRange.NonNegative);
             internal List<Burst> bursts = new List<Burst>();
+            /// <summary>Serialized count curves captured on YAML read; cleared on programmatic burst edits.</summary>
+            internal List<ModuleCurve> serializedBurstCurves;
         }
 
         internal sealed class ShapeData : ModuleData

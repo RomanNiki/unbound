@@ -467,6 +467,7 @@ namespace UnityEngine
             get { MainThreadCheck.Check("GetSharedMaterial"); return GetSharedMaterial(); }
             set
             { MainThreadCheck.Check("SetMaterial");
+                MissingReferences.Clear(this, "m_Materials.Array.data[0]");
                 if (m_Materials.Length == 0) m_Materials = new Material[1];
                 m_Materials[0] = value;
                 Dirty();
@@ -478,7 +479,7 @@ namespace UnityEngine
         public Material[] sharedMaterials
         {
             get { MainThreadCheck.Check("GetSharedMaterialArray"); return (Material[])m_Materials.Clone(); }
-            set { MainThreadCheck.Check("SetMaterialArray"); m_Materials = value != null ? (Material[])value.Clone() : Array.Empty<Material>(); Dirty(); }
+            set { MainThreadCheck.Check("SetMaterialArray"); MissingReferences.ClearPrefix(this, "m_Materials."); m_Materials = value != null ? (Material[])value.Clone() : Array.Empty<Material>(); Dirty(); }
         }
 
         /// <summary>Whether the renderer's instanced material array is empty whatever its shared
@@ -1058,13 +1059,18 @@ namespace UnityEngine
         {
             m_Enabled = body.Bool("m_Enabled", true);
             var materialSeq = body.Get("m_Materials")?.Seq();
+            MissingReferences.ClearPrefix(this, "m_Materials.");
             if (materialSeq != null)
             {
                 var list = new List<Material>();
+                int index = 0;
                 foreach (var item in materialSeq)
                 {
                     var r = item.AsRef();
-                    list.Add(r.IsNull ? null : resolver.Resolve(r, typeof(Material)) as Material);
+                    var resolved = r.IsNull ? null : resolver.Resolve(r, typeof(Material)) as Material;
+                    MissingReferences.RecordOrClear(this, "m_Materials.Array.data[" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]", r, resolved);
+                    list.Add(resolved);
+                    index++;
                 }
                 m_Materials = list.ToArray();
             }
@@ -1122,7 +1128,7 @@ namespace UnityEngine
             w.Bool("m_RayTracingAccelStructBuildFlagsOverride", rayTracingAccelerationStructureBuildFlagsOverride);
             w.Int("m_RayTracingAccelStructBuildFlags", (int)rayTracingAccelerationStructureBuildFlags);
             w.Int("m_RenderingLayerMask", m_RenderingLayerMask);
-            w.RefList("m_Materials", m_Materials);
+            w.RefList("m_Materials", m_Materials, missingOwner: this);
             w.Ref("m_ProbeAnchor", probeAnchor);
             w.Int("m_SortingLayerID", m_SortingLayerID);
             w.Int("m_SortingOrder", m_SortingOrder);
@@ -1135,7 +1141,10 @@ namespace UnityEngine
         {
             m_Enabled = source.m_Enabled;
             if (copyMaterials)
+            {
                 m_Materials = source.m_Materials.Length == 0 ? Array.Empty<Material>() : (Material[])source.m_Materials.Clone();
+                MissingReferences.CopyAll(source, this);
+            }
             m_SortingLayerID = source.m_SortingLayerID;
             m_SortingOrder = source.m_SortingOrder;
             m_CastShadows = source.m_CastShadows;
@@ -1182,6 +1191,7 @@ namespace UnityEngine
             get => m_Mesh;
             set
             {
+                MissingReferences.Clear(this, "m_Mesh");
                 m_Mesh = value;
                 RendererChanged();
             }
@@ -1254,15 +1264,17 @@ namespace UnityEngine
         {
             var r = body.Ref("m_Mesh");
             m_Mesh = r.IsNull ? null : resolver.Resolve(r, typeof(Mesh)) as Mesh;
+            MissingReferences.RecordOrClear(this, "m_Mesh", r, m_Mesh);
             if (m_Mesh != null) m_Mesh.m_UsedByMeshFilter = true;
         }
 
-        internal override void WriteSerialized(UnityYamlWriter.Writer w) => w.Ref("m_Mesh", m_Mesh);
+        internal override void WriteSerialized(UnityYamlWriter.Writer w) => w.Ref("m_Mesh", m_Mesh, missingOwner: this);
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (MeshFilter)source;
             m_Mesh = s.m_Mesh;
+            MissingReferences.CopyAll(s, this);
             RendererChanged();
         }
     }

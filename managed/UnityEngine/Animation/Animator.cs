@@ -271,6 +271,7 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_runtimeAnimatorController"); return m_Controller; }
             set
             { MainThreadCheck.Check("set_runtimeAnimatorController");
+                Unbound.Runtime.MissingReferences.Clear(this, "m_Controller");
                 if (m_Controller == value) return;
                 // An override controller with nothing to override is refused; the Animator keeps
                 // its controller (Unity 6000.0.71f1, tests/projects/gameinterop animator.runtime_invalid.*).
@@ -1158,8 +1159,10 @@ namespace UnityEngine
         {
             var controller = body.Ref("m_Controller");
             m_Controller = controller.IsNull ? null : resolver.Resolve(controller, typeof(RuntimeAnimatorController)) as RuntimeAnimatorController;
+            Unbound.Runtime.MissingReferences.RecordOrClear(this, "m_Controller", controller, m_Controller);
             var avatar = body.Ref("m_Avatar");
             m_Avatar = avatar.IsNull ? null : resolver.Resolve(avatar, typeof(Avatar)) as Avatar;
+            Unbound.Runtime.MissingReferences.RecordOrClear(this, "m_Avatar", avatar, m_Avatar);
             m_CullingMode = (AnimatorCullingMode)body.Int("m_CullingMode");
             m_UpdateMode = (AnimatorUpdateMode)body.Int("m_UpdateMode");
             m_ApplyRootMotion = body.Bool("m_ApplyRootMotion");
@@ -1182,8 +1185,8 @@ namespace UnityEngine
         internal override void WriteSerialized(Unbound.Runtime.UnityYamlWriter.Writer w)
         {
             w.Bool("m_Enabled", m_Enabled);
-            w.Ref("m_Avatar", m_Avatar);
-            w.Ref("m_Controller", m_Controller);
+            w.Ref("m_Avatar", m_Avatar, missingOwner: this);
+            w.Ref("m_Controller", m_Controller, missingOwner: this);
             w.Int("m_CullingMode", (int)m_CullingMode);
             w.Int("m_UpdateMode", (int)m_UpdateMode);
             w.Bool("m_ApplyRootMotion", m_ApplyRootMotion);
@@ -1208,6 +1211,7 @@ namespace UnityEngine
             m_ApplyRootMotion = s.m_ApplyRootMotion;
             m_AnimatePhysics = s.m_AnimatePhysics;
             m_Avatar = s.m_Avatar;
+            Unbound.Runtime.MissingReferences.CopyAll(s, this);
             m_KeepAnimatorStateOnDisable = s.m_KeepAnimatorStateOnDisable;
             m_WriteDefaultValuesOnDisable = s.m_WriteDefaultValuesOnDisable;
             m_NoHierarchy = s.m_NoHierarchy;

@@ -767,7 +767,7 @@ namespace UnityEngine
         public Mesh sharedMesh
         {
             get => m_Mesh;
-            set { m_Mesh = value; ShapeChanged(); }
+            set { MissingReferences.Clear(this, "m_Mesh"); m_Mesh = value; ShapeChanged(); }
         }
 
         public bool convex
@@ -966,6 +966,7 @@ namespace UnityEngine
             m_CookingOptions = (MeshColliderCookingOptions)body.Int("m_CookingOptions", 30);
             var mesh = body.Ref("m_Mesh");
             m_Mesh = mesh.IsNull ? null : resolver.Resolve(mesh, typeof(Mesh)) as Mesh;
+            MissingReferences.RecordOrClear(this, "m_Mesh", mesh, m_Mesh);
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
@@ -973,7 +974,7 @@ namespace UnityEngine
             WriteColliderData(w);
             w.Bool("m_Convex", m_Convex);
             w.Int("m_CookingOptions", (int)m_CookingOptions);
-            w.Ref("m_Mesh", m_Mesh);
+            w.Ref("m_Mesh", m_Mesh, missingOwner: this);
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -981,6 +982,7 @@ namespace UnityEngine
             var s = (MeshCollider)source;
             CopyColliderData(s);
             m_Mesh = s.m_Mesh;
+            MissingReferences.CopyAll(s, this);
             m_Convex = s.m_Convex;
             m_CookingOptions = s.m_CookingOptions;
         }

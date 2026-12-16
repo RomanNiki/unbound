@@ -226,6 +226,7 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("set_avatar");
+                Unbound.Runtime.MissingReferences.Clear(this, "m_Avatar");
                 m_Avatar = value;
                 m_AvatarRoot = null;
             }

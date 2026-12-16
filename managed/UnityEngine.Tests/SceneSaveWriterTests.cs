@@ -970,5 +970,384 @@ namespace UnityEngine.Tests
                 try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void ParticleSystemAndRendererPreserveInactiveCurvesRotationOrderBurstsAndVertexStreamsOnRoundTrip()
+        {
+            var go = new GameObject("ParticleRoundTrip");
+            try
+            {
+                var ps = go.AddComponent<ParticleSystem>();
+                var psr = go.GetComponent<ParticleSystemRenderer>();
+                Assert.NotNull(psr);
+
+                const string psYaml =
+                    "lengthInSec: 3\n"
+                    + "simulationSpeed: 2\n"
+                    + "looping: 0\n"
+                    + "playOnAwake: 1\n"
+                    + "startDelay:\n"
+                    + "  serializedVersion: 2\n"
+                    + "  minMaxState: 0\n"
+                    + "  scalar: 0\n"
+                    + "  minScalar: 0\n"
+                    + "  maxCurve:\n"
+                    + "    serializedVersion: 2\n"
+                    + "    m_Curve:\n"
+                    + "    - serializedVersion: 3\n"
+                    + "      time: 0\n"
+                    + "      value: 1\n"
+                    + "      inSlope: 0\n"
+                    + "      outSlope: 0\n"
+                    + "      tangentMode: 0\n"
+                    + "      weightedMode: 0\n"
+                    + "      inWeight: 0.33333334\n"
+                    + "      outWeight: 0.33333334\n"
+                    + "    m_PreInfinity: 2\n"
+                    + "    m_PostInfinity: 2\n"
+                    + "    m_RotationOrder: 4\n"
+                    + "  minCurve:\n"
+                    + "    serializedVersion: 2\n"
+                    + "    m_Curve:\n"
+                    + "    - serializedVersion: 3\n"
+                    + "      time: 0\n"
+                    + "      value: 0\n"
+                    + "      inSlope: 0\n"
+                    + "      outSlope: 0\n"
+                    + "      tangentMode: 0\n"
+                    + "      weightedMode: 0\n"
+                    + "      inWeight: 0.33333334\n"
+                    + "      outWeight: 0.33333334\n"
+                    + "    m_PreInfinity: 2\n"
+                    + "    m_PostInfinity: 2\n"
+                    + "    m_RotationOrder: 0\n"
+                    + "InitialModule:\n"
+                    + "  startLifetime:\n"
+                    + "    serializedVersion: 2\n"
+                    + "    minMaxState: 3\n"
+                    + "    scalar: 3\n"
+                    + "    minScalar: 2\n"
+                    + "    maxCurve:\n"
+                    + "      serializedVersion: 2\n"
+                    + "      m_Curve:\n"
+                    + "      - serializedVersion: 3\n"
+                    + "        time: 0\n"
+                    + "        value: 1\n"
+                    + "        inSlope: 0\n"
+                    + "        outSlope: 0\n"
+                    + "        tangentMode: 0\n"
+                    + "        weightedMode: 0\n"
+                    + "        inWeight: 0.33333334\n"
+                    + "        outWeight: 0.33333334\n"
+                    + "      m_PreInfinity: 2\n"
+                    + "      m_PostInfinity: 2\n"
+                    + "      m_RotationOrder: 0\n"
+                    + "    minCurve:\n"
+                    + "      serializedVersion: 2\n"
+                    + "      m_Curve:\n"
+                    + "      - serializedVersion: 3\n"
+                    + "        time: 0\n"
+                    + "        value: 0.5\n"
+                    + "        inSlope: 0\n"
+                    + "        outSlope: 0\n"
+                    + "        tangentMode: 0\n"
+                    + "        weightedMode: 0\n"
+                    + "        inWeight: 0.33333334\n"
+                    + "        outWeight: 0.33333334\n"
+                    + "      m_PreInfinity: 2\n"
+                    + "      m_PostInfinity: 2\n"
+                    + "      m_RotationOrder: 0\n"
+                    + "EmissionModule:\n"
+                    + "  enabled: 1\n"
+                    + "  rateOverTime:\n"
+                    + "    serializedVersion: 2\n"
+                    + "    minMaxState: 0\n"
+                    + "    scalar: 0\n"
+                    + "    minScalar: 10\n"
+                    + "  m_Bursts:\n"
+                    + "  - serializedVersion: 2\n"
+                    + "    time: 0\n"
+                    + "    countCurve:\n"
+                    + "      serializedVersion: 2\n"
+                    + "      minMaxState: 0\n"
+                    + "      scalar: 33\n"
+                    + "      minScalar: 33\n"
+                    + "      maxCurve:\n"
+                    + "        serializedVersion: 2\n"
+                    + "        m_Curve:\n"
+                    + "        - serializedVersion: 3\n"
+                    + "          time: 0\n"
+                    + "          value: 0.75\n"
+                    + "          inSlope: 0\n"
+                    + "          outSlope: 0\n"
+                    + "          tangentMode: 0\n"
+                    + "          weightedMode: 0\n"
+                    + "          inWeight: 0.33333334\n"
+                    + "          outWeight: 0.33333334\n"
+                    + "        m_PreInfinity: 2\n"
+                    + "        m_PostInfinity: 2\n"
+                    + "        m_RotationOrder: 0\n"
+                    + "      minCurve:\n"
+                    + "        serializedVersion: 2\n"
+                    + "        m_Curve:\n"
+                    + "        - serializedVersion: 3\n"
+                    + "          time: 0\n"
+                    + "          value: 0.25\n"
+                    + "          inSlope: 0\n"
+                    + "          outSlope: 0\n"
+                    + "          tangentMode: 0\n"
+                    + "          weightedMode: 0\n"
+                    + "          inWeight: 0.33333334\n"
+                    + "          outWeight: 0.33333334\n"
+                    + "        m_PreInfinity: 2\n"
+                    + "        m_PostInfinity: 2\n"
+                    + "        m_RotationOrder: 0\n"
+                    + "    cycleCount: 1\n"
+                    + "    repeatInterval: 0.01\n"
+                    + "    probability: 1\n";
+                const string psrYaml =
+                    "m_UseCustomVertexStreams: 0\n"
+                    + "m_VertexStreams: 0001030405\n"
+                    + "m_UseCustomTrailVertexStreams: 0\n"
+                    + "m_TrailVertexStreams: 0001030405\n";
+
+                ps.ReadSerialized(ParseYamlNode(psYaml), null);
+                psr.ReadSerialized(ParseYamlNode(psrYaml), null);
+
+                // Runtime stream count stays on the default 4 streams when custom streams are disabled.
+                Assert.Equal(4, psr.activeVertexStreamsCount);
+
+                var psOut = new System.Text.StringBuilder();
+                ps.WriteSerialized(new UnityYamlWriter.Writer(psOut, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance)));
+                string writtenPs = psOut.ToString();
+                Assert.Contains("value: 0.5", writtenPs);
+                Assert.Contains("value: 0.75", writtenPs);
+                Assert.Contains("value: 0.25", writtenPs);
+                Assert.Contains("m_RotationOrder: 0", writtenPs);
+                Assert.Contains("minScalar: 10", writtenPs);
+
+                var psrOut = new System.Text.StringBuilder();
+                psr.WriteSerialized(new UnityYamlWriter.Writer(psrOut, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance)));
+                string writtenPsr = psrOut.ToString();
+                Assert.Contains("m_UseCustomVertexStreams: 0", writtenPsr);
+                Assert.Contains("m_VertexStreams: 0001030405", writtenPsr);
+                Assert.Contains("m_TrailVertexStreams: 0001030405", writtenPsr);
+
+                // Control: programmatic edits replace preserved YAML payloads.
+                var main = ps.main;
+                main.startLifetime = new ParticleSystem.MinMaxCurve(4f);
+                ps.emission.SetBursts(new[] { new ParticleSystem.Burst(0.5f, (short)12) });
+                psr.SetActiveVertexStreams(new List<ParticleSystemVertexStream> { ParticleSystemVertexStream.Position, ParticleSystemVertexStream.Color });
+
+                var psMutatedOut = new System.Text.StringBuilder();
+                ps.WriteSerialized(new UnityYamlWriter.Writer(psMutatedOut, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance)));
+                string mutatedPs = psMutatedOut.ToString();
+                Assert.DoesNotContain("value: 0.5", mutatedPs);
+                Assert.DoesNotContain("value: 0.75", mutatedPs);
+                Assert.Contains("scalar: 12", mutatedPs);
+
+                var psrMutatedOut = new System.Text.StringBuilder();
+                psr.WriteSerialized(new UnityYamlWriter.Writer(psrMutatedOut, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance)));
+                string mutatedPsr = psrMutatedOut.ToString();
+                Assert.Contains("m_UseCustomVertexStreams: 1", mutatedPsr);
+                Assert.Contains("m_VertexStreams: 0003", mutatedPsr);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        sealed class ScriptableListHolder : ScriptableObject
+        {
+            [SerializeField] public List<ScriptableObject> items = new List<ScriptableObject>();
+        }
+
+        [Fact]
+        public void YamlWriterPreservesMissingScriptAssetPlaceholderReferenceAndZeroesDestroyedRuntimeObject()
+        {
+            const string missingAssetGuid = "ddbca68e9ba38984caef19f2e6ff9b5d";
+            var placeholder = ScriptableObject.CreateInstanceWithoutCallbacks(typeof(ScriptableObject));
+            placeholder.m_MissingScriptPlaceholder = true;
+            placeholder.m_Destroyed = true;
+            placeholder.IsPersistentAsset = true;
+
+            var destroyedRuntime = ScriptableObject.CreateInstance<ScriptableListHolder>();
+            Object.DestroyImmediate(destroyedRuntime);
+
+            var holder = ScriptableObject.CreateInstance<ScriptableListHolder>();
+            var registeredFile = new LoadedFile { Guid = missingAssetGuid, Path = "Assets/MissingBuilder.asset", MainObject = placeholder };
+            registeredFile.Objects[11400000] = placeholder;
+            AssetDatabaseRuntime.AddLoaded(registeredFile);
+            try
+            {
+                holder.items.Add(placeholder);
+                holder.items.Add(destroyedRuntime);
+
+                var sb = new System.Text.StringBuilder();
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [holder] = 11400000 };
+                var writer = new UnityYamlWriter.Writer(sb, ids, null, null, new AssetDatabaseRuntime.Locations());
+                writer.ScriptBody(holder);
+                string yaml = sb.ToString();
+
+                Assert.Contains($"- {{fileID: 11400000, guid: {missingAssetGuid}, type: 2}}", yaml);
+                Assert.Contains("- {fileID: 0}", yaml);
+
+                // Round-trip deserialize: the missing-script placeholder comes back as a non-C#-null
+                // ScriptableObject (so GetType() does not throw NullReferenceException) while comparing == null.
+                var reloaded = ScriptableObject.CreateInstance<ScriptableListHolder>();
+                try
+                {
+                    new YamlReader(new LoadedFile { Guid = "0123456789abcdef0123456789abcdef" }).ReadScriptObject(
+                        reloaded,
+                        UnityYamlText.Parse("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &1\nMonoBehaviour:\n" + yaml)[0].Body.ToNode());
+                    Assert.Equal(2, reloaded.items.Count);
+                    Assert.NotNull((object)reloaded.items[0]);
+                    Assert.True(reloaded.items[0] == null);
+                    Assert.Equal(typeof(ScriptableObject), reloaded.items[0].GetType());
+                    Assert.Null((object)reloaded.items[1]);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(reloaded);
+                }
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReloadBatch(new HashSet<string> { missingAssetGuid });
+                Object.DestroyImmediate(holder);
+            }
+        }
+
+        [Fact]
+        public void BuiltinRendererAndAnimatorPreserveUnresolvedExternalReferencesOnRoundTrip()
+        {
+            const string missingMatGuid = "3dff377f9e6d4404db5fa286c4beaa54";
+            const string missingAvatarGuid = "e3d911aa2a3914aa8be2ac1e9d33c474";
+            const string missingCtrlGuid = "817c7866b744148e08c610ce17701d7a";
+            const string missingMeshGuid = "3735c732ab2bd476a910258ed53b00e2";
+
+            var go = new GameObject("BuiltinMissingRefs");
+            try
+            {
+                var mr = go.AddComponent<MeshRenderer>();
+                var mf = go.AddComponent<MeshFilter>();
+                var smr = go.AddComponent<SkinnedMeshRenderer>();
+                var mc = go.AddComponent<MeshCollider>();
+                var animator = go.AddComponent<Animator>();
+
+                var mrYaml =
+                    "m_Enabled: 1\n" +
+                    "m_Materials:\n" +
+                    $"- {{fileID: 21267103322679476, guid: {missingMatGuid}, type: 2}}\n" +
+                    "- {fileID: 0}\n";
+                var meshYaml = $"m_Mesh: {{fileID: 4300000, guid: {missingMeshGuid}, type: 3}}\n";
+                var animYaml =
+                    "m_Enabled: 1\n" +
+                    $"m_Avatar: {{fileID: 9000000, guid: {missingAvatarGuid}, type: 3}}\n" +
+                    $"m_Controller: {{fileID: 9100000, guid: {missingCtrlGuid}, type: 2}}\n";
+
+                var resolver = new UnresolvedReferenceResolver();
+                mr.ReadSerialized(ParseYamlNode(mrYaml), resolver);
+                mf.ReadSerialized(ParseYamlNode(meshYaml), resolver);
+                smr.ReadSerialized(ParseYamlNode(mrYaml + meshYaml), resolver);
+                mc.ReadSerialized(ParseYamlNode("m_Enabled: 1\n" + meshYaml), resolver);
+                animator.ReadSerialized(ParseYamlNode(animYaml), resolver);
+
+                Assert.Equal(2, mr.m_Materials.Length);
+                Assert.Null(mr.m_Materials[0]);
+                Assert.Null(mf.sharedMesh);
+                Assert.Null(smr.sharedMesh);
+                Assert.Null(mc.sharedMesh);
+                Assert.Null(animator.avatar);
+                Assert.Null(animator.runtimeAnimatorController);
+
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+                var mrOut = new System.Text.StringBuilder();
+                mr.WriteSerialized(new UnityYamlWriter.Writer(mrOut, ids));
+                string mrWritten = mrOut.ToString();
+                Assert.Contains($"- {{fileID: 21267103322679476, guid: {missingMatGuid}, type: 2}}", mrWritten);
+                Assert.Contains("- {fileID: 0}", mrWritten);
+
+                var mfOut = new System.Text.StringBuilder();
+                mf.WriteSerialized(new UnityYamlWriter.Writer(mfOut, ids));
+                Assert.Contains($"m_Mesh: {{fileID: 4300000, guid: {missingMeshGuid}, type: 3}}", mfOut.ToString());
+
+                var smrOut = new System.Text.StringBuilder();
+                smr.WriteSerialized(new UnityYamlWriter.Writer(smrOut, ids));
+                Assert.Contains($"m_Mesh: {{fileID: 4300000, guid: {missingMeshGuid}, type: 3}}", smrOut.ToString());
+                Assert.Contains($"- {{fileID: 21267103322679476, guid: {missingMatGuid}, type: 2}}", smrOut.ToString());
+
+                var mcOut = new System.Text.StringBuilder();
+                mc.WriteSerialized(new UnityYamlWriter.Writer(mcOut, ids));
+                Assert.Contains($"m_Mesh: {{fileID: 4300000, guid: {missingMeshGuid}, type: 3}}", mcOut.ToString());
+
+                var animOut = new System.Text.StringBuilder();
+                animator.WriteSerialized(new UnityYamlWriter.Writer(animOut, ids));
+                string animWritten = animOut.ToString();
+                Assert.Contains($"m_Avatar: {{fileID: 9000000, guid: {missingAvatarGuid}, type: 3}}", animWritten);
+                Assert.Contains($"m_Controller: {{fileID: 9100000, guid: {missingCtrlGuid}, type: 2}}", animWritten);
+
+                // Controls: explicit programmatic mutation clears the preserved unresolved references.
+                mr.sharedMaterials = new Material[] { null };
+                mf.sharedMesh = null;
+                smr.sharedMesh = null;
+                mc.sharedMesh = null;
+                animator.avatar = null;
+                animator.runtimeAnimatorController = null;
+
+                var mrMutated = new System.Text.StringBuilder();
+                mr.WriteSerialized(new UnityYamlWriter.Writer(mrMutated, ids));
+                Assert.DoesNotContain(missingMatGuid, mrMutated.ToString());
+                Assert.Contains("- {fileID: 0}", mrMutated.ToString());
+
+                var mfMutated = new System.Text.StringBuilder();
+                mf.WriteSerialized(new UnityYamlWriter.Writer(mfMutated, ids));
+                Assert.DoesNotContain(missingMeshGuid, mfMutated.ToString());
+                Assert.Contains("m_Mesh: {fileID: 0}", mfMutated.ToString());
+
+                var smrMutated = new System.Text.StringBuilder();
+                smr.WriteSerialized(new UnityYamlWriter.Writer(smrMutated, ids));
+                Assert.DoesNotContain(missingMeshGuid, smrMutated.ToString());
+                Assert.Contains("m_Mesh: {fileID: 0}", smrMutated.ToString());
+
+                var mcMutated = new System.Text.StringBuilder();
+                mc.WriteSerialized(new UnityYamlWriter.Writer(mcMutated, ids));
+                Assert.DoesNotContain(missingMeshGuid, mcMutated.ToString());
+                Assert.Contains("m_Mesh: {fileID: 0}", mcMutated.ToString());
+
+                var animMutated = new System.Text.StringBuilder();
+                animator.WriteSerialized(new UnityYamlWriter.Writer(animMutated, ids));
+                Assert.DoesNotContain(missingAvatarGuid, animMutated.ToString());
+                Assert.DoesNotContain(missingCtrlGuid, animMutated.ToString());
+                Assert.Contains("m_Avatar: {fileID: 0}", animMutated.ToString());
+                Assert.Contains("m_Controller: {fileID: 0}", animMutated.ToString());
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        sealed class UnresolvedReferenceResolver : IReferenceResolver
+        {
+            public Object Resolve(ObjectRef reference, Type expected) => null;
+        }
+
+        static YNode ParseYamlNode(string yaml)
+        {
+            var docs = UnityYamlText.Parse("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &1\nMonoBehaviour:\n" + IndentTwoSpaces(yaml));
+            Assert.Single(docs);
+            return docs[0].Body.ToNode();
+        }
+
+        static string IndentTwoSpaces(string yaml)
+        {
+            var lines = yaml.Split('\n');
+            var sb = new System.Text.StringBuilder(yaml.Length + lines.Length * 2);
+            foreach (var line in lines)
+                if (line.Length > 0) sb.Append("  ").Append(line).Append('\n');
+            return sb.ToString();
+        }
     }
 }

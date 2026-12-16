@@ -1329,6 +1329,7 @@ namespace UnityEngine
         /// this loop waits for the next one is Unbound's choice (unmeasured).</summary>
         internal void BurstsChanged()
         {
+            m_Emission.serializedBurstCurves = null;
             var bursts = m_Emission.bursts;
             if (m_BurstCycles.Length != bursts.Count) m_BurstCycles = new int[bursts.Count];
             for (int i = 0; i < bursts.Count; i++)

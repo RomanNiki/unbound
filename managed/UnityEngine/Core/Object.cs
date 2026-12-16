@@ -19,6 +19,7 @@ namespace UnityEngine
         const byte FlagPersistentAsset = 1 << 4;
         const byte FlagInNativeFile = 1 << 5;
         const byte FlagHasSharedIdentity = 1 << 6;
+        const byte FlagMissingScriptPlaceholder = 1 << 7;
 
         internal int m_InstanceID;
         string m_LocalName = "";
@@ -152,6 +153,15 @@ namespace UnityEngine
             get => GetFlag(FlagDestroyAtScriptingPoint);
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set => SetFlag(FlagDestroyAtScriptingPoint, value);
+        }
+        /// <summary>Placeholder asset created for a MonoBehaviour/ScriptableObject whose script is
+        /// missing: compares equal to null, while YAML serialization preserves its asset reference.</summary>
+        internal bool m_MissingScriptPlaceholder
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagMissingScriptPlaceholder);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagMissingScriptPlaceholder, value);
         }
 
         public Object()

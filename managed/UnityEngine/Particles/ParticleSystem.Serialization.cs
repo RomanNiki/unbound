@@ -81,6 +81,7 @@ namespace UnityEngine
                 D.rateOverTime = Curve(E, E.Get("rateOverTime") != null ? "rateOverTime" : "rate", D.rateOverTime, 10f);
                 D.rateOverDistance = Curve(E, "rateOverDistance", D.rateOverDistance, 0f);
                 D.bursts.Clear();
+                D.serializedBurstCurves = null;
                 foreach (var b in E.Get("m_Bursts")?.Seq() ?? Array.Empty<YNode>())
                 {
                     var burst = new Burst { m_Time = b.Float("time") };
@@ -97,6 +98,7 @@ namespace UnityEngine
                     burst.m_RepeatInterval = b.Float("repeatInterval", 0.01f);
                     burst.m_InvProbability = 1f - Mathf.Clamp01(b.Float("probability", 1f));
                     D.bursts.Add(burst);
+                    (D.serializedBurstCurves ??= new List<ModuleCurve>()).Add(count);
                 }
                 // Data from before m_Bursts was a list: `m_BurstCount` with `time0..3`, `cnt0..3`.
                 if (D.bursts.Count == 0 && E.Get("cnt0") != null)
@@ -540,6 +542,9 @@ namespace UnityEngine
             m_Main.customSimulationSpace = Map(s.m_Main.customSimulationSpace);
             m_Emission = (EmissionData)s.m_Emission.MemberwiseCopy();
             m_Emission.bursts = new List<Burst>(s.m_Emission.bursts);
+            m_Emission.serializedBurstCurves = s.m_Emission.serializedBurstCurves != null
+                ? new List<ModuleCurve>(s.m_Emission.serializedBurstCurves)
+                : null;
             m_BurstCycles = new int[m_Emission.bursts.Count];
             m_Shape = (ShapeData)s.m_Shape.MemberwiseCopy();
             m_Shape.meshRenderer = Map(s.m_Shape.meshRenderer);
@@ -590,14 +595,15 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ writing
 
-        static readonly AnimationCurve s_DefaultConstantCurve = DefaultConstantCurve();
+        static readonly AnimationCurve s_DefaultConstantCurve = DefaultConstantCurve(1f);
+        static readonly AnimationCurve s_DefaultZeroCurve = DefaultConstantCurve(0f);
         static readonly Gradient s_DefaultWhiteGradient = new Gradient();
 
-        static AnimationCurve DefaultConstantCurve()
+        static AnimationCurve DefaultConstantCurve(float value)
         {
             const float DefaultWeight = 1f / 3f;
-            var k0 = new Keyframe(0f, 1f) { inWeight = DefaultWeight, outWeight = DefaultWeight };
-            var k1 = new Keyframe(1f, 1f) { inWeight = DefaultWeight, outWeight = DefaultWeight };
+            var k0 = new Keyframe(0f, value) { inWeight = DefaultWeight, outWeight = DefaultWeight };
+            var k1 = new Keyframe(1f, value) { inWeight = DefaultWeight, outWeight = DefaultWeight };
             return new AnimationCurve(k0, k1);
         }
 
@@ -609,8 +615,8 @@ namespace UnityEngine
             w.Int("minMaxState", (int)c.mode, inner);
             w.Float("scalar", c.scalar, inner);
             w.Float("minScalar", c.minScalar, inner);
-            w.AnimationCurveField("maxCurve", c.maxCurve ?? s_DefaultConstantCurve, inner);
-            w.AnimationCurveField("minCurve", c.minCurve ?? s_DefaultConstantCurve, inner);
+            w.AnimationCurveField("maxCurve", c.maxCurve ?? c.serializedMaxCurve ?? s_DefaultConstantCurve, inner);
+            w.AnimationCurveField("minCurve", c.minCurve ?? c.serializedMinCurve ?? s_DefaultZeroCurve, inner);
         }
 
         static void WriteMinMaxGradient(UnityYamlWriter.Writer w, string key, in MinMaxGradient g, int level)
@@ -730,10 +736,18 @@ namespace UnityEngine
                     var b = E.bursts[i];
                     w.Item("serializedVersion", "2", 2);
                     w.Float("time", b.m_Time, 3);
-                    var countCurve = ModuleCurve.Constant(30f, CurveRange.NonNegative);
-                    countCurve.Set(b.m_Count);
-                    if (countCurve.mode == ParticleSystemCurveMode.Constant)
-                        countCurve.minScalar = countCurve.scalar;
+                    ModuleCurve countCurve;
+                    if (E.serializedBurstCurves != null && E.serializedBurstCurves.Count == E.bursts.Count)
+                    {
+                        countCurve = E.serializedBurstCurves[i];
+                    }
+                    else
+                    {
+                        countCurve = ModuleCurve.Constant(30f, CurveRange.NonNegative);
+                        countCurve.Set(b.m_Count);
+                        if (countCurve.mode == ParticleSystemCurveMode.Constant)
+                            countCurve.minScalar = countCurve.scalar;
+                    }
                     WriteModuleCurve(w, "countCurve", in countCurve, 3);
                     w.Int("cycleCount", b.cycleCount, 3);
                     w.Float("repeatInterval", b.repeatInterval, 3);
@@ -792,9 +806,13 @@ namespace UnityEngine
             w.Bool("m_FreeformStretching", m_FreeformStretching);
             w.Bool("m_RotateWithStretchDirection", m_RotateWithStretchDirection);
             w.Bool("m_UseCustomVertexStreams", m_CustomVertexStreams);
-            w.Raw("m_VertexStreams", FormatStreamHex(m_VertexStreams));
+            w.Raw("m_VertexStreams", !m_CustomVertexStreams && m_SerializedVertexStreamsHex != null
+                ? m_SerializedVertexStreamsHex
+                : FormatStreamHex(m_VertexStreams));
             w.Bool("m_UseCustomTrailVertexStreams", m_CustomTrailStreams);
-            w.Raw("m_TrailVertexStreams", FormatStreamHex(m_TrailVertexStreams));
+            w.Raw("m_TrailVertexStreams", !m_CustomTrailStreams && m_SerializedTrailVertexStreamsHex != null
+                ? m_SerializedTrailVertexStreamsHex
+                : FormatStreamHex(m_TrailVertexStreams));
             for (int i = 0; i < 4; i++)
             {
                 string suffix = i == 0 ? "" : i.ToString(global::System.Globalization.CultureInfo.InvariantCulture);
@@ -846,21 +864,37 @@ namespace UnityEngine
                 m_Meshes.Clear();
                 m_MeshWeightings.Clear();
             }
-            if (body.Bool("m_UseCustomVertexStreams") && body.Get("m_VertexStreams") is YNode streams && streams.Kind == YKind.Scalar)
+            m_CustomVertexStreams = body.Bool("m_UseCustomVertexStreams");
+            m_SerializedVertexStreamsHex = null;
+            if (body.Get("m_VertexStreams") is YNode streams && streams.Kind == YKind.Scalar)
             {
-                m_VertexStreams.Clear();
-                var hex = streams.Scalar;
-                for (int i = 0; i + 1 < hex.Length; i += 2)
-                    m_VertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
-                m_CustomVertexStreams = true;
+                if (m_CustomVertexStreams)
+                {
+                    m_VertexStreams.Clear();
+                    var hex = streams.Scalar;
+                    for (int i = 0; i + 1 < hex.Length; i += 2)
+                        m_VertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
+                }
+                else
+                {
+                    m_SerializedVertexStreamsHex = streams.Scalar;
+                }
             }
             m_CustomTrailStreams = body.Bool("m_UseCustomTrailVertexStreams");
-            if (m_CustomTrailStreams && body.Get("m_TrailVertexStreams") is YNode trailStreams && trailStreams.Kind == YKind.Scalar)
+            m_SerializedTrailVertexStreamsHex = null;
+            if (body.Get("m_TrailVertexStreams") is YNode trailStreams && trailStreams.Kind == YKind.Scalar)
             {
-                m_TrailVertexStreams.Clear();
-                var hex = trailStreams.Scalar;
-                for (int i = 0; i + 1 < hex.Length; i += 2)
-                    m_TrailVertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
+                if (m_CustomTrailStreams)
+                {
+                    m_TrailVertexStreams.Clear();
+                    var hex = trailStreams.Scalar;
+                    for (int i = 0; i + 1 < hex.Length; i += 2)
+                        m_TrailVertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
+                }
+                else
+                {
+                    m_SerializedTrailVertexStreamsHex = trailStreams.Scalar;
+                }
             }
         }
 
@@ -894,9 +928,11 @@ namespace UnityEngine
             m_VertexStreams.Clear();
             m_VertexStreams.AddRange(s.m_VertexStreams);
             m_CustomVertexStreams = s.m_CustomVertexStreams;
+            m_SerializedVertexStreamsHex = s.m_SerializedVertexStreamsHex;
             m_TrailVertexStreams.Clear();
             m_TrailVertexStreams.AddRange(s.m_TrailVertexStreams);
             m_CustomTrailStreams = s.m_CustomTrailStreams;
+            m_SerializedTrailVertexStreamsHex = s.m_SerializedTrailVertexStreamsHex;
         }
     }
 }

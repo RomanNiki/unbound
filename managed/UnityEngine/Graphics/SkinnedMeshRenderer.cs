@@ -497,6 +497,7 @@ namespace UnityEngine
             get => m_Mesh;
             set
             {
+                MissingReferences.Clear(this, "m_Mesh");
                 m_Mesh = value;
                 FitWeights();
                 RenderWorldNative.InvalidateDynamicSync();
@@ -1707,6 +1708,7 @@ namespace UnityEngine
             m_Deserialized = true;
             var mesh = body.Ref("m_Mesh");
             m_Mesh = mesh.IsNull ? null : resolver.Resolve(mesh, typeof(Mesh)) as Mesh;
+            MissingReferences.RecordOrClear(this, "m_Mesh", mesh, m_Mesh);
             var bones = new List<Transform>();
             foreach (var item in body.Get("m_Bones")?.Seq() ?? Array.Empty<YNode>())
             {
@@ -1736,7 +1738,7 @@ namespace UnityEngine
             w.Int("m_Quality", (int)m_Quality);
             w.Bool("m_UpdateWhenOffscreen", m_UpdateWhenOffscreen);
             w.Bool("m_SkinnedMotionVectors", m_SkinnedMotionVectors);
-            w.Ref("m_Mesh", m_Mesh);
+            w.Ref("m_Mesh", m_Mesh, missingOwner: this);
             w.RefList("m_Bones", m_Bones ?? Array.Empty<Transform>());
             w.Scalars("m_BlendShapeWeights", m_BlendShapeWeights.ConvertAll(Unbound.Runtime.UnityYamlWriter.Writer.Number));
             w.Ref("m_RootBone", m_RootBone);

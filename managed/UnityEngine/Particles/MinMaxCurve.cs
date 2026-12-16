@@ -139,6 +139,9 @@ namespace UnityEngine
             internal float minScalar;
             internal AnimationCurve maxCurve;
             internal AnimationCurve minCurve;
+            /// <summary>Inactive curves preserved from YAML for lossless round-trip serialization.</summary>
+            internal AnimationCurve serializedMaxCurve;
+            internal AnimationCurve serializedMinCurve;
             internal CurveRange range;
 
             internal static ModuleCurve Constant(float value, CurveRange range = CurveRange.Any)
@@ -245,6 +248,8 @@ namespace UnityEngine
                 minScalar = mode == ParticleSystemCurveMode.TwoConstants ? Bounded(value.constantMin) : Bounded(0f);
                 maxCurve = curves ? CurveOrOne(value.curveMax) : null;
                 minCurve = mode == ParticleSystemCurveMode.TwoCurves ? CurveOrOne(value.curveMin) : null;
+                serializedMaxCurve = null;
+                serializedMinCurve = null;
             }
 
             /// <summary>The <c>*Multiplier</c> shortcut: the stored scalar in every mode.</summary>
@@ -269,8 +274,12 @@ namespace UnityEngine
                 var c = this;
                 c.mode = (ParticleSystemCurveMode)node.Int("minMaxState");
                 c.scalar = c.Bounded(node.Float("scalar", scalar));
-                c.maxCurve = node.Get("maxCurve") is YNode max && max.Kind == YKind.Map ? BuiltinReaders.AnimationCurve(max) : null;
-                c.minCurve = node.Get("minCurve") is YNode min && min.Kind == YKind.Map ? BuiltinReaders.AnimationCurve(min) : null;
+                var readMax = node.Get("maxCurve") is YNode max && max.Kind == YKind.Map ? BuiltinReaders.AnimationCurve(max) : null;
+                var readMin = node.Get("minCurve") is YNode min && min.Kind == YKind.Map ? BuiltinReaders.AnimationCurve(min) : null;
+                c.maxCurve = readMax;
+                c.minCurve = readMin;
+                c.serializedMaxCurve = readMax;
+                c.serializedMinCurve = readMin;
                 float lower = node.Get("minScalar") != null ? node.Float("minScalar")
                     : c.minCurve != null && c.minCurve.length > 0 ? c.minCurve[0].value * node.Float("scalar", scalar) : 0f;
                 c.minScalar = c.Bounded(lower);

@@ -53,6 +53,9 @@ namespace UnityEngine
         /// <summary>The main streams were chosen (SetActiveVertexStreams or the serialized
         /// m_UseCustomVertexStreams); otherwise mesh particles take the mesh's own vertex layout.</summary>
         bool m_CustomVertexStreams;
+        /// <summary>Serialized hex streams preserved from YAML when custom streams are disabled.</summary>
+        string m_SerializedVertexStreamsHex;
+        string m_SerializedTrailVertexStreamsHex;
         static readonly List<ParticleSystemVertexStream> s_TrailUnlitStreams = new List<ParticleSystemVertexStream>
         { ParticleSystemVertexStream.Position, ParticleSystemVertexStream.Color, ParticleSystemVertexStream.UV };
         static readonly List<ParticleSystemVertexStream> s_TrailLitStreams = new List<ParticleSystemVertexStream>
@@ -208,6 +211,7 @@ namespace UnityEngine
             m_VertexStreams.Clear();
             if (streams != null) m_VertexStreams.AddRange(streams);
             m_CustomVertexStreams = true;
+            m_SerializedVertexStreamsHex = null;
             m_SettingsVersion++;
         }
 
@@ -221,6 +225,7 @@ namespace UnityEngine
         public void SetActiveTrailVertexStreams(List<ParticleSystemVertexStream> streams)
         {
             m_CustomTrailStreams = true;
+            m_SerializedTrailVertexStreamsHex = null;
             m_TrailVertexStreams.Clear();
             if (streams != null) m_TrailVertexStreams.AddRange(streams);
             m_SettingsVersion++;
