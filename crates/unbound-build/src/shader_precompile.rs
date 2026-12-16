@@ -1643,11 +1643,11 @@ SubShader {
             None,
             surf_shader.to_string(),
         )];
-        let (_entries, jobs) = build_bundle_entries_and_jobs(
+        let (_entries, jobs) = build_compile_jobs(
             &sources,
-            &HashMap::new(),
-            GraphicsDevice::Metal,
+            &BTreeMap::new(),
             "",
+            GraphicsDevice::Metal,
             false,
             false,
         );
