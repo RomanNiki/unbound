@@ -563,7 +563,7 @@ public static class ProbeRunner
             t.duration = duration;
             EditorUtility.SetDirty(controller);
         }
-        foreach (var (suffix, exitTime) in new[] { ("024", 0.24f), ("026", 0.26f), ("020", 0.2f), ("000", 0f), ("124", 1.24f) })
+        foreach (var (suffix, exitTime) in new[] { ("024", 0.24f), ("026", 0.26f), ("020", 0.2f), ("000", 0f), ("100", 1f), ("124", 1.24f) })
             Exit("HumanExit" + suffix, a, b, exitTime, 0.3f);
         Exit("HumanExit024Instant", a, b, 0.24f, 0f);
         Exit("HumanEmptyExit", null, a, 0.5f, 0.3f);

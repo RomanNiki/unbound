@@ -62,49 +62,6 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void BuiltinCameraEffectiveHdrHonorsActiveTierUseHdr()
-        {
-            var prevTier = Graphics.activeTier;
-            var go = new GameObject("TierHdrCam");
-            var cam = go.AddComponent<Camera>();
-            cam.allowHDR = true;
-            try
-            {
-                // Mobile default: all tiers disable HDR even when Camera.allowHDR is true.
-                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
-                Graphics.activeTier = GraphicsTier.Tier3;
-                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
-                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
-                Assert.False(FrameBuilder.s_StackNeeds[cam].Hdr);
-
-                // Control: enabling HDR on the active tier turns EffectiveAllowHDR and stack HDR on.
-                GraphicsSettings.SetActivePlatformTierHDR(false, true, false);
-                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
-                Graphics.activeTier = GraphicsTier.Tier2;
-                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
-                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
-                Assert.True(FrameBuilder.s_StackNeeds[cam].Hdr);
-
-                // Camera.allowHDR == false still disables HDR even when the tier allows it.
-                cam.allowHDR = false;
-                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
-
-                // Out-of-range activeTier clamps safely to [Tier1, Tier3].
-                cam.allowHDR = true;
-                GraphicsSettings.SetActivePlatformTierHDR(false, false, true);
-                Graphics.activeTier = (GraphicsTier)99;
-                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
-            }
-            finally
-            {
-                Graphics.activeTier = prevTier;
-                GraphicsSettings.SetActivePlatformTierHDR(true, true, true);
-                FrameBuilder.s_StackNeeds.Clear();
-                Object.DestroyImmediate(go);
-            }
-        }
-
-        [Fact]
         public void TheLightingDataAssetIsOneObjectPerAssetNamedAsItsFile()
         {
             Assert.Null(LightingDataAsset.Of(default));
@@ -281,6 +238,112 @@ namespace Unbound.Tests
                 SceneRegistry.Active = prevActive;
                 SceneRegistry.Forget(scene);
                 AssetDatabase.Invalidate();
+            }
+        }
+    }
+
+    [Collection("Frames")]
+    public sealed class BuiltinTierHdrTests
+    {
+        [Fact]
+        public void BuiltinCameraEffectiveHdrHonorsActiveTierUseHdr()
+        {
+            var prevTier = Graphics.activeTier;
+            var go = new GameObject("TierHdrCam");
+            var cam = go.AddComponent<Camera>();
+            cam.allowHDR = true;
+            try
+            {
+                // Mobile default: all tiers disable HDR even when Camera.allowHDR is true.
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
+                Graphics.activeTier = GraphicsTier.Tier3;
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
+                Assert.False(FrameBuilder.s_StackNeeds[cam].Hdr);
+
+                // Control: enabling HDR on the active tier turns EffectiveAllowHDR and stack HDR on.
+                GraphicsSettings.SetActivePlatformTierHDR(false, true, false);
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+                Graphics.activeTier = GraphicsTier.Tier2;
+                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
+                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
+                Assert.True(FrameBuilder.s_StackNeeds[cam].Hdr);
+
+                // Camera.allowHDR == false still disables HDR even when the tier allows it.
+                cam.allowHDR = false;
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+
+                // Out-of-range activeTier clamps safely to [Tier1, Tier3].
+                cam.allowHDR = true;
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, true);
+                Graphics.activeTier = (GraphicsTier)99;
+                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
+            }
+            finally
+            {
+                Graphics.activeTier = prevTier;
+                GraphicsSettings.SetActivePlatformTierHDR(true, true, true);
+                FrameBuilder.s_StackNeeds.Clear();
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void DeferredPathHonorsActiveTierUseHdr()
+        {
+            var prevTier = Graphics.activeTier;
+            var go = new GameObject("DeferredTierHdrCam");
+            var cam = go.AddComponent<Camera>();
+            cam.allowHDR = true;
+            cam.renderingPath = RenderingPath.DeferredShading;
+            var lightRt = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGB32);
+            var depthRt = new RenderTexture(8, 8, 24, RenderTextureFormat.Depth);
+            try
+            {
+                byte[] HdrEnablePattern()
+                {
+                    // Resolve the stream-local string ID inside the current GfxStream epoch, after
+                    // RenderDeferredOpaque has emitted commands into GfxStream.Recorded.
+                    uint hdrKeywordId = GfxStream.InternStringForNative("UNITY_HDR_ON");
+                    byte[] pattern = new byte[6];
+                    pattern[0] = 8; // GfxStream.KeywordOp
+                    BitConverter.TryWriteBytes(pattern.AsSpan(1, 4), hdrKeywordId);
+                    pattern[5] = 1;
+                    return pattern;
+                }
+
+                var ctx = new FrameBuilder.CameraContext
+                {
+                    View = Matrix4x4.identity,
+                    Projection = Matrix4x4.identity,
+                    NearClip = 0.1f,
+                    FarClip = 100f,
+                };
+                var vp = new Rect(0, 0, 8, 8);
+                ulong depthHandle = TextureHandles.Of(depthRt);
+
+                Graphics.activeTier = GraphicsTier.Tier3;
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
+                GfxStream.Flush();
+                FrameBuilder.RenderDeferredOpaque(cam, ctx, lightRt, depthRt, depthHandle, vp, 0);
+                Assert.Equal(-1, GfxStream.Recorded.IndexOf(HdrEnablePattern()));
+                GfxStream.Flush();
+
+                // Control: enabling active-tier HDR enables UNITY_HDR_ON in the deferred pass.
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, true);
+                GfxStream.Flush();
+                FrameBuilder.RenderDeferredOpaque(cam, ctx, lightRt, depthRt, depthHandle, vp, 0);
+                Assert.True(GfxStream.Recorded.IndexOf(HdrEnablePattern()) >= 0);
+                GfxStream.Flush();
+            }
+            finally
+            {
+                GfxStream.Flush();
+                Graphics.activeTier = prevTier;
+                GraphicsSettings.SetActivePlatformTierHDR(true, true, true);
+                Object.DestroyImmediate(lightRt);
+                Object.DestroyImmediate(depthRt);
+                Object.DestroyImmediate(go);
             }
         }
     }

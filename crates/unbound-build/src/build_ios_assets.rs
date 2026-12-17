@@ -1193,9 +1193,18 @@ fn stage_ios_project_settings(
         tags: project.settings.tags.clone(),
         layers: project.settings.layers.clone(),
         tier_use_hdr: [
-            project.settings.tier_settings(4, 0).hdr,
-            project.settings.tier_settings(4, 1).hdr,
-            project.settings.tier_settings(4, 2).hdr,
+            project
+                .settings
+                .tier_settings(i64::from(crate::execute_method::BUILD_TARGET_GROUP_IOS), 0)
+                .hdr,
+            project
+                .settings
+                .tier_settings(i64::from(crate::execute_method::BUILD_TARGET_GROUP_IOS), 1)
+                .hdr,
+            project
+                .settings
+                .tier_settings(i64::from(crate::execute_method::BUILD_TARGET_GROUP_IOS), 2)
+                .hdr,
         ],
         ..Default::default()
     };

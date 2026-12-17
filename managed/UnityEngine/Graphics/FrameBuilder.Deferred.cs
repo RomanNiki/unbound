@@ -111,7 +111,7 @@ namespace Unbound.Runtime
         /// <param name="depthAttachment">The depth and stencil the passes draw with: <paramref name="depth"/>'s,
         /// or an LDR camera's target's own (then <paramref name="depth"/> takes a copy of it after the
         /// G-buffer, which the shadows and lights sample).</param>
-        static int RenderDeferredOpaque(Camera camera, CameraContext context, RenderTexture light, RenderTexture depth, ulong depthAttachment, Rect viewport, int opaqueCount)
+        internal static int RenderDeferredOpaque(Camera camera, CameraContext context, RenderTexture light, RenderTexture depth, ulong depthAttachment, Rect viewport, int opaqueCount)
         {
             int width = (int)viewport.width, height = (int)viewport.height;
             // Draws with a Deferred pass first, in their order.
@@ -128,7 +128,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < forward.Count; i++) s_Items[deferred.Count + i] = forward[i];
 
             // HDR: the lights add into the camera's target; LDR: a light buffer of their own.
-            bool hdr = camera.allowHDR;
+            bool hdr = EffectiveAllowHDR(camera);
             var gbuffer0 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
             var gbuffer1 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
             var gbuffer2 = Temporary(TenBit(width, height));

@@ -349,6 +349,11 @@ public partial class HumanoidProbe : MonoBehaviour
     {
         foreach (var suffix in new[] { "024", "026", "020", "000", "124", "024Instant" })
             Guarded("exit" + suffix, () => PlayFirst("exit" + suffix, "HumanA", "HumanExit" + suffix));
+        // Exit time 1 recurs per cycle (crossing 2.0 when started at 1.5); > 1 (1.24) is one-shot.
+        Guarded("exit100Late", () => PlayFirst("exit100Late", "HumanA", "HumanExit100",
+            (animator, step) => { if (step == 0) animator.Play("A", 0, 1.5f); }));
+        Guarded("exit124Late", () => PlayFirst("exit124Late", "HumanA", "HumanExit124",
+            (animator, step) => { if (step == 0) animator.Play("A", 0, 1.5f); }));
         Action<Animator, int> At5(Action<Animator> call) => (animator, step) => { if (step == 5) call(animator); };
         Guarded("crossFade", () => PlayFirst("crossFade", "HumanA", "HumanTwoStates", At5(animator => animator.CrossFade("B", 0.3f))));
         Guarded("crossFadeFixed", () => PlayFirst("crossFadeFixed", "HumanA", "HumanTwoStates",

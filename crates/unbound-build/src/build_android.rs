@@ -1094,9 +1094,24 @@ pub(crate) fn build_android_with_runtime(
         transparency_sort_mode: project_runtime_settings.transparency_sort_mode,
         transparency_sort_axis: project_runtime_settings.transparency_sort_axis,
         tier_use_hdr: [
-            settings.tier_settings(7, 0).hdr,
-            settings.tier_settings(7, 1).hdr,
-            settings.tier_settings(7, 2).hdr,
+            settings
+                .tier_settings(
+                    i64::from(crate::execute_method::BUILD_TARGET_GROUP_ANDROID),
+                    0,
+                )
+                .hdr,
+            settings
+                .tier_settings(
+                    i64::from(crate::execute_method::BUILD_TARGET_GROUP_ANDROID),
+                    1,
+                )
+                .hdr,
+            settings
+                .tier_settings(
+                    i64::from(crate::execute_method::BUILD_TARGET_GROUP_ANDROID),
+                    2,
+                )
+                .hdr,
         ],
         shader_headers,
     };

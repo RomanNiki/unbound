@@ -8820,7 +8820,13 @@ namespace Unbound.Runtime
                         uint aSub = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
                         uint bSub = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;
                         c = aSub.CompareTo(bSub);
-                        return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+                        if (c != 0) return c;
+                        if (!noDist)
+                        {
+                            c = a.Distance.CompareTo(b.Distance);
+                            if (c != 0) return c;
+                        }
+                        return a.Sequence.CompareTo(b.Sequence);
                     }
                     return CompareTransparent(a, b);
                 });

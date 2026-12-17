@@ -69,8 +69,8 @@ namespace UnityEngine.Rendering
         static readonly bool[] s_TierUseHDR = { true, true, true };
 
         /// <summary>Whether the active graphics tier enables HDR rendering for Built-in RP cameras
-        /// (<c>TierSettings.hdr</c>; Unity 6000.0 defaults to <c>true</c> on Desktop Tier1/Tier3 and
-        /// <c>false</c> on Android/iOS tiers unless overridden in <c>GraphicsSettings.asset</c>).</summary>
+        /// (<c>TierSettings.hdr</c>; Unity 6000.0 defaults to <c>true</c> on Desktop 3D Tier1..Tier3
+        /// and <c>false</c> on Android/iOS tiers unless overridden in <c>GraphicsSettings.asset</c>).</summary>
         internal static bool ActiveTierUseHDR
         {
             get

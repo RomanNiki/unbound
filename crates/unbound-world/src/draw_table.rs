@@ -1152,11 +1152,17 @@ fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: 
     let c = a
         .shader_id
         .cmp(&b.shader_id)
-        .then_with(|| a.state_mat.cmp(&b.state_mat))
+        .then_with(|| (a.state_mat as u32).cmp(&(b.state_mat as u32)))
         .then_with(|| a.mesh.cmp(&b.mesh))
         .then_with(|| a.submesh_or_index_start.cmp(&b.submesh_or_index_start));
     if c != Ordering::Equal {
         return c;
+    }
+    if !no_dist {
+        let c = cmp_f32_csharp(a.distance, b.distance);
+        if c != Ordering::Equal {
+            return c;
+        }
     }
     a.sequence.cmp(&b.sequence)
 }
@@ -2913,6 +2919,197 @@ fn sort_ungrouped_transparent_subset_append(
     true
 }
 
+/// Sorts an opaque built-in camera subset by `compare_builtin_camera_opaque` and appends to
+/// `scratch.keys_out`. Returns `false` if duplicate sequence numbers require `FallbackIntrosort`.
+fn sort_builtin_camera_opaque_subset_append(
+    keys: &[NativeSortKey],
+    subset: &mut Vec<u32>,
+    no_dist: bool,
+    scratch: &mut SortScratch,
+) -> bool {
+    let n = subset.len();
+    if n <= RADIX_SMALL_THRESHOLD {
+        if presort_subset_by_sequence(keys, subset, scratch) {
+            return false;
+        }
+        let start = scratch.keys_out.len();
+        for &idx in subset.iter() {
+            scratch.keys_out.push(keys[idx as usize]);
+        }
+        introsort_by(&mut scratch.keys_out[start..], &|a, b| {
+            compare_builtin_camera_opaque(a, b, no_dist)
+        });
+        return true;
+    }
+
+    let f = &keys[subset[0] as usize];
+    let mut min_q = i32_to_u32_asc(f.queue);
+    let mut max_q = min_q;
+    let mut min_qd = if no_dist {
+        0u32
+    } else {
+        i32_to_u32_asc(quantize_opaque_distance(f.distance))
+    };
+    let mut max_qd = min_qd;
+    let mut min_sh = f.shader_id;
+    let mut max_sh = min_sh;
+    let mut min_mat = f.state_mat as u32;
+    let mut max_mat = min_mat;
+    let mut min_mesh = f.mesh;
+    let mut max_mesh = min_mesh;
+    let mut min_sub = f.submesh_or_index_start;
+    let mut max_sub = min_sub;
+    let mut min_ed = if no_dist {
+        0u32
+    } else {
+        f32_to_u32_asc(f.distance)
+    };
+    let mut max_ed = min_ed;
+
+    let mut seq_strict = true;
+    let mut prev_seq = f.sequence;
+    for &idx in &subset[1..] {
+        let k = &keys[idx as usize];
+        let q = i32_to_u32_asc(k.queue);
+        let qd = if no_dist {
+            0u32
+        } else {
+            i32_to_u32_asc(quantize_opaque_distance(k.distance))
+        };
+        let ed = if no_dist {
+            0u32
+        } else {
+            f32_to_u32_asc(k.distance)
+        };
+        let mat = k.state_mat as u32;
+        min_q = min_q.min(q);
+        max_q = max_q.max(q);
+        min_qd = min_qd.min(qd);
+        max_qd = max_qd.max(qd);
+        min_sh = min_sh.min(k.shader_id);
+        max_sh = max_sh.max(k.shader_id);
+        min_mat = min_mat.min(mat);
+        max_mat = max_mat.max(mat);
+        min_mesh = min_mesh.min(k.mesh);
+        max_mesh = max_mesh.max(k.mesh);
+        min_sub = min_sub.min(k.submesh_or_index_start);
+        max_sub = max_sub.max(k.submesh_or_index_start);
+        min_ed = min_ed.min(ed);
+        max_ed = max_ed.max(ed);
+        if k.sequence <= prev_seq {
+            seq_strict = false;
+        }
+        prev_seq = k.sequence;
+    }
+
+    if !seq_strict && presort_subset_by_sequence(keys, subset, scratch) {
+        return false;
+    }
+
+    let b_q = bits_for_u32_span(max_q - min_q);
+    let b_qd = bits_for_u32_span(max_qd - min_qd);
+    let b_sh = bits_for_u32_span(max_sh - min_sh);
+    let b_mat = bits_for_u32_span(max_mat - min_mat);
+    let b_mesh = bits_for_u64_span(max_mesh - min_mesh);
+    let b_sub = bits_for_u32_span(max_sub - min_sub);
+    let b_ed = bits_for_u32_span(max_ed - min_ed);
+    let total_bits = b_q + b_qd + b_sh + b_mat + b_mesh + b_sub + b_ed;
+
+    if total_bits == 0 {
+        for &idx in subset.iter() {
+            scratch.keys_out.push(keys[idx as usize]);
+        }
+        return true;
+    }
+
+    if total_bits <= 31 {
+        let in_b = build_and_radix_sort_key32(subset, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let qd = if no_dist {
+                0u32
+            } else {
+                i32_to_u32_asc(quantize_opaque_distance(k.distance))
+            };
+            let ed = if no_dist {
+                0u32
+            } else {
+                f32_to_u32_asc(k.distance)
+            };
+            let mut acc = i32_to_u32_asc(k.queue) - min_q;
+            acc = (acc << b_qd) | (qd - min_qd);
+            acc = (acc << b_sh) | (k.shader_id - min_sh);
+            acc = (acc << b_mat) | (k.state_mat as u32 - min_mat);
+            acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u32);
+            acc = (acc << b_sub) | (k.submesh_or_index_start - min_sub);
+            acc = (acc << b_ed) | (ed - min_ed);
+            acc
+        });
+        append_key32_to_out(keys, scratch, n, in_b);
+        return true;
+    }
+
+    if total_bits <= 64 {
+        let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let qd = if no_dist {
+                0u32
+            } else {
+                i32_to_u32_asc(quantize_opaque_distance(k.distance))
+            };
+            let ed = if no_dist {
+                0u32
+            } else {
+                f32_to_u32_asc(k.distance)
+            };
+            let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u64;
+            acc = (acc << b_qd) | ((qd - min_qd) as u64);
+            acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
+            acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u64);
+            acc = acc.checked_shl(b_mesh).unwrap_or(0) | (k.mesh - min_mesh);
+            acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u64);
+            acc = (acc << b_ed) | ((ed - min_ed) as u64);
+            acc
+        });
+        append_key64_to_out(keys, scratch, n, in_b);
+        return true;
+    }
+
+    if total_bits <= 128 {
+        let in_b = build_and_radix_sort_key128(subset, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let qd = if no_dist {
+                0u32
+            } else {
+                i32_to_u32_asc(quantize_opaque_distance(k.distance))
+            };
+            let ed = if no_dist {
+                0u32
+            } else {
+                f32_to_u32_asc(k.distance)
+            };
+            let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u128;
+            acc = (acc << b_qd) | ((qd - min_qd) as u128);
+            acc = (acc << b_sh) | ((k.shader_id - min_sh) as u128);
+            acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u128);
+            acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u128);
+            acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u128);
+            acc = (acc << b_ed) | ((ed - min_ed) as u128);
+            (acc as u64, (acc >> 64) as u64)
+        });
+        append_key128_to_out(keys, scratch, n, in_b);
+        return true;
+    }
+
+    let start = scratch.keys_out.len();
+    for &idx in subset.iter() {
+        scratch.keys_out.push(keys[idx as usize]);
+    }
+    introsort_by(&mut scratch.keys_out[start..], &|a, b| {
+        compare_builtin_camera_opaque(a, b, no_dist)
+    });
+    true
+}
+
 /// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out`.
 fn sort_builtin_camera_to_out(
     keys: &[NativeSortKey],
@@ -2942,16 +3139,16 @@ fn sort_builtin_camera_to_out(
     scratch.keys_out.clear();
     scratch.keys_out.reserve(n);
 
-    // 1. Opaque partition: `compare_builtin_camera_opaque`.
+    // 1. Opaque partition: `compare_builtin_camera_opaque` via fused radix fast path.
     if opaque_n == 1 {
         scratch.keys_out.push(keys[scratch.idx_a[0] as usize]);
     } else if opaque_n > 1 {
-        for &idx in &scratch.idx_a {
-            scratch.keys_out.push(keys[idx as usize]);
+        let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
+        let ok = sort_builtin_camera_opaque_subset_append(keys, &mut opaque_idx, no_dist, scratch);
+        scratch.idx_a = opaque_idx;
+        if !ok {
+            return SortOutcome::FallbackIntrosort;
         }
-        introsort_by(&mut scratch.keys_out[..opaque_n], &|a, b| {
-            compare_builtin_camera_opaque(a, b, no_dist)
-        });
     }
 
     // 2. Transparent partition: `compare_transparent`.
@@ -7877,18 +8074,56 @@ mod tests {
             vec![2, 1]
         );
 
-        // Verify introsort reference matches fast path for skewed partitions under NoDistanceSort.
+        // Verify introsort reference matches radix fast path for large opaque partitions across
+        // FrontToBack and NoDistanceSort, duplicate sequences, and mirrored state_mat bit 32.
         let mut rng = Lcg(0x5eed_cafe_1234_5678);
-        let mut skewed = make_fuzz_keys(&mut rng, 205, false, true, true, false);
-        for (i, k) in skewed.iter_mut().enumerate() {
-            k.queue = if i < 200 { 2000 } else { 3000 };
+        for &crit in &[SORT_MODE_BUILTIN_CAMERA, crit_no_dist] {
+            for &dup_seq in &[false, true] {
+                let mut skewed = make_fuzz_keys(&mut rng, 520, dup_seq, true, true, false);
+                for (i, k) in skewed.iter_mut().enumerate() {
+                    k.queue = if i < 500 { 2000 } else { 3000 };
+                    if i % 3 == 0 {
+                        // Set key_mirrored bit 32 to verify it never shifts the opaque sort bucket.
+                        k.state_mat |= 1u64 << 32;
+                    }
+                }
+                let mut skewed_exp = skewed.clone();
+                sort_keys_introsort(&mut skewed_exp, &[], crit);
+                sort_keys_vec_with_scratch(&mut skewed, &[], crit, &mut scratch);
+                assert_eq!(
+                    skewed.iter().map(|k| k.index).collect::<Vec<_>>(),
+                    skewed_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+                );
+            }
         }
-        let mut skewed_exp = skewed.clone();
-        sort_keys_introsort(&mut skewed_exp, &[], crit_no_dist);
-        sort_keys_vec_with_scratch(&mut skewed, &[], crit_no_dist, &mut scratch);
+
+        // Control: bit 32 (key_mirrored) in state_mat must not change opaque sort order.
+        let mut mirrored = vec![
+            NativeSortKey {
+                queue: 2000,
+                distance: 10.0,
+                shader_id: 10,
+                state_mat: 100 | (1u64 << 32),
+                mesh: 1,
+                sequence: 1,
+                index: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2000,
+                distance: 10.0,
+                shader_id: 10,
+                state_mat: 200,
+                mesh: 1,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        sort_keys_vec_with_scratch(&mut mirrored, &[], SORT_MODE_BUILTIN_CAMERA, &mut scratch);
         assert_eq!(
-            skewed.iter().map(|k| k.index).collect::<Vec<_>>(),
-            skewed_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+            mirrored.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![1, 2]
         );
     }
 }

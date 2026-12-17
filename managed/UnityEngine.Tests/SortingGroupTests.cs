@@ -162,6 +162,12 @@ namespace UnityEngine.Tests
                 FrameBuilder.SortForCamera(diffBucketNoDist, UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort);
                 Assert.Equal('E', (char)diffBucketNoDist[0].Color.r);
                 Assert.Equal('L', (char)diffBucketNoDist[1].Color.r);
+
+                Assert.Equal(RenderWorldNative.SortModeBuiltinCamera, FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.Default));
+                Assert.Equal(RenderWorldNative.SortModeBuiltinCamera, FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.FrontToBack));
+                Assert.Equal(
+                    RenderWorldNative.SortModeBuiltinCamera | RenderWorldNative.SortModeBuiltinNoDistanceSort,
+                    FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort));
             }
             finally
             {
