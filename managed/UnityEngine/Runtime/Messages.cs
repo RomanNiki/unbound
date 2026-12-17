@@ -48,9 +48,12 @@ namespace Unbound.Runtime
 
         /// <summary>Calls OnValidate, as the Editor does on a loaded asset's behaviours and scriptable
         /// objects and on an added component (after its OnEnable): measured in
-        /// tests/projects/lifecycle. An exception is logged, as Unity logs it.</summary>
+        /// tests/projects/lifecycle. Unity documents OnValidate as Editor-only
+        /// (https://docs.unity3d.com/6000.0/Documentation/ScriptReference/MonoBehaviour.OnValidate.html),
+        /// so standalone/mobile player builds never invoke it. An exception is logged, as Unity logs it.</summary>
         internal static void Validate(UnityEngine.Object target)
         {
+            if (!Application.isEditor) return;
             if (!(target is MonoBehaviour) && !(target is ScriptableObject)) return;
             var method = s_OnValidate.GetOrAdd(target.GetType(), t => Find(t, "OnValidate", Type.EmptyTypes));
             if (method == null) return;

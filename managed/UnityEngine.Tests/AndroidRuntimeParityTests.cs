@@ -845,5 +845,56 @@ public static class HashShimProbe
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+        [Fact]
+        public void Application_InternetReachability_UsesProviderOverride()
+        {
+            var prev = Application.InternetReachabilityProvider;
+            try
+            {
+                Application.InternetReachabilityProvider = () => NetworkReachability.NotReachable;
+                Assert.Equal(NetworkReachability.NotReachable, Application.internetReachability);
+                Application.InternetReachabilityProvider = () => NetworkReachability.ReachableViaCarrierDataNetwork;
+                Assert.Equal(NetworkReachability.ReachableViaCarrierDataNetwork, Application.internetReachability);
+            }
+            finally
+            {
+                Application.InternetReachabilityProvider = prev;
+            }
+        }
+
+        [Fact]
+        public void ScriptMessages_Validate_SkippedInStandalonePlayerAndRunsInEditor()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var so = ScriptableObject.CreateInstance<OnValidateProbeSo>();
+            try
+            {
+                // Control: Editor mode invokes OnValidate.
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(Application.isEditor);
+                ScriptMessages.Validate(so);
+                Assert.Equal(1, so.ValidateCount);
+
+                // Standalone Android player: Editor-only OnValidate must not run.
+                ProjectInfo.IsAndroidPlayer = true;
+                Assert.False(Application.isEditor);
+                ScriptMessages.Validate(so);
+                Assert.Equal(1, so.ValidateCount);
+            }
+            finally
+            {
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                UnityEngine.Object.DestroyImmediate(so);
+            }
+        }
+
+        sealed class OnValidateProbeSo : ScriptableObject
+        {
+            public int ValidateCount;
+            void OnValidate() => ValidateCount++;
+        }
     }
 }
