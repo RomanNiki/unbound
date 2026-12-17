@@ -8,6 +8,9 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.Rect;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -518,6 +521,45 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         String action = intent.getAction();
         Uri data = intent.getData();
         nativeOnNewIntent(action != null ? action : "", data != null ? data.toString() : "");
+    }
+
+    /**
+     * Queries Android ConnectivityManager for Unity's Application.internetReachability enum:
+     * 0 = NotReachable, 1 = ReachableViaCarrierDataNetwork, 2 = ReachableViaLocalAreaNetwork.
+     */
+    public int getInternetReachability() {
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return 0;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = cm.getActiveNetwork();
+                if (active == null) {
+                    return 0;
+                }
+                NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps == null
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return 0;
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    return 2;
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    return 1;
+                }
+                return 2;
+            }
+            return 2;
+        } catch (SecurityException ignored) {
+            // App manifest omitted ACCESS_NETWORK_STATE; fall back to reachable.
+            return 2;
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     private static native void nativeSetActivity(Activity activity, ClassLoader classLoader);
