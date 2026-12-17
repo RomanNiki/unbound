@@ -23,6 +23,7 @@ lzma-rs = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 texture2ddecoder = "0.1"
+ttf-parser = "0.25"
 unbound-yaml.workspace = true
 
 [features]

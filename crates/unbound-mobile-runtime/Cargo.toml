@@ -9,10 +9,12 @@ description = "Shared platform-neutral mobile engine runtime (software audio mix
 ab_glyph = "0.2"
 anyhow.workspace = true
 libc = "0.2"
+png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "aiff"] }
 tracing.workspace = true
+ttf-parser = "0.25"
 unbound-audio.workspace = true
 unbound-bundle.workspace = true
 unbound-scene.workspace = true

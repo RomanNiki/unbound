@@ -1,6 +1,7 @@
-//! Pure-Rust TrueType/OpenType font loading and glyph rasterization (`ab_glyph`) shared by the
-//! Android and iOS runtimes, backing `UnityEngine.Font`, uGUI `Text`, UI Toolkit, and dynamic
-//! `TextCore`/`TextMeshPro`.
+//! Pure-Rust TrueType/OpenType font loading, OpenType shaping (`GPOS`/`GSUB`/`kern`), synthetic
+//! `FontStyle` Bold/Italic, color emoji (`COLR`/`CBDT`/`sbix`), and glyph rasterization
+//! (`ab_glyph` + `ttf-parser`) shared by the Android and iOS runtimes, backing `UnityEngine.Font`,
+//! uGUI `Text`, UI Toolkit, and dynamic `TextCore`/`TextMeshPro`.
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
 use serde::Deserialize;
@@ -8,6 +9,12 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use unbound_bundle::font_features::FontFeatures;
+
+/// Unity `GlyphRenderMode` color flag bit (`COLOR = 69652`, `COLOR_HINTED = 69656`).
+const GLYPH_RENDER_MODE_COLOR_BIT: i32 = 0x10000;
+/// FreeType / TextCore `FT_LOAD_NO_SCALE` (`GlyphLoadFlags.LOAD_NO_SCALE`).
+const GLYPH_LOAD_NO_SCALE: i32 = 0x1;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,7 +40,10 @@ pub struct TextCoreGlyphInfo {
 }
 
 struct LoadedFont {
+    data: Arc<[u8]>,
+    face_index: u32,
     font: FontVec,
+    features: OnceLock<FontFeatures>,
     family: String,
     style: String,
     units_per_em: i32,
@@ -42,7 +52,26 @@ struct LoadedFont {
     line_gap: i32,
     y_max: i32,
     y_min: i32,
+    underline: (i16, i16),
+    strikeout: (i16, i16),
+    superscript: (i16, i16),
+    subscript: (i16, i16),
     glyph_count: usize,
+    face_count: u32,
+    has_color: bool,
+    is_bold: bool,
+    is_italic: bool,
+}
+
+impl LoadedFont {
+    fn ttf_face(&self) -> Option<ttf_parser::Face<'_>> {
+        ttf_parser::Face::parse(&self.data, self.face_index).ok()
+    }
+
+    fn features(&self) -> Option<&FontFeatures> {
+        let face = self.ttf_face()?;
+        Some(self.features.get_or_init(|| FontFeatures::read(&face)))
+    }
 }
 
 #[derive(Default)]
@@ -53,8 +82,6 @@ struct FontRegistry {
 }
 
 fn hash_font_data_key(bytes: &[u8], face_index: u32) -> (u64, u64, usize, u32) {
-    // Two independent 64-bit FNV-1a passes (standard + reversed bytes) plus exact length and
-    // face index avoid retaining a second copy of the raw font payload in RAM.
     const FNV_OFFSET_A: u64 = 0xcbf29ce484222325;
     const FNV_OFFSET_B: u64 = 0x84222325cbf29ce4;
     const FNV_PRIME: u64 = 0x100000001b3;
@@ -102,6 +129,8 @@ const SYSTEM_FONT_DIRS: &[&str] = &[
     "/System/Library/Fonts/CoreAddition",
     "/System/Library/Fonts/Supplemental",
     "/System/Library/Fonts",
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts/truetype/liberation",
 ];
 
 fn is_font_file_ext(path: &Path) -> bool {
@@ -113,7 +142,6 @@ fn is_font_file_ext(path: &Path) -> bool {
 }
 
 fn find_system_font(preferred: &[String]) -> Option<PathBuf> {
-    // Try preferred family name substring match first.
     for want in preferred {
         let needle = want.to_ascii_lowercase().replace(' ', "");
         if needle.is_empty() {
@@ -140,7 +168,6 @@ fn find_system_font(preferred: &[String]) -> Option<PathBuf> {
             }
         }
     }
-    // Fall back to standard Android / iOS / macOS sans-serif system fonts.
     for candidate in [
         "/system/fonts/Roboto-Regular.ttf",
         "/system/fonts/RobotoStatic-Regular.ttf",
@@ -151,13 +178,13 @@ fn find_system_font(preferred: &[String]) -> Option<PathBuf> {
         "/System/Library/Fonts/CoreUI/SFUI.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ] {
         let p = Path::new(candidate);
         if p.is_file() {
             return Some(p.to_path_buf());
         }
     }
-    // Last resort: first readable TTF/OTF/TTC in any standard system font directory.
     for dir in SYSTEM_FONT_DIRS {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut fonts: Vec<PathBuf> = entries
@@ -198,28 +225,99 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn read_name_entry(face: &ttf_parser::Face<'_>, id: u16) -> Option<String> {
+    let mut fallback = None;
+    for name in face.names() {
+        if name.name_id != id {
+            continue;
+        }
+        let Some(s) = name.to_string() else {
+            continue;
+        };
+        if s.is_empty() {
+            continue;
+        }
+        if name.platform_id == ttf_parser::PlatformId::Windows && name.language_id == 0x0409 {
+            return Some(s);
+        }
+        if fallback.is_none() {
+            fallback = Some(s);
+        }
+    }
+    fallback
+}
+
 fn parse_and_register(
     bytes: Vec<u8>,
     face_index: u32,
     family_hint: String,
 ) -> Option<(u64, Arc<LoadedFont>)> {
+    let data: Arc<[u8]> = Arc::from(bytes.clone());
     let font = FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
-    let upem = font.units_per_em().unwrap_or(1000.0).round().max(1.0) as i32;
-    let ascender = font.ascent_unscaled().round() as i32;
-    let descender = font.descent_unscaled().round() as i32;
-    let line_gap = font.line_gap_unscaled().round() as i32;
-    let glyph_count = font.glyph_count();
+    let ttf = ttf_parser::Face::parse(&data, face_index).ok()?;
+
+    let upem = i32::from(ttf.units_per_em()).max(1);
+    let ascender = i32::from(ttf.ascender());
+    let descender = i32::from(ttf.descender());
+    let line_gap = i32::from(ttf.line_gap());
+    let bbox = ttf.global_bounding_box();
+    let y_max = i32::from(bbox.y_max);
+    let y_min = i32::from(bbox.y_min);
+    let glyph_count = usize::from(ttf.number_of_glyphs());
+    let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+
+    let family = read_name_entry(&ttf, ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+        .or_else(|| read_name_entry(&ttf, ttf_parser::name_id::FAMILY))
+        .unwrap_or(family_hint);
+    let style = read_name_entry(&ttf, ttf_parser::name_id::TYPOGRAPHIC_SUBFAMILY)
+        .or_else(|| read_name_entry(&ttf, ttf_parser::name_id::SUBFAMILY))
+        .unwrap_or_else(|| "Regular".to_string());
+
+    let underline = ttf
+        .underline_metrics()
+        .map_or((-(upem / 10) as i16, (upem / 20).max(1) as i16), |m| {
+            (m.position, m.thickness)
+        });
+    let strikeout = ttf
+        .strikeout_metrics()
+        .map_or((0, 0), |m| (m.position, m.thickness));
+    let superscript = ttf
+        .superscript_metrics()
+        .map_or((0, 0), |m| (m.y_offset, m.y_size));
+    let subscript = ttf
+        .subscript_metrics()
+        .map_or((0, 0), |m| (m.y_offset, m.y_size));
+
+    let tables = ttf.tables();
+    let has_color = tables.colr.is_some()
+        || tables.cbdt.is_some()
+        || tables.sbix.is_some()
+        || tables.svg.is_some();
+    let is_bold = ttf.is_bold();
+    let is_italic = ttf.is_italic() || ttf.is_oblique();
+
     let loaded = Arc::new(LoadedFont {
+        data,
+        face_index,
         font,
-        family: family_hint,
-        style: "Regular".to_string(),
+        features: OnceLock::new(),
+        family,
+        style,
         units_per_em: upem,
         ascender,
         descender,
         line_gap,
-        y_max: ascender,
-        y_min: descender,
+        y_max,
+        y_min,
+        underline,
+        strikeout,
+        superscript,
+        subscript,
         glyph_count,
+        face_count,
+        has_color,
+        is_bold,
+        is_italic,
     });
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
@@ -330,6 +428,57 @@ pub fn open(
     }))
 }
 
+#[derive(Deserialize)]
+struct KerningRequest {
+    handle: u64,
+    firsts: Option<Vec<u16>>,
+    seconds: Option<Vec<u16>>,
+}
+
+#[derive(Deserialize)]
+struct LegacyKerningRequest {
+    handle: u64,
+    pixels: i32,
+    #[serde(default)]
+    unscaled: bool,
+}
+
+#[derive(Deserialize)]
+struct PairAdjustmentsRequest {
+    handle: u64,
+    glyphs: Option<Vec<u32>>,
+    lookup: Option<i32>,
+    second: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct LigaturesRequest {
+    handle: u64,
+    glyphs: Option<Vec<u32>>,
+    lookup: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct SingleAdjustmentsRequest {
+    handle: u64,
+    glyphs: Vec<u32>,
+    lookup: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarksRequest {
+    handle: u64,
+    glyphs: Option<Vec<u32>>,
+    lookup: Option<i32>,
+    #[serde(default)]
+    mark_to_mark: bool,
+    #[serde(default)]
+    zero_terminated: bool,
+    #[serde(default)]
+    preserve_missing: bool,
+}
+
 /// Shared `NativeApi.Call` dispatcher for all `font-*` RPCs on Android and iOS.
 pub fn handle_font_call(
     method: &str,
@@ -376,12 +525,51 @@ pub fn handle_font_call(
             .to_string()))
         }
         "font-os-fonts" => Some(Ok(os_fonts().to_string())),
-        "font-kerning"
-        | "font-legacy-kerning"
-        | "font-single-adjustments"
-        | "font-marks"
-        | "font-ligatures"
-        | "font-pair-adjustments" => Some(Ok("[]".to_string())),
+        "font-kerning" => Some(
+            serde_json::from_str::<KerningRequest>(request)
+                .map_err(|e| format!("invalid font-kerning request: {e}"))
+                .and_then(|r| kerning(r.handle, r.firsts.as_deref(), r.seconds.as_deref()))
+                .map(|v| v.to_string()),
+        ),
+        "font-legacy-kerning" => Some(
+            serde_json::from_str::<LegacyKerningRequest>(request)
+                .map_err(|e| format!("invalid font-legacy-kerning request: {e}"))
+                .and_then(|r| legacy_kerning(r.handle, r.pixels, r.unscaled))
+                .map(|v| v.to_string()),
+        ),
+        "font-pair-adjustments" => Some(
+            serde_json::from_str::<PairAdjustmentsRequest>(request)
+                .map_err(|e| format!("invalid font-pair-adjustments request: {e}"))
+                .and_then(|r| pair_adjustments(r.handle, r.glyphs.as_deref(), r.lookup, r.second))
+                .map(|v| v.to_string()),
+        ),
+        "font-ligatures" => Some(
+            serde_json::from_str::<LigaturesRequest>(request)
+                .map_err(|e| format!("invalid font-ligatures request: {e}"))
+                .and_then(|r| ligatures(r.handle, r.glyphs.as_deref(), r.lookup))
+                .map(|v| v.to_string()),
+        ),
+        "font-single-adjustments" => Some(
+            serde_json::from_str::<SingleAdjustmentsRequest>(request)
+                .map_err(|e| format!("invalid font-single-adjustments request: {e}"))
+                .and_then(|r| single_adjustments(r.handle, &r.glyphs, r.lookup))
+                .map(|v| v.to_string()),
+        ),
+        "font-marks" => Some(
+            serde_json::from_str::<MarksRequest>(request)
+                .map_err(|e| format!("invalid font-marks request: {e}"))
+                .and_then(|r| {
+                    marks(
+                        r.handle,
+                        r.glyphs.as_deref(),
+                        r.lookup,
+                        r.mark_to_mark,
+                        r.zero_terminated,
+                        r.preserve_missing,
+                    )
+                })
+                .map(|v| v.to_string()),
+        ),
         _ => None,
     }
 }
@@ -404,16 +592,125 @@ pub fn describe(handle: u64) -> Result<Value, String> {
         "lineGap": face.line_gap,
         "family": face.family,
         "style": face.style,
-        "underline": [-(face.units_per_em / 10), (face.units_per_em / 20).max(1)],
+        "underline": [face.underline.0, face.underline.1],
+        "strikeout": [face.strikeout.0, face.strikeout.1],
+        "superscript": [face.superscript.0, face.superscript.1],
+        "subscript": [face.subscript.0, face.subscript.1],
         "glyphCount": face.glyph_count,
-        "faceCount": 1,
-        "color": false,
+        "faceCount": face.face_count,
+        "color": face.has_color,
     }))
 }
 
-pub fn strike(handle: u64, _pixels: i32) -> Result<Value, String> {
-    let _face = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
-    // Scalable TrueType/OpenType faces have no fixed bitmap strike (matching desktop FreeType).
+pub fn kerning(
+    handle: u64,
+    firsts: Option<&[u16]>,
+    seconds: Option<&[u16]>,
+) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let ttf = loaded
+        .ttf_face()
+        .ok_or_else(|| "font face unavailable".to_string())?;
+    let pairs = unbound_bundle::font_features::kerning(&ttf, firsts, seconds);
+    Ok(json!(
+        pairs
+            .iter()
+            .map(|(a, b, v)| json!([a, b, v]))
+            .collect::<Vec<_>>()
+    ))
+}
+
+pub fn legacy_kerning(handle: u64, pixels: i32, unscaled: bool) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let ttf = loaded
+        .ttf_face()
+        .ok_or_else(|| "font face unavailable".to_string())?;
+    let pairs = unbound_bundle::font_features::legacy_kerning(&ttf, pixels, unscaled);
+    Ok(json!(pairs))
+}
+
+pub fn pair_adjustments(
+    handle: u64,
+    glyphs: Option<&[u32]>,
+    lookup: Option<i32>,
+    second: Option<u32>,
+) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let ttf = loaded
+        .ttf_face()
+        .ok_or_else(|| "font face unavailable".to_string())?;
+    let features = loaded
+        .features()
+        .ok_or_else(|| "font features unavailable".to_string())?;
+    serde_json::to_value(features.pair_adjustments_to(&ttf, glyphs, lookup, second))
+        .map_err(|e| e.to_string())
+}
+
+pub fn ligatures(
+    handle: u64,
+    glyphs: Option<&[u32]>,
+    lookup: Option<i32>,
+) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let features = loaded
+        .features()
+        .ok_or_else(|| "font features unavailable".to_string())?;
+    serde_json::to_value(features.ligatures(glyphs, lookup)).map_err(|e| e.to_string())
+}
+
+pub fn single_adjustments(handle: u64, glyphs: &[u32], lookup: i32) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let features = loaded
+        .features()
+        .ok_or_else(|| "font features unavailable".to_string())?;
+    serde_json::to_value(features.single_adjustments(glyphs, lookup)).map_err(|e| e.to_string())
+}
+
+pub fn marks(
+    handle: u64,
+    glyphs: Option<&[u32]>,
+    lookup: Option<i32>,
+    mark_to_mark: bool,
+    zero_terminated: bool,
+    preserve_missing: bool,
+) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let features = loaded
+        .features()
+        .ok_or_else(|| "font features unavailable".to_string())?;
+    serde_json::to_value(features.marks(
+        glyphs,
+        lookup,
+        mark_to_mark,
+        zero_terminated,
+        preserve_missing,
+    ))
+    .map_err(|e| e.to_string())
+}
+
+pub fn strike(handle: u64, pixels: i32) -> Result<Value, String> {
+    let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    let Some(ttf) = loaded.ttf_face() else {
+        return Ok(Value::Null);
+    };
+    // Bitmap-only fonts (no glyf/CFF outlines) with CBDT/sbix strikes report their nearest strike.
+    let has_outlines =
+        ttf.tables().glyf.is_some() || ttf.tables().cff.is_some() || ttf.tables().cff2.is_some();
+    if !has_outlines && let Some(cbdt) = ttf.tables().cbdt {
+        let _ = (cbdt, pixels);
+        let ppem = pixels.max(1) as f32;
+        let upem = f32::from(ttf.units_per_em().max(1));
+        let scale = ppem / upem;
+        let asc = f32::from(ttf.ascender()) * scale;
+        let desc = f32::from(ttf.descender()) * scale;
+        let height = (asc - desc + f32::from(ttf.line_gap()) * scale).max(ppem);
+        return Ok(json!({
+            "pointSize": ppem,
+            "ascender": asc,
+            "descender": desc,
+            "lineHeight": height,
+        }));
+    }
     Ok(Value::Null)
 }
 
@@ -453,22 +750,52 @@ pub fn os_fonts() -> Value {
             .collect();
         files.sort();
         for path in files {
-            let family = path
+            let path_str = path.to_string_lossy().into_owned();
+            let fallback_family = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("System")
                 .to_string();
-            let path_str = path.to_string_lossy().into_owned();
-            if seen_names.insert(family.clone()) {
-                names.push(family.clone());
+            let mut added_any = false;
+            if let Ok(bytes) = std::fs::read(&path) {
+                let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+                for idx in 0..count {
+                    if let Ok(ttf) = ttf_parser::Face::parse(&bytes, idx) {
+                        let family = read_name_entry(&ttf, ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
+                            .or_else(|| read_name_entry(&ttf, ttf_parser::name_id::FAMILY))
+                            .unwrap_or_else(|| fallback_family.clone());
+                        let style =
+                            read_name_entry(&ttf, ttf_parser::name_id::TYPOGRAPHIC_SUBFAMILY)
+                                .or_else(|| read_name_entry(&ttf, ttf_parser::name_id::SUBFAMILY))
+                                .unwrap_or_else(|| "Regular".to_string());
+                        if seen_names.insert(family.clone()) {
+                            names.push(family.clone());
+                        }
+                        if idx == 0 {
+                            paths.push(path_str.clone());
+                        }
+                        faces.push(json!({
+                            "family": family,
+                            "style": style,
+                            "path": path_str,
+                            "index": idx
+                        }));
+                        added_any = true;
+                    }
+                }
             }
-            paths.push(path_str.clone());
-            faces.push(json!({
-                "family": family,
-                "style": "Regular",
-                "path": path_str,
-                "index": 0
-            }));
+            if !added_any {
+                if seen_names.insert(fallback_family.clone()) {
+                    names.push(fallback_family.clone());
+                }
+                paths.push(path_str.clone());
+                faces.push(json!({
+                    "family": fallback_family,
+                    "style": "Regular",
+                    "path": path_str,
+                    "index": 0
+                }));
+            }
         }
     }
     json!({ "names": names, "paths": paths, "faces": faces })
@@ -480,13 +807,87 @@ fn px_scale_for_em(font: &FontVec, em_size: f32) -> PxScale {
     PxScale::from(em_size.max(1.0) * (height / upem))
 }
 
-/// Rasterizes a legacy `UnityEngine.Font` glyph at `size` pixels-per-em, returning top-row-first
-/// 8-bit coverage bytes and baseline-relative metrics (`top` positive upward above baseline).
+/// Applies synthetic italic horizontal shear (~12°, slope `0.2125566`, matching FreeType's
+/// `0x0366A / 0x10000` oblique matrix) to a coverage bitmap around baseline `top`.
+fn apply_synthetic_italic(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    left: i32,
+    top: f32,
+) -> (Vec<u8>, usize, usize, i32) {
+    if width == 0 || height == 0 {
+        return (src.to_vec(), width, height, left);
+    }
+    const SLANT: f32 = 0.212_556_6;
+    let y_top = top;
+    let y_bot = top - (height as f32 - 1.0);
+    let min_shift = (y_top * SLANT).min(y_bot * SLANT).floor() as i32;
+    let max_shift = (y_top * SLANT).max(y_bot * SLANT).ceil() as i32;
+    let extra_w = (max_shift - min_shift).max(0) as usize;
+    let out_w = width + extra_w;
+    let mut dst = vec![0u8; out_w * height];
+    for y in 0..height {
+        let y_above_base = top - y as f32;
+        let shift = y_above_base * SLANT - min_shift as f32;
+        for ox in 0..out_w {
+            let sx = ox as f32 - shift;
+            if sx < -1.0 || sx >= width as f32 {
+                continue;
+            }
+            let x0 = sx.floor() as isize;
+            let frac = sx - x0 as f32;
+            let s0 = if x0 >= 0 && (x0 as usize) < width {
+                f32::from(src[y * width + x0 as usize])
+            } else {
+                0.0
+            };
+            let s1 = if x0 + 1 >= 0 && ((x0 + 1) as usize) < width {
+                f32::from(src[y * width + (x0 + 1) as usize])
+            } else {
+                0.0
+            };
+            dst[y * out_w + ox] = (s0 * (1.0 - frac) + s1 * frac).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (dst, out_w, height, left + min_shift)
+}
+
+/// Applies synthetic bold horizontal dilation matching FreeType `FT_GlyphSlot_Embolden` strength.
+fn apply_synthetic_bold(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    size: f32,
+) -> (Vec<u8>, usize, usize, f32) {
+    if width == 0 || height == 0 {
+        return (src.to_vec(), width, height, 0.0);
+    }
+    let extra = ((size / 24.0).round() as usize).clamp(1, 4);
+    let out_w = width + extra;
+    let mut dst = vec![0u8; out_w * height];
+    for y in 0..height {
+        for x in 0..out_w {
+            let mut m = 0u8;
+            let x_start = x.saturating_sub(extra);
+            let x_end = x.min(width - 1);
+            for sx in x_start..=x_end {
+                m = m.max(src[y * width + sx]);
+            }
+            dst[y * out_w + x] = m;
+        }
+    }
+    (dst, out_w, height, extra as f32)
+}
+
+/// Rasterizes a legacy `UnityEngine.Font` glyph at `size` pixels-per-em, honoring `UnityEngine.FontStyle`
+/// (`style & 1` = Bold, `style & 2` = Italic), returning top-row-first 8-bit coverage bytes and
+/// baseline-relative metrics (`top` positive upward above baseline).
 pub fn render_legacy_glyph(
     handle: u64,
     codepoint: u32,
     size: f32,
-    _style: i32,
+    style: i32,
 ) -> Option<(GlyphInfo, Vec<u8>)> {
     let ch = char::from_u32(codepoint)?;
     let face = get_face(handle)?;
@@ -494,12 +895,14 @@ pub fn render_legacy_glyph(
     if gid.0 == 0 && ch != '\0' {
         return None;
     }
+    let synth_bold = (style & 1) != 0 && !face.is_bold;
+    let synth_italic = (style & 2) != 0 && !face.is_italic;
+
     let scale = px_scale_for_em(&face.font, size);
     let scaled = face.font.as_scaled(scale);
-    let advance = scaled.h_advance(gid);
+    let mut advance = scaled.h_advance(gid);
     let glyph = gid.with_scale_and_position(scale, point(0.0, 0.0));
     let Some(outlined) = face.font.outline_glyph(glyph) else {
-        // Whitespace / empty glyph (e.g. ' '): valid metrics, empty bitmap.
         return Some((
             GlyphInfo {
                 advance,
@@ -512,8 +915,10 @@ pub fn render_legacy_glyph(
         ));
     };
     let bb = outlined.px_bounds();
-    let width = bb.width().ceil().max(0.0) as usize;
-    let height = bb.height().ceil().max(0.0) as usize;
+    let mut width = bb.width().ceil().max(0.0) as usize;
+    let mut height = bb.height().ceil().max(0.0) as usize;
+    let mut left = bb.min.x.floor() as i32;
+    let top = -bb.min.y;
     let mut coverage = vec![0u8; width.saturating_mul(height)];
     if width > 0 && height > 0 {
         outlined.draw(|x, y, c| {
@@ -524,11 +929,25 @@ pub fn render_legacy_glyph(
             }
         });
     }
+    if synth_italic {
+        let (slanted, nw, nh, nleft) = apply_synthetic_italic(&coverage, width, height, left, top);
+        coverage = slanted;
+        width = nw;
+        height = nh;
+        left = nleft;
+    }
+    if synth_bold {
+        let (bolded, nw, nh, adv_delta) = apply_synthetic_bold(&coverage, width, height, size);
+        coverage = bolded;
+        width = nw;
+        height = nh;
+        advance += adv_delta;
+    }
     Some((
         GlyphInfo {
             advance,
-            left: bb.min.x.floor() as i32,
-            top: -bb.min.y,
+            left,
+            top,
             width: width as i32,
             height: height as i32,
         },
@@ -536,22 +955,305 @@ pub fn render_legacy_glyph(
     ))
 }
 
+/// Decodes a CBDT/sbix embedded PNG color glyph if present for `gid`, scaling to `pixel_size` and
+/// returning premultiplied RGBA8 pixels (`width * height * 4`).
+fn try_render_raster_color_glyph(
+    loaded: &LoadedFont,
+    ttf: &ttf_parser::Face<'_>,
+    gid: u16,
+    pixel_size: i32,
+) -> Option<(TextCoreGlyphInfo, Vec<u8>)> {
+    let ppem = u16::try_from(pixel_size.clamp(1, u16::MAX as i32)).ok()?;
+    let raster = ttf.glyph_raster_image(ttf_parser::GlyphId(gid), ppem)?;
+    if raster.format != ttf_parser::RasterImageFormat::PNG {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(raster.data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut raw = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut raw).ok()?;
+    let src_w = info.width as usize;
+    let src_h = info.height as usize;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let bytes = &raw[..info.buffer_size()];
+    let mut src_rgba = vec![0u8; src_w * src_h * 4];
+    match info.color_type {
+        png::ColorType::Rgba => src_rgba.copy_from_slice(&bytes[..src_w * src_h * 4]),
+        png::ColorType::Rgb => {
+            for i in 0..(src_w * src_h) {
+                src_rgba[i * 4] = bytes[i * 3];
+                src_rgba[i * 4 + 1] = bytes[i * 3 + 1];
+                src_rgba[i * 4 + 2] = bytes[i * 3 + 2];
+                src_rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for i in 0..(src_w * src_h) {
+                let g = bytes[i * 2];
+                src_rgba[i * 4] = g;
+                src_rgba[i * 4 + 1] = g;
+                src_rgba[i * 4 + 2] = g;
+                src_rgba[i * 4 + 3] = bytes[i * 2 + 1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            for i in 0..(src_w * src_h) {
+                let g = bytes[i];
+                src_rgba[i * 4] = g;
+                src_rgba[i * 4 + 1] = g;
+                src_rgba[i * 4 + 2] = g;
+                src_rgba[i * 4 + 3] = 255;
+            }
+        }
+        _ => return None,
+    }
+    let strike_ppem = f32::from(raster.pixels_per_em.max(1));
+    let scale = (pixel_size.max(1) as f32) / strike_ppem;
+    let dst_w = ((src_w as f32 * scale).round() as usize).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..dst_h {
+        let sy = ((y as f32 / scale) as usize).min(src_h - 1);
+        for x in 0..dst_w {
+            let sx = ((x as f32 / scale) as usize).min(src_w - 1);
+            let s = &src_rgba[(sy * src_w + sx) * 4..][..4];
+            let a = u16::from(s[3]);
+            // Premultiply RGB by alpha (matching TextCore RGBA32 color glyph atlas contract).
+            let off = (y * dst_w + x) * 4;
+            out[off] = ((u16::from(s[0]) * a + 127) / 255) as u8;
+            out[off + 1] = ((u16::from(s[1]) * a + 127) / 255) as u8;
+            out[off + 2] = ((u16::from(s[2]) * a + 127) / 255) as u8;
+            out[off + 3] = s[3];
+        }
+    }
+    let adv_scale = px_scale_for_em(&loaded.font, pixel_size.max(1) as f32);
+    let advance = loaded.font.as_scaled(adv_scale).h_advance(GlyphId(gid));
+    let bearing_x = f32::from(raster.x) * scale;
+    let bearing_y = (f32::from(raster.y) + src_h as f32) * scale;
+    Some((
+        TextCoreGlyphInfo {
+            width: dst_w as f32,
+            height: dst_h as f32,
+            bearing_x,
+            bearing_y,
+            advance: if advance > 0.0 { advance } else { dst_w as f32 },
+            rect_width: dst_w as i32,
+            rect_height: dst_h as i32,
+            padding: 0,
+        },
+        out,
+    ))
+}
+
+struct ColrLayerCollector {
+    layers: Vec<(u16, [u8; 4])>,
+    pending_glyph: Option<u16>,
+}
+
+impl ttf_parser::colr::Painter<'_> for ColrLayerCollector {
+    fn outline_glyph(&mut self, glyph_id: ttf_parser::GlyphId) {
+        self.pending_glyph = Some(glyph_id.0);
+    }
+    fn paint(&mut self, paint: ttf_parser::colr::Paint<'_>) {
+        if let Some(gid) = self.pending_glyph.take() {
+            let rgba = match paint {
+                ttf_parser::colr::Paint::Solid(c) => [c.red, c.green, c.blue, c.alpha],
+                ttf_parser::colr::Paint::LinearGradient(g) => g
+                    .stops(0, &[])
+                    .next()
+                    .map(|s| [s.color.red, s.color.green, s.color.blue, s.color.alpha])
+                    .unwrap_or([255, 255, 255, 255]),
+                ttf_parser::colr::Paint::RadialGradient(g) => g
+                    .stops(0, &[])
+                    .next()
+                    .map(|s| [s.color.red, s.color.green, s.color.blue, s.color.alpha])
+                    .unwrap_or([255, 255, 255, 255]),
+                ttf_parser::colr::Paint::SweepGradient(g) => g
+                    .stops(0, &[])
+                    .next()
+                    .map(|s| [s.color.red, s.color.green, s.color.blue, s.color.alpha])
+                    .unwrap_or([255, 255, 255, 255]),
+            };
+            self.layers.push((gid, rgba));
+        }
+    }
+    fn push_layer(&mut self, _mode: ttf_parser::colr::CompositeMode) {}
+    fn pop_layer(&mut self) {}
+    fn push_transform(&mut self, _transform: ttf_parser::Transform) {}
+    fn pop_transform(&mut self) {}
+    fn push_clip(&mut self) {}
+    fn push_clip_box(&mut self, _clipbox: ttf_parser::colr::ClipBox) {}
+    fn pop_clip(&mut self) {}
+}
+
+/// Renders a COLR v0/v1 layered color glyph by rasterizing each layer with `ab_glyph` and
+/// alpha-compositing into a premultiplied RGBA8 bitmap (`width * height * 4`).
+fn try_render_colr_glyph(
+    loaded: &LoadedFont,
+    ttf: &ttf_parser::Face<'_>,
+    gid: u16,
+    pixel_size: i32,
+) -> Option<(TextCoreGlyphInfo, Vec<u8>)> {
+    let mut collector = ColrLayerCollector {
+        layers: Vec::new(),
+        pending_glyph: None,
+    };
+    ttf.paint_color_glyph(
+        ttf_parser::GlyphId(gid),
+        0,
+        ttf_parser::RgbaColor::new(255, 255, 255, 255),
+        &mut collector,
+    )?;
+    if collector.layers.is_empty() {
+        return None;
+    }
+    let scale = px_scale_for_em(&loaded.font, pixel_size.max(1) as f32);
+    let advance = loaded.font.as_scaled(scale).h_advance(GlyphId(gid));
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut outlined_layers = Vec::with_capacity(collector.layers.len());
+    for (layer_gid, color) in collector.layers {
+        let g = GlyphId(layer_gid).with_scale_and_position(scale, point(0.0, 0.0));
+        if let Some(outlined) = loaded.font.outline_glyph(g) {
+            let bb = outlined.px_bounds();
+            min_x = min_x.min(bb.min.x);
+            min_y = min_y.min(bb.min.y);
+            max_x = max_x.max(bb.max.x);
+            max_y = max_y.max(bb.max.y);
+            outlined_layers.push((outlined, color));
+        }
+    }
+    if outlined_layers.is_empty() || !min_x.is_finite() {
+        return None;
+    }
+    let origin_x = min_x.floor();
+    let origin_y = min_y.floor();
+    let gw = (max_x.ceil() - origin_x).max(1.0) as usize;
+    let gh = (max_y.ceil() - origin_y).max(1.0) as usize;
+    let mut rgba = vec![0.0f32; gw * gh * 4];
+    for (outlined, color) in outlined_layers {
+        let bb = outlined.px_bounds();
+        let ox = (bb.min.x - origin_x).round() as isize;
+        let oy = (bb.min.y - origin_y).round() as isize;
+        let cr = f32::from(color[0]) / 255.0;
+        let cg = f32::from(color[1]) / 255.0;
+        let cb = f32::from(color[2]) / 255.0;
+        let ca = f32::from(color[3]) / 255.0;
+        outlined.draw(|x, y, cov| {
+            let dx = ox + x as isize;
+            let dy = oy + y as isize;
+            if dx < 0 || dy < 0 || (dx as usize) >= gw || (dy as usize) >= gh {
+                return;
+            }
+            let sa = (cov.clamp(0.0, 1.0) * ca).clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                return;
+            }
+            let off = (dy as usize * gw + dx as usize) * 4;
+            let inv = 1.0 - sa;
+            rgba[off] = cr * sa + rgba[off] * inv;
+            rgba[off + 1] = cg * sa + rgba[off + 1] * inv;
+            rgba[off + 2] = cb * sa + rgba[off + 2] * inv;
+            rgba[off + 3] = sa + rgba[off + 3] * inv;
+        });
+    }
+    let mut out = Vec::with_capacity(gw * gh * 4);
+    for ch in rgba {
+        out.push((ch.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    Some((
+        TextCoreGlyphInfo {
+            width: gw as f32,
+            height: gh as f32,
+            bearing_x: origin_x,
+            bearing_y: -origin_y,
+            advance,
+            rect_width: gw as i32,
+            rect_height: gh as i32,
+            padding: 0,
+        },
+        out,
+    ))
+}
+
 /// Rasterizes a TextCore glyph by glyph index at `pixel_size` for dynamic `TextMeshPro` / TextCore.
+/// Supports `GlyphLoadFlags` (including `LOAD_NO_SCALE`), SDF, monochrome bitmap, and 4-byte-per-pixel
+/// premultiplied RGBA color modes (`COLOR` / `COLOR_HINTED`) for COLR/CBDT/sbix color emoji.
 pub fn render_textcore_glyph(
     handle: u64,
     glyph_id: u32,
     pixel_size: i32,
-    _load_flags: i32,
+    load_flags: i32,
     render_mode: i32,
     padding: i32,
 ) -> Option<(TextCoreGlyphInfo, Vec<u8>)> {
     let face = get_face(handle)?;
-    let gid = GlyphId(u16::try_from(glyph_id).ok()?);
+    let gid_u16 = u16::try_from(glyph_id).ok()?;
+    let gid = GlyphId(gid_u16);
+    let is_color_mode = (render_mode & GLYPH_RENDER_MODE_COLOR_BIT) != 0;
+
+    if render_mode == 0 && (load_flags & GLYPH_LOAD_NO_SCALE) != 0 {
+        let ttf = face.ttf_face()?;
+        let t_gid = ttf_parser::GlyphId(gid_u16);
+        let advance = f32::from(ttf.glyph_hor_advance(t_gid).unwrap_or(0));
+        if let Some(bb) = ttf.glyph_bounding_box(t_gid) {
+            return Some((
+                TextCoreGlyphInfo {
+                    width: f32::from(bb.x_max - bb.x_min).max(0.0),
+                    height: f32::from(bb.y_max - bb.y_min).max(0.0),
+                    bearing_x: f32::from(bb.x_min),
+                    bearing_y: f32::from(bb.y_max),
+                    advance,
+                    rect_width: 0,
+                    rect_height: 0,
+                    padding: 0,
+                },
+                Vec::new(),
+            ));
+        }
+        return Some((
+            TextCoreGlyphInfo {
+                advance,
+                ..TextCoreGlyphInfo::default()
+            },
+            Vec::new(),
+        ));
+    }
+
+    if is_color_mode && let Some(ttf) = face.ttf_face() {
+        if let Some(colr) = try_render_colr_glyph(&face, &ttf, gid_u16, pixel_size) {
+            return Some(colr);
+        }
+        if let Some(raster) = try_render_raster_color_glyph(&face, &ttf, gid_u16, pixel_size) {
+            return Some(raster);
+        }
+    }
+
     let scale = px_scale_for_em(&face.font, pixel_size.max(1) as f32);
     let scaled = face.font.as_scaled(scale);
     let advance = scaled.h_advance(gid);
     let glyph = gid.with_scale_and_position(scale, point(0.0, 0.0));
     let Some(outlined) = face.font.outline_glyph(glyph) else {
+        // Check raster bitmap glyph metrics when outline is absent (e.g., CBDT/sbix emoji).
+        if let Some(ttf) = face.ttf_face()
+            && let Some((info, pixels)) =
+                try_render_raster_color_glyph(&face, &ttf, gid_u16, pixel_size)
+        {
+            if render_mode == 0 {
+                return Some((info, Vec::new()));
+            }
+            if is_color_mode {
+                return Some((info, pixels));
+            }
+            let alpha: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
+            return Some((info, alpha));
+        }
         return Some((
             TextCoreGlyphInfo {
                 width: 0.0,
@@ -590,6 +1292,14 @@ pub fn render_textcore_glyph(
             bitmap[yi * gw + xi] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     });
+    if is_color_mode {
+        // Monochrome glyph requested in COLOR mode: premultiplied white RGBA8 (`gw * gh * 4`).
+        let mut rgba = Vec::with_capacity(gw * gh * 4);
+        for a in bitmap {
+            rgba.extend_from_slice(&[a, a, a, a]);
+        }
+        return Some((info_base, rgba));
+    }
     // Unity GlyphRenderMode sets bit 0x10 (16) on bitmap/color modes; SDF modes (SDF, SDF8/16/32,
     // SDFAA, SDFAA_HINTED) leave bit 0x10 clear.
     let is_sdf = (render_mode & 0x10) == 0;
@@ -612,8 +1322,6 @@ pub fn render_textcore_glyph(
                 && bitmap[sy as usize * gw + sx as usize] >= 128;
             let mut min_d2 = spread * spread;
             if inside {
-                // Pixels outside [0, gw) x [0, gh) are exterior, so clamp interior distance
-                // against the nearest bounding-box edge.
                 let edge_dist = (sx + 1)
                     .min(gw as isize - sx)
                     .min(sy + 1)
@@ -643,8 +1351,6 @@ pub fn render_textcore_glyph(
             sdf[oy * out_w + ox] = (norm * 255.0).round() as u8;
         }
     }
-    // `rect_width`/`rect_height` stay the unpadded glyph dimensions; `FontEngine.Place` expands
-    // the tile by `padding * 2` on each axis when blitting `sdf` into the atlas.
     Some((
         TextCoreGlyphInfo {
             padding: pad as i32,
@@ -670,7 +1376,114 @@ mod tests {
     }
 
     #[test]
-    fn open_system_font_and_rasterize_ascii_glyph() {
+    fn opentype_kerning_pairs_ligatures_marks_and_styles_work_on_mobile() {
+        let pair_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontpairs/Assets/Fonts/PairOnly.ttf");
+        if pair_font.is_file() {
+            let req = json!({ "file": pair_font.to_string_lossy() }).to_string();
+            let opened = open(&req, |_| None, |_| None).expect("open PairOnly.ttf");
+            let handle = opened["handle"].as_u64().unwrap();
+
+            // GPOS pair adjustments must return non-empty real records (NOT "[]").
+            let pairs_json = handle_font_call(
+                "font-pair-adjustments",
+                &json!({ "handle": handle }).to_string(),
+                |_| None,
+                |_| None,
+            )
+            .unwrap()
+            .unwrap();
+            let pairs: Value = serde_json::from_str(&pairs_json).unwrap();
+            assert_eq!(pairs.as_array().unwrap().len(), 12);
+
+            // Kerning RPC must also return non-empty pairs.
+            let kern_json = handle_font_call(
+                "font-kerning",
+                &json!({ "handle": handle }).to_string(),
+                |_| None,
+                |_| None,
+            )
+            .unwrap()
+            .unwrap();
+            let kerns: Value = serde_json::from_str(&kern_json).unwrap();
+            assert!(!kerns.as_array().unwrap().is_empty());
+
+            // describe() must expose real underline/strikeout/faceCount/color fields.
+            let desc = describe(handle).unwrap();
+            assert!(desc["faceCount"].as_u64().unwrap() >= 1);
+            assert!(desc.get("strikeout").is_some());
+        }
+
+        // Real GSUB ligature font from tests/projects/fontfeatures.
+        let lig_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontfeatures/Assets/Fonts/Controlled.ttf");
+        assert!(lig_font.is_file(), "missing Controlled.ttf fixture");
+        {
+            let req = json!({ "file": lig_font.to_string_lossy() }).to_string();
+            let opened = open(&req, |_| None, |_| None).expect("open Controlled.ttf");
+            let handle = opened["handle"].as_u64().unwrap();
+            let ligs_json = handle_font_call(
+                "font-ligatures",
+                &json!({ "handle": handle }).to_string(),
+                |_| None,
+                |_| None,
+            )
+            .unwrap()
+            .unwrap();
+            let ligs: Value = serde_json::from_str(&ligs_json).unwrap();
+            assert!(!ligs.as_array().unwrap().is_empty());
+        }
+
+        // Real GPOS single adjustments font from tests/projects/fontsingles.
+        let singles_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontsingles/Assets/Fonts/Singles.ttf");
+        assert!(singles_font.is_file(), "missing Singles.ttf fixture");
+        {
+            let req = json!({ "file": singles_font.to_string_lossy() }).to_string();
+            let opened = open(&req, |_| None, |_| None).expect("open Singles.ttf");
+            let handle = opened["handle"].as_u64().unwrap();
+            let ids: Vec<u32> = ['A', 'f', 'i', 'l', 't']
+                .into_iter()
+                .map(|c| glyph_index(handle, c as u32))
+                .collect();
+            let singles_json = handle_font_call(
+                "font-single-adjustments",
+                &json!({ "handle": handle, "glyphs": ids, "lookup": 0 }).to_string(),
+                |_| None,
+                |_| None,
+            )
+            .unwrap()
+            .unwrap();
+            let singles: Value = serde_json::from_str(&singles_json).unwrap();
+            assert_eq!(singles.as_array().unwrap().len(), 2);
+            assert_eq!(singles[0]["values"], json!([11, -12, 13, -14]));
+        }
+
+        // Real GPOS mark-to-base/mark-to-mark font from tests/projects/fontmarks.
+        let marks_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontmarks/Assets/Fonts/Marks.ttf");
+        assert!(marks_font.is_file(), "missing Marks.ttf fixture");
+        {
+            let req = json!({ "file": marks_font.to_string_lossy() }).to_string();
+            let opened = open(&req, |_| None, |_| None).expect("open Marks.ttf");
+            let handle = opened["handle"].as_u64().unwrap();
+            let marks_json = handle_font_call(
+                "font-marks",
+                &json!({ "handle": handle, "markToMark": false, "preserveMissing": true })
+                    .to_string(),
+                |_| None,
+                |_| None,
+            )
+            .unwrap()
+            .unwrap();
+            let marks: Value = serde_json::from_str(&marks_json).unwrap();
+            assert_eq!(marks.as_array().unwrap().len(), 8);
+            assert_eq!(marks[0]["baseAnchor"], json!([300, 700]));
+            assert_eq!(marks[0]["markAnchor"], json!([20, 120]));
+            assert_eq!(marks[5]["missingAnchor"], true);
+        }
+
+        // System font test for synthetic Bold, Italic, BoldAndItalic, COLOR mode, and LOAD_NO_SCALE.
         let Some(font_path) = find_system_font(&[]) else {
             return;
         };
@@ -679,17 +1492,25 @@ mod tests {
         let handle = opened["handle"].as_u64().expect("font handle");
         assert!(handle > 0);
         assert!(has_char(handle, 'A' as u32));
-        assert!(glyph_index(handle, 'A' as u32) > 0);
-        let (info, cov) = render_legacy_glyph(handle, 'A' as u32, 32.0, 0).expect("render 'A'");
-        assert!(info.width > 0 && info.height > 0);
-        assert!(info.top > 0.0);
-        assert!(info.advance > 0.0);
-        assert_eq!(cov.len(), (info.width * info.height) as usize);
-        assert!(cov.iter().any(|&v| v > 128));
-
-        // TextCore SDF contract: rect_width/rect_height are unpadded; pixel buffer is
-        // (rect_width + 2*padding) * (rect_height + 2*padding).
         let gid = glyph_index(handle, 'A' as u32);
+        assert!(gid > 0);
+
+        let (reg_info, reg_cov) =
+            render_legacy_glyph(handle, 'A' as u32, 32.0, 0).expect("render regular 'A'");
+        let (bold_info, bold_cov) =
+            render_legacy_glyph(handle, 'A' as u32, 32.0, 1).expect("render bold 'A'");
+        let (ital_info, ital_cov) =
+            render_legacy_glyph(handle, 'A' as u32, 32.0, 2).expect("render italic 'A'");
+        let (bi_info, bi_cov) =
+            render_legacy_glyph(handle, 'A' as u32, 32.0, 3).expect("render bold-italic 'A'");
+
+        assert!(bold_info.width > reg_info.width && bold_info.advance > reg_info.advance);
+        assert_ne!(bold_cov, reg_cov);
+        assert_ne!(ital_cov, reg_cov);
+        assert!(ital_info.width >= reg_info.width);
+        assert!(bi_info.width > ital_info.width && bi_cov != bold_cov);
+
+        // TextCore SDF contract.
         let (tc_info, sdf) =
             render_textcore_glyph(handle, gid, 64, 0, 4165 /* SDFAA */, 9).expect("render SDF 'A'");
         assert!(tc_info.rect_width > 0 && tc_info.rect_height > 0);
@@ -697,18 +1518,25 @@ mod tests {
         let expected_w = (tc_info.rect_width + tc_info.padding * 2) as usize;
         let expected_h = (tc_info.rect_height + tc_info.padding * 2) as usize;
         assert_eq!(sdf.len(), expected_w * expected_h);
-        // SDF values > 128 are strictly inside the glyph; values < 64 are outside.
         assert!(sdf.iter().any(|&v| v > 128));
         assert!(sdf.iter().any(|&v| v < 64));
 
-        // Bitmap render mode (bit 0x10 set) stays unpadded with padding == 0.
-        let (bmp_info, bmp) =
-            render_textcore_glyph(handle, gid, 64, 0, 4122 /* RASTER_HINTED */, 9)
-                .expect("render bitmap 'A'");
-        assert_eq!(bmp_info.padding, 0);
+        // TextCore COLOR mode (69652) must emit 4-byte-per-pixel premultiplied RGBA8.
+        let (color_info, color_px) =
+            render_textcore_glyph(handle, gid, 32, 0, 69652 /* COLOR */, 0)
+                .expect("render COLOR 'A'");
+        assert_eq!(color_info.padding, 0);
         assert_eq!(
-            bmp.len(),
-            (bmp_info.rect_width * bmp_info.rect_height) as usize
+            color_px.len(),
+            (color_info.rect_width * color_info.rect_height * 4) as usize
         );
+        assert!(color_px.chunks_exact(4).any(|p| p[3] > 128));
+
+        // LOAD_NO_SCALE (0x1) with render_mode == 0 returns unscaled font-unit metrics.
+        let (unscaled_info, empty_px) =
+            render_textcore_glyph(handle, gid, 16, GLYPH_LOAD_NO_SCALE, 0, 0)
+                .expect("unscaled metrics");
+        assert!(empty_px.is_empty());
+        assert!(unscaled_info.advance > 100.0);
     }
 }

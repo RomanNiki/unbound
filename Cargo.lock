@@ -5570,6 +5570,7 @@ dependencies = [
  "serde",
  "serde_json",
  "texture2ddecoder",
+ "ttf-parser",
  "unbound-yaml",
 ]
 
@@ -5697,10 +5698,12 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "libc",
+ "png",
  "serde",
  "serde_json",
  "symphonia",
  "tracing",
+ "ttf-parser",
  "unbound-audio",
  "unbound-bundle",
  "unbound-scene",
