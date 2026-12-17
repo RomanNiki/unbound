@@ -409,26 +409,105 @@ Mesh:
         }
 
         [Fact]
-        public void UnloadUnusedAssetsKeepsScriptableObjects()
+        public void UnloadUnusedAssetsUnloadsUnreferencedCleanAssetsAcrossKindsAndKeepsReferencedOnes()
         {
-            // Unbound's choice, not a Unity guarantee: Unity unloads unused ScriptableObjects for
-            // good, but the engine cannot see every reference (the stack, statics of classes with a
-            // class constructor), so it keeps them rather than destroy one still in use.
-            const string guid = "c0de0000000000000000000000000009";
-            var data = ScriptableObject.CreateInstance<ScriptableObject>();
-            data.IsPersistentAsset = true;
-            data.name = "Data";
-            Loaded(guid, "Assets/Resources/Data.asset", 11400000, data);
+            const string unusedSoGuid = "c0de0000000000000000000000000009";
+            const string unusedTexGuid = "c0de0000000000000000000000000019";
+            const string unusedMeshGuid = "c0de0000000000000000000000000029";
+            const string unusedMatGuid = "c0de0000000000000000000000000039";
+            const string unusedAudioGuid = "c0de0000000000000000000000000049";
+            const string heldTexGuid = "c0de0000000000000000000000000059";
+            const string heldMatGuid = "c0de0000000000000000000000000069";
+            const string flaggedMeshGuid = "c0de0000000000000000000000000079";
+            const string dirtyMatGuid = "c0de0000000000000000000000000089";
+
+            var unusedSo = ScriptableObject.CreateInstance<ScriptableObject>();
+            unusedSo.IsPersistentAsset = true;
+            unusedSo.name = "UnusedSO";
+
+            var unusedTex = new Texture2D(2, 2) { name = "UnusedTex", IsPersistentAsset = true };
+            var unusedMesh = new Mesh { name = "UnusedMesh", IsPersistentAsset = true };
+            var unusedMat = new Material { name = "UnusedMat", IsPersistentAsset = true };
+            var unusedAudio = AudioClip.Create("UnusedAudio", 64, 1, 44100, false);
+            unusedAudio.IsPersistentAsset = true;
+
+            var heldTex = new Texture2D(2, 2) { name = "HeldTex", IsPersistentAsset = true };
+            var heldMat = new Material { name = "HeldMat", IsPersistentAsset = true };
+            heldMat.mainTexture = heldTex;
+
+            var flaggedMesh = new Mesh { name = "FlaggedMesh", IsPersistentAsset = true };
+            flaggedMesh.hideFlags = HideFlags.DontUnloadUnusedAsset;
+
+            var dirtyMat = new Material { name = "DirtyMat", IsPersistentAsset = true };
+
+            // Clear any creation dirty flags so clean assets are genuinely clean.
+            UnityEditor.EditorUtility.ClearDirty(unusedSo);
+            UnityEditor.EditorUtility.ClearDirty(unusedTex);
+            UnityEditor.EditorUtility.ClearDirty(unusedMesh);
+            UnityEditor.EditorUtility.ClearDirty(unusedMat);
+            UnityEditor.EditorUtility.ClearDirty(unusedAudio);
+            UnityEditor.EditorUtility.ClearDirty(heldTex);
+            UnityEditor.EditorUtility.ClearDirty(heldMat);
+            UnityEditor.EditorUtility.ClearDirty(flaggedMesh);
+            UnityEditor.EditorUtility.ClearDirty(dirtyMat);
+            // Mutate dirtyMat to mark it dirty in Editor mode.
+            dirtyMat.color = Color.magenta;
+
+            Loaded(unusedSoGuid, "Assets/Resources/UnusedSO.asset", 11400000, unusedSo);
+            Loaded(unusedTexGuid, "Assets/Resources/UnusedTex.asset", 2800000, unusedTex);
+            Loaded(unusedMeshGuid, "Assets/Resources/UnusedMesh.asset", 4300000, unusedMesh);
+            Loaded(unusedMatGuid, "Assets/Resources/UnusedMat.mat", 2100000, unusedMat);
+            Loaded(unusedAudioGuid, "Assets/Resources/UnusedAudio.wav", 8300000, unusedAudio);
+            Loaded(heldTexGuid, "Assets/Resources/HeldTex.asset", 2800000, heldTex);
+            Loaded(heldMatGuid, "Assets/Resources/HeldMat.mat", 2100000, heldMat);
+            Loaded(flaggedMeshGuid, "Assets/Resources/FlaggedMesh.asset", 4300000, flaggedMesh);
+            Loaded(dirtyMatGuid, "Assets/Resources/DirtyMat.mat", 2100000, dirtyMat);
+
+            var go = new GameObject("SceneHolder");
+            go.AddComponent<MeshRenderer>().sharedMaterial = heldMat;
+
             try
             {
-                UnloadUnused();
-                Assert.True(data != null);
-                Assert.Same(data, AssetDatabaseRuntime.Load(guid, 11400000, typeof(ScriptableObject)));
+                Assert.True(AssetDatabaseRuntime.UnloadUnused() >= 5);
+                // Second pass finds nothing left to unload.
+                Assert.Equal(0, AssetDatabaseRuntime.UnloadUnused());
+
+                // Unreferenced clean assets are destroyed/evicted and absent from FindObjectsOfTypeAll.
+                Assert.True(unusedSo.m_Destroyed);
+                Assert.True(unusedTex.m_Destroyed);
+                Assert.True(unusedMesh.m_Destroyed);
+                Assert.True(unusedMat.m_Destroyed);
+                Assert.True(unusedAudio.m_Destroyed);
+                Assert.DoesNotContain(unusedSo, Resources.FindObjectsOfTypeAll<ScriptableObject>());
+                Assert.DoesNotContain(unusedTex, Resources.FindObjectsOfTypeAll<Texture2D>());
+                Assert.DoesNotContain(unusedMesh, Resources.FindObjectsOfTypeAll<Mesh>());
+                Assert.DoesNotContain(unusedMat, Resources.FindObjectsOfTypeAll<Material>());
+                Assert.DoesNotContain(unusedAudio, Resources.FindObjectsOfTypeAll<AudioClip>());
+
+                // Referenced assets (direct via MeshRenderer AND transitive Material -> Texture2D) stay alive.
+                Assert.False(heldMat.m_Destroyed);
+                Assert.False(heldTex.m_Destroyed);
+                // DontUnloadUnusedAsset stays alive.
+                Assert.False(flaggedMesh.m_Destroyed);
+                // Dirty Editor asset stays alive with its edit intact.
+                Assert.False(dirtyMat.m_Destroyed);
+                Assert.Equal(Color.magenta, dirtyMat.color);
             }
             finally
             {
-                AssetDatabaseRuntime.Invalidate(guid);
-                Object.DestroyImmediate(data, true);
+                Object.DestroyImmediate(go);
+                foreach (var g in new[]
+                {
+                    unusedSoGuid, unusedTexGuid, unusedMeshGuid, unusedMatGuid, unusedAudioGuid,
+                    heldTexGuid, heldMatGuid, flaggedMeshGuid, dirtyMatGuid,
+                })
+                    AssetDatabaseRuntime.Invalidate(g);
+                foreach (var o in new Object[]
+                {
+                    unusedSo, unusedTex, unusedMesh, unusedMat, unusedAudio,
+                    heldTex, heldMat, flaggedMesh, dirtyMat,
+                })
+                    if (!o.m_Destroyed) Object.DestroyImmediate(o, true);
             }
         }
 

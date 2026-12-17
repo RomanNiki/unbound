@@ -225,20 +225,16 @@ namespace UnityEngine
             || asset is UnityEngine.QualitySettings;
 
         /// <summary>
-        /// Unloads the loaded assets the engine does not see in use
-        /// (<see cref="AssetDatabaseRuntime.UnloadUnused"/>: references from scene, DontDestroyOnLoad
-        /// and run-time objects, the engine's scene settings (skybox, lightmaps, shader globals) and
-        /// the statics it can read; not the stack, nor statics of generic classes or of classes with
-        /// class initialization, which reading could run early), where it can load them back lazily
-        /// at their next use,
-        /// as the Scripting API 6000.0 says: imported text assets free their bytes. Materials,
-        /// meshes, textures, audio clips and ScriptableObjects are kept, with what scripts changed,
-        /// and nothing already unloaded is processed again. In Play mode of the measured release
-        /// the operation joins the scene-operation queue and completes at a later preloading pass
-        /// (measured: tests/projects/editorcallbacks --queue-budget, the frame after the request
-        /// with nothing queued before it); otherwise it is complete when it returns, as before.
-        /// EditorUtility.UnloadUnusedAssetsImmediate still only compacts the object registry
-        /// (<see cref="UnloadUnusedAssetsInternal"/>).
+        /// Unloads the loaded persistent assets that <see cref="AssetDatabaseRuntime.UnloadUnused"/>
+        /// does not reach from active scenes, DontDestroyOnLoad and runtime objects, engine settings
+        /// (<see cref="AssetDatabaseRuntime.Reachability.EngineRoots"/>), objects flagged
+        /// <see cref="HideFlags.DontUnloadUnusedAsset"/>, and readable static fields. Unreachable
+        /// clean textures, meshes, materials, sprites, fonts, audio clips, animation clips, compute
+        /// shaders, ScriptableObjects and text assets are unloaded and their native handles freed;
+        /// shaders, built-in/system assets, and dirty Editor assets are kept. In Play mode of the
+        /// measured release the operation joins the scene-operation queue and completes at a later
+        /// preloading pass (measured: tests/projects/editorcallbacks --queue-budget, the frame after
+        /// the request with nothing queued before it); otherwise it is complete when it returns.
         /// </summary>
         public static AsyncOperation UnloadUnusedAssets()
         {

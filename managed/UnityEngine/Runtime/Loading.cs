@@ -2924,60 +2924,172 @@ namespace Unbound.Runtime
         }
 
         /// <summary>
-        /// Resources.UnloadUnusedAssets (Scripting API 6000.0): "An asset is deemed to be unused if it
-        /// isn't reached after walking the whole game object hierarchy, including script
-        /// components. Static variables are also examined", and "All assets other than
-        /// ScriptableObjects are loaded back in the next time one of its properties or methods is
-        /// used". Each loaded asset that <see cref="Reachability"/> does not reach, and whose hide
-        /// flags do not include DontUnloadUnusedAsset, is unloaded when Unbound can load it back
-        /// lazily, at its next use: an imported TextAsset frees its bytes and reads its file again
-        /// when next asked for them. One already unloaded is not touched again. Every other kind is
-        /// kept as it is, with what scripts changed: loading a material, mesh, texture or audio
-        /// clip back at its next use would need hooks in their accessors and in the renderer and
-        /// mixer, outside this mechanism, and reading them again now, on every call, would redo
-        /// the work for nothing (<see cref="Unload(Object)"/>, the explicit Resources.UnloadAsset,
-        /// still does that). ScriptableObjects are kept too: the engine does not see every
-        /// reference to one (the stack, as in Unity; statics it cannot read safely), so destroying
-        /// one could break an object still in use. Nothing reached only through what the engine
-        /// cannot see is reverted: no kind kept here loses an edit. A failure unloading one asset
-        /// is reported and the others are still unloaded. Returns how many assets were unloaded.
+        /// Resources.UnloadUnusedAssets (Scripting API 6000.0): walks the live Unity object graph
+        /// (active scenes, DontDestroyOnLoad objects, runtime objects, DontUnloadUnusedAsset objects,
+        /// readable static fields, and <see cref="Reachability.EngineRoots"/>) and unloads every
+        /// unreachable clean persistent asset across all asset types (textures, meshes, materials,
+        /// sprites, fonts, audio clips, animation clips, compute shaders, ScriptableObjects, and
+        /// text assets), releasing native GPU/audio handles and removing them from
+        /// <see cref="Resources.FindObjectsOfTypeAll"/> until loaded again. Keeps built-in/system
+        /// assets, shaders, dirty Editor assets, and objects flagged
+        /// <see cref="HideFlags.DontUnloadUnusedAsset"/>. Returns how many assets were unloaded.
         /// </summary>
         internal static int UnloadUnused()
         {
-            List<TextAsset> candidates = null;
-            HashSet<Object> targets = null;
-            foreach (var obj in s_Objects.Values)
+            List<(string Guid, long FileId, Object Asset)> candidates = null;
+            HashSet<Object> candidateSet = null;
+            foreach (var pair in s_Objects)
             {
-                if (obj is not TextAsset text || text.m_Destroyed || text.Unloaded || !text.IsPersistentAsset) continue;
-                if (!UnloadsLazily(text) || (text.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) continue;
-                targets ??= new HashSet<Object>(ReferenceEqualityComparer.Instance);
-                if (targets.Add(text)) (candidates ??= new List<TextAsset>()).Add(text);
+                var obj = pair.Value;
+                if (!IsUnloadUnusedCandidate(pair.Key.Item1, obj)) continue;
+                candidateSet ??= new HashSet<Object>(ReferenceEqualityComparer.Instance);
+                if (candidateSet.Add(obj))
+                    (candidates ??= new List<(string, long, Object)>()).Add((pair.Key.Item1, pair.Key.Item2, obj));
             }
             if (candidates == null) return 0;
-            var reached = Reachability.WalkTargets(targets);
-            int unloaded = 0;
-            foreach (var text in candidates)
+
+            var reached = Reachability.Walk();
+            Dictionary<string, List<(long FileId, Object Asset)>> byGuid = null;
+            for (int i = 0; i < candidates.Count; i++)
             {
-                if (text.m_Destroyed || reached.Contains(text)) continue;
-                try
+                var c = candidates[i];
+                if (c.Asset.m_Destroyed || reached.Contains(c.Asset)) continue;
+                byGuid ??= new Dictionary<string, List<(long, Object)>>(StringComparer.OrdinalIgnoreCase);
+                if (!byGuid.TryGetValue(c.Guid, out var list))
+                    byGuid[c.Guid] = list = new List<(long, Object)>();
+                list.Add((c.FileId, c.Asset));
+            }
+            if (byGuid == null) return 0;
+
+            int unloaded = 0;
+            foreach (var (guid, list) in byGuid)
+            {
+                if (list.Count == 1 && list[0].Asset is TextAsset singleText && UnloadsLazily(singleText))
                 {
-                    if (UnloadUnusedOne(text)) unloaded++;
+                    try
+                    {
+                        if (singleText.UnloadUnused()) unloaded++;
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{singleText.m_Name}' ({singleText.GetType().Name}): {e.Message}");
+                    }
+                    continue;
                 }
-                catch (Exception e)
+
+                if (!s_Files.TryGetValue(guid, out var file) || file == null) continue;
+
+                bool wholeFile = true;
+                foreach (var entry in file.Objects)
                 {
-                    Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{text.m_Name}' ({text.GetType().Name}): {e.Message}");
+                    var sibling = entry.Value;
+                    if (sibling is null || sibling.m_Destroyed) continue;
+                    bool inList = false;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        if (ReferenceEquals(list[i].Asset, sibling))
+                        {
+                            inList = true;
+                            break;
+                        }
+                    }
+                    if (!inList)
+                    {
+                        wholeFile = false;
+                        break;
+                    }
+                }
+
+                if (wholeFile)
+                {
+                    EvictUnusedFile(guid, file);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var asset = list[i].Asset;
+                        if (asset.m_Destroyed) continue;
+                        try
+                        {
+                            if (UnloadUnusedEvictedAsset(asset)) unloaded++;
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{asset.m_Name}' ({asset.GetType().Name}): {e.Message}");
+                        }
+                    }
+                    continue;
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var (fileId, asset) = list[i];
+                    if (asset.m_Destroyed) continue;
+                    if (asset is TextAsset lazyText && UnloadsLazily(lazyText))
+                    {
+                        try
+                        {
+                            if (lazyText.UnloadUnused()) unloaded++;
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{lazyText.m_Name}' ({lazyText.GetType().Name}): {e.Message}");
+                        }
+                        continue;
+                    }
+                    if (!asset.m_InNativeFile || file.UnknownFileIds) continue;
+                    try
+                    {
+                        if (ReferenceEquals(file.MainObject, asset))
+                        {
+                            file.MainFileId = fileId;
+                            file.MainObject = null;
+                        }
+                        file.Objects.Remove(fileId);
+                        RemoveCachedObject((guid, fileId));
+                        (file.UnloadedObjects ??= new Dictionary<long, Type>())[fileId] = asset.GetType();
+                        if (UnloadUnusedEvictedAsset(asset)) unloaded++;
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{asset.m_Name}' ({asset.GetType().Name}): {e.Message}");
+                    }
                 }
             }
             return unloaded;
         }
 
-        /// <summary>Unloads one unused asset of a kind loaded back lazily; false (nothing done) for
-        /// the kinds kept and for an asset already unloaded.</summary>
-        static bool UnloadUnusedOne(Object asset) => asset switch
+        static bool IsUnloadUnusedCandidate(string guid, Object obj)
         {
-            TextAsset text when UnloadsLazily(text) => text.UnloadUnused(),
-            _ => false,
-        };
+            if (obj is null || obj.m_Destroyed || !obj.IsPersistentAsset) return false;
+            if (obj.IsAssetUnloaded || (obj is TextAsset ta && ta.Unloaded)) return false;
+            if ((obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) return false;
+            if (string.IsNullOrEmpty(guid) || guid.StartsWith("0000000000000000", StringComparison.Ordinal)) return false;
+            if (obj is GameObject || obj is Component || obj is AssetBundle || obj is Shader) return false;
+            if (obj is UnityEngine.Rendering.GraphicsSettings || obj is UnityEngine.QualitySettings) return false;
+            if (EditorHooks.Current.IsEditorSettingsOrPersistentSystemAsset(obj)) return false;
+            if (obj is TextAsset text && !UnloadsLazily(text)) return false;
+            if (EditorHooks.Current.IsDirty(obj)) return false;
+            return true;
+        }
+
+        static void EvictUnusedFile(string guid, LoadedFile file)
+        {
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
+            s_Files.Remove(guid);
+            foreach (var fileId in file.Objects.Keys)
+                RemoveCachedObject((guid, fileId));
+            if (file.MainFileId != 0)
+                RemoveCachedObject((guid, file.MainFileId));
+        }
+
+        static bool UnloadUnusedEvictedAsset(Object asset)
+        {
+            if (asset is TextAsset text && UnloadsLazily(text))
+                return text.UnloadUnused();
+            if (asset is CustomRenderTexture crt)
+                crt.UnloadAsset();
+            DestroyWhileUnloading(asset);
+            return true;
+        }
 
         /// <summary>An imported text file's TextAsset (a package's PackageManifest too), whose
         /// bytes are read again at their next use; not a MonoScript or another TextAsset class
@@ -3033,11 +3145,20 @@ namespace Unbound.Runtime
                 s_EngineRootFields = null;
             }
 
-            /// <summary>The engine classes whose statics hold the loaded scenes' state, all of it a
-            /// root: RenderSettings (skybox, halo and custom reflection, the settings kept for the
-            /// other loaded scenes), LightmapSettings (lightmaps, light probes) and Shader (global
-            /// textures and buffers).</summary>
-            internal static readonly Type[] EngineRoots = { typeof(RenderSettings), typeof(LightmapSettings), typeof(Shader) };
+            /// <summary>The engine classes whose statics hold active scene/graphics/settings state,
+            /// all of it a root: RenderSettings, LightmapSettings, Shader, GraphicsSettings,
+            /// QualitySettings, Cursor, GUIStyle, and VFXManager.</summary>
+            internal static readonly Type[] EngineRoots =
+            {
+                typeof(RenderSettings),
+                typeof(LightmapSettings),
+                typeof(Shader),
+                typeof(UnityEngine.Rendering.GraphicsSettings),
+                typeof(QualitySettings),
+                typeof(Cursor),
+                typeof(GUIStyle),
+                typeof(UnityEngine.VFX.VFXManager),
+            };
 
             static System.Reflection.FieldInfo[] EngineRootFields()
             {
