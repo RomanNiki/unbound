@@ -14199,9 +14199,15 @@ ld: unresolved entries not found for architecture arm64
         let prefix_pch = include_str!("../templates/ios/Prefix.pch");
 
         assert!(app_controller_h.contains("void UnitySetAbsoluteURL(const char* url);"));
+        assert!(app_controller_h.contains("extern const char* AppControllerClassName;"));
         assert!(prefix_pch.contains("int UnityIsPaused(void);"));
         assert!(prefix_pch.contains("void UnityPause(int pause);"));
         assert!(prefix_pch.contains("void UnitySetAbsoluteURL(const char* url);"));
+        assert!(prefix_pch.contains("extern const char* AppControllerClassName;"));
+        assert!(
+            app_controller_mm
+                .contains("const char* AppControllerClassName = \"UnityAppController\";")
+        );
         assert!(app_controller_mm.contains("void UnitySetAbsoluteURL(const char* url)"));
         assert!(app_controller_mm.contains("sourceApplication:(NSString*)sourceApplication"));
         assert!(app_controller_mm.contains("annotation:(id)annotation"));

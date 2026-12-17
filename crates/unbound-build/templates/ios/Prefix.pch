@@ -26,6 +26,7 @@ void UnitySetAbsoluteURL(const char* url);
 int UnityIsPaused(void);
 void UnityPause(int pause);
 void UnityUpdateMuteState(int mute);
+extern const char* AppControllerClassName;
 #ifdef __cplusplus
 }
 #endif
