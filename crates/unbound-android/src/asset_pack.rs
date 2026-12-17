@@ -132,6 +132,10 @@ pub struct PackedTextureMeta {
     pub alpha_is_transparency: bool,
     #[serde(default)]
     pub is_cubemap: bool,
+    #[serde(default)]
+    pub usage_mode: i32,
+    #[serde(default)]
+    pub ignore_mipmap_limit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sprites: Vec<PackedSpriteMeta>,
 }
@@ -148,6 +152,8 @@ pub struct PackedSpriteMeta {
     pub border: [f32; 4],
     pub pixels_per_unit: f32,
     pub mesh_type: i32,
+    #[serde(default)]
+    pub polygon: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

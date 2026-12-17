@@ -1756,6 +1756,82 @@ pub fn decode_unity_blocks_to_rgba8(
     Some(out)
 }
 
+/// Decodes BC6H (unsigned `signed == false` or signed `signed == true`) compressed blocks into
+/// tightly packed RGBA32F little-endian bytes (`width * height * 16` bytes, alpha = `1.0`),
+/// preserving unclamped HDR values `> 1.0` (and negative values when `signed == true`).
+pub fn decode_bc6h_to_rgba_f32(
+    blocks: &[u8],
+    width: usize,
+    height: usize,
+    signed: bool,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("BC6H decode: empty dimensions {width}x{height}");
+    }
+    let bx = width.div_ceil(4);
+    let by = height.div_ceil(4);
+    let expected = bx
+        .checked_mul(by)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| anyhow::anyhow!("BC6H decode: block count overflow"))?;
+    if blocks.len() < expected {
+        bail!(
+            "BC6H decode: truncated input ({} bytes, need {expected} for {width}x{height})",
+            blocks.len()
+        );
+    }
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| anyhow::anyhow!("BC6H decode: pixel count overflow"))?;
+    let out_bytes = pixel_count
+        .checked_mul(16)
+        .ok_or_else(|| anyhow::anyhow!("BC6H decode: output size overflow"))?;
+    let mut out = vec![0u8; out_bytes];
+    let mut rgb = [0.0f32; 16 * 3];
+    for ty in 0..by {
+        for tx in 0..bx {
+            let block_idx = ty * bx + tx;
+            let block = &blocks[block_idx * 16..(block_idx + 1) * 16];
+            bcdec_rs::bc6h_float(block, &mut rgb, 4 * 3, signed);
+            let max_y = 4.min(height - ty * 4);
+            let max_x = 4.min(width - tx * 4);
+            for y in 0..max_y {
+                let dst_row = ((ty * 4 + y) * width + tx * 4) * 16;
+                for x in 0..max_x {
+                    let src = (y * 4 + x) * 3;
+                    let off = dst_row + x * 16;
+                    out[off..off + 4].copy_from_slice(&rgb[src].to_le_bytes());
+                    out[off + 4..off + 8].copy_from_slice(&rgb[src + 1].to_le_bytes());
+                    out[off + 8..off + 12].copy_from_slice(&rgb[src + 2].to_le_bytes());
+                    out[off + 12..off + 16].copy_from_slice(&1.0f32.to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes one HDR block-compressed Unity `TextureFormat` level (`BC6H` = 24, `ASTC_HDR_4x4..12x12`
+/// = 66..=71) into tightly packed RGBA32F little-endian bytes (`width * height * 16`), preserving
+/// HDR radiance above `1.0`.
+pub fn decode_unity_blocks_to_rgba_f32(
+    format: i32,
+    blocks: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>> {
+    match format {
+        24 => decode_bc6h_to_rgba_f32(blocks, width, height, false),
+        66 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 4, 4),
+        67 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 5, 5),
+        68 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 6, 6),
+        69 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 8, 8),
+        70 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 10, 10),
+        71 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(blocks, width, height, 12, 12),
+        other => bail!("unsupported HDR block format {other} for float decoding"),
+    }
+}
+
 /// Decodes one unsigned EAC (`EAC_R` = 41 or `EAC_RG` = 43) level into normalized RGBA `f32`
 /// little-endian bytes (`[r, g, 0.0, 1.0]` per texel), matching `unbound-assets::texture::etc`'s
 /// 11-bit EAC GPU upload precision.

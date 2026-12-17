@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
+use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 4;
+const IOS_UTEX_CACHE_VERSION: u32 = 5;
 const IOS_UMESH_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -45,6 +45,18 @@ pub struct PackedIosAssetIndex {
     pub sprites: BTreeMap<String, PackedIosSpriteMeta>,
 }
 
+fn default_dim_2d() -> i32 {
+    2
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_one_i32() -> i32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackedIosTextureMeta {
     pub name: String,
@@ -58,6 +70,22 @@ pub struct PackedIosTextureMeta {
     #[serde(default)]
     pub readable: bool,
     pub wrap_mode: u32,
+    #[serde(default)]
+    pub wrap_u: i32,
+    #[serde(default)]
+    pub wrap_v: i32,
+    #[serde(default)]
+    pub wrap_w: i32,
+    #[serde(default = "default_one_i32")]
+    pub aniso_level: i32,
+    #[serde(default = "default_dim_2d")]
+    pub dimension: i32,
+    #[serde(default = "default_one_u32")]
+    pub layers: u32,
+    #[serde(default)]
+    pub usage_mode: i32,
+    #[serde(default)]
+    pub ignore_mipmap_limit: bool,
     pub filter_mode: u32,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
@@ -95,12 +123,18 @@ pub struct PackedIosMaterialMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackedIosSpriteMeta {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sprite_id: String,
     pub texture_guid: String,
     pub rect: [f32; 4],
     pub pivot: [f32; 2],
     pub pixels_per_unit: f32,
     #[serde(default)]
     pub border: [f32; 4],
+    #[serde(default)]
+    pub mesh_type: i32,
+    #[serde(default)]
+    pub polygon: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1445,112 +1479,188 @@ fn pack_single_texture(
     let height = imported.height.max(1);
     let srgb = imported.srgb;
 
-    let wrap_mode = match imported.settings.wrap_u {
-        unbound_assets::texture::WrapMode::Clamp => 1u32,
-        _ => 0u32,
-    };
+    let wrap_u = imported.wrap_u as i32;
+    let wrap_v = imported.wrap_v as i32;
+    let wrap_w = imported.wrap_w as i32;
+    let wrap_mode = wrap_u.max(0) as u32;
     let filter_mode = match imported.settings.filter {
         unbound_assets::texture::FilterMode::Point => 0u32,
         unbound_assets::texture::FilterMode::Bilinear => 1u32,
         unbound_assets::texture::FilterMode::Trilinear => 2u32,
     };
 
-    // Compress 2D RGBA8 textures >= 8x8 to ASTC for iOS Metal unless marked uncompressed or
-    // CPU-readable (`isReadable: 1`, which needs uncompressed RGBA8 mips for script pixel APIs).
+    let count_3d_mips = |depth: u32, total_entries: usize| -> u16 {
+        let mut sum = 0usize;
+        for level in 0u16..16 {
+            sum += (depth >> level).max(1) as usize;
+            if sum >= total_entries {
+                return level + 1;
+            }
+        }
+        1
+    };
+    let (dimension, layer_count, mip_count) = match imported.settings.shape {
+        unbound_assets::texture::TextureShape::Cube => {
+            let layers = imported.layers.max(1);
+            if layers == 6 && imported.mips.len() % 6 == 0 {
+                (
+                    UtexDimension::Cube,
+                    6u32,
+                    (imported.mips.len() / 6).max(1) as u16,
+                )
+            } else {
+                (
+                    UtexDimension::Tex2D,
+                    1u32,
+                    imported.mips.len().max(1) as u16,
+                )
+            }
+        }
+        unbound_assets::texture::TextureShape::Texture2DArray => {
+            let layers = imported.layers.max(1);
+            if imported.mips.len() % (layers as usize) == 0 {
+                (
+                    UtexDimension::Tex2DArray,
+                    layers,
+                    (imported.mips.len() / (layers as usize)).max(1) as u16,
+                )
+            } else {
+                (
+                    UtexDimension::Tex2D,
+                    1u32,
+                    imported.mips.len().max(1) as u16,
+                )
+            }
+        }
+        unbound_assets::texture::TextureShape::Texture3D => {
+            let depth = imported.layers.max(1);
+            (
+                UtexDimension::Tex3D,
+                depth,
+                count_3d_mips(depth, imported.mips.len()),
+            )
+        }
+        unbound_assets::texture::TextureShape::Texture2D => (
+            UtexDimension::Tex2D,
+            1u32,
+            imported.mips.len().max(1) as u16,
+        ),
+    };
+
+    // Honor `.meta` iOS platform ASTC block-size overrides (48=4x4, 50=6x6, 52=8x8;
+    // 66/68/69=ASTC_HDR 4x4/6x6/8x8; compression == 0 disables compression).
+    let override_astc_side = match imported.settings.explicit_format {
+        Some(48 | 54 | 66) => Some(4u32),
+        Some(50 | 56 | 68) => Some(6u32),
+        Some(51 | 52 | 57 | 58 | 69) => Some(8u32),
+        _ => None,
+    };
+    let astc_block_side = override_astc_side.unwrap_or_else(|| {
+        if width >= 512 || height >= 512 {
+            6u32
+        } else {
+            4u32
+        }
+    });
+
+    // Compress 2D/Cube/2DArray RGBA8 textures >= 8x8 to ASTC for iOS Metal unless marked
+    // uncompressed or CPU-readable (`isReadable: 1`, which needs uncompressed mips for script APIs).
     let use_astc = imported.format == unbound_assets::texture::TextureFormat::Rgba8
+        && dimension != UtexDimension::Tex3D
         && !imported.settings.uncompressed
+        && imported.settings.compression != 0
         && !imported.settings.is_readable
         && width >= 8
         && height >= 8;
-    let astc_block_side = if width >= 512 || height >= 512 {
-        6u32
-    } else {
-        4u32
-    };
 
     let dilate_mips = imported.format == unbound_assets::texture::TextureFormat::Rgba8
         && imported.settings.alpha_is_transparency
         && imported.settings.format_alpha != Some(false);
 
-    let (utex_fmt, fmt_label, mip_payloads): (UtexFormat, &'static str, Vec<(u32, u32, Vec<u8>)>) =
-        if use_astc {
-            let quality = imported.settings.compression_quality.clamp(0, 100);
-            let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-            for (mip_idx, mip) in imported.mips.iter().enumerate() {
-                let mw = mip.width.max(1);
-                let mh = mip.height.max(1);
-                let dilated;
-                let rgba_slice = if dilate_mips && mip_idx > 0 {
-                    dilated = {
-                        let mut buf = mip.data.clone();
-                        unbound_assets::texture::dilate_rgba8(
-                            &mut buf,
-                            mw as usize,
-                            mh as usize,
-                            false,
-                        );
-                        buf
-                    };
-                    &dilated
-                } else {
-                    &mip.data
-                };
-                let blocks = unbound_assets::texture::compress_astc_rgba(
-                    rgba_slice,
-                    mw,
-                    mh,
-                    astc_block_side,
-                    quality,
-                )
-                .context("ASTC compression failed")?;
-                mips.push((mw, mh, blocks));
-            }
-            let (fmt, label) = match (astc_block_side, srgb) {
-                (4, true) => (UtexFormat::Astc4x4, "ASTC_4x4_sRGB"),
-                (4, false) => (UtexFormat::Astc4x4, "ASTC_4x4"),
-                (6, true) => (UtexFormat::Astc6x6, "ASTC_6x6_sRGB"),
-                (6, false) => (UtexFormat::Astc6x6, "ASTC_6x6"),
-                (_, true) => (UtexFormat::Astc8x8, "ASTC_8x8_sRGB"),
-                (_, false) => (UtexFormat::Astc8x8, "ASTC_8x8"),
-            };
-            summary.astc_texture_count += 1;
-            (fmt, label, mips)
-        } else {
-            let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-            for (mip_idx, mip) in imported.mips.iter().enumerate() {
-                let mw = mip.width.max(1);
-                let mh = mip.height.max(1);
-                let mut rgba = if imported.format == unbound_assets::texture::TextureFormat::Rgba8 {
-                    mip.data.clone()
-                } else {
-                    // Tonemap Rgba32F to RGBA8 for lightweight mobile rendering.
-                    let mut out = Vec::with_capacity((mw * mh * 4) as usize);
-                    for chunk in mip.data.chunks_exact(4) {
-                        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        out.push((f.clamp(0.0, 1.0) * 255.0).round() as u8);
-                    }
-                    out
-                };
-                if dilate_mips && mip_idx > 0 {
+    let (utex_fmt, fmt_label, srgb_out, mip_payloads): (
+        UtexFormat,
+        &'static str,
+        bool,
+        Vec<(u32, u32, Vec<u8>)>,
+    ) = if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
+        // Preserve unclamped HDR dynamic range (> 1.0) in compact RGBA16F (.utex v3).
+        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
+        for mip in &imported.mips {
+            let mw = mip.width.max(1);
+            let mh = mip.height.max(1);
+            mips.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(&mip.data)));
+        }
+        (UtexFormat::Rgba16F, "RGBA16F", false, mips)
+    } else if use_astc {
+        let quality = imported.settings.compression_quality.clamp(0, 100);
+        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
+        for (sub_idx, mip) in imported.mips.iter().enumerate() {
+            let mw = mip.width.max(1);
+            let mh = mip.height.max(1);
+            let level_idx = sub_idx % usize::from(mip_count.max(1));
+            let dilated;
+            let rgba_slice = if dilate_mips && level_idx > 0 {
+                dilated = {
+                    let mut buf = mip.data.clone();
                     unbound_assets::texture::dilate_rgba8(
-                        &mut rgba,
+                        &mut buf,
                         mw as usize,
                         mh as usize,
                         false,
                     );
-                }
-                mips.push((mw, mh, rgba));
-            }
-            let label = if srgb { "RGBA8_sRGB" } else { "RGBA8" };
-            (UtexFormat::Rgba8, label, mips)
+                    buf
+                };
+                &dilated
+            } else {
+                &mip.data
+            };
+            let blocks = unbound_assets::texture::compress_astc_rgba(
+                rgba_slice,
+                mw,
+                mh,
+                astc_block_side,
+                quality,
+            )
+            .context("ASTC compression failed")?;
+            mips.push((mw, mh, blocks));
+        }
+        let (fmt, label) = match (astc_block_side, srgb) {
+            (4, true) => (UtexFormat::Astc4x4, "ASTC_4x4_sRGB"),
+            (4, false) => (UtexFormat::Astc4x4, "ASTC_4x4"),
+            (6, true) => (UtexFormat::Astc6x6, "ASTC_6x6_sRGB"),
+            (6, false) => (UtexFormat::Astc6x6, "ASTC_6x6"),
+            (_, true) => (UtexFormat::Astc8x8, "ASTC_8x8_sRGB"),
+            (_, false) => (UtexFormat::Astc8x8, "ASTC_8x8"),
         };
+        summary.astc_texture_count += 1;
+        (fmt, label, srgb, mips)
+    } else {
+        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
+        for (sub_idx, mip) in imported.mips.iter().enumerate() {
+            let mw = mip.width.max(1);
+            let mh = mip.height.max(1);
+            let level_idx = sub_idx % usize::from(mip_count.max(1));
+            let mut rgba = mip.data.clone();
+            if dilate_mips && level_idx > 0 {
+                unbound_assets::texture::dilate_rgba8(&mut rgba, mw as usize, mh as usize, false);
+            }
+            mips.push((mw, mh, rgba));
+        }
+        let label = if srgb { "RGBA8_sRGB" } else { "RGBA8" };
+        (UtexFormat::Rgba8, label, srgb, mips)
+    };
 
-    let utex_bytes = unbound_bundle::utex::encode_mips(
+    let utex_bytes = unbound_bundle::utex::encode_layered(
         utex_fmt,
-        srgb,
+        srgb_out,
+        dimension,
         width,
         height,
-        wrap_mode,
+        layer_count,
+        mip_count,
+        wrap_u.max(0) as u32,
+        wrap_v.max(0) as u32,
+        wrap_w.max(0) as u32,
         filter_mode,
         &mip_payloads,
     )?;
@@ -1559,21 +1669,25 @@ fn pack_single_texture(
     let raw_bytes = (top_mip.data.len() as u64).max((width as u64) * (height as u64) * 4);
     let packed_bytes = utex_bytes.len() as u64;
 
-    let is_cubemap = meta_val
-        .get("TextureImporter")
-        .and_then(|imp| imp.get("textureShape"))
-        .and_then(|v| v.as_i64())
-        == Some(2);
+    let is_cubemap = dimension == UtexDimension::Cube;
     let tex_meta = PackedIosTextureMeta {
         name: name.clone(),
         pack_path,
         width,
         height,
         format: fmt_label.to_string(),
-        srgb,
+        srgb: srgb_out,
         is_cubemap,
         readable: imported.settings.is_readable,
         wrap_mode,
+        wrap_u,
+        wrap_v,
+        wrap_w,
+        aniso_level: imported.aniso,
+        dimension: dimension.unity_dimension(),
+        layers: layer_count,
+        usage_mode: imported.usage_mode,
+        ignore_mipmap_limit: imported.settings.ignore_mipmap_limit,
         filter_mode,
         raw_bytes,
         packed_bytes,
@@ -1581,6 +1695,7 @@ fn pack_single_texture(
 
     // Register default single-sprite entry (fileID 21300000) and any sub-sprites from `.meta`.
     let mut sprites_out: Vec<(String, PackedIosSpriteMeta)> = Vec::new();
+    let is_polygon = imported.settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
     if imported.settings.texture_type == unbound_assets::texture::TextureType::Sprite
         || !imported.sprites.is_empty()
     {
@@ -1604,11 +1719,14 @@ fn pack_single_texture(
                 format!("{guid}:21300000"),
                 PackedIosSpriteMeta {
                     name,
+                    sprite_id: String::new(),
                     texture_guid: guid.to_string(),
                     rect: [0.0, 0.0, width as f32, height as f32],
                     pivot,
                     pixels_per_unit: ppu,
                     border: scale_border(imported.settings.sprite.border),
+                    mesh_type: imported.settings.sprite.mesh_type as i32,
+                    polygon: is_polygon,
                 },
             ));
         } else {
@@ -1637,11 +1755,14 @@ fn pack_single_texture(
                     key,
                     PackedIosSpriteMeta {
                         name: sp.name.clone(),
+                        sprite_id: sp.sprite_id.clone(),
                         texture_guid: guid.to_string(),
                         rect: [rx, ry, rw, rh],
                         pivot: sp.pivot,
                         pixels_per_unit: ppu,
                         border: scale_border(sp.border),
+                        mesh_type: sp.mesh_type as i32,
+                        polygon: is_polygon,
                     },
                 ));
             }
@@ -2427,15 +2548,144 @@ mod tests {
 
         let sp = PackedIosSpriteMeta {
             name: "Button9Slice".to_string(),
+            sprite_id: "sprite-9slice".to_string(),
             texture_guid: "0123456789abcdef0123456789abcdef".to_string(),
             rect: [0.0, 0.0, 128.0, 64.0],
             pivot: [64.0, 32.0],
             pixels_per_unit: 100.0,
             border: [12.0, 10.0, 12.0, 10.0],
+            mesh_type: 1,
+            polygon: false,
         };
         let sp_json = serde_json::to_string(&sp).unwrap();
         let sp_dec: PackedIosSpriteMeta = serde_json::from_str(&sp_json).unwrap();
         assert_eq!(sp_dec.border, [12.0, 10.0, 12.0, 10.0]);
+        assert_eq!(sp_dec.mesh_type, 1);
+        assert_eq!(sp_dec.sprite_id, "sprite-9slice");
+    }
+
+    #[test]
+    fn pack_single_texture_preserves_hdr_exr_and_six_face_cubemap_and_astc_override() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_ios_utex_v3_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out");
+        fs::create_dir_all(&tex_out).unwrap();
+
+        // 1) HDR EXR (radiance > 1.0) must pack as UtexFormat::Rgba16F without clamping to 1.0.
+        let exr_pixels: Vec<f32> = [4.25f32, 1.5, 0.25, 1.0].repeat(8 * 8);
+        let exr_bytes =
+            unbound_assets::image_io::encode_rgba_f32(8, 8, &exr_pixels, false).unwrap();
+        let exr_path = dir.join("Lightmap.exr");
+        fs::write(&exr_path, &exr_bytes).unwrap();
+        let exr_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  ignoreMipmapLimit: 1\n  textureSettings:\n    serializedVersion: 2\n    aniso: 4\n    wrapU: 1\n    wrapV: 0\n    wrapW: 2\n",
+        )
+        .unwrap();
+        let mut index = PackedIosAssetIndex::default();
+        let mut summary = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            "10000000000000000000000000000001",
+            &exr_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        let decoded_exr = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("10000000000000000000000000000001.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_exr.format, UtexFormat::Rgba16F);
+        assert!(!decoded_exr.srgb);
+        let hdr_f32 = unbound_bundle::utex::decode_to_rgba32f(
+            decoded_exr.format,
+            decoded_exr.width,
+            decoded_exr.height,
+            decoded_exr.blocks(),
+        )
+        .unwrap();
+        let r = f32::from_le_bytes(hdr_f32[0..4].try_into().unwrap());
+        assert!((r - 4.25).abs() < 1e-2, "HDR red={r} should preserve 4.25");
+        let meta = &index.textures["10000000000000000000000000000001"];
+        assert_eq!(meta.aniso_level, 4);
+        assert_eq!((meta.wrap_u, meta.wrap_v, meta.wrap_w), (1, 0, 2));
+        assert!(meta.ignore_mipmap_limit);
+
+        // 2) 6-face horizontal strip PNG cubemap (24x4 -> 6 distinct 4x4 faces).
+        let mut img = image::RgbaImage::new(24, 4);
+        let face_colors: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        for (face, col) in face_colors.iter().enumerate() {
+            for y in 0..4 {
+                for x in 0..4 {
+                    img.put_pixel((face as u32) * 4 + x, y, image::Rgba(*col));
+                }
+            }
+        }
+        let cube_path = dir.join("Sky.png");
+        img.save(&cube_path).unwrap();
+        let cube_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  textureShape: 2\n  generateCubemap: 5\n  enableMipMap: 0\n",
+        )
+        .unwrap();
+        pack_single_texture(
+            &cube_path,
+            "10000000000000000000000000000002",
+            &cube_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        let decoded_cube = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("10000000000000000000000000000002.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_cube.dimension, UtexDimension::Cube);
+        assert_eq!(decoded_cube.layer_count, 6);
+        // Distinct faces must NOT all equal face 0!
+        let f0 = &decoded_cube.subresource(0, 0).unwrap().data;
+        let f1 = &decoded_cube.subresource(1, 0).unwrap().data;
+        let f2 = &decoded_cube.subresource(2, 0).unwrap().data;
+        assert_ne!(f0, f1, "cubemap face 1 must differ from face 0");
+        assert_ne!(f0, f2, "cubemap face 2 must differ from face 0");
+        assert_ne!(f1, f2, "cubemap face 2 must differ from face 1");
+
+        // 3) iOS platform override to ASTC_8x8 (format 52) on a 16x16 texture must override default 4x4.
+        let sq = image::RgbaImage::from_pixel(16, 16, image::Rgba([80, 120, 160, 255]));
+        let sq_path = dir.join("OverrideAstc8.png");
+        sq.save(&sq_path).unwrap();
+        let ov_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: iPhone\n    overridden: 1\n    textureFormat: 52\n",
+        )
+        .unwrap();
+        pack_single_texture(
+            &sq_path,
+            "10000000000000000000000000000003",
+            &ov_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        let decoded_ov = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("10000000000000000000000000000003.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_ov.format, UtexFormat::Astc8x8);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

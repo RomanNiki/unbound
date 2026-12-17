@@ -112,8 +112,11 @@ pub fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) 
 pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
     use unbound_bundle::utex::UtexFormat as U;
     match (fmt, srgb) {
-        (U::Rgba8, true) => 0,  // texture_format::SRGB_RGBA8
-        (U::Rgba8, false) => 1, // texture_format::LINEAR_RGBA8
+        (U::Rgba8, true) => 0,   // texture_format::SRGB_RGBA8
+        (U::Rgba8, false) => 1,  // texture_format::LINEAR_RGBA8
+        (U::Rgba16F, _) => 2,    // texture_format::RGBA_HALF (uploaded as f32x4 -> Rgba16Float)
+        (U::R11G11B10F, _) => 2, // texture_format::RGBA_HALF (expanded to f32x4 -> Rgba16Float)
+        (U::Rgba32F, _) => 9,    // texture_format::RGBA32_FLOAT
         (U::Etc2Rgb8, true) => 65,
         (U::Etc2Rgb8, false) => 66,
         (U::Etc2Rgba8, true) => 67,
@@ -124,33 +127,53 @@ pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool
         (U::Astc6x6, false) => 55,
         (U::Astc8x8, true) => 50,
         (U::Astc8x8, false) => 56,
+        (U::AstcHdr4x4, _) => 59, // texture_format::ASTC_HDR_FIRST + 0
+        (U::AstcHdr6x6, _) => 61, // texture_format::ASTC_HDR_FIRST + 2
+        (U::AstcHdr8x8, _) => 62, // texture_format::ASTC_HDR_FIRST + 3
     }
 }
 
-/// Flattens decoded `.utex` mip chains into the contiguous byte layout expected by
-/// `unbound_render::resources::upload_texture_with_packed`.
+/// Flattens a decoded `.utex` v3 image into `(dimension, layers, mip_count, payload_bytes)` in
+/// the exact layout expected by `unbound_render::resources::upload_texture_with_packed`:
 ///
-/// For 2D textures (`is_cube == false`) this concatenates `[mip0, mip1, ...]`. For square cubemaps
-/// (`is_cube == true`), packed `.utex` currently stores one 2D mip chain which is replicated in
-/// **face-major, mip-minor** order (`for face in 0..6 { for mip in mips { ... } }`), matching
-/// `upload_texture_with_packed`'s `layer`-outer, `level`-inner consumption.
-pub fn pack_utex_mips(mips: &[unbound_bundle::utex::UtexMip], is_cube: bool) -> Vec<u8> {
-    let single_face_bytes: usize = mips.iter().map(|m| m.data.len()).sum();
-    if is_cube {
-        let mut buf = Vec::with_capacity(single_face_bytes.saturating_mul(6));
-        for _ in 0..6 {
-            for mip in mips {
+/// - `Tex2D`, `Cube` (6 distinct faces), and `Tex2DArray`: layer-major, mip-minor.
+/// - `Tex3D`: mip-major, depth-slice-minor.
+/// - `Rgba16F` and `R11G11B10F` expand to tightly packed `f32` RGBA (`16` bytes/texel) for
+///   `texture_format::RGBA_HALF`, preserving unclamped HDR values `> 1.0`.
+pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i32, Vec<u8>) {
+    use unbound_bundle::utex::UtexFormat as U;
+    let dimension = utex.dimension.unity_dimension();
+    let layers = utex.layer_count.max(1) as i32;
+    let mip_count = i32::from(utex.mip_count.max(1));
+
+    let total_bytes: usize = match utex.format {
+        U::Rgba16F => utex
+            .mips
+            .iter()
+            .map(|m| m.data.len().saturating_mul(2))
+            .sum(),
+        U::R11G11B10F => utex
+            .mips
+            .iter()
+            .map(|m| m.data.len().saturating_mul(4))
+            .sum(),
+        _ => utex.mips.iter().map(|m| m.data.len()).sum(),
+    };
+    let mut buf = Vec::with_capacity(total_bytes);
+    for mip in &utex.mips {
+        match utex.format {
+            U::Rgba16F => {
+                buf.extend_from_slice(&unbound_bundle::utex::rgba16f_to_rgba32f(&mip.data));
+            }
+            U::R11G11B10F => {
+                buf.extend_from_slice(&unbound_bundle::utex::r11g11b10f_to_rgba32f(&mip.data));
+            }
+            _ => {
                 buf.extend_from_slice(&mip.data);
             }
         }
-        buf
-    } else {
-        let mut buf = Vec::with_capacity(single_face_bytes);
-        for mip in mips {
-            buf.extend_from_slice(&mip.data);
-        }
-        buf
     }
+    (dimension, layers, mip_count, buf)
 }
 
 #[cfg(test)]
@@ -176,29 +199,47 @@ mod tests {
     }
 
     #[test]
-    fn pack_utex_mips_lays_out_cubemaps_face_major_mip_minor() {
-        let mips = vec![
-            unbound_bundle::utex::UtexMip {
-                width: 4,
-                height: 4,
-                data: vec![0xAA, 0xAB, 0xAC, 0xAD],
-            },
-            unbound_bundle::utex::UtexMip {
-                width: 2,
-                height: 2,
-                data: vec![0xBB, 0xBC],
-            },
-        ];
-        let flat_2d = pack_utex_mips(&mips, false);
-        assert_eq!(flat_2d, vec![0xAA, 0xAB, 0xAC, 0xAD, 0xBB, 0xBC]);
-
-        let cube = pack_utex_mips(&mips, true);
-        assert_eq!(cube.len(), 6 * 6);
+    fn pack_utex_for_gpu_preserves_six_distinct_cubemap_faces_and_hdr_values() {
+        use unbound_bundle::utex::{UtexDimension, UtexFormat, encode_layered, f32_to_f16};
+        let mut subs = Vec::new();
+        for face in 0u32..6 {
+            let val = 1.5 + face as f32 * 3.0;
+            let mut m0 = Vec::with_capacity(4 * 4 * 8);
+            for _ in 0..16 {
+                for c in [val, 0.5, 2.0, 1.0] {
+                    m0.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+                }
+            }
+            subs.push((4u32, 4u32, m0));
+        }
+        let encoded = encode_layered(
+            UtexFormat::Rgba16F,
+            false,
+            UtexDimension::Cube,
+            4,
+            4,
+            6,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &subs,
+        )
+        .unwrap();
+        let decoded = unbound_bundle::utex::decode(&encoded).unwrap();
+        let (dim, layers, mips, gpu_bytes) = pack_utex_for_gpu(&decoded);
+        assert_eq!((dim, layers, mips), (4, 6, 1));
+        assert_eq!(utex_to_protocol_format(decoded.format, decoded.srgb), 2);
+        let face_stride = 4 * 4 * 16;
+        assert_eq!(gpu_bytes.len(), 6 * face_stride);
         for face in 0..6 {
-            let start = face * 6;
-            assert_eq!(
-                &cube[start..start + 6],
-                &[0xAA, 0xAB, 0xAC, 0xAD, 0xBB, 0xBC]
+            let off = face * face_stride;
+            let r = f32::from_le_bytes(gpu_bytes[off..off + 4].try_into().unwrap());
+            let expected = 1.5 + face as f32 * 3.0;
+            assert!(
+                (r - expected).abs() < 1e-3,
+                "face {face} r={r} != {expected}"
             );
         }
     }

@@ -386,18 +386,22 @@ pub fn import_packed_texture(
 
     if unbound_bundle::utex::is_utex(&bytes) {
         let utex = unbound_bundle::utex::decode(&bytes)?;
-        let srgb = meta.srgb;
+        let srgb = if utex.format.is_hdr() {
+            false
+        } else {
+            meta.srgb
+        };
         let width = utex.width.max(1);
         let height = utex.height.max(1);
-        let mip_count = utex.mips.len().max(1) as i32;
         let filter_mode = utex.filter_mode as i32;
-        let wrap = utex.wrap_mode as i32;
+        let wrap_u = meta.wrap_u.unwrap_or(utex.wrap_mode as i32);
+        let wrap_v = meta.wrap_v.unwrap_or(utex.wrap_v as i32);
+        let wrap_w = meta.wrap_w.unwrap_or(utex.wrap_w as i32);
+        let aniso_level = meta.aniso_level.max(1);
         let unity_fmt = utex.format.unity_texture_format();
         let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(utex.format, srgb);
-
-        let is_cube = meta.is_cubemap && width == height;
-        let all_bytes = unbound_mobile_runtime::assets::pack_utex_mips(&utex.mips, is_cube);
-        let (layers, dimension) = if is_cube { (6, 4) } else { (1, 2) };
+        let (dimension, layers, mip_count, all_bytes) =
+            unbound_mobile_runtime::assets::pack_utex_for_gpu(&utex);
 
         #[cfg(target_os = "ios")]
         {
@@ -409,10 +413,10 @@ pub fn import_packed_texture(
                     height: height as i32,
                     format: proto_fmt,
                     filter_mode,
-                    wrap_u: wrap,
-                    wrap_v: wrap,
-                    wrap_w: wrap,
-                    aniso_level: 1,
+                    wrap_u,
+                    wrap_v,
+                    wrap_w,
+                    aniso_level,
                     mip_count,
                     layers,
                     dimension,
@@ -442,17 +446,17 @@ pub fn import_packed_texture(
             mip_count,
             srgb: i32::from(srgb),
             filter_mode,
-            wrap_u: wrap,
-            wrap_v: wrap,
-            aniso_level: 1,
+            wrap_u,
+            wrap_v,
+            aniso_level,
             readable: i32::from(meta.readable),
             sprite_count,
             format: proto_fmt,
             dimension,
-            wrap_w: wrap,
+            wrap_w,
             texture_format: unity_fmt,
-            usage_mode: 0,
-            ignore_mipmap_limit: 0,
+            usage_mode: meta.usage_mode,
+            ignore_mipmap_limit: i32::from(meta.ignore_mipmap_limit),
         };
         return Ok(());
     }

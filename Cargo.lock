@@ -5559,6 +5559,7 @@ name = "unbound-bundle"
 version = "6.0.3"
 dependencies = [
  "anyhow",
+ "bcdec_rs",
  "cc",
  "crc32fast",
  "liblzma",

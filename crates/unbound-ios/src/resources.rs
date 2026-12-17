@@ -34,22 +34,34 @@ struct PackedScene {
 /// Metadata for one packed iOS `.utex` texture loaded from `assets/index.json`.
 #[derive(Debug, Clone)]
 pub struct PackedTextureMeta {
+    pub name: String,
     pub full_path: PathBuf,
     pub width: u32,
     pub height: u32,
     pub srgb: bool,
     pub is_cubemap: bool,
     pub readable: bool,
+    pub wrap_u: Option<i32>,
+    pub wrap_v: Option<i32>,
+    pub wrap_w: Option<i32>,
+    pub aniso_level: i32,
+    pub dimension: Option<i32>,
+    pub layers: Option<u32>,
+    pub usage_mode: i32,
+    pub ignore_mipmap_limit: bool,
 }
 
 #[derive(Debug, Clone)]
 struct PackedSpriteMeta {
     file_id: i64,
     name: String,
+    sprite_id: String,
     rect: [f32; 4],
     pivot: [f32; 2],
     pixels_per_unit: f32,
     border: [f32; 4],
+    mesh_type: i32,
+    polygon: bool,
 }
 
 #[derive(Default)]
@@ -260,9 +272,17 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                 next.packed_texture_guids.insert(g.clone());
                 let rel = v.get("pack_path").and_then(Value::as_str).unwrap_or("");
                 if let Ok(full_path) = next.resolve_unbound_file(rel) {
+                    let name = v
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let wrap_mode_fallback =
+                        v.get("wrap_mode").and_then(Value::as_i64).map(|x| x as i32);
                     next.packed_textures.insert(
                         g,
                         PackedTextureMeta {
+                            name,
                             full_path,
                             width: v.get("width").and_then(Value::as_u64).unwrap_or(1) as u32,
                             height: v.get("height").and_then(Value::as_u64).unwrap_or(1) as u32,
@@ -272,6 +292,31 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
                             readable: v.get("readable").and_then(Value::as_bool).unwrap_or(false),
+                            wrap_u: v
+                                .get("wrap_u")
+                                .and_then(Value::as_i64)
+                                .map(|x| x as i32)
+                                .or(wrap_mode_fallback),
+                            wrap_v: v
+                                .get("wrap_v")
+                                .and_then(Value::as_i64)
+                                .map(|x| x as i32)
+                                .or(wrap_mode_fallback),
+                            wrap_w: v
+                                .get("wrap_w")
+                                .and_then(Value::as_i64)
+                                .map(|x| x as i32)
+                                .or(wrap_mode_fallback),
+                            aniso_level: v.get("aniso_level").and_then(Value::as_i64).unwrap_or(1)
+                                as i32,
+                            dimension: v.get("dimension").and_then(Value::as_i64).map(|x| x as i32),
+                            layers: v.get("layers").and_then(Value::as_u64).map(|x| x as u32),
+                            usage_mode: v.get("usage_mode").and_then(Value::as_i64).unwrap_or(0)
+                                as i32,
+                            ignore_mipmap_limit: v
+                                .get("ignore_mipmap_limit")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                     );
                 }
@@ -322,23 +367,38 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let rect = read_f4(v, "rect", [0.0, 0.0, 64.0, 64.0]);
+                let sprite_id = v
+                    .get("sprite_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let default_rect = next
+                    .packed_textures
+                    .get(&tex_guid)
+                    .map(|t| [0.0, 0.0, t.width.max(1) as f32, t.height.max(1) as f32])
+                    .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                let rect = read_f4(v, "rect", default_rect);
                 let pivot = read_f2(v, "pivot", [0.5, 0.5]);
                 let border = read_f4(v, "border", [0.0, 0.0, 0.0, 0.0]);
                 let pixels_per_unit = v
                     .get("pixels_per_unit")
                     .and_then(Value::as_f64)
                     .unwrap_or(100.0) as f32;
+                let mesh_type = v.get("mesh_type").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let polygon = v.get("polygon").and_then(Value::as_bool).unwrap_or(false);
                 next.packed_sprites_by_tex
                     .entry(tex_guid)
                     .or_default()
                     .push(PackedSpriteMeta {
                         file_id,
                         name,
+                        sprite_id,
                         rect,
                         pivot,
                         pixels_per_unit,
                         border,
+                        mesh_type,
+                        polygon,
                     });
             }
         }
@@ -458,6 +518,11 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
     let idx = index()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tex_name = idx
+        .packed_textures
+        .get(&guid)
+        .map(|t| t.name.clone())
+        .unwrap_or_default();
     let sprites = idx
         .packed_sprites_by_tex
         .get(&guid)
@@ -467,18 +532,19 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
                     json!({
                         "fileId": s.file_id,
                         "name": s.name,
+                        "spriteId": s.sprite_id,
                         "rect": s.rect,
                         "pivot": s.pivot,
                         "border": s.border,
                         "pixelsPerUnit": s.pixels_per_unit,
-                        "meshType": 0,
-                        "polygon": false,
+                        "meshType": s.mesh_type,
+                        "polygon": s.polygon,
                     })
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Ok(json!({ "sprites": sprites }).to_string())
+    Ok(json!({ "name": tex_name, "sprites": sprites }).to_string())
 }
 
 fn handle_asset_info(request: &str) -> Result<String> {
@@ -644,7 +710,8 @@ fn handle_texture_pixels(request: &str) -> Result<String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mip_index = req.get("mip").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let mip_index = req.get("mip").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let layer_opt = req.get("layer").and_then(Value::as_u64).map(|l| l as u32);
     if guid.is_empty() {
         bail!("texture-pixels: missing guid");
     }
@@ -658,23 +725,32 @@ fn handle_texture_pixels(request: &str) -> Result<String> {
     }
     let utex = unbound_bundle::utex::decode(&bytes)
         .with_context(|| format!("decoding .utex for '{guid}'"))?;
-    if utex.format != unbound_bundle::utex::UtexFormat::Rgba8 {
+    let Some(mip) = (match layer_opt {
+        Some(layer) => utex.subresource(layer, mip_index),
+        None => utex.mips.get(usize::from(mip_index)),
+    }) else {
         bail!(
-            "texture-pixels: '{guid}' format {:?} is not uncompressed RGBA8",
-            utex.format
+            "texture-pixels: mip {mip_index} (layer {layer_opt:?}) out of range for '{guid}' (mips={}, layers={})",
+            utex.mip_count,
+            utex.layer_count
         );
-    }
-    let Some(mip) = utex.mips.get(mip_index) else {
-        bail!(
-            "texture-pixels: mip {mip_index} out of range for '{guid}' (mips={})",
-            utex.mips.len()
-        );
+    };
+    let (format_code, pixels) = if utex.format.is_hdr() {
+        (
+            2,
+            unbound_bundle::utex::decode_to_rgba32f(utex.format, mip.width, mip.height, &mip.data)?,
+        )
+    } else {
+        (
+            0,
+            unbound_bundle::utex::decode_to_rgba8(utex.format, mip.width, mip.height, &mip.data)?,
+        )
     };
     Ok(json!({
         "width": mip.width.max(1),
         "height": mip.height.max(1),
-        "format": 0,
-        "rgba": unbound_mobile_runtime::bundles::base64_encode(&mip.data),
+        "format": format_code,
+        "rgba": unbound_mobile_runtime::bundles::base64_encode(&pixels),
     })
     .to_string())
 }
@@ -832,6 +908,11 @@ mod tests {
         .unwrap();
         let utex_path = tex_dir.join(format!("{guid}.utex"));
         std::fs::write(&utex_path, utex_bytes).unwrap();
+        // Valid 16-byte ASTC 4x4 void-extent block encoding constant RGBA=(0xFF, 0x80, 0x40, 0xFF).
+        let astc_void_block: Vec<u8> = vec![
+            0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x40, 0x40,
+            0xFF, 0xFF,
+        ];
         let astc_bytes = unbound_bundle::utex::encode_mips(
             unbound_bundle::utex::UtexFormat::Astc4x4,
             true,
@@ -839,10 +920,39 @@ mod tests {
             4,
             0,
             1,
-            &[(4, 4, vec![0u8; 16])],
+            &[(4, 4, astc_void_block)],
         )
         .unwrap();
         std::fs::write(tex_dir.join(format!("{astc_guid}.utex")), astc_bytes).unwrap();
+        let hdr_guid = "11112222333344445555666677778888";
+        let mut hdr_cube_subs = Vec::new();
+        for face in 0u32..6 {
+            let intensity = 2.0 + face as f32;
+            let mut face_bytes = Vec::with_capacity(2 * 2 * 8);
+            for _ in 0..4 {
+                for c in [intensity, 0.5, 1.5, 1.0] {
+                    face_bytes
+                        .extend_from_slice(&unbound_bundle::utex::f32_to_f16(c).to_le_bytes());
+                }
+            }
+            hdr_cube_subs.push((2u32, 2u32, face_bytes));
+        }
+        let hdr_bytes = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Rgba16F,
+            false,
+            unbound_bundle::utex::UtexDimension::Cube,
+            2,
+            2,
+            6,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &hdr_cube_subs,
+        )
+        .unwrap();
+        std::fs::write(tex_dir.join(format!("{hdr_guid}.utex")), hdr_bytes).unwrap();
         std::fs::write(
             dir.join("unbound/assets/index.json"),
             json!({
@@ -872,6 +982,20 @@ mod tests {
                         "filter_mode": 1,
                         "raw_bytes": 64,
                         "packed_bytes": 32,
+                    },
+                    hdr_guid: {
+                        "name": "HdrCube",
+                        "pack_path": format!("assets/textures/{hdr_guid}.utex"),
+                        "width": 2,
+                        "height": 2,
+                        "format": "RGBA16F",
+                        "srgb": false,
+                        "is_cubemap": true,
+                        "readable": true,
+                        "wrap_mode": 1,
+                        "filter_mode": 1,
+                        "raw_bytes": 192,
+                        "packed_bytes": 240,
                     }
                 }
             })
@@ -901,7 +1025,40 @@ mod tests {
                 .unwrap();
         assert_eq!(decoded, pixels);
 
-        // Controls: out-of-range mip and non-RGBA8 ASTC .utex must return errors.
+        // Compressed ASTC .utex decodes cleanly to RGBA8 pixels.
+        let astc_reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "texture-pixels",
+                &json!({"guid": astc_guid, "mip": 0}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(astc_reply["format"], 0);
+        let astc_px =
+            unbound_mobile_runtime::bundles::decode_base64(astc_reply["rgba"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(&astc_px[..4], &[0xFF, 0x80, 0x40, 0xFF]);
+
+        // HDR cubemap .utex v3 decodes distinct faces preserving radiance > 1.0 (format == 2).
+        let hdr_face4: Value = serde_json::from_str(
+            &handle_native_call(
+                "texture-pixels",
+                &json!({"guid": hdr_guid, "mip": 0, "layer": 4}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(hdr_face4["format"], 2);
+        let hdr_px =
+            unbound_mobile_runtime::bundles::decode_base64(hdr_face4["rgba"].as_str().unwrap())
+                .unwrap();
+        let face4_r = f32::from_le_bytes(hdr_px[0..4].try_into().unwrap());
+        assert!((face4_r - 6.0).abs() < 1e-2, "face 4 r={face4_r}");
+
+        // Controls: out-of-range mip and out-of-range layer must return errors.
         assert!(
             handle_native_call(
                 "texture-pixels",
@@ -913,7 +1070,7 @@ mod tests {
         assert!(
             handle_native_call(
                 "texture-pixels",
-                &json!({"guid": astc_guid, "mip": 0}).to_string(),
+                &json!({"guid": hdr_guid, "mip": 0, "layer": 6}).to_string(),
             )
             .expect("handled")
             .is_err()

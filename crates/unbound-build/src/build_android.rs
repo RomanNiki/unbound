@@ -576,6 +576,10 @@ struct PackedTextureMeta {
     alpha_is_transparency: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_cubemap: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    usage_mode: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ignore_mipmap_limit: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sprites: Vec<PackedSpriteMeta>,
 }
@@ -591,6 +595,8 @@ struct PackedSpriteMeta {
     border: [f32; 4],
     pixels_per_unit: f32,
     mesh_type: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    polygon: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -3468,29 +3474,9 @@ fn compress_android_textures(
 ) -> Result<()> {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
+    use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 12;
-
-    fn linear_to_srgb_u8(v: f32) -> u8 {
-        if v.is_nan() {
-            return 0;
-        }
-        let c = v.clamp(0.0, 1.0);
-        let s = if c <= 0.003_130_8 {
-            c * 12.92
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
-        };
-        (s.clamp(0.0, 1.0) * 255.0).round() as u8
-    }
-
-    fn linear_to_u8(v: f32) -> u8 {
-        if v.is_nan() {
-            return 0;
-        }
-        (v.clamp(0.0, 1.0) * 255.0).round() as u8
-    }
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 13;
 
     fn has_psd_magic(path: &Path) -> bool {
         let Ok(mut f) = fs::File::open(path) else {
@@ -3498,6 +3484,34 @@ fn compress_android_textures(
         };
         let mut magic = [0u8; 4];
         std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"8BPS"
+    }
+
+    fn meta_requires_layered_import(source_path: &Path) -> bool {
+        let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
+        let Ok(text) = fs::read_to_string(&meta_path) else {
+            return false;
+        };
+        let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
+            return false;
+        };
+        let shape = val
+            .get("TextureImporter")
+            .and_then(|imp| imp.get("textureShape"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D
+        matches!(shape, 2 | 4 | 8)
+    }
+
+    fn count_3d_mips(depth: u32, total_entries: usize) -> u16 {
+        let mut sum = 0usize;
+        for level in 0u16..16 {
+            sum += (depth >> level).max(1) as usize;
+            if sum >= total_entries {
+                return level + 1;
+            }
+        }
+        1
     }
 
     struct TexJob {
@@ -3535,7 +3549,10 @@ fn compress_android_textures(
             continue;
         }
         let (uncompressed, dilate, max_size) = texture_meta_compression_flags(&source_path);
-        let requires_host_decode = requires_host_decode || has_psd_magic(&source_path);
+        let is_layered = entry.texture.as_ref().is_some_and(|t| t.is_cubemap)
+            || meta_requires_layered_import(&source_path);
+        let requires_host_decode =
+            requires_host_decode || is_layered || has_psd_magic(&source_path);
         if !requires_host_decode && (mode == AndroidTextureCompression::None || uncompressed) {
             continue;
         }
@@ -3603,7 +3620,7 @@ fn compress_android_textures(
                 total_compressed_bytes.fetch_add(parsed.blocks().len(), Ordering::Relaxed);
                 hit
             } else {
-                let (w, h, rgba, opaque) = if use_importer {
+                let encoded = if use_importer {
                     let meta_val = std::str::from_utf8(&meta_bytes)
                         .ok()
                         .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
@@ -3611,7 +3628,11 @@ fn compress_android_textures(
                     let mut settings =
                         unbound_assets::texture::TextureSettings::read(&meta_val, "Android");
                     settings.uncompressed = true;
-                    settings.mipmaps = false;
+                    let is_layered_shape =
+                        settings.shape != unbound_assets::texture::TextureShape::Texture2D;
+                    if !is_layered_shape {
+                        settings.mipmaps = false;
+                    }
                     settings.normal_maps_xyz = true;
                     if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
                         settings.max_size = 16384;
@@ -3627,34 +3648,167 @@ fn compress_android_textures(
                     let top = imported.mips.first()?;
                     let tw = top.width.max(1);
                     let th = top.height.max(1);
-                    let rgba = if imported.format == unbound_assets::texture::TextureFormat::Rgba8 {
-                        top.data.clone()
-                    } else {
-                        let mut out = Vec::with_capacity((tw as usize) * (th as usize) * 4);
-                        for px in top.data.chunks_exact(16) {
-                            let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                            let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
-                            let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
-                            let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
-                            if job.srgb {
-                                out.push(linear_to_srgb_u8(r));
-                                out.push(linear_to_srgb_u8(g));
-                                out.push(linear_to_srgb_u8(b));
-                                out.push(linear_to_u8(a));
+                    let (dim, layer_count, mip_count) = match imported.settings.shape {
+                        unbound_assets::texture::TextureShape::Cube => {
+                            let layers = imported.layers.max(1);
+                            if layers == 6 && imported.mips.len() % 6 == 0 {
+                                (
+                                    UtexDimension::Cube,
+                                    6u32,
+                                    (imported.mips.len() / 6).max(1) as u16,
+                                )
                             } else {
-                                out.push(linear_to_u8(r));
-                                out.push(linear_to_u8(g));
-                                out.push(linear_to_u8(b));
-                                out.push(linear_to_u8(a));
+                                (
+                                    UtexDimension::Tex2D,
+                                    1u32,
+                                    imported.mips.len().max(1) as u16,
+                                )
                             }
                         }
-                        out
+                        unbound_assets::texture::TextureShape::Texture2DArray => {
+                            let layers = imported.layers.max(1);
+                            if imported.mips.len() % (layers as usize) == 0 {
+                                (
+                                    UtexDimension::Tex2DArray,
+                                    layers,
+                                    (imported.mips.len() / (layers as usize)).max(1) as u16,
+                                )
+                            } else {
+                                (
+                                    UtexDimension::Tex2D,
+                                    1u32,
+                                    imported.mips.len().max(1) as u16,
+                                )
+                            }
+                        }
+                        unbound_assets::texture::TextureShape::Texture3D => {
+                            let depth = imported.layers.max(1);
+                            let mc = count_3d_mips(depth, imported.mips.len());
+                            (UtexDimension::Tex3D, depth, mc)
+                        }
+                        unbound_assets::texture::TextureShape::Texture2D => (
+                            UtexDimension::Tex2D,
+                            1u32,
+                            imported.mips.len().max(1) as u16,
+                        ),
                     };
-                    if rgba.len() != (tw as usize) * (th as usize) * 4 {
-                        return None;
+                    let wrap_u = imported.wrap_u as u32;
+                    let wrap_v = imported.wrap_v as u32;
+                    let wrap_w = imported.wrap_w as u32;
+                    let filter_mode = imported.filter as u32;
+
+                    if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
+                        // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3).
+                        let mut subs = Vec::with_capacity(imported.mips.len());
+                        let mut total_bytes = 0usize;
+                        for mip in &imported.mips {
+                            let mw = mip.width.max(1);
+                            let mh = mip.height.max(1);
+                            let half = unbound_bundle::utex::rgba32f_to_rgba16f(&mip.data);
+                            total_bytes += half.len();
+                            subs.push((mw, mh, half));
+                        }
+                        total_rgba_bytes.fetch_add(
+                            (tw as usize) * (th as usize) * 8 * (layer_count as usize),
+                            Ordering::Relaxed,
+                        );
+                        total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
+                        unbound_bundle::utex::encode_layered(
+                            UtexFormat::Rgba16F,
+                            false,
+                            dim,
+                            tw,
+                            th,
+                            layer_count,
+                            mip_count,
+                            wrap_u,
+                            wrap_v,
+                            wrap_w,
+                            filter_mode,
+                            &subs,
+                        )
+                        .ok()?
+                    } else {
+                        let opaque = imported
+                            .mips
+                            .iter()
+                            .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255));
+                        let can_block_compress = dim != UtexDimension::Tex3D
+                            && mode != AndroidTextureCompression::None
+                            && !job.uncompressed
+                            && !imported.is_readable
+                            && tw >= 16
+                            && th >= 16
+                            && tw % 4 == 0
+                            && th % 4 == 0;
+                        let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) =
+                            if can_block_compress {
+                                let target_fmt = match mode {
+                                    AndroidTextureCompression::Etc2 => {
+                                        if opaque {
+                                            UtexFormat::Etc2Rgb8
+                                        } else {
+                                            UtexFormat::Etc2Rgba8
+                                        }
+                                    }
+                                    AndroidTextureCompression::Astc4x4 => UtexFormat::Astc4x4,
+                                    AndroidTextureCompression::None => UtexFormat::Rgba8,
+                                };
+                                let mut out_subs = Vec::with_capacity(imported.mips.len());
+                                for mip in &imported.mips {
+                                    let mw = mip.width.max(1);
+                                    let mh = mip.height.max(1);
+                                    let data = match target_fmt {
+                                        UtexFormat::Etc2Rgb8 => {
+                                            unbound_assets::texture::compress_etc2_rgb8(
+                                                &mip.data, mw, mh,
+                                            )
+                                        }
+                                        UtexFormat::Etc2Rgba8 => {
+                                            unbound_assets::texture::compress_etc2_rgba8(
+                                                &mip.data, mw, mh,
+                                            )
+                                        }
+                                        UtexFormat::Astc4x4 => {
+                                            unbound_assets::texture::compress_astc_4x4(
+                                                &mip.data, mw, mh,
+                                            )
+                                        }
+                                        _ => mip.data.clone(),
+                                    };
+                                    out_subs.push((mw, mh, data));
+                                }
+                                (target_fmt, out_subs)
+                            } else {
+                                let out_subs = imported
+                                    .mips
+                                    .iter()
+                                    .map(|m| (m.width.max(1), m.height.max(1), m.data.clone()))
+                                    .collect();
+                                (UtexFormat::Rgba8, out_subs)
+                            };
+                        let packed_len: usize = subs.iter().map(|s| s.2.len()).sum();
+                        total_rgba_bytes.fetch_add(
+                            (tw as usize) * (th as usize) * 4 * (layer_count as usize),
+                            Ordering::Relaxed,
+                        );
+                        total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
+                        unbound_bundle::utex::encode_layered(
+                            fmt,
+                            job.srgb,
+                            dim,
+                            tw,
+                            th,
+                            layer_count,
+                            mip_count,
+                            wrap_u,
+                            wrap_v,
+                            wrap_w,
+                            filter_mode,
+                            &subs,
+                        )
+                        .ok()?
                     }
-                    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
-                    (tw, th, rgba, opaque)
                 } else {
                     let mut decoded =
                         unbound_assets::image_io::decode_for_path(&job.source_path, &source_bytes)
@@ -3694,44 +3848,41 @@ fn compress_android_textures(
                         h = rh;
                     }
                     let opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
-                    (w, h, decoded.rgba, opaque)
-                };
-
-                let can_block_compress = mode != AndroidTextureCompression::None
-                    && !job.uncompressed
-                    && w >= 16
-                    && h >= 16
-                    && w % 4 == 0
-                    && h % 4 == 0;
-                let (fmt, blocks) = if can_block_compress {
-                    match mode {
-                        AndroidTextureCompression::Etc2 => {
-                            if opaque {
-                                (
-                                    UtexFormat::Etc2Rgb8,
-                                    unbound_assets::texture::compress_etc2_rgb8(&rgba, w, h),
-                                )
-                            } else {
-                                (
-                                    UtexFormat::Etc2Rgba8,
-                                    unbound_assets::texture::compress_etc2_rgba8(&rgba, w, h),
-                                )
+                    let rgba = decoded.rgba;
+                    let can_block_compress = mode != AndroidTextureCompression::None
+                        && !job.uncompressed
+                        && w >= 16
+                        && h >= 16
+                        && w % 4 == 0
+                        && h % 4 == 0;
+                    let (fmt, blocks) = if can_block_compress {
+                        match mode {
+                            AndroidTextureCompression::Etc2 => {
+                                if opaque {
+                                    (
+                                        UtexFormat::Etc2Rgb8,
+                                        unbound_assets::texture::compress_etc2_rgb8(&rgba, w, h),
+                                    )
+                                } else {
+                                    (
+                                        UtexFormat::Etc2Rgba8,
+                                        unbound_assets::texture::compress_etc2_rgba8(&rgba, w, h),
+                                    )
+                                }
                             }
+                            AndroidTextureCompression::Astc4x4 => (
+                                UtexFormat::Astc4x4,
+                                unbound_assets::texture::compress_astc_4x4(&rgba, w, h),
+                            ),
+                            AndroidTextureCompression::None => (UtexFormat::Rgba8, rgba),
                         }
-                        AndroidTextureCompression::Astc4x4 => (
-                            UtexFormat::Astc4x4,
-                            unbound_assets::texture::compress_astc_4x4(&rgba, w, h),
-                        ),
-                        AndroidTextureCompression::None => (UtexFormat::Rgba8, rgba),
-                    }
-                } else if use_importer {
-                    (UtexFormat::Rgba8, rgba)
-                } else {
-                    return None;
+                    } else {
+                        return None;
+                    };
+                    total_rgba_bytes.fetch_add((w as usize) * (h as usize) * 4, Ordering::Relaxed);
+                    total_compressed_bytes.fetch_add(blocks.len(), Ordering::Relaxed);
+                    unbound_bundle::utex::encode(fmt, job.srgb, w, h, &blocks).ok()?
                 };
-                total_rgba_bytes.fetch_add((w as usize) * (h as usize) * 4, Ordering::Relaxed);
-                total_compressed_bytes.fetch_add(blocks.len(), Ordering::Relaxed);
-                let encoded = unbound_bundle::utex::encode(fmt, job.srgb, w, h, &blocks).ok()?;
                 let tmp = PathBuf::from(format!(
                     "{}.{}.{}.tmp",
                     cache_file.display(),
@@ -4007,6 +4158,7 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
                 .unwrap_or("");
             let defs =
                 unbound_assets::sprite::read_sprites(imp, &settings.sprite, tex_name, dims, dims);
+            let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
             sprites.reserve(defs.len());
             for d in defs {
                 sprites.push(PackedSpriteMeta {
@@ -4018,6 +4170,7 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
                     border: d.border,
                     pixels_per_unit: d.pixels_per_unit,
                     mesh_type: d.mesh_type as i32,
+                    polygon: is_polygon,
                 });
             }
         }
@@ -4027,6 +4180,11 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
         .and_then(|imp| imp.get("textureShape"))
         .and_then(|v| v.as_i64())
         == Some(2);
+    let usage_mode = match settings.texture_type {
+        unbound_assets::texture::TextureType::NormalMap => 4, // XYZ normal map (UNITY_NO_DXT5nm)
+        unbound_assets::texture::TextureType::Lightmap => 1,
+        _ => 0,
+    };
     Some(PackedTextureMeta {
         srgb: settings.srgb,
         filter_mode: settings.filter as i32,
@@ -4038,6 +4196,8 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
         alpha_is_transparency: settings.alpha_is_transparency
             && settings.format_alpha != Some(false),
         is_cubemap,
+        usage_mode,
+        ignore_mipmap_limit: settings.ignore_mipmap_limit,
         sprites,
     })
 }
@@ -5150,8 +5310,8 @@ mod tests {
         )
         .unwrap();
 
-        // 3) 16x16 opaque EXR (must be host-decoded to .utex).
-        let exr_pixels: Vec<f32> = [0.5f32, 0.25, 0.75, 1.0].repeat(16 * 16);
+        // 3) 16x16 opaque HDR EXR (must preserve HDR radiance > 1.0 as UtexFormat::Rgba16F).
+        let exr_pixels: Vec<f32> = [3.5f32, 0.25, 2.25, 1.0].repeat(16 * 16);
         let exr_bytes =
             unbound_assets::image_io::encode_rgba_f32(16, 16, &exr_pixels, false).unwrap();
         let exr_path = assets.join("Probe.exr");
@@ -5238,13 +5398,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!((e.width, e.height), (16, 16));
-        assert_eq!(e.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
+        assert_eq!(e.format, unbound_bundle::utex::UtexFormat::Rgba16F);
+        assert!(!e.srgb);
+        let e_hdr =
+            unbound_bundle::utex::decode_to_rgba32f(e.format, e.width, e.height, e.blocks())
+                .unwrap();
+        let er = f32::from_le_bytes(e_hdr[0..4].try_into().unwrap());
+        let eb = f32::from_le_bytes(e_hdr[8..12].try_into().unwrap());
+        assert!((er - 3.5).abs() < 1e-2, "EXR HDR red={er} should stay ~3.5");
+        assert!(
+            (eb - 2.25).abs() < 1e-2,
+            "EXR HDR blue={eb} should stay ~2.25"
+        );
 
         // Control: AndroidTextureCompression::None still host-decodes PSD (including misnamed
-        // .png with 8BPS magic) and EXR (both sRGB-encoded RGB + linear alpha, and linear RGB).
+        // .png with 8BPS magic) and EXR (preserving unclamped HDR Rgba16F).
         let misnamed_psd = assets.join("Misnamed.png");
         fs::write(&misnamed_psd, build_rgba_psd(16, 4, &ramp_pixels)).unwrap();
-        let exr_alpha_pixels: Vec<f32> = [0.5f32, 0.25, 0.75, 0.5].repeat(8 * 8);
+        let exr_alpha_pixels: Vec<f32> = [2.5f32, 0.25, 4.75, 0.5].repeat(8 * 8);
         let exr_alpha_bytes =
             unbound_assets::image_io::encode_rgba_f32(8, 8, &exr_alpha_pixels, false).unwrap();
         let exr_srgb = assets.join("ProbeSrgb.exr");
@@ -5305,6 +5476,8 @@ mod tests {
                     readable: false,
                     alpha_is_transparency: false,
                     is_cubemap: false,
+                    usage_mode: 0,
+                    ignore_mipmap_limit: false,
                     sprites: Vec::new(),
                 }),
             },
@@ -5325,6 +5498,8 @@ mod tests {
                     readable: false,
                     alpha_is_transparency: false,
                     is_cubemap: false,
+                    usage_mode: 0,
+                    ignore_mipmap_limit: false,
                     sprites: Vec::new(),
                 }),
             },
@@ -5352,17 +5527,24 @@ mod tests {
         assert_eq!(m_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
         assert_eq!(&m_none.blocks()[0..4], &[200, 100, 50, 255]);
 
-        // sRGB EXR: RGB channels are linear->sRGB encoded (0.5->188, 0.25->137, 0.75->225), alpha stays linear (0.5->128).
+        // HDR EXR preserves unclamped float16 radiance (> 1.0) and stays linear (srgb == false).
         assert_eq!(index_none[2].pack_path, "assets/Assets/ProbeSrgb.exr.utex");
         let s_none = unbound_bundle::utex::decode(
             &fs::read(stage_none.join("assets/Assets/ProbeSrgb.exr.utex")).unwrap(),
         )
         .unwrap();
-        assert!(s_none.srgb);
-        assert_eq!(s_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
-        assert_eq!(&s_none.blocks()[0..4], &[188, 137, 225, 128]);
+        assert!(!s_none.srgb);
+        assert_eq!(s_none.format, unbound_bundle::utex::UtexFormat::Rgba16F);
+        let s_hdr = unbound_bundle::utex::decode_to_rgba32f(
+            s_none.format,
+            s_none.width,
+            s_none.height,
+            s_none.blocks(),
+        )
+        .unwrap();
+        assert!((f32::from_le_bytes(s_hdr[0..4].try_into().unwrap()) - 2.5).abs() < 1e-2);
+        assert!((f32::from_le_bytes(s_hdr[8..12].try_into().unwrap()) - 4.75).abs() < 1e-2);
 
-        // Linear EXR: all channels stay linear (0.5->128, 0.25->64, 0.75->191, 0.5->128).
         assert_eq!(
             index_none[3].pack_path,
             "assets/Assets/ProbeLinear.exr.utex"
@@ -5372,8 +5554,16 @@ mod tests {
         )
         .unwrap();
         assert!(!l_none.srgb);
-        assert_eq!(l_none.format, unbound_bundle::utex::UtexFormat::Rgba8);
-        assert_eq!(&l_none.blocks()[0..4], &[128, 64, 191, 128]);
+        assert_eq!(l_none.format, unbound_bundle::utex::UtexFormat::Rgba16F);
+        let l_hdr = unbound_bundle::utex::decode_to_rgba32f(
+            l_none.format,
+            l_none.width,
+            l_none.height,
+            l_none.blocks(),
+        )
+        .unwrap();
+        assert!((f32::from_le_bytes(l_hdr[0..4].try_into().unwrap()) - 2.5).abs() < 1e-2);
+        assert!((f32::from_le_bytes(l_hdr[12..16].try_into().unwrap()) - 0.5).abs() < 1e-2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -7,6 +7,7 @@ description = "UnityFS AssetBundle, binary SerializedFile, FSB5 audio bank, and 
 
 [dependencies]
 anyhow.workspace = true
+bcdec_rs = "0.2"
 crc32fast = "1"
 lz4_flex = "0.14"
 # Optional reference C liblz4 for AssetBundle cache archives (LZ4 blocks + LZ4HC block info,
