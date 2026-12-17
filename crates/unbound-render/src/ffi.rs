@@ -265,6 +265,20 @@ pub fn handle_render_call(
                         .map_err(|e| anyhow::anyhow!("{e}"))
                 }),
         ),
+        "compute-kernel-threads" => Some((|| {
+            #[derive(Deserialize)]
+            struct Req {
+                file: String,
+                kernel: String,
+                #[serde(default)]
+                keywords: Vec<String>,
+            }
+            let r: Req = serde_json::from_str(request)?;
+            let [x, y, z] = backend
+                .kernel_threads(&r.file, &r.kernel, &r.keywords)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::json!({ "x": x, "y": y, "z": z }).to_string())
+        })()),
         "graphics-fence" => Some(
             backend
                 .graphics_fence(request == "insert")

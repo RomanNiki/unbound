@@ -250,6 +250,7 @@ pub struct PrecompiledShaderIndex {
     by_shader_name: HashMap<String, Vec<IndexedVariant>>,
     compute_exact: HashMap<(String, String, Vec<String>), Arc<compute::CompiledKernel>>,
     compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>>,
+    compute_files: HashMap<String, Vec<String>>,
     shader_guid_by_name: HashMap<String, String>,
     shader_name_by_guid: HashMap<String, String>,
     warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
@@ -308,20 +309,30 @@ impl PrecompiledShaderIndex {
 
         let mut compute_exact = HashMap::with_capacity(bundle.compute_kernels.len());
         let mut compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>> = HashMap::new();
+        let mut compute_files: HashMap<String, Vec<String>> = HashMap::new();
         for mut k in bundle.compute_kernels {
             k.keywords.sort();
             k.keywords.dedup();
+            let norm_file = normalize_compute_file_key(&k.file);
             let compiled = Arc::new(k.compiled);
-            compute_exact
-                .entry((k.file.clone(), k.kernel.clone(), k.keywords.clone()))
-                .or_insert_with(|| compiled.clone());
-            compute_by_kernel
-                .entry((k.file, k.kernel))
-                .or_default()
-                .push(IndexedCompute {
-                    keywords: k.keywords,
-                    compiled,
-                });
+            let kw_list = compute_files.entry(norm_file.clone()).or_default();
+            for kw in &k.keywords {
+                if !kw_list.contains(kw) {
+                    kw_list.push(kw.clone());
+                }
+            }
+            for file_key in [k.file.clone(), norm_file] {
+                compute_exact
+                    .entry((file_key.clone(), k.kernel.clone(), k.keywords.clone()))
+                    .or_insert_with(|| compiled.clone());
+                compute_by_kernel
+                    .entry((file_key, k.kernel.clone()))
+                    .or_default()
+                    .push(IndexedCompute {
+                        keywords: k.keywords.clone(),
+                        compiled: compiled.clone(),
+                    });
+            }
         }
 
         let mut shader_guid_by_name = HashMap::new();
@@ -349,6 +360,7 @@ impl PrecompiledShaderIndex {
             by_shader_name,
             compute_exact,
             compute_by_kernel,
+            compute_files,
             shader_guid_by_name,
             shader_name_by_guid,
             warned_fallbacks: Mutex::new(HashSet::new()),
@@ -434,7 +446,8 @@ impl PrecompiledShaderIndex {
     }
 
     /// Looks up a precompiled compute kernel variant, falling back to the nearest compatible
-    /// keyword subset for `(file, kernel)` when the exact keyword set is absent.
+    /// keyword subset for `(file, kernel)` when the exact keyword set is absent. Matches both
+    /// exact file paths and normalized `Assets/...` / `Packages/...` project-relative paths.
     pub fn lookup_compute(
         &self,
         file: &str,
@@ -444,20 +457,57 @@ impl PrecompiledShaderIndex {
         let mut norm_kw: Vec<String> = keywords.to_vec();
         norm_kw.sort();
         norm_kw.dedup();
-        if let Some(hit) =
-            self.compute_exact
-                .get(&(file.to_string(), kernel.to_string(), norm_kw.clone()))
-        {
-            return Some(hit.clone());
+        let norm_file = normalize_compute_file_key(file);
+        for key in [file, norm_file.as_str()] {
+            if let Some(hit) =
+                self.compute_exact
+                    .get(&(key.to_string(), kernel.to_string(), norm_kw.clone()))
+            {
+                return Some(hit.clone());
+            }
         }
         let candidates = self
             .compute_by_kernel
-            .get(&(file.to_string(), kernel.to_string()))?;
+            .get(&(file.to_string(), kernel.to_string()))
+            .or_else(|| self.compute_by_kernel.get(&(norm_file, kernel.to_string())))?;
         let best = candidates
             .iter()
             .max_by_key(|c| keyword_match_score(&c.keywords, &norm_kw))?;
         Some(best.compiled.clone())
     }
+
+    /// Returns the workgroup thread-group dimensions `[x, y, z]` of a precompiled compute kernel.
+    pub fn compute_kernel_threads(
+        &self,
+        file: &str,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Option<[u32; 3]> {
+        self.lookup_compute(file, kernel, keywords)
+            .map(|k| k.workgroup_size)
+    }
+
+    /// Returns all known precompiled keywords for a compute shader file, or `None` if not in bundle.
+    pub fn compute_keywords_for_file(&self, file: &str) -> Option<&[String]> {
+        let norm = normalize_compute_file_key(file);
+        self.compute_files.get(&norm).map(Vec::as_slice)
+    }
+}
+
+/// Normalizes a `.compute` file path (whether absolute on-device or project-relative) to its
+/// canonical lowercase Unity asset tail (`assets/...` or `packages/...`) for bundle lookup.
+pub fn normalize_compute_file_key(file: &str) -> String {
+    let slash = file.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    for marker in ["/assets/", "/packages/"] {
+        if let Some(idx) = lower.rfind(marker) {
+            return lower[idx + 1..].to_string();
+        }
+    }
+    lower
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
 }
 
 /// Unrequested keywords that fundamentally alter lighting, lightmap sampling, shadows, or fog

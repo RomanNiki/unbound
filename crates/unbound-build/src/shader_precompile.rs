@@ -17,9 +17,11 @@ use unbound_project::Project;
 use unbound_shaders::{
     Program, Settings, ShaderCompiler,
     bundle::{
-        BUNDLE_FORMAT_VERSION, PackedShaderEntry, PrecompiledShaderBundle, PrecompiledVariant,
-        program_key, qualify_program_key, strip_shaderlab_for_bundle,
+        BUNDLE_FORMAT_VERSION, PackedShaderEntry, PrecompiledComputeKernel,
+        PrecompiledShaderBundle, PrecompiledVariant, program_key, qualify_program_key,
+        strip_shaderlab_for_bundle,
     },
+    compute::ComputeProgram,
     shaderlab::{SelectionRules, ShaderIndex, ShaderLab},
 };
 use walkdir::WalkDir;
@@ -40,6 +42,7 @@ pub struct PrecompileTarget {
 pub struct PrecompileSummary {
     pub shader_count: usize,
     pub variant_count: usize,
+    pub compute_kernel_count: usize,
     pub bundle_bytes: usize,
     pub from_cache: bool,
 }
@@ -183,8 +186,8 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
     "Hidden/PostProcessing/TemporalAntialiasing",
 ];
 
-/// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 15;
+/// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
+const PRECOMPILE_CACHE_VERSION: u32 = 16;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -371,6 +374,16 @@ pub fn precompile_project_shaders(
         shader_sources.push((name.clone(), path, guid, text));
     }
 
+    // 4b. Discover project and package `.compute` shaders and fold them into the bundle cache key.
+    let compute_files = collect_compute_shader_files(project, &target.extra_shader_files);
+    cache_hasher.update(b"compute\0");
+    for (rel_key, path, bytes) in &compute_files {
+        cache_hasher.update(rel_key.as_bytes());
+        cache_hasher.update(b"\0");
+        cache_hasher.update(blake3::hash(bytes).as_bytes());
+        let _ = path;
+    }
+
     let bundle_key = cache_hasher.finalize().to_hex().to_string();
     let bundle_cache_dir = unbound_project::cache_root().join("mobile-shader-bundles");
     let cached_bundle_path = bundle_cache_dir.join(format!("{bundle_key}.ushader"));
@@ -386,6 +399,7 @@ pub fn precompile_project_shaders(
         return Ok(PrecompileSummary {
             shader_count: decoded.shaders.len(),
             variant_count: decoded.variants.len(),
+            compute_kernel_count: decoded.compute_kernels.len(),
             bundle_bytes: bytes.len(),
             from_cache: true,
         });
@@ -402,8 +416,8 @@ pub fn precompile_project_shaders(
         has_urp,
     );
 
-    // 6. Compile all pass variants in parallel using rayon + thread-local `ShaderCompiler`
-    //    backed by the shared on-disk shader cache.
+    // 6. Compile all graphics pass variants and compute shader kernels in parallel using rayon +
+    //    thread-local `ShaderCompiler` backed by the shared on-disk shader cache.
     let compiled_variants: Vec<PrecompiledVariant> = compile_jobs
         .par_iter()
         .map_init(
@@ -412,7 +426,21 @@ pub fn precompile_project_shaders(
                 let Some(compiler) = compiler_opt.as_mut() else {
                     return Vec::new();
                 };
-                compile_job_variants(compiler, job)
+                compile_job_variants(compiler, job, &project.assets)
+            },
+        )
+        .flatten()
+        .collect();
+
+    let compiled_compute_kernels: Vec<PrecompiledComputeKernel> = compute_files
+        .par_iter()
+        .map_init(
+            || ShaderCompiler::new(settings.clone()).ok(),
+            |compiler_opt, (rel_key, path, bytes)| {
+                let Some(compiler) = compiler_opt.as_mut() else {
+                    return Vec::new();
+                };
+                compile_compute_file_kernels(compiler, rel_key, path, bytes)
             },
         )
         .flatten()
@@ -423,7 +451,7 @@ pub fn precompile_project_shaders(
         unity_version: project.version.to_string(),
         shaders: packed_entries,
         variants: compiled_variants,
-        compute_kernels: Vec::new(),
+        compute_kernels: compiled_compute_kernels,
     };
 
     let encoded = bundle.encode()?;
@@ -444,6 +472,7 @@ pub fn precompile_project_shaders(
     Ok(PrecompileSummary {
         shader_count: bundle.shaders.len(),
         variant_count: bundle.variants.len(),
+        compute_kernel_count: bundle.compute_kernels.len(),
         bundle_bytes: encoded.len(),
         from_cache: false,
     })
@@ -1014,11 +1043,29 @@ fn build_candidate_keyword_sets(
 fn compile_job_variants(
     compiler: &mut ShaderCompiler,
     job: &PassCompileJob,
+    project_assets_root: &Path,
 ) -> Vec<PrecompiledVariant> {
-    let Ok(pragmas) = compiler.pragmas(&job.program, job.linear) else {
-        return Vec::new();
+    let is_project_shader = job.program.file.starts_with(project_assets_root);
+    let pragmas = match compiler.pragmas(&job.program, job.linear) {
+        Ok(p) => p,
+        Err(err) => {
+            if is_project_shader {
+                tracing::warn!(
+                    "precompile: failed reading pragmas for project shader `{}` ({}): {err:#}",
+                    job.shader_name,
+                    job.program.file.display()
+                );
+            }
+            return Vec::new();
+        }
     };
     if pragmas.unsupported.is_some() || pragmas.vertex.is_none() || pragmas.fragment.is_none() {
+        if is_project_shader && let Some(reason) = &pragmas.unsupported {
+            tracing::warn!(
+                "precompile: skipping unsupported project shader `{}`: {reason}",
+                job.shader_name
+            );
+        }
         return Vec::new();
     }
 
@@ -1038,22 +1085,274 @@ fn compile_job_variants(
     for selected in unique_selected {
         match compiler.compile(&job.program, &selected, job.linear) {
             Ok(compiled) => {
+                let declared_uavs: Vec<(u32, String)> = compiled
+                    .storage_textures
+                    .iter()
+                    .map(|st| (st.register, st.format.clone()))
+                    .collect();
                 out.push(PrecompiledVariant {
                     shader_name: job.shader_name.clone(),
                     program_key: job.program_key.clone(),
-                    keywords: selected,
+                    keywords: selected.clone(),
                     linear: job.linear,
-                    uav_formats: Vec::new(),
+                    uav_formats: declared_uavs.clone(),
                     compiled: (*compiled).clone(),
                 });
+                // If the pass declares storage textures (UAVs), also pack the default-keyed
+                // (`uav_formats: []`) lookup entry and an HDR `Rgba16Float` UAV specialization
+                // when any slot defaults to `Rgba8Unorm`.
+                if !declared_uavs.is_empty() {
+                    out.push(PrecompiledVariant {
+                        shader_name: job.shader_name.clone(),
+                        program_key: job.program_key.clone(),
+                        keywords: selected.clone(),
+                        linear: job.linear,
+                        uav_formats: Vec::new(),
+                        compiled: (*compiled).clone(),
+                    });
+                    if declared_uavs.iter().any(|(_, f)| f == "Rgba8Unorm") {
+                        let hdr_uavs: Vec<(u32, String)> = declared_uavs
+                            .iter()
+                            .map(|(reg, f)| {
+                                (
+                                    *reg,
+                                    if f == "Rgba8Unorm" {
+                                        "Rgba16Float".to_string()
+                                    } else {
+                                        f.clone()
+                                    },
+                                )
+                            })
+                            .collect();
+                        if let Ok(hdr_compiled) = compiler.compile_with_uav_formats(
+                            &job.program,
+                            &selected,
+                            job.linear,
+                            &hdr_uavs,
+                        ) {
+                            out.push(PrecompiledVariant {
+                                shader_name: job.shader_name.clone(),
+                                program_key: job.program_key.clone(),
+                                keywords: selected,
+                                linear: job.linear,
+                                uav_formats: hdr_uavs,
+                                compiled: (*hdr_compiled).clone(),
+                            });
+                        }
+                    }
+                }
             }
             Err(err) => {
-                tracing::debug!(
-                    "precompile skip `{}` (keywords={:?}, linear={}): {err:#}",
-                    job.shader_name,
-                    selected,
-                    job.linear
+                if is_project_shader && selected.is_empty() {
+                    tracing::warn!(
+                        "precompile: failed compiling project shader `{}` base variant (linear={}): {err:#}",
+                        job.shader_name,
+                        job.linear
+                    );
+                } else {
+                    tracing::debug!(
+                        "precompile skip `{}` (keywords={:?}, linear={}): {err:#}",
+                        job.shader_name,
+                        selected,
+                        job.linear
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Discovers `.compute` shaders under `Assets/`, non-Editor/Test packages, and explicit extras,
+/// returning deterministic `(unity_relative_path, disk_path, raw_bytes)` triples.
+fn collect_compute_shader_files(
+    project: &Project,
+    extra_files: &[PathBuf],
+) -> Vec<(String, PathBuf, Vec<u8>)> {
+    let mut by_key: BTreeMap<String, (PathBuf, Vec<u8>)> = BTreeMap::new();
+    let is_compute = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("compute"))
+    };
+    let is_excluded_dir = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.ends_with('~')
+                || n.eq_ignore_ascii_case("Editor")
+                || n.eq_ignore_ascii_case("Tests")
+                || n.eq_ignore_ascii_case("Test")
+        })
+    };
+
+    if project.assets.is_dir() {
+        for entry in WalkDir::new(&project.assets)
+            .into_iter()
+            .filter_entry(|e| {
+                !unbound_project::is_unbound_dir(e.path())
+                    && !(e.file_type().is_dir() && is_excluded_dir(e.path()))
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() || !is_compute(entry.path()) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&project.assets)
+                && let Ok(bytes) = fs::read(entry.path())
+            {
+                let key = format!("Assets/{}", rel.to_string_lossy().replace('\\', "/"));
+                by_key.insert(key, (entry.path().to_path_buf(), bytes));
+            }
+        }
+    }
+
+    for pkg in &project.packages {
+        if !pkg.root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&pkg.root)
+            .into_iter()
+            .filter_entry(|e| {
+                !unbound_project::is_unbound_dir(e.path())
+                    && !(e.file_type().is_dir() && is_excluded_dir(e.path()))
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() || !is_compute(entry.path()) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&pkg.root)
+                && let Ok(bytes) = fs::read(entry.path())
+            {
+                let key = format!(
+                    "Packages/{}/{}",
+                    pkg.name,
+                    rel.to_string_lossy().replace('\\', "/")
                 );
+                by_key.insert(key, (entry.path().to_path_buf(), bytes));
+            }
+        }
+    }
+
+    for p in extra_files {
+        if p.is_file()
+            && is_compute(p)
+            && let Ok(bytes) = fs::read(p)
+        {
+            let key = if let Ok(rel) = p.strip_prefix(&project.root) {
+                rel.to_string_lossy().replace('\\', "/")
+            } else {
+                p.to_string_lossy().replace('\\', "/")
+            };
+            by_key.insert(key, (p.clone(), bytes));
+        }
+    }
+
+    by_key.into_iter().map(|(k, (p, b))| (k, p, b)).collect()
+}
+
+/// Builds bounded candidate keyword sets for a compute shader from its `#pragma multi_compile` /
+/// `#pragma shader_feature` sets (full product when <= 32 combinations, otherwise base + each
+/// individual branch keyword).
+fn compute_candidate_keyword_sets(
+    pragmas: &unbound_shaders::compute::ComputePragmas,
+) -> Vec<Vec<String>> {
+    const MAX_PRODUCT_VARIANTS: usize = 32;
+    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+    let mut product_ok = true;
+    for (set, allow_none) in &pragmas.keyword_sets {
+        let mut choices: Vec<Option<&String>> = Vec::new();
+        if *allow_none {
+            choices.push(None);
+        }
+        for kw in set {
+            choices.push(Some(kw));
+        }
+        if choices.is_empty() {
+            continue;
+        }
+        if combos.len().saturating_mul(choices.len()) > MAX_PRODUCT_VARIANTS {
+            product_ok = false;
+            break;
+        }
+        let mut next = Vec::with_capacity(combos.len() * choices.len());
+        for base in &combos {
+            for choice in &choices {
+                let mut v = base.clone();
+                if let Some(kw) = choice {
+                    v.push((*kw).clone());
+                }
+                next.push(v);
+            }
+        }
+        combos = next;
+    }
+
+    let mut raw_candidates = if product_ok {
+        combos
+    } else {
+        let mut cands = vec![Vec::new()];
+        for (set, _) in &pragmas.keyword_sets {
+            for kw in set {
+                cands.push(vec![kw.clone()]);
+            }
+        }
+        cands
+    };
+
+    let mut unique = Vec::new();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    for cand in raw_candidates.drain(..) {
+        let selected = pragmas.select(&cand);
+        if seen.insert(selected.clone()) {
+            unique.push(selected);
+        }
+    }
+    if unique.is_empty() {
+        unique.push(Vec::new());
+    }
+    unique
+}
+
+fn compile_compute_file_kernels(
+    compiler: &mut ShaderCompiler,
+    rel_key: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Vec<PrecompiledComputeKernel> {
+    let source = String::from_utf8_lossy(bytes).into_owned();
+    let program = ComputeProgram {
+        file: path.to_path_buf(),
+        source,
+    };
+    let pragmas = match compiler.compute_pragmas(&program) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!("precompile compute `{rel_key}`: pragma scan failed: {err:#}");
+            return Vec::new();
+        }
+    };
+    if pragmas.kernels.is_empty() {
+        return Vec::new();
+    }
+    let keyword_sets = compute_candidate_keyword_sets(&pragmas);
+    let mut out = Vec::new();
+    for kernel in &pragmas.kernels {
+        for keywords in &keyword_sets {
+            match compiler.compile_kernel(&program, &kernel.name, keywords, &[]) {
+                Ok(compiled) => {
+                    out.push(PrecompiledComputeKernel {
+                        file: rel_key.to_string(),
+                        kernel: kernel.name.clone(),
+                        keywords: compiled.keywords.clone(),
+                        compiled: (*compiled).clone(),
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "precompile compute `{rel_key}`::{} (keywords={keywords:?}) failed: {err:#}",
+                        kernel.name
+                    );
+                }
             }
         }
     }
@@ -1635,7 +1934,7 @@ mod tests {
             ..Default::default()
         };
         let mut compiler = ShaderCompiler::new(settings).unwrap();
-        let variants = compile_job_variants(&mut compiler, &jobs[0]);
+        let variants = compile_job_variants(&mut compiler, &jobs[0], Path::new(""));
         assert_eq!(variants.len(), 2, "expected base and TINT_HALF variants");
 
         let bundle = PrecompiledShaderBundle {
@@ -2094,5 +2393,104 @@ GraphicsSettings:
             "COLOR_GRADING_LDR_2D".to_string(),
             "FINALPASS".to_string()
         ]));
+    }
+
+    #[test]
+    fn compute_shaders_precompile_for_android_vulkan_and_ios_metal() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_precompile_compute_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let compute_dir = dir.join("Assets/Shaders");
+        fs::create_dir_all(&compute_dir).unwrap();
+        let compute_src = r#"
+#pragma kernel CSMain
+#pragma multi_compile _ DOUBLE_SCALE
+
+RWStructuredBuffer<float> Result;
+float _Factor;
+
+[numthreads(8, 4, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    float v = float(id.x) * _Factor;
+#ifdef DOUBLE_SCALE
+    v *= 2.0;
+#endif
+    Result[id.x] = v;
+}
+"#;
+        let compute_path = compute_dir.join("Scale.compute");
+        fs::write(&compute_path, compute_src).unwrap();
+
+        for (target_name, device) in [
+            ("android", GraphicsDevice::Vulkan),
+            ("ios", GraphicsDevice::Metal),
+        ] {
+            let settings = Settings {
+                includes: unbound_shaders::Includes {
+                    project: dir.clone(),
+                    packages: Vec::new(),
+                    cg_includes: None,
+                },
+                unity_version: 6000071,
+                cache_dir: None,
+                platform_defines: Vec::new(),
+                device,
+                opengl_shading_language: false,
+            };
+            let mut compiler = ShaderCompiler::new(settings).expect("compiler");
+            let kernels = compile_compute_file_kernels(
+                &mut compiler,
+                "Assets/Shaders/Scale.compute",
+                &compute_path,
+                compute_src.as_bytes(),
+            );
+            assert!(
+                kernels.len() >= 2,
+                "{target_name}: expected base + DOUBLE_SCALE compute kernels, got {}",
+                kernels.len()
+            );
+            let bundle = PrecompiledShaderBundle {
+                device: format!("{device:?}"),
+                unity_version: "6000.0.71f1".to_string(),
+                shaders: Vec::new(),
+                variants: Vec::new(),
+                compute_kernels: kernels,
+            };
+            let encoded = bundle.encode().expect("encode bundle");
+            let decoded = PrecompiledShaderBundle::decode(&encoded).expect("decode bundle");
+            let index = unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(decoded);
+            assert!(index.compute_kernel_count() >= 2);
+            // Lookup must work both by Unity-relative path and by absolute device path!
+            let base = index
+                .lookup_compute(
+                    "/data/app/unbound/assets/Assets/Shaders/Scale.compute",
+                    "CSMain",
+                    &[],
+                )
+                .expect("base compute kernel");
+            assert_eq!(base.workgroup_size, [8, 4, 1]);
+            assert!(!base.wgsl.is_empty());
+            let scaled = index
+                .lookup_compute(
+                    "Assets/Shaders/Scale.compute",
+                    "CSMain",
+                    &["DOUBLE_SCALE".to_string()],
+                )
+                .expect("DOUBLE_SCALE compute kernel");
+            assert_eq!(scaled.workgroup_size, [8, 4, 1]);
+            assert_eq!(
+                index.compute_kernel_threads("Assets/Shaders/Scale.compute", "CSMain", &[]),
+                Some([8, 4, 1])
+            );
+            let kws = index
+                .compute_keywords_for_file("/tmp/Assets/Shaders/Scale.compute")
+                .expect("compute keywords");
+            assert!(kws.iter().any(|k| k == "DOUBLE_SCALE"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
