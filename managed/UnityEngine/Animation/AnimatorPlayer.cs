@@ -841,8 +841,8 @@ namespace Unbound.Runtime
 
         /// <summary>
         /// The exit time is crossed this update: after the time the update started at, up to the time
-        /// it ends at. Below 1 it recurs every loop (k + exitTime); from 1 up it is crossed once. A
-        /// state does not cross the time it starts at (measured, tests/projects/humanoid exit000: an
+        /// it ends at. At or below 1 it recurs every loop (k + exitTime); above 1 it is crossed once.
+        /// A state does not cross the time it starts at (measured, tests/projects/humanoid exit000: an
         /// exit time of 0 is first reached at the end of the first loop).
         /// </summary>
         static bool ExitTimeReached(StateRun run, float exitTime) => !double.IsNaN(ExitCrossing(run, exitTime));
@@ -866,7 +866,7 @@ namespace Unbound.Runtime
         {
             double from = run.Previous, to = run.Normalized;
             if (to < from) return double.NaN;
-            double crossing = exitTime >= 1f ? exitTime : Math.Max(0.0, Math.Floor(from - exitTime) + 1.0) + exitTime;
+            double crossing = exitTime > 1f ? exitTime : Math.Max(0.0, Math.Floor(from - exitTime) + 1.0) + exitTime;
             return from < crossing && crossing <= to ? crossing : double.NaN;
         }
 

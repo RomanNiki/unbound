@@ -428,6 +428,36 @@ AnimatorStateMachine:
             Near.Equal(1.2f, animator.deltaPosition.x, 1e-4f);
         }
 
+        /// <summary>An exit time of 1 recurs at each whole cycle (1, 2, 3, ...), so a state whose
+        /// incoming transition lasted longer than one cycle still exits at the next cycle boundary.
+        /// Control: an exit time strictly above 1 (1.25) is one-shot and does not recur once missed.</summary>
+        [Theory]
+        [InlineData(1f, "Run")]
+        [InlineData(1.25f, "Walk")]
+        public void ExitTimeOneRecursOnLaterCyclesWhileAboveOneIsOneShot(float exitTime, string expectedState)
+        {
+            // Empty -> Walk transition takes 1.5s fixed duration (Walk clip is 1s), so Walk becomes
+            // the active state already past normalized time 1.0 (at 1.5).
+            var yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: ExitOne\n"
+                + "  serializedVersion: 5\n  m_AnimatorParameters: []\n  m_AnimatorLayers:\n" + Layer("Base Layer", 1107000001, 0)
+                + Machine(1107000001, EmptyState, EmptyState, WalkState, RunState)
+                + State(EmptyState, "Empty", 0, false, 1101000001L)
+                + State(WalkState, "Walk", Walk, false, 1101000002L)
+                + State(RunState, "Run", Run, false)
+                + Transition(1101000001L, WalkState, 0.5f, 1.5f)
+                + Transition(1101000002L, RunState, exitTime, 0f)
+                + Clip(Walk, "Walk", 1f) + Clip(Run, "Run", 2f);
+            var animator = Rig(Load(yaml));
+            animator.Update(0f);
+            animator.Update(0.5f); // enters Empty -> Walk transition (1.5s fixed duration)
+            Assert.True(animator.IsInTransition(0));
+            animator.Update(1.5f); // finishes transition; Walk is now active at normalized time 1.5
+            Assert.False(animator.IsInTransition(0));
+            AssertState(animator, "Walk", 1.5f);
+            animator.Update(0.6f); // advances Walk from 1.5 -> 2.1 (crosses 2.0)
+            Assert.True(animator.GetCurrentAnimatorStateInfo(0).IsName(expectedState));
+        }
+
         /// <summary>In a base layer's transition from a state without a motion (write defaults on),
         /// the destination's clips are all the layer plays: clip infos at weight 1 and its root motion
         /// in full from the transition's start (a whole update's at the start: Walk from 0.5 to 1).</summary>
