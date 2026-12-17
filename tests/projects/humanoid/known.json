@@ -29,7 +29,10 @@
       "stream.weightsNoSolve.step17.motion velocity[1]",
       "stream.weightsNoSolve.step5.motion velocity[1]",
       "genericCut.toGenericOn.step5.motion velocity[1]",
-      "genericCut.fadeToGenericOn.step5.motion velocity[1]"
+      "genericCut.fadeToGenericOn.step5.motion velocity[1]",
+      "exit100Late.step14.motion velocity[1]",
+      "exit100Late.step23.motion velocity[2]",
+      "exit124Late.step14.motion velocity[1]"
     ]
   },
   "foot-ik-legs": {
