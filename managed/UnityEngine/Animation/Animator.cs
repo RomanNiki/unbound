@@ -594,9 +594,16 @@ namespace UnityEngine
 
         void Advance(float deltaTime, bool deferOutput = false)
         {
+            if (IsInRecorderPlayback)
+            {
+                ApplyRecordedPlayback();
+                return;
+            }
             var player = EnsurePlayer();
             if (player != null) player.DeferOutput = deferOutput && Unbound.Runtime.Playables.AnimationOutputs.HasPending(this);
             player?.Tick(deltaTime, automatic: deferOutput);
+            EvaluateTargetPose();
+            CaptureRecordedFrame(deltaTime);
         }
 
         /// <summary>Evaluates the animator now, advancing it by <paramref name="deltaTime"/>,

@@ -140,21 +140,22 @@ namespace Unbound.Runtime.Humanoid
         /// <summary>A state's "Foot IK" (run after the retarget step, left foot first, when the
         /// evaluated states ask for it): the foot goal's position and rotation weights become 1 and the
         /// goal moves sideways by the avatar's feet spacing (along the goal's z axis projected on the
-        /// horizontal plane, scaled by the human and avatar scales). The Animator's stabilizeFeet
-        /// (which limits the feet's motion between frames) is not supported and throws.</summary>
+        /// horizontal plane, scaled by the human and avatar scales). When <paramref name="stabilizeFeet"/>
+        /// is enabled after the first evaluation, small foot displacements and rotations relative to
+        /// <paramref name="prevFoot"/> are damped toward the previous solved foot pose to reduce foot
+        /// sliding.</summary>
         /// <param name="ikPose">In/out: the world IK pose (the foot goal's weights and position).</param>
         /// <param name="avatarX">Input: the avatar root's world transform.</param>
         /// <param name="stabilizeFeet">The Animator's stabilizeFeet.</param>
         /// <param name="firstEvaluation">Whether this is the avatar's first evaluation (no previous
         /// feet to stabilize against).</param>
-        internal static void SetIKOnFeet(bool left, Human h, HumanPose ikPose, Trs avatarX, bool stabilizeFeet, bool firstEvaluation)
+        /// <param name="prevFoot">The previous frame's solved foot goal transform.</param>
+        internal static void SetIKOnFeet(bool left, Human h, HumanPose ikPose, Trs avatarX, bool stabilizeFeet, bool firstEvaluation, in Trs prevFoot)
         {
             int g = left ? LeftFoot : RightFoot;
             ref var goal = ref ikPose.Goals[g];
             goal.WeightT = 1f;
             goal.WeightR = 1f;
-            if (stabilizeFeet && !firstEvaluation)
-                throw new NotSupportedException("Animator.stabilizeFeet with a state's Foot IK is not supported");
             float k = (left ? -1f : 1f) * h.Scale * h.FeetSpacing;
             var q = goal.X.q;
             float zx = q.x * 2f * q.z - q.y * -2f * q.w;
@@ -162,6 +163,51 @@ namespace Unbound.Runtime.Humanoid
             var offset = new F4(k * zx, 0f, k * zz + k, 0f);
             var s = avatarX.s;
             goal.X.t = new F4(s.x * offset.x + goal.X.t.x, s.y * offset.y + goal.X.t.y, s.z * offset.z + goal.X.t.z, goal.X.t.w);
+
+            if (stabilizeFeet && !firstEvaluation)
+            {
+                float scale = MathF.Max(h.Scale, 1e-4f);
+                float dx = goal.X.t.x - prevFoot.t.x;
+                float dy = goal.X.t.y - prevFoot.t.y;
+                float dz = goal.X.t.z - prevFoot.t.z;
+                float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz) / scale;
+                // Smoothly lock nearly stationary planted feet within 0.1 * humanScale, releasing cleanly above 0.25 * humanScale.
+                const float LinearLockThreshold = 0.1f;
+                const float LinearReleaseThreshold = 0.25f;
+                float posWeight = dist <= LinearLockThreshold ? 1f
+                    : dist >= LinearReleaseThreshold ? 0f
+                    : 1f - (dist - LinearLockThreshold) / (LinearReleaseThreshold - LinearLockThreshold);
+
+                float dot = goal.X.q.x * prevFoot.q.x + goal.X.q.y * prevFoot.q.y + goal.X.q.z * prevFoot.q.z + goal.X.q.w * prevFoot.q.w;
+                float sign = dot < 0f ? -1f : 1f;
+                float absDot = MathF.Min(1f, MathF.Abs(dot));
+                float angleRad = 2f * MathF.Acos(absDot);
+                const float AngularLockRad = 0.17453292f;    // 10 degrees
+                const float AngularReleaseRad = 1.74532926f; // 100 degrees
+                float rotWeight = angleRad <= AngularLockRad ? 1f
+                    : angleRad >= AngularReleaseRad ? 0f
+                    : 1f - (angleRad - AngularLockRad) / (AngularReleaseRad - AngularLockRad);
+
+                if (posWeight > 0f)
+                {
+                    float keep = 1f - posWeight;
+                    goal.X.t = new F4(
+                        prevFoot.t.x * posWeight + goal.X.t.x * keep,
+                        prevFoot.t.y * posWeight + goal.X.t.y * keep,
+                        prevFoot.t.z * posWeight + goal.X.t.z * keep,
+                        goal.X.t.w);
+                }
+                if (rotWeight > 0f)
+                {
+                    float keep = 1f - rotWeight;
+                    float pw = rotWeight * sign;
+                    goal.X.q = M.QNormalize(new F4(
+                        goal.X.q.x * keep + prevFoot.q.x * pw,
+                        goal.X.q.y * keep + prevFoot.q.y * pw,
+                        goal.X.q.z * keep + prevFoot.q.z * pw,
+                        goal.X.q.w * keep + prevFoot.q.w * pw));
+                }
+            }
         }
 
         /// <summary>Whether the IK pose asks for a solve: any look-at weight (clamp included), goal

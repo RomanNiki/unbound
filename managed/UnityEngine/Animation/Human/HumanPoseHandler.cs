@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Collections;
 using Unbound.Runtime;
 using Unbound.Runtime.Humanoid;
 
@@ -55,36 +56,55 @@ namespace UnityEngine
         AvatarConstant m_Constant;
         Transform m_Root;
         Transform[] m_Bound;
+        int[] m_JointMap;
         SkeletonPose m_AvatarPose, m_AvatarGlobal, m_HumanPose, m_W50, m_W58, m_W60, m_W68;
 
         public HumanPoseHandler(Avatar avatar, Transform root)
         {
             if (root == null) throw new ArgumentNullException("HumanPoseHandler root Transform is null");
+            InitAvatar(avatar);
+            m_Root = root;
+            m_Bound = AvatarBinding.Bind(root, m_Constant);
+            m_Ptr = (IntPtr)1;
+        }
+
+        public HumanPoseHandler(Avatar avatar, string[] jointPaths)
+        {
+            if (jointPaths == null) throw new ArgumentNullException("HumanPoseHandler jointPaths array is null");
+            InitAvatar(avatar);
+            m_JointMap = new int[jointPaths.Length];
+            var skel = m_Constant.AvatarSkeleton;
+            for (int i = 0; i < jointPaths.Length; i++)
+            {
+                var path = jointPaths[i];
+                m_JointMap[i] = path != null ? skel.FindNode(HashedBindings.Crc32(path)) : -1;
+            }
+            m_Ptr = (IntPtr)1;
+        }
+
+        void InitAvatar(Avatar avatar)
+        {
             if (avatar == null) throw new ArgumentNullException("HumanPoseHandler avatar is null");
             if (!avatar.isValid) throw new ArgumentException("HumanPoseHandler avatar is invalid");
             if (!avatar.isHuman) throw new ArgumentException("HumanPoseHandler avatar is not human");
             m_Constant = avatar.Constant;
-            m_Root = root;
-            m_Bound = AvatarBinding.Bind(root, m_Constant);
             int n = m_Constant.AvatarSkeleton.Count, h = m_Constant.Human.Skeleton.Count;
             m_AvatarPose = new SkeletonPose(n);
+            m_AvatarPose.CopyFrom(m_Constant.AvatarSkeletonPose);
             m_AvatarGlobal = new SkeletonPose(n);
             m_HumanPose = new SkeletonPose(h);
             m_W50 = new SkeletonPose(h);
             m_W58 = new SkeletonPose(h);
             m_W60 = new SkeletonPose(h);
             m_W68 = new SkeletonPose(h);
-            m_Ptr = (IntPtr)1;
         }
-
-        public HumanPoseHandler(Avatar avatar, string[] jointPaths) =>
-            throw new NotSupportedException("HumanPoseHandler(Avatar, string[] jointPaths) (an avatar pose without transforms) is not supported yet");
 
         public void Dispose()
         {
             m_Ptr = IntPtr.Zero;
             m_Constant = null;
             m_Bound = null;
+            m_JointMap = null;
             GC.SuppressFinalize(this);
         }
 
@@ -123,9 +143,56 @@ namespace UnityEngine
             SetInternal(ref humanPose);
         }
 
+        public void GetInternalAvatarPose(NativeArray<float> avatarPose)
+        {
+            Check();
+            if (!avatarPose.IsCreated) throw new ArgumentException("avatarPose NativeArray is not created");
+            if (m_JointMap == null)
+            {
+                Debug.LogWarning("HumanPoseHandler was not initialized with joint paths.");
+                return;
+            }
+            int count = Math.Min(avatarPose.Length / 7, m_JointMap.Length);
+            for (int i = 0; i < count; i++)
+            {
+                int node = m_JointMap[i];
+                if (node < 0) continue;
+                var x = m_AvatarPose.X[node];
+                int o = i * 7;
+                avatarPose[o] = x.t.x;
+                avatarPose[o + 1] = x.t.y;
+                avatarPose[o + 2] = x.t.z;
+                avatarPose[o + 3] = x.q.x;
+                avatarPose[o + 4] = x.q.y;
+                avatarPose[o + 5] = x.q.z;
+                avatarPose[o + 6] = x.q.w;
+            }
+        }
+
+        public void SetInternalAvatarPose(NativeArray<float> avatarPose)
+        {
+            Check();
+            if (!avatarPose.IsCreated) throw new ArgumentException("avatarPose NativeArray is not created");
+            if (m_JointMap == null)
+            {
+                Debug.LogWarning("HumanPoseHandler was not initialized with joint paths.");
+                return;
+            }
+            int count = Math.Min(avatarPose.Length / 7, m_JointMap.Length);
+            for (int i = 0; i < count; i++)
+            {
+                int node = m_JointMap[i];
+                if (node < 0) continue;
+                int o = i * 7;
+                m_AvatarPose.X[node].t = new F4(avatarPose[o], avatarPose[o + 1], avatarPose[o + 2], 0f);
+                m_AvatarPose.X[node].q = new F4(avatarPose[o + 3], avatarPose[o + 4], avatarPose[o + 5], avatarPose[o + 6]);
+            }
+        }
+
         /// <summary>The avatar's T-pose with the bound transforms' local positions and rotations.</summary>
         void ReadTransforms()
         {
+            if (m_Bound == null) return;
             m_AvatarPose.CopyFrom(m_Constant.AvatarSkeletonPose);
             for (int i = 0; i < m_Bound.Length; i++)
             {
@@ -139,6 +206,7 @@ namespace UnityEngine
         /// <summary>The bound transforms below the root take the pose's local positions and rotations.</summary>
         void WriteTransforms()
         {
+            if (m_Bound == null) return;
             for (int i = 1; i < m_Bound.Length; i++)
             {
                 var t = m_Bound[i];

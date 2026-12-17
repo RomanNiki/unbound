@@ -259,7 +259,7 @@ namespace Unbound.Runtime.Humanoid
             PivotHidden = false;
             m_Sample = sample;
             m_HasSample = true;
-            HumanRootMotion.ApplyToAnimator(m_Sample, AvatarX(), deltaTime, m_Constant.Human.Scale, 1f, m_Memory, out result);
+            HumanRootMotion.ApplyToAnimator(m_Sample, AvatarX(), deltaTime, m_Constant.Human.Scale, m_Animator.m_FeetPivotActive, m_Memory, out result);
             PivotPosition = result.PivotPosition;
             HumanRootMotion.EndUpdate(m_Memory, deltaTime);
         }
@@ -342,7 +342,7 @@ namespace Unbound.Runtime.Humanoid
             m_StreamMemory.Pivot = m_Memory.Pivot;
             m_StreamMemory.PivotWeight = m_Memory.PivotWeight;
             m_StreamMemory.FirstEvaluation = m_Memory.FirstEvaluation;
-            HumanRootMotion.ApplyToAnimator(sample.HasMotion ? sample : HumanRootMotion.NoMotion, AvatarX(), deltaTime, m_Constant.Human.Scale, 1f,
+            HumanRootMotion.ApplyToAnimator(sample.HasMotion ? sample : HumanRootMotion.NoMotion, AvatarX(), deltaTime, m_Constant.Human.Scale, m_Animator.m_FeetPivotActive,
                 m_StreamMemory, out result);
         }
 
@@ -372,6 +372,8 @@ namespace Unbound.Runtime.Humanoid
         Unbound.Runtime.AnimatorPlayer m_IKPlayer;
         bool m_IKPlayable;
         int m_IKLayers;
+        bool m_HasPrevFeet;
+        Trs m_PrevLeftFoot, m_PrevRightFoot;
 
         /// <summary>Retargets and writes the pose the layers wrote, before any IK pass. Returns the
         /// number of layers whose IK pass <see cref="RunIK"/> may run (0 when nothing was posed).</summary>
@@ -402,15 +404,16 @@ namespace Unbound.Runtime.Humanoid
             HumanIK.Retarget(human, m_Base, m_Pose, !massCenter, AvatarX(), Output, m_W0, m_W1, true);
             HasOutput = true;
             // Foot IK: after the retarget step, the feet goals take full weight, left foot first,
-            // and the solve below moves the legs onto them. Animator.stabilizeFeet is not
-            // supported (its setter reports it), so it is off here.
+            // and the solve below moves the legs onto them.
             if (footIK)
             {
                 var avatarX = AvatarX();
-                HumanIK.SetIKOnFeet(true, human, Output, avatarX, false, m_Memory.FirstEvaluation);
-                HumanIK.SetIKOnFeet(false, human, Output, avatarX, false, m_Memory.FirstEvaluation);
+                bool firstFootEval = !m_HasPrevFeet;
+                HumanIK.SetIKOnFeet(true, human, Output, avatarX, m_Animator.m_StabilizeFeet, firstFootEval, m_PrevLeftFoot);
+                HumanIK.SetIKOnFeet(false, human, Output, avatarX, m_Animator.m_StabilizeFeet, firstFootEval, m_PrevRightFoot);
             }
-            HumanIK.EvaluateIK(human, Output, m_W0, m_W1, m_W2, true, out _, out _);
+            HumanIK.EvaluateIK(human, Output, m_W0, m_W1, m_W2, true, out m_PrevLeftFoot, out m_PrevRightFoot);
+            m_HasPrevFeet = true;
             HumanIK.EvaluateEnd(m_Constant, AvatarX(), m_W0, m_W1, m_W2, m_AvatarPose);
             Write();
             m_IKPlayer = player;

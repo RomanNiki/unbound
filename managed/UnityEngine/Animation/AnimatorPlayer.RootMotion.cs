@@ -556,7 +556,7 @@ namespace Unbound.Runtime
                 float layerWeight = i == 0 ? 1f : Layers[i].Evaluated * CoveredShare(i);
                 if (def.Additive || layerWeight <= 0f || def.Mask != null && def.Mask.MasksHumanoidParts && !def.Mask.m_HumanoidParts[0])
                     continue;
-                if (!LayerMatchPart(human, match, i, to, out var lt, out var lq)) continue;
+                if (!LayerMatchPart(human, match.Target, match.PredictCurrentPose ? to : match.End, i, out var lt, out var lq)) continue;
                 if (layerWeight >= 1f) { t = lt; q = lq; }
                 else
                 {
@@ -576,18 +576,18 @@ namespace Unbound.Runtime
 
         /// <summary>One layer's humanoid clips' target part (<see cref="HumanMatchStep"/>), averaged by
         /// their weights; false without humanoid clips. Each clip goes from its own normalized time
-        /// to the match's end.</summary>
-        bool LayerMatchPart(Unbound.Runtime.Humanoid.AnimatorHuman human, Animator.MatchState match, int layer, double baseTime,
+        /// to <paramref name="end"/>.</summary>
+        bool LayerMatchPart(Unbound.Runtime.Humanoid.AnimatorHuman human, AvatarTarget target, double end, int layer,
             out Vector3 t, out Quaternion q)
         {
             t = Vector3.zero;
             q = new Quaternion(0f, 0f, 0f, 0f);
             float total = 0f;
-            foreach (var (_, layerIndex, run, clip, weight, _) in m_Contributions)
+            for (int i = 0; i < m_Contributions.Count; i++)
             {
+                var (_, layerIndex, run, clip, weight, _) = m_Contributions[i];
                 if (layerIndex != layer || weight <= 0f || !clip.HasHumanCurves) continue;
                 total += weight;
-                double end = match.PredictCurrentPose ? baseTime : match.End;
                 var input = new Unbound.Runtime.Humanoid.HumanClipMotionInput
                 {
                     Time = (float)ClipSampling.StateClipNormalized(end, clip.length),
@@ -595,7 +595,7 @@ namespace Unbound.Runtime
                     Speed = SpeedOf(run.Def),
                     CycleOffset = run.Def.CycleOffset + (float)MirrorShift(run.Def, clip),
                 };
-                var x = human.MatchPart(clip, clip.HumanClipMotion, input, (int)match.Target);
+                var x = human.MatchPart(clip, clip.HumanClipMotion, input, (int)target);
                 t += new Vector3(x.t.x, x.t.y, x.t.z) * weight;
                 var xq = new Quaternion(x.q.x, x.q.y, x.q.z, x.q.w);
                 float w = QuaternionMath.Dot(q, xq) < 0f ? -weight : weight;
@@ -605,6 +605,82 @@ namespace Unbound.Runtime
             t /= total;
             q = QuaternionMath.Normalize(q);
             return true;
+        }
+
+        /// <summary>Evaluates <see cref="Animator.SetTarget"/> for the base layer's active state at
+        /// <paramref name="targetNormalizedTime"/>, returning the predicted world-space pose.</summary>
+        internal void EvaluateTarget(Animator animator, AvatarTarget target, float targetNormalizedTime, out Vector3 position, out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+            if (Layers.Length == 0 || Layers[0].Current == null) return;
+
+            var scale = RootMotionScale(animator.transform);
+            var rootPos = animator.transform.position;
+            var rootRot = animator.transform.rotation;
+            var human = animator.Human;
+
+            if (human != null)
+            {
+                var t = Vector3.zero;
+                var q = Quaternion.identity;
+                bool any = false;
+                for (int i = 0; i < Layers.Length; i++)
+                {
+                    var def = Layers[i].Def;
+                    float layerWeight = i == 0 ? 1f : Layers[i].Evaluated * CoveredShare(i);
+                    if (def.Additive || layerWeight <= 0f || (def.Mask != null && def.Mask.MasksHumanoidParts && !def.Mask.m_HumanoidParts[0]))
+                        continue;
+                    if (!LayerMatchPart(human, target, targetNormalizedTime, i, out var lt, out var lq)) continue;
+                    any = true;
+                    if (layerWeight >= 1f) { t = lt; q = lq; }
+                    else
+                    {
+                        t = Vector3.Lerp(t, lt, layerWeight);
+                        if (QuaternionMath.Dot(q, lq) < 0f) lq = new Quaternion(-lq.x, -lq.y, -lq.z, -lq.w);
+                        q = QuaternionMath.Normalize(new Quaternion(
+                            q.x + (lq.x - q.x) * layerWeight,
+                            q.y + (lq.y - q.y) * layerWeight,
+                            q.z + (lq.z - q.z) * layerWeight,
+                            q.w + (lq.w - q.w) * layerWeight));
+                    }
+                }
+                if (any)
+                {
+                    position = rootPos + rootRot * Vector3.Scale(scale, t * animator.humanScale);
+                    rotation = rootRot * q;
+                    return;
+                }
+            }
+
+            // Generic rig (or humanoid state playing a generic clip): predict root motion delta
+            // from layer 0's current normalized time to targetNormalizedTime.
+            var run = Layers[0].Current;
+            int pos = Bindings.ChannelOf(animator.transform, "position");
+            int rot = Bindings.ChannelOf(animator.transform, "rotation");
+            int euler = Bindings.ChannelOf(animator.transform, "euler");
+            var toEnd = Vector3.zero;
+            var turnToEnd = Quaternion.identity;
+            for (int i = 0; i < m_Contributions.Count; i++)
+            {
+                var (_, layerIndex, contribution, clip, weight, _) = m_Contributions[i];
+                if (layerIndex != 0 || contribution != run || weight <= 0f) continue;
+                double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
+                var (d, dq) = MotionDelta(Bindings.Bind(clip), clip,
+                    ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset,
+                    ClipSampling.StateClipNormalized(targetNormalizedTime, clip.length) + offset,
+                    pos, rot, euler);
+                toEnd += d * weight;
+                turnToEnd *= QuaternionMath.Slerp(Quaternion.identity, dq, Mathf.Clamp01(weight));
+            }
+            var goalFrame = Quaternion.identity;
+            if (target >= AvatarTarget.LeftFoot)
+            {
+                var o = Unbound.Runtime.Humanoid.HumanIK.GoalOrientationOffset[(int)target - (int)AvatarTarget.LeftFoot];
+                goalFrame = new Quaternion(o.x, o.y, o.z, o.w);
+            }
+            position = rootPos + rootRot * Vector3.Scale(scale, toEnd);
+            rotation = rootRot * turnToEnd * goalFrame;
         }
 
         /// <summary>Moves the step's root motion by the share of the remaining correction: the target
