@@ -25,6 +25,8 @@ namespace UnityEngine.AI
         /// <summary>The baked height meshes (Build Height Mesh), in the data's own space: points on the
         /// NavMesh take their height from them (NavWorld.AdjustHeight).</summary>
         internal readonly List<NavMeshHeightMesh> m_HeightMeshes = new List<NavMeshHeightMesh>();
+        /// <summary>The baked terrain heightmaps in the height mesh (m_Heightmaps).</summary>
+        internal readonly List<NavMeshHeightmap> m_Heightmaps = new List<NavMeshHeightmap>();
         /// <summary>Bumped when the tiles change (instances of the data rebuild their world).</summary>
         internal int m_Version;
 
@@ -50,7 +52,7 @@ namespace UnityEngine.AI
             set => m_Rotation = value;
         }
 
-        internal bool hasHeightMeshData => m_HeightMeshes.Count > 0;
+        internal bool hasHeightMeshData => m_HeightMeshes.Count > 0 || m_Heightmaps.Count > 0;
 
         internal NavMeshBuildSettings buildSettings => m_Settings;
 
@@ -105,9 +107,30 @@ namespace UnityEngine.AI
                 if (NavMeshHeightMesh.Read(mesh) is NavMeshHeightMesh height) m_HeightMeshes.Add(height);
                 else Debug.LogWarning($"Unbound: NavMeshData '{m_Name}' has a height mesh whose triangles could not be read; it is left out.");
             }
-            if (body.Get("m_Heightmaps")?.Count > 0)
-                Debug.LogWarning($"Unbound: NavMeshData '{m_Name}' has terrain heightmaps in its height mesh, which are not supported yet: agents stand on the NavMesh's polygons over terrains.");
+            m_Heightmaps.Clear();
+            foreach (var hm in body.Get("m_Heightmaps")?.Seq() ?? Array.Empty<YNode>())
+            {
+                var td = resolver.Resolve(hm.Ref("terrainData"), typeof(TerrainData)) as TerrainData;
+                if (td == null) continue;
+                var m = hm.Get("surfaceToTerrain");
+                m_Heightmaps.Add(new NavMeshHeightmap
+                {
+                    SurfaceToTerrain = m != null ? ReadMatrix4x4(m) : Matrix4x4.identity,
+                    TerrainData = td,
+                    IsRotated = hm.Bool("isRotated"),
+                });
+            }
             m_Version++;
+        }
+
+        static Matrix4x4 ReadMatrix4x4(YNode m)
+        {
+            var r = Matrix4x4.identity;
+            r.m00 = m.Float("e00", 1f); r.m01 = m.Float("e01"); r.m02 = m.Float("e02"); r.m03 = m.Float("e03");
+            r.m10 = m.Float("e10"); r.m11 = m.Float("e11", 1f); r.m12 = m.Float("e12"); r.m13 = m.Float("e13");
+            r.m20 = m.Float("e20"); r.m21 = m.Float("e21"); r.m22 = m.Float("e22", 1f); r.m23 = m.Float("e23");
+            r.m30 = m.Float("e30"); r.m31 = m.Float("e31"); r.m32 = m.Float("e32"); r.m33 = m.Float("e33", 1f);
+            return r;
         }
     }
 }
@@ -124,6 +147,38 @@ namespace Unbound.Runtime
         internal OffMeshLinkType Type;
         internal int Area;
         internal bool Bidirectional;
+    }
+
+    /// <summary>A terrain heightmap entry baked into a NavMeshData's height mesh.</summary>
+    internal struct NavMeshHeightmap
+    {
+        internal Matrix4x4 SurfaceToTerrain;
+        internal TerrainData TerrainData;
+        internal bool IsRotated;
+
+        /// <summary>Samples terrain elevation at data-local (x, z) below <paramref name="top"/>,
+        /// raising <paramref name="best"/> if higher.</summary>
+        internal void Highest(float x, float z, float top, ref float best)
+        {
+            var td = TerrainData;
+            if (td == null || td.heightmapResolution < 2) return;
+            var size = td.size;
+            if (size.x <= 0f || size.z <= 0f) return;
+            var tp = SurfaceToTerrain.MultiplyPoint3x4(new Vector3(x, top, z));
+            if (tp.x < 0f || tp.x > size.x || tp.z < 0f || tp.z > size.z) return;
+            float u = tp.x / size.x;
+            float v = tp.z / size.z;
+            if (td.HasHoles)
+            {
+                int holesRes = td.holesResolution;
+                int hx = Mathf.Clamp((int)(u * holesRes), 0, holesRes - 1);
+                int hz = Mathf.Clamp((int)(v * holesRes), 0, holesRes - 1);
+                if (!td.Solid(hx, hz)) return;
+            }
+            float terrainY = td.GetInterpolatedHeight(u, v);
+            float dataY = terrainY - SurfaceToTerrain.m13;
+            if (dataY <= top && dataY > best) best = dataY;
+        }
     }
 
     /// <summary>

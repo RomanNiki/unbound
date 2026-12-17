@@ -119,7 +119,7 @@ namespace Unbound.Runtime
             if (!HasHeightMeshes || surface == null || polyRef == 0
                 || !surface.DataOfTile.TryGetValue(DtDetour.DecodePolyIdTile(polyRef), out var instance)) return false;
             var data = instance.Data;
-            if (data == null || data.m_HeightMeshes.Count == 0) return false;
+            if (data == null || (data.m_HeightMeshes.Count == 0 && data.m_Heightmaps.Count == 0)) return false;
             bool moved = !DtSurface.IsIdentity(instance.Position.x, instance.Position.y, instance.Position.z, instance.Rotation);
             var local = moved ? Quaternion.Inverse(instance.Rotation) * (point - instance.Position) : point;
             var settings = data.m_Settings;
@@ -127,6 +127,7 @@ namespace Unbound.Runtime
             float top = local.y + settings.agentClimb;
             float best = float.NegativeInfinity;
             foreach (var mesh in data.m_HeightMeshes) mesh.Highest(local.x, local.z, reach, top, ref best);
+            for (int i = 0; i < data.m_Heightmaps.Count; i++) data.m_Heightmaps[i].Highest(local.x, local.z, top, ref best);
             if (float.IsNegativeInfinity(best)) return false;
             local.y = best;
             point = moved ? instance.Position + instance.Rotation * local : local;
@@ -239,11 +240,28 @@ namespace Unbound.Runtime
         internal static void DataChanged(NavMeshData data)
         {
             foreach (var d in s_Data)
-                if (ReferenceEquals(d.Data, data))
+            {
+                if (!ReferenceEquals(d.Data, data)) continue;
+                s_Links.RemoveAll(l => l.Data == d.Id);
+                foreach (var baked in data.m_Links)
                 {
-                    s_Dirty = true;
-                    d.Stamp = s_NextId++;
+                    var link = new NavMeshLinkData
+                    {
+                        startPosition = baked.Start,
+                        endPosition = baked.End,
+                        bidirectional = baked.Bidirectional,
+                        area = baked.Area,
+                        agentTypeID = data.m_Settings.agentTypeID,
+                    };
+                    s_Links.Add(new LinkInstance
+                    {
+                        Id = s_NextId++, Link = link, Position = d.Position, Rotation = d.Rotation,
+                        Data = d.Id, Type = baked.Type,
+                    });
                 }
+                s_Dirty = true;
+                d.Stamp = s_NextId++;
+            }
         }
 
         internal static IEnumerable<Surface> Surfaces
@@ -273,7 +291,7 @@ namespace Unbound.Runtime
             var pending = new List<(Surface Surface, DataInstance Instance, int Index, DtMeshData Placed, DtSurface MeshSurface)>();
             foreach (var instance in s_Data)
             {
-                if (instance.Data != null && instance.Data.m_HeightMeshes.Count > 0) HasHeightMeshes = true;
+                if (instance.Data != null && instance.Data.hasHeightMeshData) HasHeightMeshes = true;
                 if (instance.Data == null) continue;
                 int agentType = instance.Data.m_Settings.agentTypeID;
                 if (!s_Surfaces.TryGetValue(agentType, out var surface))

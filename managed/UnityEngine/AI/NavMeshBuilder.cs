@@ -105,6 +105,14 @@ namespace UnityEngine.AI
                 var renderer = go.GetComponent<MeshRenderer>();
                 if (filter != null && filter.sharedMesh != null && renderer != null && renderer.enabled)
                     Add(new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Mesh, sourceObject = filter.sharedMesh, transform = go.transform.localToWorldMatrix, component = filter }, renderer.bounds);
+                var terrain = go.GetComponent<Terrain>();
+                if (terrain != null && terrain.enabled && terrain.terrainData != null)
+                {
+                    var td = terrain.terrainData;
+                    var tb = td.bounds;
+                    tb.center += go.transform.position;
+                    Add(new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Terrain, sourceObject = td, transform = Matrix4x4.Translate(go.transform.position), size = td.size, component = terrain }, tb);
+                }
                 return;
             }
             foreach (var collider in go.GetComponents<Collider>())
@@ -129,6 +137,14 @@ namespace UnityEngine.AI
                     case MeshCollider meshCollider when meshCollider.sharedMesh != null:
                         Add(new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Mesh, sourceObject = meshCollider.sharedMesh, transform = world, component = meshCollider }, meshCollider.bounds);
                         break;
+                    case TerrainCollider tc when tc.terrainData != null:
+                    {
+                        var td = tc.terrainData;
+                        var tb = td.bounds;
+                        tb.center += go.transform.position;
+                        Add(new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Terrain, sourceObject = td, transform = Matrix4x4.Translate(go.transform.position), size = td.size, component = tc }, tb);
+                        break;
+                    }
                 }
             }
         }
@@ -191,32 +207,43 @@ namespace Unbound.Runtime
             internal readonly List<int> Tris = new List<int>();
             internal readonly List<int> Areas = new List<int>();
             internal readonly List<(Vector3 Min, Vector3 Max, int Area)> Modifiers = new List<(Vector3, Vector3, int)>();
+            internal readonly List<(Vector3 Min, Vector3 Max)> LinkSources = new List<(Vector3, Vector3)>();
             internal Vector3 Min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
             internal Vector3 Max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
 
-            internal void Triangle(Vector3 a, Vector3 b, Vector3 c, int area)
+            internal int AddVertex(Vector3 p)
             {
                 int i = Verts.Count / 3;
-                foreach (var p in new[] { a, b, c })
-                {
-                    Verts.Add(p.x);
-                    Verts.Add(p.y);
-                    Verts.Add(p.z);
-                    Min = Vector3.Min(Min, p);
-                    Max = Vector3.Max(Max, p);
-                }
+                Verts.Add(p.x);
+                Verts.Add(p.y);
+                Verts.Add(p.z);
+                Min = Vector3.Min(Min, p);
+                Max = Vector3.Max(Max, p);
+                return i;
+            }
+
+            internal void AddTri(int ia, int ib, int ic, int area)
+            {
                 // Recast's triangles wind the other way from Unity's.
-                Tris.Add(i);
-                Tris.Add(i + 2);
-                Tris.Add(i + 1);
+                Tris.Add(ia);
+                Tris.Add(ic);
+                Tris.Add(ib);
                 Areas.Add(area);
+            }
+
+            internal void Triangle(Vector3 a, Vector3 b, Vector3 c, int area)
+            {
+                int ia = AddVertex(a);
+                int ib = AddVertex(b);
+                int ic = AddVertex(c);
+                AddTri(ia, ib, ic, area);
             }
         }
 
         /// <summary>Unity area index to Recast area (0 is Recast's "not walkable").</summary>
         static int RecastArea(int area) => area == 1 ? RcRecast.RC_NULL_AREA : Mathf.Clamp(area, 0, 31) + 1;
 
-        static Geometry Gather(List<NavMeshBuildSource> sources, Matrix4x4 worldToData)
+        static Geometry Gather(List<NavMeshBuildSource> sources, Matrix4x4 worldToData, Bounds localBounds, float terrainPad)
         {
             using var engineReads = Mesh.EngineReads();
             var g = new Geometry();
@@ -224,6 +251,7 @@ namespace Unbound.Runtime
             {
                 var m = worldToData * source.transform;
                 int area = RecastArea(source.area);
+                int vertStart = g.Verts.Count;
                 switch (source.shape)
                 {
                     case NavMeshBuildSourceShape.Mesh:
@@ -263,11 +291,98 @@ namespace Unbound.Runtime
                         break;
                     }
                     case NavMeshBuildSourceShape.Terrain:
-                        Debug.LogError("Unbound: building a NavMesh from terrain is not supported yet; the terrain source is left out.");
+                    {
+                        var td = source.sourceObject as TerrainData;
+                        if (td != null) Terrain(g, m, td, area, localBounds, terrainPad);
                         break;
+                    }
+                }
+                if (source.generateLinks && g.Verts.Count > vertStart)
+                {
+                    var smin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                    var smax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+                    for (int vi = vertStart; vi + 2 < g.Verts.Count; vi += 3)
+                    {
+                        var p = new Vector3(g.Verts[vi], g.Verts[vi + 1], g.Verts[vi + 2]);
+                        smin = Vector3.Min(smin, p);
+                        smax = Vector3.Max(smax, p);
+                    }
+                    g.LinkSources.Add((smin, smax));
                 }
             }
             return g;
+        }
+
+        static void Terrain(Geometry g, Matrix4x4 m, TerrainData td, int area, Bounds localBounds, float pad)
+        {
+            int res = td.heightmapResolution;
+            if (res < 2) return;
+            var size = td.size;
+            if (size.x <= 0f || size.z <= 0f) return;
+            float stepX = size.x / (res - 1);
+            float stepZ = size.z / (res - 1);
+
+            int x0 = 0, z0 = 0, x1 = res - 2, z1 = res - 2;
+            // Clip heightmap cells to the build bounds (expanded by border) when the transform is invertible.
+            if (MathF.Abs(m.determinant) > 1e-8f)
+            {
+                var inv = m.inverse;
+                var minB = localBounds.min - new Vector3(pad, pad, pad);
+                var maxB = localBounds.max + new Vector3(pad, pad, pad);
+                float tMinX = float.MaxValue, tMaxX = float.MinValue;
+                float tMinZ = float.MaxValue, tMaxZ = float.MinValue;
+                for (int i = 0; i < 8; i++)
+                {
+                    var corner = new Vector3(
+                        (i & 1) != 0 ? maxB.x : minB.x,
+                        (i & 2) != 0 ? maxB.y : minB.y,
+                        (i & 4) != 0 ? maxB.z : minB.z);
+                    var lp = inv.MultiplyPoint3x4(corner);
+                    if (lp.x < tMinX) tMinX = lp.x;
+                    if (lp.x > tMaxX) tMaxX = lp.x;
+                    if (lp.z < tMinZ) tMinZ = lp.z;
+                    if (lp.z > tMaxZ) tMaxZ = lp.z;
+                }
+                x0 = Math.Max(0, (int)MathF.Floor(tMinX / stepX));
+                z0 = Math.Max(0, (int)MathF.Floor(tMinZ / stepZ));
+                x1 = Math.Min(res - 2, (int)MathF.Ceiling(tMaxX / stepX));
+                z1 = Math.Min(res - 2, (int)MathF.Ceiling(tMaxZ / stepZ));
+                if (x0 > x1 || z0 > z1) return;
+            }
+
+            int vxCount = x1 - x0 + 2;
+            int vzCount = z1 - z0 + 2;
+            int baseVert = g.Verts.Count / 3;
+            bool hasHoles = td.HasHoles;
+
+            for (int gz = z0; gz <= z1 + 1; gz++)
+            {
+                float lz = gz * stepZ;
+                for (int gx = x0; gx <= x1 + 1; gx++)
+                {
+                    float h = td.GetHeight(gx, gz);
+                    if (float.IsNaN(h) || float.IsInfinity(h)) h = 0f;
+                    g.AddVertex(m.MultiplyPoint3x4(new Vector3(gx * stepX, h, lz)));
+                }
+            }
+
+            for (int gz = z0; gz <= z1; gz++)
+            {
+                int row0 = baseVert + (gz - z0) * vxCount;
+                int row1 = row0 + vxCount;
+                for (int gx = x0; gx <= x1; gx++)
+                {
+                    if (hasHoles && !td.Solid(gx, gz)) continue;
+                    int col = gx - x0;
+                    int v00 = row0 + col;
+                    int v10 = v00 + 1;
+                    int v01 = row1 + col;
+                    int v11 = v01 + 1;
+                    // Standard Unity terrain diagonal (v00 -> v11), upward (+Y) normal in left-handed space.
+                    g.AddTri(v00, v01, v11, area);
+                    g.AddTri(v00, v11, v10, area);
+                }
+            }
         }
 
         static void Box(Geometry g, Matrix4x4 m, Vector3 size, int area)
@@ -299,18 +414,9 @@ namespace Unbound.Runtime
                 }
         }
 
-        static bool s_WarnedLinks;
-
         /// <summary>Builds the data; false when a preserving update leaves it as it was.</summary>
         internal static bool Build(NavMeshData data, NavMeshBuildSettings settings, List<NavMeshBuildSource> sources, Bounds localBounds)
         {
-            if (!s_WarnedLinks && sources.Exists(s => s.generateLinks))
-            {
-                s_WarnedLinks = true;
-                Debug.LogWarning("Unbound: runtime NavMesh builds do not generate links yet (NavMeshBuildSource.generateLinks); the NavMesh is built without them.");
-            }
-            var dataToWorld = Matrix4x4.TRS(data.position, data.rotation, Vector3.one);
-            var g = Gather(sources, dataToWorld.inverseDoublePrecision);
             // Preserving tiles outside the bounds keeps every tile not wholly inside them and
             // builds only those; such a build makes no height mesh and drops the data's existing
             // one, as documented. With no tile wholly inside, the data is left as it was
@@ -322,6 +428,10 @@ namespace Unbound.Runtime
             int tileSize = settings.EffectiveTileSize;
             float cs = settings.EffectiveVoxelSize;
             float tileWorld = tileSize * cs;
+            int walkableRadius = (int)MathF.Ceiling(settings.agentRadius / cs);
+            int border = walkableRadius + 3;
+            var dataToWorld = Matrix4x4.TRS(data.position, data.rotation, Vector3.one);
+            var g = Gather(sources, dataToWorld.inverseDoublePrecision, localBounds, border * cs);
             // The tiles wholly inside the bounds, which a preserving build replaces (in whole voxels,
             // so bounds on a tile edge give that tile).
             int ix0 = CeilDiv(VoxelCeil(localBounds.min.x, cs), tileSize), iz0 = CeilDiv(VoxelCeil(localBounds.min.z, cs), tileSize);
@@ -331,6 +441,8 @@ namespace Unbound.Runtime
             var kept = preserve ? new List<DtMeshData>(data.m_Tiles) : null;
             data.m_Tiles.Clear();
             data.m_HeightMeshes.Clear();
+            data.m_Heightmaps.Clear();
+            data.m_Links.Clear();
             data.m_Version++;
             if (preserve)
                 foreach (var tile in kept)
@@ -342,8 +454,6 @@ namespace Unbound.Runtime
             float ch = cs * 0.5f;
             int walkableHeight = (int)MathF.Ceiling(settings.agentHeight / ch);
             int walkableClimb = (int)MathF.Floor(settings.agentClimb / ch);
-            int walkableRadius = (int)MathF.Ceiling(settings.agentRadius / cs);
-            int border = walkableRadius + 3;
             var dump = Environment.GetEnvironmentVariable("UNBOUND_NAVMESH_DUMP");
             if (!string.IsNullOrEmpty(dump))
             {
@@ -401,7 +511,232 @@ namespace Unbound.Runtime
                     var tile = BuildTile(ctx, settings, verts, tris, areas, g, tx, tz, tileWorld, tileSize, cs, ch, border, walkableHeight, walkableClimb, walkableRadius, bmin, bmax);
                     if (tile != null) data.m_Tiles.Add(tile);
                 }
+            if (!preserve && g.LinkSources.Count > 0 && data.m_Tiles.Count > 0
+                && (settings.ledgeDropHeight > settings.agentClimb || settings.maxJumpAcrossDistance > 0f))
+            {
+                GenerateAutoLinks(data, settings, g.LinkSources, cs);
+            }
             return true;
+        }
+
+        const int JumpArea = 2;
+
+        static void GenerateAutoLinks(NavMeshData data, NavMeshBuildSettings settings, List<(Vector3 Min, Vector3 Max)> linkSources, float cs)
+        {
+            float pad = settings.agentRadius + cs * 2f;
+            float edgeSpacing = MathF.Max(settings.agentRadius * 2f, 1.0f);
+            float dedupSq = edgeSpacing * edgeSpacing;
+            float dropMax = settings.ledgeDropHeight;
+            float jumpMax = settings.maxJumpAcrossDistance;
+            float climb = settings.agentClimb;
+            float radius = settings.agentRadius;
+            float stepDist = MathF.Max(cs * 2f, radius * 0.5f);
+
+            bool PointInLinkSource(Vector3 p)
+            {
+                for (int i = 0; i < linkSources.Count; i++)
+                {
+                    var (min, max) = linkSources[i];
+                    if (p.x >= min.x - pad && p.x <= max.x + pad
+                        && p.y >= min.y - pad && p.y <= max.y + pad
+                        && p.z >= min.z - pad && p.z <= max.z + pad)
+                        return true;
+                }
+                return false;
+            }
+
+            bool HasDuplicate(OffMeshLinkType type, Vector3 start, Vector3 end)
+            {
+                for (int i = 0; i < data.m_Links.Count; i++)
+                {
+                    var existing = data.m_Links[i];
+                    if (existing.Type != type) continue;
+                    if ((existing.Start - start).sqrMagnitude < dedupSq && (existing.End - end).sqrMagnitude < dedupSq)
+                        return true;
+                }
+                return false;
+            }
+
+            bool FindPolygonAt(float px, float pz, float minY, float maxY, DtMeshData excludeTile, int excludePoly, out float bestY)
+            {
+                bestY = float.NegativeInfinity;
+                bool found = false;
+                for (int ti = 0; ti < data.m_Tiles.Count; ti++)
+                {
+                    var tile = data.m_Tiles[ti];
+                    var h = tile.header;
+                    if (px < h.bmin.X || px > h.bmax.X || pz < h.bmin.Z || pz > h.bmax.Z
+                        || h.bmax.Y < minY || h.bmin.Y > maxY) continue;
+                    var tv = tile.verts;
+                    var polys = tile.polys;
+                    for (int pi = 0; pi < h.polyCount; pi++)
+                    {
+                        if (ReferenceEquals(tile, excludeTile) && pi == excludePoly) continue;
+                        var poly = polys[pi];
+                        int vc = poly.vertCount;
+                        if (vc < 3) continue;
+                        if (!PointInPolyXZ(tv, poly.verts, vc, px, pz)) continue;
+                        float py = PolyHeightAt(tv, poly.verts, vc, px, pz);
+                        if (py >= minY && py <= maxY && py > bestY)
+                        {
+                            bestY = py;
+                            found = true;
+                        }
+                    }
+                }
+                return found;
+            }
+
+            for (int ti = 0; ti < data.m_Tiles.Count; ti++)
+            {
+                var tile = data.m_Tiles[ti];
+                var tv = tile.verts;
+                int polyCount = tile.header.polyCount;
+                for (int pi = 0; pi < polyCount; pi++)
+                {
+                    var poly = tile.polys[pi];
+                    int vc = poly.vertCount;
+                    if (vc < 3) continue;
+
+                    // Compute polygon centroid in XZ to orient outward edge normals.
+                    float cx = 0f, cz = 0f;
+                    for (int k = 0; k < vc; k++)
+                    {
+                        int vi = poly.verts[k] * 3;
+                        cx += tv[vi];
+                        cz += tv[vi + 2];
+                    }
+                    cx /= vc;
+                    cz /= vc;
+
+                    for (int k = 0; k < vc; k++)
+                    {
+                        // Skip internal shared edges; only inspect boundary/tile-border edges.
+                        if (poly.neis[k] != 0 && (poly.neis[k] & DtDetour.DT_EXT_LINK) == 0) continue;
+                        int i0 = poly.verts[k] * 3;
+                        int i1 = poly.verts[(k + 1) % vc] * 3;
+                        var va = new Vector3(tv[i0], tv[i0 + 1], tv[i0 + 2]);
+                        var vb = new Vector3(tv[i1], tv[i1 + 1], tv[i1 + 2]);
+                        float ex = vb.x - va.x, ez = vb.z - va.z;
+                        float len = MathF.Sqrt(ex * ex + ez * ez);
+                        if (len < 0.05f) continue;
+
+                        // Outward unit normal in XZ pointing away from polygon centroid.
+                        float nx = -ez / len, nz = ex / len;
+                        float mx = (va.x + vb.x) * 0.5f, mz = (va.z + vb.z) * 0.5f;
+                        if (nx * (mx - cx) + nz * (mz - cz) < 0f) { nx = -nx; nz = -nz; }
+
+                        int samples = Math.Max(1, (int)MathF.Floor(len / edgeSpacing));
+                        for (int s = 0; s < samples; s++)
+                        {
+                            float frac = (s + 0.5f) / samples;
+                            var edgePt = Vector3.Lerp(va, vb, frac);
+                            if (!PointInLinkSource(edgePt)) continue;
+
+                            // If a connected walkable surface exists just across the edge at the same height, skip.
+                            float nearProbeX = edgePt.x + nx * MathF.Max(cs, radius * 0.5f);
+                            float nearProbeZ = edgePt.z + nz * MathF.Max(cs, radius * 0.5f);
+                            if (FindPolygonAt(nearProbeX, nearProbeZ, edgePt.y - climb, edgePt.y + climb, tile, pi, out _))
+                                continue;
+
+                            float inset = MathF.Min(0.05f, radius * 0.25f);
+                            var startPos = new Vector3(edgePt.x - nx * inset, edgePt.y, edgePt.z - nz * inset);
+
+                            // Drop-down link: march outward across the eroded ledge margin to find a landing
+                            // surface strictly below climb and within ledgeDropHeight.
+                            if (dropMax > climb)
+                            {
+                                float dropMaxDist = MathF.Max(radius * 3f + cs * 2f, 1.5f);
+                                for (float dist = radius; dist <= dropMaxDist; dist += stepDist)
+                                {
+                                    float dx = edgePt.x + nx * dist;
+                                    float dz = edgePt.z + nz * dist;
+                                    if (!FindPolygonAt(dx, dz, edgePt.y - dropMax, edgePt.y - climb - 1e-3f, tile, pi, out float landY))
+                                        continue;
+                                    var endPos = new Vector3(dx, landY, dz);
+                                    if (!HasDuplicate(OffMeshLinkType.LinkTypeDropDown, startPos, endPos))
+                                    {
+                                        data.m_Links.Add(new BakedLink
+                                        {
+                                            Start = startPos,
+                                            End = endPos,
+                                            Type = OffMeshLinkType.LinkTypeDropDown,
+                                            Area = JumpArea,
+                                            Bidirectional = false,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+
+                            // Jump-across link: landing surface across an open gap within maxJumpAcrossDistance.
+                            if (jumpMax > 0f)
+                            {
+                                float maxReach = jumpMax + radius * 1.5f;
+                                for (float dist = radius * 1.25f; dist <= maxReach; dist += stepDist)
+                                {
+                                    float jx = edgePt.x + nx * dist;
+                                    float jz = edgePt.z + nz * dist;
+                                    if (!FindPolygonAt(jx, jz, edgePt.y - climb, edgePt.y + climb, tile, pi, out float landY))
+                                        continue;
+                                    // Verify the jump link starts and ends within the configured horizontal span.
+                                    var endPos = new Vector3(jx, landY, jz);
+                                    float horizDist = MathF.Sqrt((endPos.x - startPos.x) * (endPos.x - startPos.x) + (endPos.z - startPos.z) * (endPos.z - startPos.z));
+                                    if (horizDist <= jumpMax + radius && !HasDuplicate(OffMeshLinkType.LinkTypeJumpAcross, startPos, endPos))
+                                    {
+                                        data.m_Links.Add(new BakedLink
+                                        {
+                                            Start = startPos,
+                                            End = endPos,
+                                            Type = OffMeshLinkType.LinkTypeJumpAcross,
+                                            Area = JumpArea,
+                                            Bidirectional = false,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        static bool PointInPolyXZ(float[] verts, int[] polyVerts, int vc, float px, float pz)
+        {
+            bool inside = false;
+            for (int i = 0, j = vc - 1; i < vc; j = i++)
+            {
+                int vi = polyVerts[i] * 3, vj = polyVerts[j] * 3;
+                float xi = verts[vi], zi = verts[vi + 2];
+                float xj = verts[vj], zj = verts[vj + 2];
+                if (((zi > pz) != (zj > pz)) && (px < (xj - xi) * (pz - zi) / (zj - zi) + xi))
+                    inside = !inside;
+            }
+            return inside;
+        }
+
+        static float PolyHeightAt(float[] verts, int[] polyVerts, int vc, float px, float pz)
+        {
+            // Triangle fan interpolation from polyVerts[0].
+            int i0 = polyVerts[0] * 3;
+            float ax = verts[i0], ay = verts[i0 + 1], az = verts[i0 + 2];
+            for (int k = 1; k + 1 < vc; k++)
+            {
+                int i1 = polyVerts[k] * 3, i2 = polyVerts[k + 1] * 3;
+                float bx = verts[i1], by = verts[i1 + 1], bz = verts[i1 + 2];
+                float cx = verts[i2], cy = verts[i2 + 1], cz = verts[i2 + 2];
+                float v0x = bx - ax, v0z = bz - az;
+                float v1x = cx - ax, v1z = cz - az;
+                float v2x = px - ax, v2z = pz - az;
+                float denom = v0x * v1z - v1x * v0z;
+                if (MathF.Abs(denom) < 1e-8f) continue;
+                float u = (v2x * v1z - v1x * v2z) / denom;
+                float v = (v0x * v2z - v2x * v0z) / denom;
+                if (u >= -1e-4f && v >= -1e-4f && u + v <= 1f + 1e-4f)
+                    return ay + u * (by - ay) + v * (cy - ay);
+            }
+            return ay;
         }
 
         /// <summary>Whether triangle t encloses any area (one with coincident or collinear corners,
