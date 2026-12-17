@@ -272,8 +272,31 @@ namespace UnityEngine
                 return modes != null && modes.Length > 0 ? (Resolution[])modes.Clone() : new[] { currentResolution };
             }
         }
-        public static bool fullScreen { get; set; }
-        public static FullScreenMode fullScreenMode { get; set; } = FullScreenMode.Windowed;
+        static FullScreenMode s_FullScreenMode = FullScreenMode.Windowed;
+        internal static Func<string, string, string> s_ResolutionCallForTests;
+
+        public static bool fullScreen
+        {
+            get => s_FullScreenMode != FullScreenMode.Windowed;
+            set
+            {
+                var next = value
+                    ? (s_FullScreenMode == FullScreenMode.Windowed ? FullScreenMode.FullScreenWindow : s_FullScreenMode)
+                    : FullScreenMode.Windowed;
+                fullScreenMode = next;
+            }
+        }
+
+        public static FullScreenMode fullScreenMode
+        {
+            get => s_FullScreenMode;
+            set
+            {
+                if (s_FullScreenMode == value) return;
+                s_FullScreenMode = value;
+                NotifyHostResolution(0, 0, value, default);
+            }
+        }
         /// <summary>The Editor's answer: Portrait whatever the window's shape, and setting it
         /// changes nothing (only a device rotates the screen).</summary>
         [Unbound.EditorFaithful("measured: tests/projects/platform (Portrait, setting it changes nothing)")]
@@ -554,19 +577,50 @@ namespace UnityEngine
             set => Cursor.lockState = value ? CursorLockMode.Locked : CursorLockMode.None;
         }
 
-        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, RefreshRate preferredRefreshRate) => SetResolution(width, height, fullscreenMode);
-
-        [global::System.@ObsoleteAttribute("SetResolution(int, int, FullScreenMode, int) is obsolete. Use SetResolution(int, int, FullScreenMode, RefreshRate) instead.")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, [Internal.DefaultValue("0")] int preferredRefreshRate) => SetResolution(width, height, fullscreenMode);
-
-        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode)
+        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, RefreshRate preferredRefreshRate)
         {
-            fullScreenMode = fullscreenMode;
-            Native.Log((int)LogType.Log, $"[Unbound] Screen.SetResolution({width}x{height}) ignored: the window keeps its size");
+            s_FullScreenMode = fullscreenMode;
+            if (width > 0 && height > 0)
+            {
+                s_WindowWidth = width;
+                s_WindowHeight = height;
+                if (s_RenderingWidth <= 0)
+                    Resize(width, height);
+            }
+            NotifyHostResolution(width > 0 ? width : 0, height > 0 ? height : 0, fullscreenMode, preferredRefreshRate);
         }
 
-        [global::System.@ObsoleteAttribute("SetResolution(int, int, bool, int) is obsolete. Use SetResolution(int, int, FullScreenMode, RefreshRate) instead.")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static void SetResolution(int width, int height, bool fullscreen, [Internal.DefaultValue("0")] int preferredRefreshRate) => SetResolution(width, height, fullscreen ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed);
+        [global::System.@ObsoleteAttribute("SetResolution(int, int, FullScreenMode, int) is obsolete. Use SetResolution(int, int, FullScreenMode, RefreshRate) instead.")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
+        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, [Internal.DefaultValue("0")] int preferredRefreshRate) =>
+            SetResolution(width, height, fullscreenMode, preferredRefreshRate > 0 ? new RefreshRate { numerator = (uint)preferredRefreshRate, denominator = 1 } : default);
+
+        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode) =>
+            SetResolution(width, height, fullscreenMode, default(RefreshRate));
+
+        [global::System.@ObsoleteAttribute("SetResolution(int, int, bool, int) is obsolete. Use SetResolution(int, int, FullScreenMode, RefreshRate) instead.")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
+        public static void SetResolution(int width, int height, bool fullscreen, [Internal.DefaultValue("0")] int preferredRefreshRate) =>
+            SetResolution(width, height, fullscreen ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed, preferredRefreshRate);
 
         public static void SetResolution(int width, int height, bool fullscreen) => SetResolution(width, height, fullscreen, 0);
+
+        static void NotifyHostResolution(int width, int height, FullScreenMode mode, RefreshRate refreshRate)
+        {
+            var call = s_ResolutionCallForTests;
+            if (call == null && (!Native.IsReady || ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer))
+                return;
+            string payload = string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{{\"width\":{width},\"height\":{height},\"fullScreenMode\":{(int)mode},\"refreshNumerator\":{refreshRate.numerator},\"refreshDenominator\":{refreshRate.denominator}}}");
+            try
+            {
+                if (call != null) call("screen-resolution", payload);
+                else Native.Call("screen-resolution", payload);
+            }
+            catch (Exception)
+            {
+                // Ignore if running against a host/headless mode without window control.
+            }
+        }
 
         public static void GetDisplayLayout(List<DisplayInfo> displayLayout)
         {

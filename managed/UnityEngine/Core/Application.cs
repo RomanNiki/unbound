@@ -251,9 +251,13 @@ namespace UnityEngine
         [Unbound.EditorFaithful("the Editor was not installed from a store: no installer name")]
         public static string installerName => "";
         public static ApplicationInstallMode installMode =>
-            OperatingSystem.IsIOS() ? ApplicationInstallMode.DeveloperBuild : ApplicationInstallMode.Editor;
+            (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS())
+                ? ApplicationInstallMode.DeveloperBuild
+                : ApplicationInstallMode.Editor;
         public static ApplicationSandboxType sandboxType =>
-            OperatingSystem.IsIOS() ? ApplicationSandboxType.Sandboxed : ApplicationSandboxType.NotSandboxed;
+            (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS())
+                ? ApplicationSandboxType.Sandboxed
+                : ApplicationSandboxType.NotSandboxed;
         public static string cloudProjectId => ProjectInfo.CloudProjectId;
         [Unbound.EditorFaithful("the Editor has no build: 32 zeros (measured: tests/projects/appfacts)")]
         public static string buildGUID => "00000000000000000000000000000000";
@@ -393,7 +397,13 @@ namespace UnityEngine
         [global::System.@ObsoleteAttribute("Application.SetBuildTags is no longer supported and will be removed.", false)] [Unbound.EditorFaithful("obsolete: \"no longer supported and will be removed\"")]
         public static void SetBuildTags(string[] buildTags) { }
 
-        public static bool IsPlaying(Object obj) => obj != null && !obj.IsPersistentAsset;
+        /// <summary>True when running in Play mode (or a standalone player) and <paramref name="obj"/>
+        /// is a non-null runtime/scene object rather than a persistent asset.</summary>
+        public static bool IsPlaying(Object obj)
+        {
+            MainThreadCheck.Check("IsPlaying");
+            return IsPlayingRuntime && obj != null && !obj.IsPersistentAsset;
+        }
     }
 
     /// <summary>Facts about the project being played, set by the host at start.</summary>

@@ -152,11 +152,9 @@ namespace UnityEditor.Scripting.ScriptCompilation
             }
         }
 
-        [Unbound.EditorFaithful("nothing compiles while playing: Unbound compiles the scripts before Play")]
-        public static bool IsCompilationPending() => false;
+        public static bool IsCompilationPending() => UnityEditor.Compilation.CompilationPipeline.IsCompilationPending;
 
-        [Unbound.EditorFaithful("nothing compiles while playing: Unbound compiles the scripts before Play")]
-        public static bool IsCompilationInProgress() => false;
+        public static bool IsCompilationInProgress() => UnityEditor.Compilation.CompilationPipeline.IsCompiling;
     }
 
     internal partial class EditorCompilation : IEditorCompilation

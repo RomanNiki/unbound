@@ -498,9 +498,13 @@ namespace UnityEngine.Experimental.Rendering
                 case RenderTextureFormat.ARGB1555: return GraphicsFormat.B5G5R5A1_UNormPack16;
                 case RenderTextureFormat.ARGB2101010: return GraphicsFormat.A2B10G10R10_UNormPack32;
                 case RenderTextureFormat.RGB111110Float: return GraphicsFormat.B10G11R11_UFloatPack32;
+                case RenderTextureFormat.BGRA10101010_XR:
+                    return isSRGB ? GraphicsFormat.A10R10G10B10_XRSRGBPack32 : GraphicsFormat.A10R10G10B10_XRUNormPack32;
+                case RenderTextureFormat.BGR101010_XR:
+                    return isSRGB ? GraphicsFormat.R10G10B10_XRSRGBPack32 : GraphicsFormat.R10G10B10_XRUNormPack32;
                 case RenderTextureFormat.Depth:
                 case RenderTextureFormat.Shadowmap: return GraphicsFormat.None;
-                default: return GraphicsFormat.R8G8B8A8_UNorm;
+                default: return GraphicsFormat.None;
             }
         }
 

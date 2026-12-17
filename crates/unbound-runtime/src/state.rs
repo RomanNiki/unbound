@@ -2166,6 +2166,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         }
         "cursor" => crate::cursor::set(request),
         "vsync" => crate::presentation::set(request),
+        "screen-resolution" => crate::presentation::set_resolution(request),
         "display-info" => crate::display::query(request),
         "mac-system-info" => crate::mac_sysinfo::query_system_info(),
         "mac-battery" => crate::mac_sysinfo::query_battery(),

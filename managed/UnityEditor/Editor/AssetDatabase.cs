@@ -2289,6 +2289,13 @@ namespace UnityEditor
         {
             // Asked for while the editor domain loads: it runs once the load has ended.
             if (EditorInitialization.DeferImport(path, options)) return;
+            s_RefreshDepth++;
+            try { ImportAssetCore(path, options); }
+            finally { s_RefreshDepth--; }
+        }
+
+        static void ImportAssetCore(string path, ImportAssetOptions options)
+        {
             using var write = SessionImports.Write();
             // A file or folder the database does not list yet is imported: its .meta written
             // (tests/projects/projectwrites 02.import).

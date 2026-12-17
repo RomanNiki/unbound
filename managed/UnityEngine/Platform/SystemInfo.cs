@@ -321,7 +321,10 @@ namespace UnityEngine
         }
         static readonly Lazy<string> s_DeviceModel = new Lazy<string>(() =>
             OperatingSystem.IsMacOS() ? Unbound.Runtime.MachineIdentity.MacSysctlString("hw.model") ?? "PC" : "PC");
-        public static DeviceType deviceType => ProjectInfo.IsAndroidPlayer ? DeviceType.Handheld : DeviceType.Desktop;
+        public static DeviceType deviceType =>
+            (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS())
+                ? DeviceType.Handheld
+                : DeviceType.Desktop;
         [Unbound.EditorFaithful("measured: tests/projects/platform")]
         public static bool supportsAccelerometer => false;
         [Unbound.EditorFaithful("measured: tests/projects/platform")]
@@ -468,8 +471,23 @@ namespace UnityEngine
                 return true;
             return IsFormatSupported(graphics, GraphicsFormatUsage.Sample);
         }
-        [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe (the Editor's OpenGLCore device renders every RenderTextureFormat)")]
-        public static bool SupportsRenderTextureFormat(RenderTextureFormat format) => true;
+        /// <summary>Queries the active graphics device format table for render support, allowing
+        /// compatible format fallbacks for non-float, non-compressed formats (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/urp CapsProbe).</summary>
+        public static bool SupportsRenderTextureFormat(RenderTextureFormat format)
+        {
+            if (format == RenderTextureFormat.Depth || format == RenderTextureFormat.Shadowmap)
+                return true;
+            var graphics = GraphicsFormatUtility.GetGraphicsFormat(format, false);
+            if (graphics == GraphicsFormat.None)
+                return false;
+            if (IsFormatSupported(graphics, GraphicsFormatUsage.Render))
+                return true;
+            if (!GraphicsFormatUtility.IsIEEE754Format(graphics)
+                && !GraphicsFormatUtility.IsCompressedFormat(graphics))
+                return GetCompatibleFormat(graphics, GraphicsFormatUsage.Render) != GraphicsFormat.None;
+            return false;
+        }
         /// <summary>From the Editor's format table: blending on the format's linear GraphicsFormat
         /// (integer and depth formats do not blend).</summary>
         public static bool SupportsBlendingOnRenderTextureFormat(RenderTextureFormat format) =>

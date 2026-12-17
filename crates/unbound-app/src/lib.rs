@@ -314,6 +314,8 @@ struct Driver {
     remote: remote::RemoteInput,
     /// The game's cursor request last applied (`unbound_runtime::cursor`).
     cursor_seen: u64,
+    /// The game's screen resolution/fullscreen request last applied (`unbound_runtime::presentation`).
+    resolution_seen: u64,
     /// The game's cursor, and whether Escape gave the pointer back (as the Editor does; a click
     /// in the window takes it again).
     cursor: Option<unbound_runtime::cursor::CursorState>,
@@ -699,6 +701,7 @@ fn run_internal(
             quit_requested: false,
             remote: remote::RemoteInput::default(),
             cursor_seen: 0,
+            resolution_seen: 0,
             cursor: None,
             cursor_released: false,
             cursor_images: CursorImages::default(),
@@ -2433,6 +2436,28 @@ impl App {
             self.window_state.present_mode = mode;
             if let Some(presenter) = self.presenter.as_mut() {
                 presenter.set_present_mode(mode);
+            }
+        }
+
+        if let Some(req) =
+            unbound_runtime::presentation::changed_resolution(&mut self.driver.resolution_seen)
+            && self.overlay.is_none()
+        {
+            match req.fullscreen_mode {
+                0 | 1 => {
+                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                }
+                2 => {
+                    window.set_fullscreen(None);
+                    window.set_maximized(true);
+                }
+                _ => {
+                    window.set_fullscreen(None);
+                    window.set_maximized(false);
+                    if req.width > 0 && req.height > 0 {
+                        let _ = window.request_inner_size(PhysicalSize::new(req.width, req.height));
+                    }
+                }
             }
         }
 

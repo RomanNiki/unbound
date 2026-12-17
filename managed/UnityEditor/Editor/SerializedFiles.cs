@@ -28,12 +28,11 @@ namespace UnityEditorInternal
 {
     public partial class InternalEditorUtility
     {
-        /// <summary>Unbound's Editor is interactive (it has the game window), not a batch-mode one.</summary>
-        [Unbound.EditorFaithful("as the interactive Editor (tests/projects/editor lists it as an expected difference from the batch-mode reference)")]
-        public static bool inBatchMode => false;
+        /// <summary>Reflects whether the Editor is running in batch mode (CLI <c>-batchmode</c> or headless build).</summary>
+        public static bool inBatchMode => Application.isBatchMode;
 
-        [Unbound.EditorFaithful("as the interactive Editor (tests/projects/editor lists it as an expected difference from the batch-mode reference)")]
-        public static bool isHumanControllingUs => true;
+        /// <summary>True when running interactively; false in batch mode.</summary>
+        public static bool isHumanControllingUs => !Application.isBatchMode;
 
         public static bool CurrentThreadIsMainThread() => PlayerLoopDriver.IsMainThread;
 

@@ -484,10 +484,8 @@ namespace UnityEditor
             s_StepRequested = false;
             return step;
         }
-        [Unbound.EditorFaithful("nothing compiles while playing: Unbound compiles the scripts before Play")]
-        public static bool isCompiling => false;
-        [Unbound.EditorFaithful("no asset refresh runs while playing (the asset list follows Unbound's watcher)")]
-        public static bool isUpdating => false;
+        public static bool isCompiling => UnityEditor.Compilation.CompilationPipeline.IsCompiling;
+        public static bool isUpdating => AssetDatabase.IsUpdating;
         [Unbound.EditorFaithful("no Unity Remote device is connected")]
         public static bool isRemoteConnected => false;
         [Unbound.EditorFaithful("the project is a regular one, not a temporary project")]

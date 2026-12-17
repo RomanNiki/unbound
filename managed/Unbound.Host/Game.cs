@@ -521,6 +521,7 @@ public static unsafe class Game
         ProjectInfo.UnboundDirectoryPath = projectData;
         ProjectInfo.ReadOnly = c.ReadOnly;
         Unbound.EditorProcess.s_CommandLine = c.CommandLine.Count > 0 ? c.CommandLine.ToArray() : null;
+        Application.s_BatchMode = c.CommandLine.Any(a => string.Equals(a, "-batchmode", StringComparison.OrdinalIgnoreCase));
         UnityEditor.VirtualPlayerActivation.Configure(
             c.VirtualPlayers.Count > 0 ? c.VirtualPlayers.ToArray() : null,
             c.EditMode && c.CommandLine.Contains("--virtual-project-clone"));

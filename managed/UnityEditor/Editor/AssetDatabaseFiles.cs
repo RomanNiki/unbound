@@ -427,6 +427,9 @@ namespace UnityEditor
         [Unbound.EditorFaithful("tests/projects/projectwrites 01.refresh: new files and folders get their .meta, the database is scanned again")]
         public static void Refresh() => Refresh(ImportAssetOptions.Default);
 
+        internal static int s_RefreshDepth;
+        internal static bool IsUpdating => s_RefreshDepth > 0;
+
         [Unbound.EditorFaithful("tests/projects/projectwrites 01.refresh: new files and folders get their .meta, the database is scanned again")]
         public static void Refresh(ImportAssetOptions options)
         {
@@ -435,19 +438,27 @@ namespace UnityEditor
                 s_PendingRefresh = true;
                 return;
             }
-            using var write = SessionImports.Write();
-            if (!Native.IsReady)
+            s_RefreshDepth++;
+            try
             {
-                Invalidate();
-                return;
+                using var write = SessionImports.Write();
+                if (!Native.IsReady)
+                {
+                    Invalidate();
+                    return;
+                }
+                AssetDatabaseRuntime.ClearInfoCache();
+                AssetDatabaseRuntime.BumpPrefabAssetRevision();
+                TextureImporter.InvalidateSourceCache(null);
+                UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
+                ClearMainTypeAndScriptCaches();
+                ApplyRefresh(Native.Call("asset-refresh", "{}"));
+                ReimportChanged(ProjectImports.ChangedSinceSeen());
             }
-            AssetDatabaseRuntime.ClearInfoCache();
-            AssetDatabaseRuntime.BumpPrefabAssetRevision();
-            TextureImporter.InvalidateSourceCache(null);
-            UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
-            ClearMainTypeAndScriptCaches();
-            ApplyRefresh(Native.Call("asset-refresh", "{}"));
-            ReimportChanged(ProjectImports.ChangedSinceSeen());
+            finally
+            {
+                s_RefreshDepth--;
+            }
         }
 
         /// <summary>Assets whose file or .meta changed on disk since the session saw them are

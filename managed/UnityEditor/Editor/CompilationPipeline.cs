@@ -731,33 +731,47 @@ namespace UnityEditor.Compilation
         /// recompiles; an edit it patches in place reloads no assembly (the Editor reloads the
         /// domain after a successful one); a requested compilation reloads them.
         /// </summary>
+        internal static bool s_IsCompiling;
+        internal static bool s_CompilationPending;
+        internal static bool IsCompiling => s_IsCompiling;
+        internal static bool IsCompilationPending => s_CompilationPending;
+
         internal static void RaiseCompilation(IReadOnlyList<CompiledAssembly> assemblies)
         {
-            var context = new Bee.BeeDriver.ActiveBuild();
-            bool failed = false;
-            foreach (var assembly in assemblies)
-                if (assembly.Compiled && Array.Exists(assembly.Messages, m => m.type == CompilerMessageType.Error)) failed = true;
-            Raise(compilationStarted, context);
-            foreach (var assembly in assemblies)
+            s_IsCompiling = true;
+            try
             {
-                string path = $"Library/ScriptAssemblies/{assembly.Name}.dll";
-                if (!assembly.Compiled)
+                var context = new Bee.BeeDriver.ActiveBuild();
+                bool failed = false;
+                foreach (var assembly in assemblies)
+                    if (assembly.Compiled && Array.Exists(assembly.Messages, m => m.type == CompilerMessageType.Error)) failed = true;
+                Raise(compilationStarted, context);
+                foreach (var assembly in assemblies)
                 {
-                    Raise(assemblyCompilationNotRequired, path);
-                    continue;
-                }
-#pragma warning disable 618
-                Raise(assemblyCompilationStarted, path);
-#pragma warning restore 618
-                if (assemblyCompilationFinished != null)
-                    foreach (Action<string, CompilerMessage[]> callback in assemblyCompilationFinished.GetInvocationList())
+                    string path = $"Library/ScriptAssemblies/{assembly.Name}.dll";
+                    if (!assembly.Compiled)
                     {
-                        try { callback(path, assembly.Messages); }
-                        catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                        Raise(assemblyCompilationNotRequired, path);
+                        continue;
                     }
-                UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.RaiseAssemblyCompilationFinished(assembly.Name, assembly.Defines, failed, assembly.Messages);
+#pragma warning disable 618
+                    Raise(assemblyCompilationStarted, path);
+#pragma warning restore 618
+                    if (assemblyCompilationFinished != null)
+                        foreach (Action<string, CompilerMessage[]> callback in assemblyCompilationFinished.GetInvocationList())
+                        {
+                            try { callback(path, assembly.Messages); }
+                            catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                        }
+                    UnityEditor.Scripting.ScriptCompilation.EditorCompilationInterface.Instance.RaiseAssemblyCompilationFinished(assembly.Name, assembly.Defines, failed, assembly.Messages);
+                }
+                Raise(compilationFinished, context);
             }
-            Raise(compilationFinished, context);
+            finally
+            {
+                s_IsCompiling = false;
+                s_CompilationPending = false;
+            }
         }
 
         static void Raise<T>(Action<T> callbacks, T argument)
@@ -796,8 +810,12 @@ namespace UnityEditor.Compilation
         /// <summary><see cref="RequestScriptCompilation()"/>; with CleanBuildCache the Editor reports
         /// the same events (every assembly not required when nothing changed), and so does Unbound,
         /// whose compile cache is keyed by its inputs.</summary>
-        public static void RequestScriptCompilation(RequestScriptCompilationOptions options) =>
-            Unbound.Runtime.Native.Call("request-script-compilation", "{}");
+        public static void RequestScriptCompilation(RequestScriptCompilationOptions options)
+        {
+            s_CompilationPending = true;
+            if (Unbound.Runtime.Native.IsReady)
+                Unbound.Runtime.Native.Call("request-script-compilation", "{}");
+        }
     }
 
     [global::System.Flags]
