@@ -1557,6 +1557,27 @@ fn scan_ios_plugins_with_skipped(
     Ok((entries, skipped_sim_archives))
 }
 
+/// Removes native iOS plugins excluded by `PluginImporter.SetIncludeInBuildDelegate` callbacks
+/// (invoked during `BuildPlayerProcessor.PrepareForBuild` / `IPreprocessBuildWithReport`).
+fn filter_excluded_ios_plugins(
+    plugins: &mut Vec<IosPluginEntry>,
+    excluded_paths: &[String],
+) -> usize {
+    if excluded_paths.is_empty() {
+        return 0;
+    }
+    let excluded: BTreeSet<String> = excluded_paths
+        .iter()
+        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let before = plugins.len();
+    plugins.retain(|entry| {
+        let rel = entry.rel_path.replace('\\', "/").to_ascii_lowercase();
+        !excluded.contains(&rel)
+    });
+    before - plugins.len()
+}
+
 const SIM_SKIPPED_STUBS_REL_PATH: &str = "Libraries/Plugins/UnboundSimSkippedStubs.c";
 const SIM_SKIPPED_EXPORTS_REL_PATH: &str = "UnboundManaged/sim-skipped-exports.txt";
 
@@ -4631,6 +4652,7 @@ pub(crate) fn generate_ios_xcode_project(
         prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?
     };
     let mut additional_streaming_assets = Vec::new();
+    let mut excluded_plugins = Vec::new();
     if callbacks.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
@@ -4648,19 +4670,27 @@ pub(crate) fn generate_ios_xcode_project(
         )?;
         println!("Ran {} iOS preprocess callback(s)", pre.invoked.len());
         additional_streaming_assets = pre.additional_streaming_assets;
+        excluded_plugins = pre.excluded_plugins;
     }
 
     // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
     let edm_ios = scan_edm4u_ios_pods_with_packages(&project_root, &project.packages)?;
     let deployment_target = edm_ios.effective_deployment_target(&base_deployment_target);
     let allow_bitcode_recompile = cfg!(target_os = "macos") && mode == IosBuildMode::FullMacOsBuild;
-    let (ios_plugins, mut skipped_sim_archives) = scan_ios_plugins_with_skipped(
+    let (mut ios_plugins, mut skipped_sim_archives) = scan_ios_plugins_with_skipped(
         &project_root,
         &project.packages,
         sdk,
         true,
         allow_bitcode_recompile,
     )?;
+    let excluded_plugin_count = filter_excluded_ios_plugins(&mut ios_plugins, &excluded_plugins);
+    if excluded_plugin_count > 0 {
+        println!(
+            "Excluded {} iOS native plugin(s) via PluginImporter.SetIncludeInBuildDelegate",
+            excluded_plugin_count
+        );
+    }
     let google_service_plist = find_google_service_info_plist(&project_root);
 
     if !edm_ios.is_empty() {
@@ -14627,5 +14657,38 @@ ld: unresolved entries not found for architecture arm64
         assert!(!is_expandable_link_xml_wildcard("*/Foo*"));
         assert!(!is_expandable_link_xml_wildcard("*+Foo*"));
         assert!(!is_expandable_link_xml_wildcard("Example.ExactType"));
+    }
+
+    #[test]
+    fn filter_excluded_ios_plugins_honors_include_in_build_delegate_exclusions() {
+        let mut plugins = vec![
+            IosPluginEntry {
+                source_path: PathBuf::from("/tmp/Bridge.mm"),
+                rel_path: "Packages/com.example.sdk/Runtime/Plugins/iOS/Bridge.mm".into(),
+                kind: IosPluginKind::ObjCppSource,
+                embed: false,
+                compile_flags: None,
+                framework_dependencies: Vec::new(),
+                retag_arm64_for_sim: false,
+            },
+            IosPluginEntry {
+                source_path: PathBuf::from("/tmp/Analytics.m"),
+                rel_path: "Assets/Analytics/Plugins/iOS/Analytics.m".into(),
+                kind: IosPluginKind::ObjCSource,
+                embed: false,
+                compile_flags: None,
+                framework_dependencies: Vec::new(),
+                retag_arm64_for_sim: false,
+            },
+        ];
+        let excluded =
+            vec!["Packages\\com.example.sdk\\Runtime\\Plugins\\iOS\\Bridge.mm".to_string()];
+        let removed = filter_excluded_ios_plugins(&mut plugins, &excluded);
+        assert_eq!(removed, 1);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(
+            plugins[0].rel_path,
+            "Assets/Analytics/Plugins/iOS/Analytics.m"
+        );
     }
 }

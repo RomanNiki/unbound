@@ -79,6 +79,7 @@ pub struct AdditionalStreamingAsset {
 pub struct InvokeBuildCallbacksResult {
     pub invoked: Vec<String>,
     pub additional_streaming_assets: Vec<AdditionalStreamingAsset>,
+    pub excluded_plugins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +89,8 @@ struct RunBuildCallbacksResponse {
     invoked: Vec<String>,
     #[serde(default)]
     additional_streaming_assets: Vec<AdditionalStreamingAsset>,
+    #[serde(default)]
+    excluded_plugins: Vec<String>,
 }
 
 /// Returns `true` if `content` mentions Unity's Editor `InitializeOnLoad` /
@@ -609,6 +612,7 @@ pub fn invoke_build_callbacks_detailed(
     Ok(InvokeBuildCallbacksResult {
         invoked: resp.invoked,
         additional_streaming_assets: resp.additional_streaming_assets,
+        excluded_plugins: resp.excluded_plugins,
     })
 }
 

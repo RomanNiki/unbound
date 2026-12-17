@@ -90,6 +90,7 @@ internal sealed class RunBuildCallbacksResponse
 {
     public List<string> Invoked { get; set; } = new();
     public List<AdditionalStreamingAssetEntry> AdditionalStreamingAssets { get; set; } = new();
+    public List<string> ExcludedPlugins { get; set; } = new();
 }
 
 internal sealed class ImportScriptedAssetItem
@@ -501,6 +502,7 @@ public static class BuildCallbacksHost
         try
         {
             var additionalStreamingAssets = new List<AdditionalStreamingAssetEntry>();
+            var excludedPlugins = new List<string>();
             List<string> invoked;
             if (request.Phase == "preprocess")
             {
@@ -531,6 +533,7 @@ public static class BuildCallbacksHost
                 invoked = new List<string>(procInvoked.Count + preInvoked.Count);
                 invoked.AddRange(procInvoked);
                 invoked.AddRange(preInvoked);
+                excludedPlugins = AssetImporter.CollectExcludedBuildPlugins();
             }
             else
             {
@@ -546,6 +549,7 @@ public static class BuildCallbacksHost
             {
                 Invoked = invoked,
                 AdditionalStreamingAssets = additionalStreamingAssets,
+                ExcludedPlugins = excludedPlugins,
             };
         }
         finally

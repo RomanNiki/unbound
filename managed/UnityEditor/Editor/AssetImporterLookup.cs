@@ -123,6 +123,37 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Evaluates all active <see cref="PluginImporter.SetIncludeInBuildDelegate"/> callbacks
+        /// registered during preprocess hooks and returns normalized asset paths excluded from the build.</summary>
+        internal static List<string> CollectExcludedBuildPlugins()
+        {
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Check(PluginImporter pi)
+            {
+                if (pi == null || !pi.HasIncludeInBuildDelegate) return;
+                try
+                {
+                    if (!pi.EvaluateIncludeInBuildDelegate() && !string.IsNullOrEmpty(pi.assetPath))
+                        excluded.Add(pi.assetPath.Replace('\\', '/'));
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: PluginImporter.SetIncludeInBuildDelegate for {pi.assetPath}: {e.Message}");
+                }
+            }
+            foreach (var pair in s_ByPath)
+            {
+                if (pair.Value is PluginImporter pi) Check(pi);
+            }
+            foreach (var pair in s_WeakByPath)
+            {
+                if (pair.Value.TryGetTarget(out var imp) && imp is PluginImporter pi) Check(pi);
+            }
+            var result = new List<string>(excluded);
+            result.Sort(StringComparer.Ordinal);
+            return result;
+        }
+
         /// <summary>The <c>userData</c>, <c>assetBundleName</c>, and <c>assetBundleVariant</c>
         /// values loaded from (or last saved to) the asset's .meta, used so unsaved or unwritten
         /// in-memory edits on built-in importers are preserved across weak-cache eviction.</summary>

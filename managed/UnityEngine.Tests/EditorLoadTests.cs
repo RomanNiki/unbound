@@ -179,6 +179,37 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void CollectExcludedBuildPluginsReturnsOnlyDelegateExcludedPaths()
+        {
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            const string excludedPath = "Packages/com.example.sdk/Plugins/iOS/Excluded.mm";
+            const string includedPath = "Assets/Plugins/iOS/Included.m";
+            var excluded = (PluginImporter)Unbound.Runtime.ObjectConstruction.CreateWithBacking(typeof(PluginImporter));
+            var included = (PluginImporter)Unbound.Runtime.ObjectConstruction.CreateWithBacking(typeof(PluginImporter));
+            try
+            {
+                excluded.m_AssetPath = excludedPath;
+                included.m_AssetPath = includedPath;
+                AssetImporter.RegisterForTest(excludedPath, excluded);
+                AssetImporter.RegisterForTest(includedPath, included);
+
+                excluded.SetIncludeInBuildDelegate(_ => false);
+                included.SetIncludeInBuildDelegate(_ => true);
+
+                var paths = AssetImporter.CollectExcludedBuildPlugins();
+                Assert.Contains(excludedPath, paths);
+                Assert.DoesNotContain(includedPath, paths);
+            }
+            finally
+            {
+                AssetImporter.Evict(excludedPath);
+                AssetImporter.Evict(includedPath);
+                Object.DestroyImmediate(excluded);
+                Object.DestroyImmediate(included);
+            }
+        }
+
+        [Fact]
         public void ProductGuidReadsTheSettingsInUnitysByteOrder()
         {
             Assert.Equal(new Guid("83698854-3747-92d3-811f-88562ca9becd"), PlayerSettings.ParseProductGuid("4588963874733d2918f18865c29aebdc"));

@@ -34,6 +34,11 @@ namespace UnityEditor
             if (includeInBuildDelegate != null) PromoteCached();
         }
 
+        internal bool HasIncludeInBuildDelegate => m_IncludeInBuildDelegate != null;
+
+        internal bool EvaluateIncludeInBuildDelegate() =>
+            m_IncludeInBuildDelegate == null || m_IncludeInBuildDelegate(assetPath);
+
         internal void ClearDomainIncludeInBuildDelegate(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null || m_IncludeInBuildDelegate == null) return;
