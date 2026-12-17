@@ -730,7 +730,7 @@ impl UnityRenderer {
             } else if dots_ind_vis_buf != 0 && name == dots_ind_vis_prop {
                 Some(dots_ind_vis_buf)
             } else if mat_has_buffer_props
-                && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_prop(name)
+                && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_buffer_prop(name)
             {
                 Some(*h)
             } else {
@@ -2089,7 +2089,8 @@ impl UnityRenderer {
                 }
                 .or_else(|| {
                     if mat_has_buffer_props
-                        && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_prop(name)
+                        && let Some(owned::PropertyValue::Buffer(h)) =
+                            material_props.get_buffer_prop(name)
                     {
                         return Some(*h);
                     }

@@ -344,7 +344,7 @@ pub(super) fn property_of(
 
 /// A texture property's scale and offset (`_X_ST`).
 pub(super) fn texture_st(v: &DrawValues, name: PropName) -> [f32; 4] {
-    match v.get_prop(name) {
+    match v.get_texture_prop(name) {
         Some(PropertyValue::Texture { st, .. }) if *st != [0.0; 4] => *st,
         _ => [1.0, 1.0, 0.0, 0.0],
     }
@@ -531,7 +531,7 @@ pub(super) fn value(
             // Per-renderer values the engine computed for this draw (lights, probes) come with
             // the draw's own properties and win over the defaults below.
             if properties_first {
-                match v.get_prop(name) {
+                match v.get_value_prop(name) {
                     Some(PropertyValue::Vector(x)) => return vec(*x),
                     Some(PropertyValue::Float(f)) => return vec([*f; 4]),
                     Some(PropertyValue::Matrix(m)) => return mat(*m),
@@ -674,7 +674,7 @@ pub(super) fn named_value(
 ) -> Option<Value> {
     let vec = |a: [f32; 4]| Some(Value::Vector(a));
     let mat = |m: Mat| Some(Value::Matrix(m));
-    let found = v.get_prop(name);
+    let found = v.get_value_prop(name);
     if let Some(PropertyValue::Matrix(m)) = found {
         return mat(*m);
     }

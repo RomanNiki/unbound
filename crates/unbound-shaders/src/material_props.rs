@@ -250,8 +250,14 @@ pub enum PropertyValue {
 
 /// Positions of properties by interned [`PropName`]. A clone starts empty; an index that no
 /// longer fits the properties (they changed after it was built) is not trusted.
+///
+/// A Unity material stores floats, ints, colors/vectors, textures, buffers, matrices and arrays
+/// in separate sheets, so a serialized material whose shader changed can carry entries of
+/// different kinds under the same name (for example a stale color `_Color` alongside a texture
+/// `_Color`). `has_duplicates` is `false` for the common case so kind-aware lookups stay O(1)
+/// with no extra allocations, and only scans past the first entry when duplicate names exist.
 #[derive(Default)]
-pub struct PropertyIndex(OnceLock<(usize, rustc_hash::FxHashMap<PropName, u32>)>);
+pub struct PropertyIndex(OnceLock<(usize, bool, rustc_hash::FxHashMap<PropName, u32>)>);
 
 impl Clone for PropertyIndex {
     fn clone(&self) -> Self {
@@ -266,19 +272,32 @@ impl std::fmt::Debug for PropertyIndex {
 }
 
 impl PropertyIndex {
+    #[inline]
+    fn get_or_build(
+        &self,
+        properties: &[(PropName, PropertyValue)],
+    ) -> &(usize, bool, rustc_hash::FxHashMap<PropName, u32>) {
+        self.0.get_or_init(|| {
+            let mut map = rustc_hash::FxHashMap::default();
+            let mut has_duplicates = false;
+            for (i, &(n, _)) in properties.iter().enumerate() {
+                if map.contains_key(&n) {
+                    has_duplicates = true;
+                } else {
+                    map.insert(n, i as u32);
+                }
+            }
+            (properties.len(), has_duplicates, map)
+        })
+    }
+
     /// The value of `name` in `properties` (the first one of that name).
     pub fn find_prop<'p>(
         &self,
         properties: &'p [(PropName, PropertyValue)],
         name: PropName,
     ) -> Option<&'p PropertyValue> {
-        let (len, map) = self.0.get_or_init(|| {
-            let mut map = rustc_hash::FxHashMap::default();
-            for (i, &(n, _)) in properties.iter().enumerate() {
-                map.entry(n).or_insert(i as u32);
-            }
-            (properties.len(), map)
-        });
+        let (len, _, map) = self.get_or_build(properties);
         if *len == properties.len() {
             return match map.get(&name) {
                 Some(&i) => match properties.get(i as usize) {
@@ -289,6 +308,39 @@ impl PropertyIndex {
             };
         }
         properties.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+
+    /// The first value of `name` in `properties` matching `pred`.
+    #[inline]
+    pub fn find_prop_matching<'p>(
+        &self,
+        properties: &'p [(PropName, PropertyValue)],
+        name: PropName,
+        pred: impl Fn(&PropertyValue) -> bool,
+    ) -> Option<&'p PropertyValue> {
+        let (len, has_duplicates, map) = self.get_or_build(properties);
+        if *len == properties.len() {
+            let &i = map.get(&name)?;
+            let idx = i as usize;
+            if let Some((n, v)) = properties.get(idx)
+                && *n == name
+            {
+                if pred(v) {
+                    return Some(v);
+                }
+                if !*has_duplicates {
+                    return None;
+                }
+                return properties[idx + 1..]
+                    .iter()
+                    .find(|(n, v)| *n == name && pred(v))
+                    .map(|(_, v)| v);
+            }
+        }
+        properties
+            .iter()
+            .find(|(n, v)| *n == name && pred(v))
+            .map(|(_, v)| v)
     }
 
     /// The value of `name` in `properties` (the first one of that name).
@@ -320,5 +372,58 @@ impl Material {
 
     pub fn get_prop(&self, name: PropName) -> Option<&PropertyValue> {
         self.index.find_prop(&self.properties, name)
+    }
+
+    /// Texture property of `name`, ignoring non-texture properties that share the name.
+    pub fn get_texture(&self, name: &str) -> Option<&PropertyValue> {
+        let prop = PropName::try_get(name)?;
+        self.get_texture_prop(prop)
+    }
+
+    /// Texture property of `name`, ignoring non-texture properties that share the name.
+    #[inline]
+    pub fn get_texture_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        self.index.find_prop_matching(&self.properties, name, |v| {
+            matches!(v, PropertyValue::Texture { .. })
+        })
+    }
+
+    /// Buffer property of `name`, ignoring non-buffer properties that share the name.
+    #[inline]
+    pub fn get_buffer_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        self.index.find_prop_matching(&self.properties, name, |v| {
+            matches!(v, PropertyValue::Buffer(_))
+        })
+    }
+
+    /// Array property of `name`, ignoring non-array properties that share the name.
+    #[inline]
+    pub fn get_array_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        self.index.find_prop_matching(&self.properties, name, |v| {
+            matches!(v, PropertyValue::Array { .. })
+        })
+    }
+
+    /// Uniform value property (`Float`, `Int`, `Vector`, `Matrix`, `Array`) of `name`, ignoring
+    /// texture, buffer and image properties that share the name.
+    pub fn get_value(&self, name: &str) -> Option<&PropertyValue> {
+        let prop = PropName::try_get(name)?;
+        self.get_value_prop(prop)
+    }
+
+    /// Uniform value property (`Float`, `Int`, `Vector`, `Matrix`, `Array`) of `name`, ignoring
+    /// texture, buffer and image properties that share the name.
+    #[inline]
+    pub fn get_value_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        self.index.find_prop_matching(&self.properties, name, |v| {
+            matches!(
+                v,
+                PropertyValue::Float(_)
+                    | PropertyValue::Int(_)
+                    | PropertyValue::Vector(_)
+                    | PropertyValue::Matrix(_)
+                    | PropertyValue::Array { .. }
+            )
+        })
     }
 }

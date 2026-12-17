@@ -595,3 +595,87 @@ fn describe_reports_grab_pass_and_included_sprite_color() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn kind_aware_material_lookup_resolves_texture_and_value_sharing_a_name() {
+    let shader = r#"Shader "Tests/ColorAsTexture" {
+        Properties {
+            _Color ("Color", 2D) = "white" {}
+            _Cull ("Cull", Float) = 2
+        }
+        SubShader {
+            Pass {
+                Cull [_Cull]
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                fixed4 frag() : SV_Target { return 1; }
+                ENDCG
+            }
+        }
+    }"#;
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_mat_dup_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ColorAsTexture.shader"), shader).unwrap();
+
+    let mut r = Resolver::new(ShaderIndex::scan(&[dir.clone()]));
+    let mat = Material {
+        shader: "Tests/ColorAsTexture".into(),
+        properties: vec![
+            ("_Color".into(), PropertyValue::Vector([1.0, 1.0, 1.0, 1.0])),
+            (
+                "_Color".into(),
+                PropertyValue::Texture {
+                    handle: 42,
+                    st: [2.0, 3.0, 0.5, 0.25],
+                },
+            ),
+            (
+                "_Cull".into(),
+                PropertyValue::Texture {
+                    handle: 99,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ),
+            ("_Cull".into(), PropertyValue::Float(0.0)),
+            ("_Buf".into(), PropertyValue::Float(1.0)),
+            ("_Buf".into(), PropertyValue::Buffer(77)),
+        ],
+        ..Default::default()
+    };
+
+    let resolved = r.resolve(&mat);
+    assert_eq!(resolved.texture_ref("_Color"), (42, "white"));
+    assert_eq!(
+        resolved.material.get_texture("_Color"),
+        Some(&PropertyValue::Texture {
+            handle: 42,
+            st: [2.0, 3.0, 0.5, 0.25],
+        })
+    );
+    assert_eq!(
+        resolved.material.get_value("_Color"),
+        Some(&PropertyValue::Vector([1.0, 1.0, 1.0, 1.0]))
+    );
+    assert_eq!(
+        resolved.material.get_value("_Cull"),
+        Some(&PropertyValue::Float(0.0))
+    );
+    assert_eq!(
+        resolved.material.get_buffer_prop(PropName::intern("_Buf")),
+        Some(&PropertyValue::Buffer(77))
+    );
+    // Render state reads the float _Cull (0 = Off), ignoring the leading texture _Cull.
+    let pass = resolved.all[0].as_ref().unwrap();
+    assert_eq!(pass.state.cull, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

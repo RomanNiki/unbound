@@ -193,7 +193,7 @@ pub(super) fn instanced_builtin_names() -> &'static InstancedBuiltinNames {
 
 pub(super) fn draw_vec4_or(values: &DrawValues, name: PropName, default: [f32; 4]) -> [f32; 4] {
     match values
-        .get_prop(name)
+        .get_value_prop(name)
         .or_else(|| values.globals_index.find(values.globals, name))
     {
         Some(PropertyValue::Vector(v)) => *v,
@@ -344,7 +344,7 @@ pub(super) fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                 }
             }
             GpuInstancingFieldKind::RenderingLayer => {
-                let rl = match values.get_prop(names.rendering_layer) {
+                let rl = match values.get_value_prop(names.rendering_layer) {
                     Some(PropertyValue::Vector(v)) => v[0],
                     Some(PropertyValue::Float(f)) => *f,
                     _ => f32::from_bits(values.default_rendering_layer),
@@ -1229,7 +1229,7 @@ pub(super) fn push_program_uniforms_with_hints(
                         for &i in &bp.arrays {
                             let u = &program.uniforms[i as usize];
                             let u_name = layout.uniform_names[i as usize];
-                            let val = match values.material.get_prop(u_name) {
+                            let val = match values.material.get_array_prop(u_name) {
                                 Some(v @ PropertyValue::Array { .. }) => Some(v),
                                 _ => values
                                     .globals_index
@@ -1325,7 +1325,7 @@ pub(super) fn push_program_uniforms_with_hints(
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
             let u_name = layout.uniform_names[i as usize];
-            let value = match values.get_prop(u_name) {
+            let value = match values.get_array_prop(u_name) {
                 Some(value @ PropertyValue::Array { .. }) => Some(value),
                 _ => values
                     .globals_index
@@ -1661,7 +1661,7 @@ pub(super) fn fill(program: &Compiled, plan: &[Source], v: &DrawValues, out: &mu
 pub(super) fn fill_arrays(program: &Compiled, v: &DrawValues, out: &mut [u8]) {
     for u in program.uniforms.iter().filter(|u| u.stride > 0) {
         let u_name = PropName::intern(&u.name);
-        let value = match v.get_prop(u_name) {
+        let value = match v.get_array_prop(u_name) {
             Some(value @ PropertyValue::Array { .. }) => Some(value),
             _ => v
                 .globals_index

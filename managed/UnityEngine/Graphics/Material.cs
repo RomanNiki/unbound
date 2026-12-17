@@ -3850,9 +3850,17 @@ namespace UnityEngine
                 var (shaderOffset, shaderLen) = scratch.WriteUtf8(m_SentShader);
                 var (kwOffset, kwLen) = scratch.WriteKeywords(m_Keywords);
                 foreach (var p in m_Floats)
+                {
+                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
+                        continue;
                     scratch.AddProp(p.Key, 0, new Vector4(ConvertsPropertyFast(p.Key, linear, bindings) ? Mathf.GammaToLinearSpace(p.Value) : p.Value, 0, 0, 0), 0, default);
+                }
                 foreach (var p in m_Ints)
+                {
+                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
+                        continue;
                     scratch.AddProp(p.Key, 3, new Vector4(p.Value, 0, 0, 0), 0, default);
+                }
                 // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
                 // with the texture, unless a vector of that name was set after it (matches the Unity
                 // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
@@ -3860,6 +3868,8 @@ namespace UnityEngine
                 foreach (var p in m_Vectors)
                 {
                     if (TextureDecodeWins(p.Key)) continue;
+                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Float or ShaderPropertyType.Range or ShaderPropertyType.Int or ShaderPropertyType.Texture)
+                        continue;
                     scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
                 }
                 bool hasDynamicScale = false;
@@ -3872,6 +3882,8 @@ namespace UnityEngine
                     object hdrDecode = HdrDecode.Of(tex);
                     p.Value.SentHdrDecode = hdrDecode;
                     if (tex is RenderTexture rt && rt && rt.useDynamicScale) hasDynamicScale = true;
+                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType declaredTex && declaredTex != ShaderPropertyType.Texture)
+                        continue;
                     scratch.AddProp(p.Key, 2, default, texHandle, new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
                     int hdr = HdrDecode.IdOf(p.Key);
                     if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr))

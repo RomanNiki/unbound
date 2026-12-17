@@ -225,7 +225,7 @@ impl ResolvedMaterial {
 
     /// A texture property's texture handle (0: none) and default texture name, without allocating.
     pub fn texture_ref(&self, name: &str) -> (u64, &str) {
-        let handle = match self.material.get(name) {
+        let handle = match self.material.get_texture(name) {
             Some(PropertyValue::Texture { handle, .. }) => *handle,
             _ => 0,
         };
@@ -630,7 +630,7 @@ struct Props<'a> {
 
 impl Props<'_> {
     fn float(&self, name: &str, default: f32) -> f32 {
-        match self.material.get(name) {
+        match self.material.get_value(name) {
             Some(PropertyValue::Float(v)) => return *v,
             Some(PropertyValue::Int(v)) => return *v as f32,
             Some(PropertyValue::Vector(v)) => return v[0],

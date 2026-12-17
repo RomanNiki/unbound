@@ -303,7 +303,7 @@ pub(super) fn layered_texture(
         .rev()
         .find(|(n, _)| *n == name)
         .map(|(_, v)| v)
-        .or_else(|| material.get_prop(name));
+        .or_else(|| material.get_texture_prop(name));
     match value {
         Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
         _ => 0,
@@ -1265,7 +1265,8 @@ impl UnityRenderer {
                     return Some(h);
                 }
                 if mat_has_buffer_props
-                    && let Some(owned::PropertyValue::Buffer(h)) = material.get_prop(prop_name)
+                    && let Some(owned::PropertyValue::Buffer(h)) =
+                        material.get_buffer_prop(prop_name)
                 {
                     return Some(*h);
                 }

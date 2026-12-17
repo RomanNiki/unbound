@@ -614,6 +614,44 @@ impl DrawValues<'_, '_> {
             .or_else(|| self.material.get_prop(name))
     }
 
+    /// Texture property of the draw (a non-texture draw override still hides the material's
+    /// texture), else the material's texture property of that name.
+    #[inline]
+    pub fn get_texture_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        if let Some((n, value)) = self.element
+            && n == name
+        {
+            return Some(value);
+        }
+        self.override_of_prop(name)
+            .or_else(|| self.material.get_texture_prop(name))
+    }
+
+    /// Uniform value property of the draw, else the material's non-texture/non-buffer property of
+    /// that name.
+    #[inline]
+    pub fn get_value_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        if let Some((n, value)) = self.element
+            && n == name
+        {
+            return Some(value);
+        }
+        self.override_of_prop(name)
+            .or_else(|| self.material.get_value_prop(name))
+    }
+
+    /// Array property of the draw, else the material's array property of that name.
+    #[inline]
+    pub fn get_array_prop(&self, name: PropName) -> Option<&PropertyValue> {
+        if let Some((n, value)) = self.element
+            && n == name
+        {
+            return Some(value);
+        }
+        self.override_of_prop(name)
+            .or_else(|| self.material.get_array_prop(name))
+    }
+
     /// The draw's own property of a name (the last one).
     #[inline]
     fn override_of_prop(&self, name: PropName) -> Option<&PropertyValue> {

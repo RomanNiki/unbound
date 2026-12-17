@@ -829,6 +829,20 @@ fn a_draw_property_of_a_texture_name_hides_the_material_texture_whatever_its_typ
     let last = [(detail, texture(7)), (detail, texture(9))];
     assert_eq!(layered_texture(&last, &material, detail), 9);
     assert_eq!(layered_texture(&float, &material, other), 0);
+
+    // A stale vector property of the same name on the material itself must not shadow the
+    // material's texture, while a draw-level float override still hides it.
+    let color = PropName::intern("_Color");
+    let mat_with_dup = owned::Material {
+        properties: vec![
+            (color, owned::PropertyValue::Vector([1.0, 1.0, 1.0, 1.0])),
+            (color, texture(42)),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(layered_texture(&[], &mat_with_dup, color), 42);
+    let draw_float = [(color, owned::PropertyValue::Float(1.0))];
+    assert_eq!(layered_texture(&draw_float, &mat_with_dup, color), 0);
 }
 
 #[test]
