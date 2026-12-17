@@ -6995,8 +6995,7 @@ fn build_player_compile_request(s: &RuntimeState, request: &str) -> Result<Strin
     compile_req.path_map = crate::view::compile_path_map(&project);
     for asm in &mut compile_req.assemblies {
         if !req.editor_scripts {
-            asm.defines
-                .retain(|d| !d.starts_with("UNITY_EDITOR"));
+            asm.defines.retain(|d| !d.starts_with("UNITY_EDITOR"));
         }
         if development {
             for d in ["DEVELOPMENT_BUILD", "DEBUG"] {
