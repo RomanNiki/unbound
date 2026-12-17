@@ -204,6 +204,7 @@ namespace UnityEngine.Tests
                 target = new GameObject("Target");
                 child = new GameObject("Child");
                 doomed = new GameObject("Doomed");
+                int doomedId = doomed.GetInstanceID();
                 data = ScriptableObject.CreateInstance<ChangeData>();
                 data.name = "Data";
                 // Without a handler nothing is kept for later.
@@ -237,10 +238,13 @@ namespace UnityEngine.Tests
                 Undo.PerformUndo();
                 ObjectChangeEvents.Publish();
                 // The whole group, the unsubscribed recording too, in reverse order.
-                Assert.Equal("ChangeAssetObjectProperties Data; ChangeGameObjectParent Child Target>0; ChangeGameObjectStructure Target; "
+                Assert.Equal("ChangeAssetObjectProperties Data; CreateGameObjectHierarchy Doomed; ChangeGameObjectParent Child Target>0; ChangeGameObjectStructure Target; "
                     + "ChangeGameObjectOrComponentProperties Target; ChangeGameObjectOrComponentProperties Target", Assert.Single(published));
                 Assert.Equal(0, data.number);
                 Assert.Equal(Vector3.zero, target.transform.position);
+                var restoredDoomed = Unbound.Runtime.ObjectRegistry.FindById(doomedId) as GameObject;
+                Assert.NotNull(restoredDoomed);
+                doomed = restoredDoomed;
 
                 // A stream outlives the call only as a clone; a disposed one is empty.
                 var builder = new ObjectChangeEventStream.Builder(Unity.Collections.Allocator.Temp);
