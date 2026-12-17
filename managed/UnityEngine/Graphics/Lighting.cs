@@ -1537,6 +1537,7 @@ namespace UnityEngine
             {
                 s_CustomProbe = value;
                 s_PendingAutoSkyboxProbe = false;
+                DynamicGI.s_PendingEnvironmentUpdate = false;
                 AmbientChanged();
             }
         }

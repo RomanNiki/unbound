@@ -1149,6 +1149,7 @@ namespace Unbound.Runtime
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
+                DynamicGI.FlushPendingEnvironmentUpdate();
                 RenderSettings.ResolvePendingAutoSkyboxProbe();
                 ulong contextMask = 0UL, stageMask = 0UL;
                 bool wantsGreyedInContext = EditorHooks.IsEditorLoaded
@@ -1165,7 +1166,6 @@ namespace Unbound.Runtime
                 LightingGlobals.UseSceneHeadlight = !EditModeView.SceneLighting;
                 LightingGlobals.SceneHeadlightDirection = -editCamera.transform.forward;
                 LightingGlobals.SuppressFog = !EditModeView.ShowFog;
-                DynamicGI.FlushPendingEnvironmentUpdate();
                 EmitLightingGlobals();
                 EmitFrameGlobals();
                 if (!EditModeView.ShowAnimatedMaterials)
@@ -1438,6 +1438,7 @@ namespace Unbound.Runtime
             {
                 GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
                 GfxStream.SyncDefaultRenderingLayer();
+                DynamicGI.FlushPendingEnvironmentUpdate();
                 RenderSettings.ResolvePendingAutoSkyboxProbe();
 
                 bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);

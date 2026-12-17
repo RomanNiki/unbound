@@ -755,6 +755,26 @@ namespace Unbound.Tests
                     DynamicGI.FlushPendingEnvironmentUpdate();
                     Assert.False(DynamicGI.s_PendingEnvironmentUpdate);
                     Assert.True(RenderSettings.s_EnvironmentProbe.HasValue);
+
+                    // Control: a custom ambientProbe assigned after a deferred UpdateEnvironment
+                    // cancels the pending update so the later assignment is not overwritten.
+                    RenderSettings.s_EnvironmentProbe = null;
+                    DynamicGI.s_SkyReadableForTests = () => false;
+                    DynamicGI.UpdateEnvironment();
+                    Assert.True(DynamicGI.s_PendingEnvironmentUpdate);
+
+                    var custom = new SphericalHarmonicsL2();
+                    custom[0, 0] = 0.42f;
+                    custom[1, 0] = 0.24f;
+                    custom[2, 0] = 0.12f;
+                    RenderSettings.ambientProbe = custom;
+                    Assert.False(DynamicGI.s_PendingEnvironmentUpdate);
+
+                    DynamicGI.s_SkyReadableForTests = () => true;
+                    DynamicGI.FlushPendingEnvironmentUpdate();
+                    Assert.True(RenderSettings.s_CustomProbe.HasValue);
+                    Assert.Equal(0.42f, RenderSettings.s_CustomProbe.Value[0, 0], 4);
+                    Assert.False(RenderSettings.s_EnvironmentProbe.HasValue);
                 });
             }
             finally

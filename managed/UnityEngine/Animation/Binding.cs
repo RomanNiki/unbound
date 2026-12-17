@@ -886,26 +886,6 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Whether a controller playable on <paramref name="animator"/> plays
-        /// <paramref name="clip"/> (among its controller's clips, after overrides) and has a float
-        /// parameter named <paramref name="name"/>: the clip's curve of that name then drives it.
-        /// The Animator's own controller graph is not a playable here, nor is a playable whose
-        /// player animates another Animator (a graph whose outputs target several Animators: its
-        /// player is made for the first, as before): such a curve stays reported as not supported.</summary>
-        internal static bool Owned(Animator animator, string name, AnimationClip clip)
-        {
-            if (clip == null || !HasOutputs(animator)) return false;
-            foreach (var kind in ControllersOn(animator))
-            {
-                var player = kind.Player;
-                if (player != null && (player.Attached || !ReferenceEquals(player.Bindings.Root, animator.m_GameObject))) continue;
-                var controller = kind.Controller;
-                if (FloatIndex(controller.Graph, name) < 0) continue;
-                if (Plays(controller, controller.Graph, clip)) return true;
-            }
-            return false;
-        }
-
         sealed class SampleMap
         {
             internal AnimationBindings Bindings;
@@ -1504,10 +1484,10 @@ namespace Unbound.Runtime
         internal BoundClip Bind(AnimationClip clip)
         {
             if (ReferenceEquals(clip, m_LastBindClip) && m_LastBindVersion == clip.m_Version
-                && m_LastBindEpoch == ClipEpoch && m_LastBound.MissedParameters == null)
+                && m_LastBindEpoch == ClipEpoch)
                 return m_LastBound;
             clip.EnsureHumanCurves();
-            if (m_Clips.TryGetValue(clip, out var bound) && bound.Version == clip.m_Version && !NowOwned(bound))
+            if (m_Clips.TryGetValue(clip, out var bound) && bound.Version == clip.m_Version)
             {
                 m_LastBindClip = clip;
                 m_LastBindVersion = clip.m_Version;
@@ -1528,18 +1508,6 @@ namespace Unbound.Runtime
             m_LastBindEpoch = ClipEpoch;
             m_LastBound = bound;
             return bound;
-        }
-
-        /// <summary>A clip bound before a controller playable that plays it existed (one it shares
-        /// with the Animator's own controller, say) left its curves of that playable's float
-        /// parameters unbound: it binds again once such a playable is there. Clips without such
-        /// curves, and Animators without animation outputs, keep their binding as before.</summary>
-        static bool NowOwned(BoundClip bound)
-        {
-            if (bound.MissedParameters == null) return false;
-            foreach (var (animator, name) in bound.MissedParameters)
-                if (PlayableParameters.Owned(animator, name, bound.Clip)) return true;
-            return false;
         }
 
         /// <summary>A discrete float curve of an engine component's property as an Animator's
@@ -1589,7 +1557,7 @@ namespace Unbound.Runtime
                     bound.Float[i] = -1;
                     continue;
                 }
-                int channel = bound.Float[i] = BindCurve(curve.Binding, objectValued: false, clip, create, bound);
+                int channel = bound.Float[i] = BindCurve(curve.Binding, objectValued: false, clip, create);
                 if (!CurvesOnly && channel >= 0 && FloatOwner[channel] is FieldGroup { Discrete: true })
                     (bound.Stepped ??= new bool[clip.m_Curves.Count])[i] = true;
             }
@@ -1763,19 +1731,13 @@ namespace Unbound.Runtime
             return m_OwnParameterChannels != null && m_OwnParameterChannels.Contains(channel);
         }
 
-        int BindCurve(CurveBinding binding, bool objectValued, AnimationClip clip, bool create = true, BoundClip into = null)
+        int BindCurve(CurveBinding binding, bool objectValued, AnimationClip clip, bool create = true)
         {
             try
             {
                 // Only the Animator and playables bind by the Editor's offered properties (measured there).
                 var spec = PropertyBinder.Resolve(Root, PathRoot(), binding, objectValued, clip, offeredOnly: !CurvesOnly, owner: Owner);
-                if (spec.Factory == null)
-                {
-                    // An Animator curve no controller here claims yet (see NowOwned).
-                    if (spec.MissedAnimator != null && into != null)
-                        (into.MissedParameters ??= new List<(Animator, string)>()).Add((spec.MissedAnimator, spec.MissedName));
-                    return -1;
-                }
+                if (spec.Factory == null) return -1;
                 if (!m_Index.TryGetValue((spec.Target, spec.Key), out var group))
                 {
                     if (!create) return -1;
@@ -2268,9 +2230,6 @@ namespace Unbound.Runtime
             RootHints = m_RootCurves.Length > 0 ? new int[m_RootCurves.Length * 4] : Array.Empty<int>();
             return m_RootCurves;
         }
-        /// <summary>Animator curves (on the root's Animator) left unbound because no controller had
-        /// a float of their name: see <see cref="AnimationBindings.Bind"/>. Null when none.</summary>
-        internal List<(Animator Animator, string Name)> MissedParameters;
         /// <summary>Per curve that starts an Euler triple, the first of its rotation's four channels
         /// (-1 elsewhere); null when the clip has none.</summary>
         internal int[] EulerRotation;
@@ -2385,10 +2344,6 @@ namespace Unbound.Runtime
             internal string Key;
             internal int Component;
             internal Func<PropertyGroup> Factory;
-            /// <summary>Without a factory: the root's Animator and the curve name no controller
-            /// claims as a float parameter yet (see <see cref="AnimationBindings.Bind"/>).</summary>
-            internal Animator MissedAnimator;
-            internal string MissedName;
         }
 
         static readonly HashSet<string> s_Warned = new HashSet<string>();
@@ -2438,8 +2393,6 @@ namespace Unbound.Runtime
         static Spec Resolve(GameObject root, Transform t, CurveBinding binding, string attribute, bool objectValued, AnimationClip clip, bool offeredOnly, Animator owner)
         {
             var spec = default(Spec);
-            Animator missedAnimator = null;
-            string missedName = null;
             var go = t.m_GameObject;
             var type = binding.ResolveType();
             if (type == null)
@@ -2568,8 +2521,6 @@ namespace Unbound.Runtime
                 return Make(component, "field:" + attribute, 0, () => new FieldGroup(component, chain) { Script = mb });
             }
             Unsupported(clip, binding);
-            spec.MissedAnimator = missedAnimator;
-            spec.MissedName = missedName;
             return spec;
         }
 

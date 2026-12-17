@@ -716,7 +716,12 @@ pub(super) fn derived_value(
         // leaves the vector zero (URP's UberPost reads `_BloomTexture_TexelSize`, which
         // nothing sets, to clamp nothing).
         let size = (v.texture_size)(tex_base).or_else(|| {
-            (textures.contains(&tex_base) || v.get_prop(tex_base).is_some()).then_some((4, 4))
+            (textures.contains(&tex_base)
+                || matches!(
+                    v.get_texture_prop(tex_base),
+                    Some(PropertyValue::Texture { .. })
+                ))
+            .then_some((4, 4))
         })?;
         let (w, h) = size;
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);

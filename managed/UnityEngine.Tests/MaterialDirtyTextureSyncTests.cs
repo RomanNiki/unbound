@@ -492,5 +492,64 @@ namespace Unbound.Tests
                 Object.DestroyImmediate(depthOnlyRt);
             }
         }
+
+        [Fact]
+        public void SyncSkipsStaleMismatchedSerializedPropertiesButKeepsScriptSetOnes()
+        {
+            var shader = ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/StaleYamlSync\" {\n"
+                + "Properties { _Color (\"Color\", 2D) = \"white\" {} _Tint (\"Tint\", Color) = (1,1,1,1) _Scalar (\"Scalar\", Float) = 1 }\n"
+                + "SubShader { Pass { } } }");
+            var mat = new Material(shader);
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            var staleTex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            try
+            {
+                tex.Apply(false);
+                staleTex.Apply(false);
+
+                // Populate sheets as YAML deserialization does (without marking m_ScriptSet):
+                // - _Color has both a stale Color vector and the declared 2D texture.
+                // - _Tint has a stale Float alongside the declared Color vector.
+                // - _Scalar has a stale Texture alongside a custom _Scalar_HDR vector.
+                int colorId = Shader.PropertyToID("_Color");
+                int tintId = Shader.PropertyToID("_Tint");
+                int scalarId = Shader.PropertyToID("_Scalar");
+                int scalarHdrId = Shader.PropertyToID("_Scalar_HDR");
+
+                mat.m_Vectors[colorId] = new Vector4(1f, 1f, 1f, 1f);
+                mat.m_Textures[colorId] = new Material.TextureSlot { Texture = tex, Scale = Vector2.one };
+                mat.m_Floats[tintId] = 0.5f;
+                mat.m_Vectors[tintId] = new Vector4(0.2f, 0.3f, 0.4f, 1f);
+                mat.m_Textures[scalarId] = new Material.TextureSlot { Texture = staleTex, Scale = Vector2.one };
+                mat.m_Floats[scalarId] = 2.5f;
+                mat.m_Vectors[scalarHdrId] = new Vector4(3f, 1f, 0f, 0f);
+
+                var props = mat.CollectSyncedPropertiesForTests();
+
+                // Stale vector _Color, stale float _Tint, and stale texture _Scalar are omitted.
+                Assert.DoesNotContain(props, p => p.Name == "_Color" && p.Kind == 1);
+                Assert.Contains(props, p => p.Name == "_Color" && p.Kind == 2 && p.Texture == tex.m_NativeHandle);
+                Assert.DoesNotContain(props, p => p.Name == "_Tint" && p.Kind == 0);
+                Assert.Contains(props, p => p.Name == "_Tint" && p.Kind == 1);
+                Assert.DoesNotContain(props, p => p.Name == "_Scalar" && p.Kind == 2);
+                Assert.Contains(props, p => p.Name == "_Scalar" && p.Kind == 0 && p.Value.x == 2.5f);
+                // Skipped stale texture _Scalar must not suppress the valid _Scalar_HDR vector.
+                Assert.Contains(props, p => p.Name == "_Scalar_HDR" && p.Kind == 1 && p.Value.x == 3f);
+
+                // Control: explicitly setting _Color as a vector from script marks m_ScriptSet so it is sent.
+                mat.SetColor(colorId, new Color(0.25f, 0.5f, 0.75f, 1f));
+                var afterScript = mat.CollectSyncedPropertiesForTests();
+                Assert.Contains(afterScript, p => p.Name == "_Color" && p.Kind == 1);
+                Assert.Contains(afterScript, p => p.Name == "_Color" && p.Kind == 2 && p.Texture == tex.m_NativeHandle);
+            }
+            finally
+            {
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(tex);
+                Object.DestroyImmediate(staleTex);
+            }
+        }
     }
 }

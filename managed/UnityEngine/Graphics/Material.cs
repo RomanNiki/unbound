@@ -3573,8 +3573,12 @@ namespace UnityEngine
 
         /// <summary>Whether <paramref name="hdr"/> is a texture's `_HDR` whose texture was set after
         /// any vector of that name.</summary>
+        bool IsStaleSerializedTexture(int id) =>
+            !m_ScriptSet.Contains(id) && m_Shader?.PropertyById(id)?.Type is ShaderPropertyType declaredTex && declaredTex != ShaderPropertyType.Texture;
+
         bool TextureDecodeWins(int hdr) =>
-            HdrDecode.TextureOf(hdr, out int texture) && m_Textures.ContainsKey(texture) && !m_VectorsAfterTexture.Contains(hdr);
+            HdrDecode.TextureOf(hdr, out int texture) && m_Textures.ContainsKey(texture)
+            && !IsStaleSerializedTexture(texture) && !m_VectorsAfterTexture.Contains(hdr);
 
         /// <summary>The texture handle a property holding <paramref name="texture"/> sends: a
         /// destroyed texture the material still holds samples opaque black, whatever the
@@ -3849,62 +3853,7 @@ namespace UnityEngine
             {
                 var (shaderOffset, shaderLen) = scratch.WriteUtf8(m_SentShader);
                 var (kwOffset, kwLen) = scratch.WriteKeywords(m_Keywords);
-                foreach (var p in m_Floats)
-                {
-                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
-                        continue;
-                    scratch.AddProp(p.Key, 0, new Vector4(ConvertsPropertyFast(p.Key, linear, bindings) ? Mathf.GammaToLinearSpace(p.Value) : p.Value, 0, 0, 0), 0, default);
-                }
-                foreach (var p in m_Ints)
-                {
-                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
-                        continue;
-                    scratch.AddProp(p.Key, 3, new Vector4(p.Value, 0, 0, 0), 0, default);
-                }
-                // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
-                // with the texture, unless a vector of that name was set after it (matches the Unity
-                // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
-                foreach (var p in m_Textures) HdrDecode.IdOf(p.Key);
-                foreach (var p in m_Vectors)
-                {
-                    if (TextureDecodeWins(p.Key)) continue;
-                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Float or ShaderPropertyType.Range or ShaderPropertyType.Int or ShaderPropertyType.Texture)
-                        continue;
-                    scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
-                }
-                bool hasDynamicScale = false;
-                foreach (var p in m_Textures)
-                {
-                    var tex = p.Value.Texture;
-                    p.Value.SentDestroyed = tex is not null && !tex;
-                    ulong texHandle = SentTexture(tex, p.Value.Element);
-                    p.Value.SentHandle = texHandle;
-                    object hdrDecode = HdrDecode.Of(tex);
-                    p.Value.SentHdrDecode = hdrDecode;
-                    if (tex is RenderTexture rt && rt && rt.useDynamicScale) hasDynamicScale = true;
-                    if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType declaredTex && declaredTex != ShaderPropertyType.Texture)
-                        continue;
-                    scratch.AddProp(p.Key, 2, default, texHandle, new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
-                    int hdr = HdrDecode.IdOf(p.Key);
-                    if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr))
-                        scratch.AddProp(hdr, 1, (Vector4)hdrDecode, 0, default);
-                }
-                m_HasDynamicScaleTexture = hasDynamicScale;
-                m_TextureSyncEpoch = Texture.s_SyncEpoch;
-                m_DynamicScaleW = ScalableBufferManager.widthScaleFactor;
-                m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;
-                foreach (var p in m_Buffers)
-                    scratch.AddProp(p.Key, 5, default, BufferHandle(p.Value), default);
-                foreach (var p in m_Matrices)
-                {
-                    int dataOffset = scratch.WriteMatrix(p.Value);
-                    scratch.AddProp(p.Key, 4, default, 0, default, dataOffset, 16, 16);
-                }
-                foreach (var p in m_Arrays)
-                {
-                    int dataOffset = scratch.WriteArray(p.Value, out int components, out int length);
-                    if (dataOffset >= 0) scratch.AddProp(p.Key, 6, default, 0, default, dataOffset, length, components);
-                }
+                FillSyncScratch(scratch, linear, bindings);
                 int count = scratch.PropCount;
                 fixed (byte* b = scratch.Bytes)
                 fixed (float* f = scratch.Floats)
@@ -3934,6 +3883,90 @@ namespace UnityEngine
                 SyncScratch.Return(scratch);
             }
             return m_Handle;
+        }
+
+        void FillSyncScratch(SyncScratch scratch, bool linear, ShaderPassInfo bindings)
+        {
+            foreach (var p in m_Floats)
+            {
+                if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
+                    continue;
+                scratch.AddProp(p.Key, 0, new Vector4(ConvertsPropertyFast(p.Key, linear, bindings) ? Mathf.GammaToLinearSpace(p.Value) : p.Value, 0, 0, 0), 0, default);
+            }
+            foreach (var p in m_Ints)
+            {
+                if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Color or ShaderPropertyType.Vector or ShaderPropertyType.Texture)
+                    continue;
+                scratch.AddProp(p.Key, 3, new Vector4(p.Value, 0, 0, 0), 0, default);
+            }
+            // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
+            // with the texture, unless a vector of that name was set after it (matches the Unity
+            // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
+            foreach (var p in m_Textures)
+                if (!IsStaleSerializedTexture(p.Key)) HdrDecode.IdOf(p.Key);
+            foreach (var p in m_Vectors)
+            {
+                if (TextureDecodeWins(p.Key)) continue;
+                if (!m_ScriptSet.Contains(p.Key) && m_Shader?.PropertyById(p.Key)?.Type is ShaderPropertyType.Float or ShaderPropertyType.Range or ShaderPropertyType.Int or ShaderPropertyType.Texture)
+                    continue;
+                scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
+            }
+            bool hasDynamicScale = false;
+            foreach (var p in m_Textures)
+            {
+                var tex = p.Value.Texture;
+                p.Value.SentDestroyed = tex is not null && !tex;
+                ulong texHandle = SentTexture(tex, p.Value.Element);
+                p.Value.SentHandle = texHandle;
+                object hdrDecode = HdrDecode.Of(tex);
+                p.Value.SentHdrDecode = hdrDecode;
+                if (tex is RenderTexture rt && rt && rt.useDynamicScale) hasDynamicScale = true;
+                if (IsStaleSerializedTexture(p.Key))
+                    continue;
+                scratch.AddProp(p.Key, 2, default, texHandle, new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
+                int hdr = HdrDecode.IdOf(p.Key);
+                if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr))
+                    scratch.AddProp(hdr, 1, (Vector4)hdrDecode, 0, default);
+            }
+            m_HasDynamicScaleTexture = hasDynamicScale;
+            m_TextureSyncEpoch = Texture.s_SyncEpoch;
+            m_DynamicScaleW = ScalableBufferManager.widthScaleFactor;
+            m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;
+            foreach (var p in m_Buffers)
+                scratch.AddProp(p.Key, 5, default, BufferHandle(p.Value), default);
+            foreach (var p in m_Matrices)
+            {
+                int dataOffset = scratch.WriteMatrix(p.Value);
+                scratch.AddProp(p.Key, 4, default, 0, default, dataOffset, 16, 16);
+            }
+            foreach (var p in m_Arrays)
+            {
+                int dataOffset = scratch.WriteArray(p.Value, out int components, out int length);
+                if (dataOffset >= 0) scratch.AddProp(p.Key, 6, default, 0, default, dataOffset, length, components);
+            }
+        }
+
+        internal (string Name, int Kind, Vector4 Value, ulong Texture)[] CollectSyncedPropertiesForTests()
+        {
+            bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            var bindings = linear ? ShaderPassInfo.Of(m_Shader) : null;
+            var scratch = SyncScratch.Rent();
+            try
+            {
+                FillSyncScratch(scratch, linear, bindings);
+                var result = new (string, int, Vector4, ulong)[scratch.PropCount];
+                for (int i = 0; i < scratch.PropCount; i++)
+                {
+                    var prop = scratch.Props[i];
+                    string name = System.Text.Encoding.UTF8.GetString(scratch.Bytes, scratch.NameOffsets[i], prop.NameLength);
+                    result[i] = (name, prop.Kind, prop.Value, prop.Texture);
+                }
+                return result;
+            }
+            finally
+            {
+                SyncScratch.Return(scratch);
+            }
         }
 
         internal Material GetOrUpdateCanvasClipVariant(string clipKeyword, bool clipEnabled)
