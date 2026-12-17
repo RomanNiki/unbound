@@ -948,6 +948,17 @@ public sealed partial class CompilerService
                     emittedCompilation = updated;
                     emit = Emit(emittedCompilation, out failedStage);
                 }
+                if ((emit == null || !emit.Success)
+                    && InternalTypeAmbiguity.Resolve(emittedCompilation, failedStage ?? emit!.Diagnostics) is { } disambiguated)
+                {
+                    var retryEmit = Emit(disambiguated, out var retryFailedStage);
+                    if (retryEmit != null && retryEmit.Success)
+                    {
+                        emittedCompilation = disambiguated;
+                        emit = retryEmit;
+                        failedStage = retryFailedStage;
+                    }
+                }
                 foreach (var option in commandLine.Ignored)
                 {
                     result.Warnings++;
