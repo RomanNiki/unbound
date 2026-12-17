@@ -1972,7 +1972,7 @@ public static class BuildCallbacksHost
                 EmitIfDefined("Sirenix.Serialization.EnumSerializer`1",
                     $"Sirenix.Serialization.EnumSerializer`1[[{t.RdSpec}]]");
             }
-            else if (t.IsUserStruct)
+            else if (t.IsUserStruct || IsWellKnownOdinValueType(t))
             {
                 EmitIfDefined("Sirenix.Serialization.ComplexTypeSerializer`1",
                     $"Sirenix.Serialization.ComplexTypeSerializer`1[[{t.RdSpec}]]");
