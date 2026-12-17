@@ -597,6 +597,9 @@ mod android_impl {
             }
             let intent = env_fn!(env, CallObjectMethod)(env, activity, get_intent);
             if intent.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                if !intent.is_null() {
+                    env_fn!(env, DeleteLocalRef)(env, intent);
+                }
                 env_fn!(env, ExceptionClear)(env);
                 return false;
             }
@@ -608,6 +611,9 @@ mod android_impl {
             }
             let key_jstr = env_fn!(env, NewStringUTF)(env, c"unbound_stage_profile".as_ptr());
             if key_jstr.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                if !key_jstr.is_null() {
+                    env_fn!(env, DeleteLocalRef)(env, key_jstr);
+                }
                 env_fn!(env, ExceptionClear)(env);
                 env_fn!(env, DeleteLocalRef)(env, intent_cls);
                 env_fn!(env, DeleteLocalRef)(env, intent);
@@ -622,7 +628,14 @@ mod android_impl {
                 c"(Ljava/lang/String;Z)Z".as_ptr(),
             );
             if !get_bool.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
-                let v = env_fn!(env, CallBooleanMethod)(env, intent, get_bool, key_jstr, 0u8);
+                // C variadic default argument promotion requires `c_int`, not `u8`.
+                let v = env_fn!(env, CallBooleanMethod)(
+                    env,
+                    intent,
+                    get_bool,
+                    key_jstr,
+                    0 as std::ffi::c_int,
+                );
                 if env_fn!(env, ExceptionCheck)(env) == 0 && v != 0 {
                     enabled = true;
                 } else {
@@ -652,6 +665,9 @@ mod android_impl {
                         }
                         env_fn!(env, DeleteLocalRef)(env, val_jstr);
                     } else {
+                        if !val_jstr.is_null() {
+                            env_fn!(env, DeleteLocalRef)(env, val_jstr);
+                        }
                         env_fn!(env, ExceptionClear)(env);
                     }
                 } else {

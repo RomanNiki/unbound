@@ -133,7 +133,7 @@ impl StageProfiler {
 
     #[inline(always)]
     pub fn is_enabled(&self) -> bool {
-        let s = self.enabled.load(Ordering::Relaxed);
+        let s = self.enabled.load(Ordering::Acquire);
         if s != STATE_UNSET {
             return s == STATE_ENABLED;
         }
@@ -150,8 +150,8 @@ impl StageProfiler {
     /// Explicitly resolves activation once at host startup (combining `extra_flag` with env/args/sysprop).
     pub fn configure(&self, extra_flag: bool) -> bool {
         if extra_flag {
-            self.enabled.store(STATE_ENABLED, Ordering::Relaxed);
             let _ = self.epoch.get_or_init(Instant::now);
+            self.enabled.store(STATE_ENABLED, Ordering::Release);
             return true;
         }
         let detected = detect_process_activation();
@@ -159,6 +159,9 @@ impl StageProfiler {
     }
 
     fn resolve_state(&self, enabled: bool) -> bool {
+        if enabled {
+            let _ = self.epoch.get_or_init(Instant::now);
+        }
         let target = if enabled {
             STATE_ENABLED
         } else {
@@ -167,8 +170,8 @@ impl StageProfiler {
         let state = match self.enabled.compare_exchange(
             STATE_UNSET,
             target,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
+            Ordering::Release,
+            Ordering::Acquire,
         ) {
             Ok(_) => target,
             Err(existing) => existing,
@@ -183,15 +186,15 @@ impl StageProfiler {
 
     /// Configures this profiler directly with an explicit boolean (used by tests).
     pub fn configure_explicit(&self, enabled: bool) {
+        if enabled {
+            let _ = self.epoch.get_or_init(Instant::now);
+        }
         let target = if enabled {
             STATE_ENABLED
         } else {
             STATE_DISABLED
         };
-        self.enabled.store(target, Ordering::Relaxed);
-        if enabled {
-            let _ = self.epoch.get_or_init(Instant::now);
-        }
+        self.enabled.store(target, Ordering::Release);
     }
 
     pub fn set_log_sink(&self, sink: StageLogSink) {
@@ -390,13 +393,17 @@ impl StageProfiler {
             self.sync_burst_watermark(now);
             let dur_ms = us_to_ms(delta.total_us());
             let extra = format!(
-                "pso_delta_count={} pso_delta_ms={:.2} tex_delta_count={} tex_delta_ms={:.2} mesh_delta_count={} mesh_delta_ms={:.2}",
+                "pso_delta_count={} pso_delta_ms={:.2} tex_delta_count={} tex_delta_ms={:.2} mesh_delta_count={} mesh_delta_ms={:.2} pso_total_count={} pso_total_ms={:.2} tex_total_ms={:.2} mesh_total_ms={:.2}",
                 delta.pso_count,
                 us_to_ms(delta.pso_us),
                 delta.tex_count,
                 us_to_ms(delta.tex_us),
                 delta.mesh_count,
                 us_to_ms(delta.mesh_us),
+                now.pso_count,
+                us_to_ms(now.pso_us),
+                us_to_ms(now.tex_us),
+                us_to_ms(now.mesh_us),
             );
             let t_ms = self.elapsed_ms();
             let line = format_stage_line("gpu_burst", t_ms, dur_ms, &extra);
@@ -498,7 +505,7 @@ pub fn sanitize_token(value: &str) -> Cow<'_, str> {
     if value.is_empty() {
         return Cow::Borrowed("unknown");
     }
-    if !value.bytes().any(|b| b.is_ascii_whitespace()) {
+    if !value.chars().any(char::is_whitespace) {
         return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len());
@@ -875,6 +882,9 @@ mod tests {
         assert!(lines[0].contains("pso_delta_count=1 pso_delta_ms=100.00"));
         assert!(lines[0].contains("tex_delta_count=1 tex_delta_ms=50.00"));
         assert!(lines[0].contains("mesh_delta_count=1 mesh_delta_ms=120.00"));
+        assert!(lines[0].contains(
+            "pso_total_count=1 pso_total_ms=100.00 tex_total_ms=50.00 mesh_total_ms=120.00"
+        ));
 
         // Immediate second check without new work -> no duplicate burst.
         profiler.maybe_emit_burst_slow(Some(&mut |line: &str| lines.push(line.to_string())));
@@ -885,6 +895,7 @@ mod tests {
     fn sanitize_token_and_format_stage_line_keep_single_line_tokens() {
         assert_eq!(sanitize_token(""), "unknown");
         assert_eq!(sanitize_token("Level 01\tMain\n"), "Level_01_Main_");
+        assert_eq!(sanitize_token("Level\u{00A0}02"), "Level_02");
         let line = format_stage_line("scene load", f64::NAN, -5.0, "scene=Intro_01");
         assert_eq!(
             line,

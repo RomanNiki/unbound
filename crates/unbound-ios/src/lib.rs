@@ -137,7 +137,7 @@ pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32
     if unbound_graphics::stage_profile::enable_from_host(false) {
         #[cfg(unix)]
         unsafe {
-            libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 0);
+            libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 1);
         }
         unbound_graphics::stage_profile::emit_process_entry();
     }

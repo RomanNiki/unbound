@@ -543,7 +543,7 @@ mod app_loop {
         let intent_stage_profile = jni_bridge::intent_extra_stage_profile_enabled();
         if unbound_graphics::stage_profile::enable_from_host(intent_stage_profile) {
             unsafe {
-                libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 0);
+                libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 1);
             }
             unbound_graphics::stage_profile::emit_process_entry();
         }

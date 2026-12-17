@@ -91,11 +91,11 @@ namespace Unbound.Tests
 
             Assert.Single(lines);
             Assert.Equal(
-                "[UNBOUND_STAGE] phase=scene_load t_ms=245.75 dur_ms=145.50 scene=Game_Arena mode=Additive async=1 pso_delta_count=5 pso_delta_ms=37.50 tex_delta_ms=15.25",
+                "[UNBOUND_STAGE] phase=scene_load t_ms=245.75 dur_ms=145.50 scene=Game_Arena mode=Additive async=1 pso_delta_count=5 pso_delta_ms=37.50 tex_delta_ms=15.25 pso_total_count=15 pso_total_ms=87.50 tex_total_ms=35.25 mesh_total_ms=8.00",
                 lines[0]);
             Assert.Equal(2, rpcRequests.Count);
             Assert.Equal(("stage-profile-counters", ""), rpcRequests[0]);
-            Assert.Equal(("stage-profile-counters", "sync"), rpcRequests[1]);
+            Assert.Equal(("stage-profile-counters", ""), rpcRequests[1]);
         }
 
         [Fact]
@@ -196,7 +196,7 @@ namespace Unbound.Tests
 
             Assert.Single(lines);
             Assert.StartsWith("[UNBOUND_STAGE] phase=scene_load t_ms=500.00 dur_ms=", lines[0]);
-            Assert.Contains(" scene=StageTestScene mode=Additive async=1 pso_delta_count=2 pso_delta_ms=10.00 tex_delta_ms=3.50", lines[0]);
+            Assert.Contains(" scene=StageTestScene mode=Additive async=1 pso_delta_count=2 pso_delta_ms=10.00 tex_delta_ms=3.50 pso_total_count=5 pso_total_ms=19.00 tex_total_ms=7.50 mesh_total_ms=1.00", lines[0]);
         }
 
         [Fact]

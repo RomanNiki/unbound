@@ -227,14 +227,14 @@ namespace Unbound.Runtime
             CounterSnapshot before)
         {
             if (!s_Enabled) return;
-            var after = SnapshotCounters(syncWatermark: true);
+            var after = SnapshotCounters(syncWatermark: false);
             double tMs = after.HasNativeTime ? after.NativeTimeMs : LocalElapsedMs();
             ulong psoDeltaCount = after.PsoCount >= before.PsoCount ? after.PsoCount - before.PsoCount : 0UL;
             ulong psoDeltaUs = after.PsoUs >= before.PsoUs ? after.PsoUs - before.PsoUs : 0UL;
             ulong texDeltaUs = after.TexUs >= before.TexUs ? after.TexUs - before.TexUs : 0UL;
             string extra = string.Create(
                 CultureInfo.InvariantCulture,
-                $"scene={SanitizeToken(sceneName)} mode={mode} async={(async ? 1 : 0)} pso_delta_count={psoDeltaCount} pso_delta_ms={psoDeltaUs / 1000.0:F2} tex_delta_ms={texDeltaUs / 1000.0:F2}");
+                $"scene={SanitizeToken(sceneName)} mode={mode} async={(async ? 1 : 0)} pso_delta_count={psoDeltaCount} pso_delta_ms={psoDeltaUs / 1000.0:F2} tex_delta_ms={texDeltaUs / 1000.0:F2} pso_total_count={after.PsoCount} pso_total_ms={after.PsoUs / 1000.0:F2} tex_total_ms={after.TexUs / 1000.0:F2} mesh_total_ms={after.MeshUs / 1000.0:F2}");
             EmitLine("scene_load", tMs, durMs, extra);
         }
 
@@ -260,7 +260,7 @@ namespace Unbound.Runtime
                 sink(line);
                 return;
             }
-            Native.Log(0, line);
+            Native.Log((int)UnityEngine.LogType.Log, line);
         }
 
         internal static IDisposable OverrideForTests(bool enabled, Action<string> sink)
