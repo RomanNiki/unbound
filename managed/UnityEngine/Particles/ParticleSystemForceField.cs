@@ -39,10 +39,6 @@ namespace UnityEngine
         public ParticleSystem.MinMaxCurve vectorFieldAttraction { get => m_VectorFieldAttraction.Get(); set => m_VectorFieldAttraction.Set(value); }
         public Texture3D vectorField { get; set; }
 
-        /// <summary>The particle step that last checked this field's vector field, and whether it
-        /// is in the context the systems apply.</summary>
-        internal int m_VectorFieldCheckedStep = -1;
-        internal bool m_VectorFieldSupported;
         Texture3D m_TexelSource;
         uint m_TexelVersion;
         bool m_TexelsRead;
@@ -185,8 +181,6 @@ namespace UnityEngine
             m_VectorFieldSpeed = s.m_VectorFieldSpeed;
             m_VectorFieldAttraction = s.m_VectorFieldAttraction;
             vectorField = s.vectorField == null ? null : (remap?.Invoke(s.vectorField) as Texture3D) ?? s.vectorField;
-            m_VectorFieldCheckedStep = -1;
-            m_VectorFieldSupported = false;
             m_TexelSource = null;
             m_TexelVersion = 0;
             m_TexelsRead = false;

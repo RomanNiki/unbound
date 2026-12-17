@@ -356,6 +356,7 @@ namespace UnityEngine
                     Custom2CompCount = custom2Comp,
                     StreamCount = (byte)streamCount,
                     UvChannelCount = (byte)uvChannels,
+                    SheetUvChannelMask = (byte)((int)sheet.uvChannelMask & 0x0F),
                     ToWorld = toWorld,
                     LocalFrame = localFrame,
                     EmitterScale = scale,

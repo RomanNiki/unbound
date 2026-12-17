@@ -65,7 +65,7 @@ namespace Unbound.Runtime
         internal byte Custom2CompCount;
         internal byte StreamCount;
         internal byte UvChannelCount;
-        internal byte Pad0;
+        internal byte SheetUvChannelMask;
         internal byte Pad1;
         internal byte Pad2;
         internal Matrix4x4 ToWorld;

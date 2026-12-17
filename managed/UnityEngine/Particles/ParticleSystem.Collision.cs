@@ -1110,27 +1110,6 @@ namespace UnityEngine
         /// system already used is not, in its first step).</summary>
         bool m_SteppedOnce;
 
-        /// <summary>Whether a field's vector field is in the measured context (checked once a step
-        /// per field); reports it otherwise.</summary>
-        static bool VectorFieldSupported(ParticleSystemForceField field)
-        {
-            int step = s_StepSerial;
-            if (field.m_VectorFieldCheckedStep == step) return field.m_VectorFieldSupported;
-            field.m_VectorFieldCheckedStep = step;
-            string unsupported =
-                field.shape != ParticleSystemForceFieldShape.Box ? "vector field of a force field that is not a Box"
-                : field.m_VectorFieldSpeed.mode != ParticleSystemCurveMode.Constant || field.m_VectorFieldAttraction.mode != ParticleSystemCurveMode.Constant
-                    ? "vector field speed or attraction that is not a constant"
-                : (field.transform.lossyScale - Vector3.one).sqrMagnitude > 1e-10f ? "vector field of a scaled force field"
-                : field.m_Drag.mode != ParticleSystemCurveMode.Constant || field.m_Drag.scalar != 0f
-                  || field.m_RotationSpeed.mode != ParticleSystemCurveMode.Constant || field.m_RotationAttraction.mode != ParticleSystemCurveMode.Constant
-                  || field.m_RotationSpeed.scalar != 0f && field.m_RotationAttraction.scalar != 0f
-                    ? "vector field together with drag or rotation in one force field"
-                : null;
-            if (unsupported != null) ReportUnsupported(unsupported);
-            return field.m_VectorFieldSupported = unsupported == null;
-        }
-
         /// <summary>Applies field acceleration and the measured sequential velocity relaxation.
         /// Rotation targets a constant tangential speed, rather than an angular acceleration.</summary>
         void ApplyForceFields(ref Particle p, ref Vector3 velocity, float age, Quaternion worldToSim, float dt)
@@ -1153,7 +1132,46 @@ namespace UnityEngine
                 float gravity = field.m_Gravity.Evaluate(age, r);
                 if (gravity != 0f)
                 {
-                    var toCenter = t.position - world;
+                    float focus = Mathf.Clamp01(field.gravityFocus);
+                    Vector3 toCenter;
+                    if (focus <= 0f)
+                    {
+                        toCenter = t.position - world;
+                    }
+                    else
+                    {
+                        float end = Mathf.Max(0f, field.endRange);
+                        Vector3 focusLocal = Vector3.zero;
+                        switch (field.shape)
+                        {
+                            case ParticleSystemForceFieldShape.Cylinder:
+                            {
+                                var radial = new Vector2(local.x, local.z);
+                                float mag = radial.magnitude;
+                                if (mag > 1e-6f)
+                                {
+                                    float scale = focus * end / mag;
+                                    focusLocal = new Vector3(radial.x * scale, 0f, radial.y * scale);
+                                }
+                                break;
+                            }
+                            case ParticleSystemForceFieldShape.Box:
+                            {
+                                float maxAbs = Mathf.Max(Mathf.Abs(local.x), Mathf.Max(Mathf.Abs(local.y), Mathf.Abs(local.z)));
+                                if (maxAbs > 1e-6f)
+                                    focusLocal = local * (focus * end / maxAbs);
+                                break;
+                            }
+                            default:
+                            {
+                                float mag = local.magnitude;
+                                if (mag > 1e-6f)
+                                    focusLocal = local * (focus * end / mag);
+                                break;
+                            }
+                        }
+                        toCenter = t.TransformPoint(focusLocal) - world;
+                    }
                     if (toCenter.sqrMagnitude > 1e-12f) accel += toCenter.normalized * (gravity * 30f);
                 }
                 float distance = field.RotationCurveTime(local);
@@ -1161,25 +1179,30 @@ namespace UnityEngine
                 ref readonly var attractionCurve = ref field.m_RotationAttraction;
                 float rotationSpeed = speedCurve.Evaluate(distance, r);
                 float attraction = attractionCurve.Evaluate(distance, r);
-                if (rotationSpeed != 0f && attraction != 0f)
+                if (rotationSpeed != 0f && attraction != 0f && multiplier > 0f)
                 {
-                    if (field.rotationRandomness != Vector2.zero)
-                        ReportUnsupported("force field rotation randomness");
-                    else if (speedCurve.mode == ParticleSystemCurveMode.TwoConstants || speedCurve.mode == ParticleSystemCurveMode.TwoCurves ||
-                             attractionCurve.mode == ParticleSystemCurveMode.TwoConstants || attractionCurve.mode == ParticleSystemCurveMode.TwoCurves)
-                        ReportUnsupported("force field randomized rotation curves");
-                    else if (multiplier > 0f)
+                    // Native applies the field's direction/gravity first, then relaxes the
+                    // stored velocity toward its tangent. The multiplier scales both curves.
+                    // Neither the blend nor signed attraction is clamped.
+                    velocity += worldToSim * ((total + accel) * (multiplier * dt));
+                    total = accel = Vector3.zero;
+                    Vector3 localTangent;
+                    var rotRand = field.rotationRandomness;
+                    if (rotRand == Vector2.zero)
                     {
-                        // Native applies the field's direction/gravity first, then relaxes the
-                        // stored velocity toward its tangent. The multiplier scales both curves.
-                        // Neither the blend nor signed attraction is clamped.
-                        velocity += worldToSim * ((total + accel) * (multiplier * dt));
-                        total = accel = Vector3.zero;
-                        var tangent = t.TransformVector(new Vector3(local.z, 0f, -local.x));
-                        var target = toWorld.inverseDoublePrecision.MultiplyVector(tangent).normalized * (rotationSpeed * multiplier);
-                        velocity += (target - velocity) * (attraction * multiplier * (30f * dt));
-                        rotated = true;
+                        localTangent = new Vector3(local.z, 0f, -local.x);
                     }
+                    else
+                    {
+                        float rx = (R.Value(p.m_RandomSeed, R.Force + 9) * 2f - 1f) * Mathf.Clamp01(rotRand.x);
+                        float rz = (R.Value(p.m_RandomSeed, R.Force + 10) * 2f - 1f) * Mathf.Clamp01(rotRand.y);
+                        var axis = Quaternion.Euler(rx * 180f, 0f, rz * 180f) * Vector3.up;
+                        localTangent = Vector3.Cross(axis, local);
+                    }
+                    var tangent = t.TransformVector(localTangent);
+                    var target = toWorld.inverseDoublePrecision.MultiplyVector(tangent).normalized * (rotationSpeed * multiplier);
+                    velocity += (target - velocity) * (attraction * multiplier * (30f * dt));
+                    rotated = true;
                 }
                 float drag = field.m_Drag.Evaluate(age, r);
                 if (drag != 0f)
@@ -1205,27 +1228,30 @@ namespace UnityEngine
                 // The vector field: the stored velocity relaxes toward the field's texel at the
                 // particle (nearest, over the field's range) times its speed, as the rotation does
                 // toward its tangent (Unity 6000.0.71f1, tests/projects/particlecollision field/*).
-                // Only a positive attraction (its constant or curve multiplier) acts; the blend is
-                // not clamped (a negative attraction does nothing); the field does not act in the
-                // system's first step. Only the measured context is applied: a Box field without
-                // scale, constant speed and attraction.
+                // Only a positive attraction acts; the blend is not clamped (a negative attraction
+                // does nothing); the field does not act in the system's first step.
                 var vectorField = field.vectorField;
-                if (vectorField != null && field.m_VectorFieldAttraction.scalar > 0f && multiplier > 0f && m_SteppedOnce
-                    && VectorFieldSupported(field))
+                if (vectorField != null && multiplier > 0f && m_SteppedOnce)
                 {
-                    var texels = field.VectorFieldTexels(vectorField, out int width, out int height, out int depth);
-                    if (texels != null)
+                    float fieldAttraction = field.m_VectorFieldAttraction.Evaluate(age, r);
+                    if (fieldAttraction > 0f)
                     {
-                        velocity += worldToSim * (total * (multiplier * dt));
-                        total = Vector3.zero;
-                        float range = Mathf.Max(field.endRange, 1e-6f);
-                        int Index(float coordinate, int size) => Mathf.Clamp((int)(size * (coordinate * (0.5f / range) + 0.5f)), 0, size - 1);
-                        var texel = texels[Index(local.x, width) + width * (Index(local.y, height) + height * Index(local.z, depth))];
-                        float fieldSpeed = field.m_VectorFieldSpeed.Evaluate(age, r);
-                        float fieldAttraction = field.m_VectorFieldAttraction.Evaluate(age, r);
-                        var fieldTarget = toWorld.inverseDoublePrecision.MultiplyVector(t.TransformVector(new Vector3(texel.r, texel.g, texel.b) * fieldSpeed));
-                        velocity += (fieldTarget - velocity) * (fieldAttraction * multiplier * (30f * dt));
-                        rotated = true;
+                        var texels = field.VectorFieldTexels(vectorField, out int width, out int height, out int depth);
+                        if (texels != null)
+                        {
+                            velocity += worldToSim * (total * (multiplier * dt));
+                            total = Vector3.zero;
+                            float range = Mathf.Max(field.endRange, 1e-6f);
+                            float yRange = field.shape == ParticleSystemForceFieldShape.Cylinder && field.length > 1e-6f
+                                ? field.length * 0.5f
+                                : range;
+                            int Index(float coordinate, int size, float extent) => Mathf.Clamp((int)(size * (coordinate * (0.5f / extent) + 0.5f)), 0, size - 1);
+                            var texel = texels[Index(local.x, width, range) + width * (Index(local.y, height, yRange) + height * Index(local.z, depth, range))];
+                            float fieldSpeed = field.m_VectorFieldSpeed.Evaluate(age, r);
+                            var fieldTarget = toWorld.inverseDoublePrecision.MultiplyVector(t.rotation * (new Vector3(texel.r, texel.g, texel.b) * fieldSpeed));
+                            velocity += (fieldTarget - velocity) * (fieldAttraction * multiplier * (30f * dt));
+                            rotated = true;
+                        }
                     }
                 }
             }

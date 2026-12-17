@@ -193,9 +193,8 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void AVectorFieldWithDragIsReportedAndNotApplied()
+        public void AVectorFieldWithDragAppliesBothWithoutWarning()
         {
-            // Unmeasured: drag in the same field. The drag still acts; the vector field does not.
             var handler = Debug.unityLogger.logHandler;
             var warnings = new Warnings(handler);
             Debug.unityLogger.logHandler = warnings;
@@ -203,12 +202,10 @@ namespace UnityEngine.Tests
             {
                 var texture = Field(new Color(2f / 3f, 1f / 3f, 1f / 3f, 1f));
                 var withDrag = Run(1f, Vector3.zero, texture, drag: .5f);
-                // Drag only slows the particle along x; nothing pulls it toward the texel's y and z.
-                Assert.Equal(0f, withDrag[2].y, 5);
-                Assert.Equal(0f, withDrag[2].z, 5);
-                Assert.True(withDrag[2].x < .5f);
-                Assert.True(warnings.Logged.Count == 0 || warnings.Logged.Exists(w => w.Contains("vector field together with drag or rotation")),
-                    string.Join("; ", warnings.Logged));
+                // Drag slows along x and the vector field pulls toward the texel on y and z.
+                Assert.True(withDrag[2].y > 0.1f, $"expected vector field Y pull, got {withDrag[2]}");
+                Assert.True(withDrag[2].z > 0.1f, $"expected vector field Z pull, got {withDrag[2]}");
+                Assert.DoesNotContain(warnings.Logged, w => w.Contains("vector field together with drag or rotation"));
             }
             finally { Debug.unityLogger.logHandler = handler; }
         }

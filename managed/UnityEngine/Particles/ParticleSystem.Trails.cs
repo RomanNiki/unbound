@@ -665,6 +665,8 @@ namespace UnityEngine
         /// their lists) by the next one.</summary>
         readonly List<Trail> m_RibbonTrails = new List<Trail>();
         readonly List<int> m_RibbonOrder = new List<int>();
+        readonly Dictionary<uint, int> m_RibbonSubGroupMap = new Dictionary<uint, int>();
+        readonly List<List<int>> m_RibbonSubGroups = new List<List<int>>();
         Comparison<int> m_RibbonComparison;
 
         /// <summary>A ribbon joins its particles youngest first by their age in hundredths of a
@@ -710,26 +712,84 @@ namespace UnityEngine
                 return;
             }
             int ribbons = Mathf.Max(1, m_Trails.ribbonCount);
-            if (m_Count / ribbons < 2) return;
+            bool attach = m_Trails.attachRibbonsToTransform;
+            int minParticles = attach ? 1 : 2;
+            Vector3 anchorPoint = attach
+                ? (m_Trails.worldSpace ? transform.position : SimulationToWorld().inverse.MultiplyPoint3x4(transform.position))
+                : Vector3.zero;
             int used = 0;
-            for (int offset = 0; offset < Mathf.Min(ribbons, m_Count); offset++)
+
+            void EmitRibbon(List<int> order)
             {
-                int group = (m_Count - 1 - offset) % ribbons;
+                if (order.Count < minParticles) return;
                 if (used == m_RibbonTrails.Count)
                     m_RibbonTrails.Add(new Trail { Ribbon = true, Widths = new List<float>(), Colors = new List<Color32>() });
                 var trail = m_RibbonTrails[used];
                 trail.Points.Clear(); trail.Times.Clear(); trail.Widths.Clear(); trail.Colors.Clear();
                 trail.Lifetime = float.PositiveInfinity;
-                m_RibbonOrder.Clear();
-                for (int i = group; i < m_Count; i += ribbons) m_RibbonOrder.Add(i);
-                m_RibbonOrder.Sort(m_RibbonComparison ??= CompareRibbonAge);
-                foreach (int i in m_RibbonOrder)
+                order.Sort(m_RibbonComparison ??= CompareRibbonAge);
+                if (attach)
                 {
-                    UpdateTrailHead(ref m_Particles[i], trail);
+                    UpdateTrailHead(ref m_Particles[order[0]], trail);
+                    trail.Points.Add(anchorPoint); trail.Times.Add((float)m_TrailTime);
+                    trail.Widths.Add(trail.Width); trail.Colors.Add(trail.Color);
+                }
+                for (int k = 0; k < order.Count; k++)
+                {
+                    UpdateTrailHead(ref m_Particles[order[k]], trail);
                     trail.Points.Add(trail.Head); trail.Times.Add((float)m_TrailTime);
                     trail.Widths.Add(trail.Width); trail.Colors.Add(trail.Color);
                 }
                 if (trail.Points.Count > 1) { into.Add(trail); used++; }
+            }
+
+            if (m_Trails.splitSubEmitterRibbons)
+            {
+                if (m_Count < minParticles) return;
+                m_RibbonSubGroupMap.Clear();
+                int groupCount = 0;
+                for (int i = 0; i < m_Count; i++)
+                {
+                    uint parentSeed = m_Particles[i].m_ParentRandomSeed;
+                    if (!m_RibbonSubGroupMap.TryGetValue(parentSeed, out int groupIdx))
+                    {
+                        groupIdx = groupCount++;
+                        m_RibbonSubGroupMap[parentSeed] = groupIdx;
+                        if (groupIdx == m_RibbonSubGroups.Count) m_RibbonSubGroups.Add(new List<int>());
+                        else m_RibbonSubGroups[groupIdx].Clear();
+                    }
+                    m_RibbonSubGroups[groupIdx].Add(i);
+                }
+                for (int g = 0; g < groupCount; g++)
+                {
+                    var groupIndices = m_RibbonSubGroups[g];
+                    int count = groupIndices.Count;
+                    if (count < minParticles) continue;
+                    if (ribbons == 1)
+                    {
+                        EmitRibbon(groupIndices);
+                    }
+                    else
+                    {
+                        for (int offset = 0; offset < Mathf.Min(ribbons, count); offset++)
+                        {
+                            int mod = (count - 1 - offset) % ribbons;
+                            m_RibbonOrder.Clear();
+                            for (int k = mod; k < count; k += ribbons) m_RibbonOrder.Add(groupIndices[k]);
+                            EmitRibbon(m_RibbonOrder);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if (m_Count / ribbons < minParticles) return;
+            for (int offset = 0; offset < Mathf.Min(ribbons, m_Count); offset++)
+            {
+                int group = (m_Count - 1 - offset) % ribbons;
+                m_RibbonOrder.Clear();
+                for (int i = group; i < m_Count; i += ribbons) m_RibbonOrder.Add(i);
+                EmitRibbon(m_RibbonOrder);
             }
         }
     }

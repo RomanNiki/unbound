@@ -618,6 +618,9 @@ namespace UnityEngine
             {
                 Gravity = gravity,
                 Damping = Vector3.one * m_Damping,
+                // Measured on Unity 6000.0.71f1 (tests/projects/cloth, moving vs velocity scale 0):
+                // worldVelocityScale does not apply NvCloth linear/angular drag; only
+                // worldAccelerationScale drives the frame inertia scales below.
                 LinearDrag = Vector3.zero,
                 AngularDrag = Vector3.zero,
                 LinearInertia = Vector3.one * inertia,

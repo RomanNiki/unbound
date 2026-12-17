@@ -97,7 +97,7 @@ namespace UnityEngine
                     m_Settings.JointType = (int)value;
                     JointConfigChanged();
                 }
-                else if (AllowStructuralChange())
+                else
                 {
                     m_Settings.JointType = (int)value;
                     Changed();
@@ -273,7 +273,7 @@ namespace UnityEngine
         ArticulationDofLock GetMotion(int axis) =>
             (ArticulationDofLock)((m_Settings.Motions >> (axis * 2)) & 3u);
 
-        void SetMotion(int axis, ArticulationDofLock motion, [CallerMemberName] string property = null)
+        void SetMotion(int axis, ArticulationDofLock motion)
         {
             if (GetMotion(axis) == motion) return;
             if (Compat.ArticulationPhysicsMeasured)
@@ -282,7 +282,6 @@ namespace UnityEngine
                 JointConfigChanged();
                 return;
             }
-            if (!AllowStructuralChange(property)) return;
             StoreMotion(axis, motion);
             Changed();
         }
@@ -448,13 +447,6 @@ namespace UnityEngine
             if (m_Link == 0) return;
             m_JointConfigDirty = true;
             SimulationSettingsChanged();
-        }
-
-        bool AllowStructuralChange([CallerMemberName] string property = null)
-        {
-            if (m_Tree?.HasStepped != true) return true;
-            Stubs.Ignored($"UnityEngine.ArticulationBody.{property}", "changing the structure of a simulated tree is not implemented");
-            return false;
         }
 
         void SetIterations(int value, bool velocity)

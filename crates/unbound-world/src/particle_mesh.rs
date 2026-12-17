@@ -322,7 +322,8 @@ pub struct NativeParticleBuildConfig {
     pub custom2_comp_count: u8,
     pub stream_count: u8,
     pub uv_channel_count: u8,
-    pub _pad0: [u8; 3],
+    pub sheet_uv_channel_mask: u8,
+    pub _pad0: [u8; 2],
     pub to_world: [f32; 16],
     pub local_frame: [f32; 16],
     pub emitter_scale: [f32; 3],
@@ -2185,6 +2186,7 @@ unsafe fn write_particle_streams(
     world_vel: [f32; 3],
     age01: f32,
     anim_frame: f32,
+    sheet_uv: [f32; 4],
     next_uv: [f32; 4],
     base_uvs: *const [f32; 4],
     colors: *const [u8; 4],
@@ -2420,7 +2422,14 @@ unsafe fn write_particle_streams(
                         let ptr = sm.uvs[input];
                         let len = sm.uv_lens[input] as usize;
                         if !ptr.is_null() && local < len {
-                            unsafe { *ptr.add(local) }
+                            let mut u = unsafe { *ptr.add(local) };
+                            if (cfg.flags & BUILD_FLAG_SHEET_ENABLED) != 0
+                                && (cfg.sheet_uv_channel_mask & (1u8 << input)) != 0
+                            {
+                                u[0] = sheet_uv[0] + u[0] * sheet_uv[2];
+                                u[1] = sheet_uv[1] + u[1] * sheet_uv[3];
+                            }
+                            u
                         } else {
                             [0.0; 4]
                         }
@@ -2478,7 +2487,14 @@ unsafe fn write_particle_streams(
                 let ptr = sm.uvs[1];
                 let len = sm.uv_lens[1] as usize;
                 packed[1] = if !ptr.is_null() && local < len {
-                    unsafe { *ptr.add(local) }
+                    let mut u = unsafe { *ptr.add(local) };
+                    if (cfg.flags & BUILD_FLAG_SHEET_ENABLED) != 0
+                        && (cfg.sheet_uv_channel_mask & (1u8 << 1)) != 0
+                    {
+                        u[0] = sheet_uv[0] + u[0] * sheet_uv[2];
+                        u[1] = sheet_uv[1] + u[1] * sheet_uv[3];
+                    }
+                    u
                 } else {
                     [0.0; 4]
                 };
@@ -2590,9 +2606,15 @@ unsafe fn emit_quad_particle(
     let stream_size = current_size_3d(ctx, p, age01, local_vel);
     let mut size = vec3_scale(stream_size, scale);
     let color = current_color(ctx, p, age01, local_vel);
-    let (mut uv_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
+    let (sheet_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
     let (flip_u, flip_v, _) = eval_flip(cfg, p.random_seed, false);
-    uv_rect = apply_flip_uv(uv_rect, flip_u, flip_v);
+    let sheet_enabled = (flags & BUILD_FLAG_SHEET_ENABLED) != 0;
+    let sheet_uv = apply_flip_uv(sheet_rect, flip_u, flip_v);
+    let uv_rect = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 1) != 0 {
+        sheet_uv
+    } else {
+        apply_flip_uv([0.0, 0.0, 1.0, 1.0], flip_u, flip_v)
+    };
 
     let v0 = draw_index * 4;
     let i0 = draw_index * 6;
@@ -3090,7 +3112,12 @@ unsafe fn emit_quad_particle(
     if !fast_uv {
         let next_uv = if (flags & BUILD_FLAG_NEED_NEXT_UV) != 0 {
             let (nuv, _) = frame_rect(ctx, p, age01, local_vel, 1);
-            apply_flip_uv(nuv, flip_u, flip_v)
+            let raw = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 2) != 0 {
+                nuv
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            apply_flip_uv(raw, flip_u, flip_v)
         } else {
             [0.0, 0.0, 1.0, 1.0]
         };
@@ -3107,6 +3134,7 @@ unsafe fn emit_quad_particle(
                 wv,
                 age01,
                 anim_frame,
+                sheet_uv,
                 next_uv,
                 corner_uvs_buf.as_ptr(),
                 corner_colors_buf.as_ptr(),
@@ -3445,11 +3473,19 @@ unsafe fn emit_mesh_particle(
     let stream_size = current_size_3d(ctx, p, age01, local_vel);
     let size = vec3_scale(stream_size, scale);
     let color = current_color(ctx, p, age01, local_vel);
-    let (mut uv_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
+    let (mut sheet_uv, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
     let (flip_u, flip_v, flip_w) = eval_flip(cfg, p.random_seed, true);
+    let sheet_enabled = (flags & BUILD_FLAG_SHEET_ENABLED) != 0;
     if !measured {
-        uv_rect = apply_flip_uv(uv_rect, flip_u, flip_v);
+        sheet_uv = apply_flip_uv(sheet_uv, flip_u, flip_v);
     }
+    let uv_rect = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 1) != 0 {
+        sheet_uv
+    } else if !measured {
+        apply_flip_uv([0.0, 0.0, 1.0, 1.0], flip_u, flip_v)
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    };
 
     let rotation_3d = (flags & BUILD_FLAG_HAS_3D_ROTATIONS) != 0;
     let mesh_rot = if rotation_3d || p.rotation[0] != 0.0 || p.rotation[1] != 0.0 {
@@ -3689,10 +3725,15 @@ unsafe fn emit_mesh_particle(
         if !fast_uv {
             let next_uv = if (flags & BUILD_FLAG_NEED_NEXT_UV) != 0 {
                 let (nuv, _) = frame_rect(ctx, p, age01, local_vel, 1);
-                if !measured {
-                    apply_flip_uv(nuv, flip_u, flip_v)
-                } else {
+                let raw = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 2) != 0 {
                     nuv
+                } else {
+                    [0.0, 0.0, 1.0, 1.0]
+                };
+                if !measured {
+                    apply_flip_uv(raw, flip_u, flip_v)
+                } else {
+                    raw
                 }
             } else {
                 [0.0, 0.0, 1.0, 1.0]
@@ -3720,6 +3761,7 @@ unsafe fn emit_mesh_particle(
                     world_vel,
                     age01,
                     anim_frame,
+                    sheet_uv,
                     next_uv,
                     base_uv_ptr,
                     col_ptr,
@@ -7426,6 +7468,7 @@ mod tests {
                 0.25,
                 0.0,
                 [0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
                 corner_uvs.as_ptr(),
                 corner_colors.as_ptr(),
                 [255, 128, 64, 255],
@@ -7466,6 +7509,7 @@ mod tests {
                 [0.5, 0.0, 0.0],
                 0.25,
                 0.0,
+                [0.0, 0.0, 1.0, 1.0],
                 [0.0, 0.0, 1.0, 1.0],
                 corner_uvs.as_ptr(),
                 corner_colors.as_ptr(),
@@ -8224,5 +8268,268 @@ mod tests {
             packed[2].1.5.is_empty(),
             "minimal stream job must not emit stale UV1"
         );
+    }
+
+    #[test]
+    fn sheet_uv_channel_mask_gates_quad_and_mesh_uv_channels() {
+        let mut curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        // Constant frame index 1 in a 2x2 sheet -> top-right tile u=[0.5, 1.0], v=[0.5, 1.0].
+        curves[MESH_CURVE_SHEET_FRAME] = NativeCurve {
+            mode: 0,
+            scalar: 0.25,
+            ..Default::default()
+        };
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let p = sample_particle(0);
+        let particles = [p];
+        let streams = [STREAM_POSITION, STREAM_UV, STREAM_UV2];
+        let base_cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED | BUILD_FLAG_SHEET_ENABLED | BUILD_FLAG_NEED_NEXT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            sheet_mode: SHEET_MODE_GRID,
+            sheet_anim_type: SHEET_ANIM_WHOLE_SHEET,
+            sheet_time_mode: SHEET_TIME_LIFETIME,
+            sheet_tiles_x: 2,
+            sheet_tiles_y: 2,
+            sheet_cycle_count: 1,
+            stream_count: streams.len() as u8,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+
+        // Quad with UV0 only masked: UV0 (xy) gets tile [0.5..1.0], UV2 (zw) stays full [0..1].
+        let cfg_uv0_only = NativeParticleBuildConfig {
+            sheet_uv_channel_mask: 0b0001,
+            ..base_cfg
+        };
+        let mut pos = [[0.0_f32; 3]; 4];
+        let mut uv0 = [[0.0_f32; 4]; 4];
+        let mut idx = [0i32; 6];
+        let mut out = NativeParticleMeshOutputs {
+            positions: pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [
+                uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: idx.as_mut_ptr(),
+            vertex_capacity: 4,
+            index_capacity: 6,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_quads(
+            particles.as_ptr(),
+            1,
+            &cfg_uv0_only,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            streams.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut out,
+            &mut res,
+        );
+        assert_eq!(ok, 1);
+        // Corner 0 has quad corner (0, 1): UV0 -> (0.5, 1.0), UV2 (unmasked) -> (0.0, 1.0).
+        assert!(
+            (uv0[0][0] - 0.5).abs() < 1e-5,
+            "UV0 should be tiled: {:?}",
+            uv0[0]
+        );
+        assert!((uv0[0][1] - 1.0).abs() < 1e-5);
+        assert!(
+            (uv0[0][2] - 0.0).abs() < 1e-5,
+            "UV2 should stay full quad: {:?}",
+            uv0[0]
+        );
+        assert!((uv0[0][3] - 1.0).abs() < 1e-5);
+
+        // Quad with UV1 only masked: UV0 stays full [0..1], UV2 gets next frame tile [0..0.5, 0..0.5].
+        let cfg_uv1_only = NativeParticleBuildConfig {
+            sheet_uv_channel_mask: 0b0010,
+            ..base_cfg
+        };
+        let ok2 = ffi_build_quads(
+            particles.as_ptr(),
+            1,
+            &cfg_uv1_only,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            streams.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut out,
+            &mut res,
+        );
+        assert_eq!(ok2, 1);
+        assert!(
+            (uv0[0][0] - 0.0).abs() < 1e-5,
+            "UV0 should stay full quad: {:?}",
+            uv0[0]
+        );
+        assert!((uv0[0][1] - 1.0).abs() < 1e-5);
+        // Next frame after frame 1 in 2x2 is frame 2 -> bottom-left tile u=[0, 0.5], v=[0, 0.5].
+        assert!(
+            (uv0[0][2] - 0.0).abs() < 1e-5,
+            "UV2 should be tiled: {:?}",
+            uv0[0]
+        );
+        assert!(
+            (uv0[0][3] - 0.5).abs() < 1e-5,
+            "UV2 v should be 0.5: {:?}",
+            uv0[0]
+        );
+
+        // Mesh particle with UV0 + UV1: mask = 0b0010 leaves UV0 raw and tiles UV1.
+        let m_verts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let m_uv0 = [
+            [0.0_f32, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ];
+        let m_uv1 = [
+            [0.0_f32, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ];
+        let m_idx = [0i32, 1, 2];
+        let src_mesh = NativeSourceMesh {
+            vertices: m_verts.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            colors: std::ptr::null(),
+            uvs: [
+                m_uv0.as_ptr(),
+                m_uv1.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ],
+            uv_lens: [3, 3, 0, 0],
+            indices: m_idx.as_ptr(),
+            vertex_count: 3,
+            normal_count: 0,
+            tangent_count: 0,
+            color_count: 0,
+            index_count: 3,
+            bounds_size: [1.0, 1.0, 0.0],
+        };
+        let cfg_mesh = NativeParticleBuildConfig {
+            render_mode: RENDER_MODE_MESH,
+            renderer_mesh_count: 1,
+            sheet_uv_channel_mask: 0b0010,
+            ..base_cfg
+        };
+        let mut m_out_pos = [[0.0_f32; 3]; 3];
+        let mut m_out_uv0 = [[0.0_f32; 4]; 3];
+        let mut m_out_idx = [0i32; 3];
+        let mut m_out = NativeParticleMeshOutputs {
+            positions: m_out_pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [
+                m_out_uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: m_out_idx.as_mut_ptr(),
+            vertex_capacity: 3,
+            index_capacity: 3,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let ok_m = ffi_build_meshes(
+            particles.as_ptr(),
+            1,
+            &cfg_mesh,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            streams.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &src_mesh,
+            1,
+            &mut m_out,
+            &mut res,
+        );
+        assert_eq!(ok_m, 1);
+        // Vertex 0 (uv=(0,0)): UV0 stays (0,0), UV1 gets tile origin (0.5, 0.5).
+        assert!(
+            (m_out_uv0[0][0] - 0.0).abs() < 1e-5,
+            "mesh UV0 must remain raw: {:?}",
+            m_out_uv0[0]
+        );
+        assert!((m_out_uv0[0][1] - 0.0).abs() < 1e-5);
+        assert!(
+            (m_out_uv0[0][2] - 0.5).abs() < 1e-5,
+            "mesh UV1 must be tiled: {:?}",
+            m_out_uv0[0]
+        );
+        assert!((m_out_uv0[0][3] - 0.5).abs() < 1e-5);
     }
 }

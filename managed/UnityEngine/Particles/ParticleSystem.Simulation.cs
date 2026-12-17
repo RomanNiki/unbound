@@ -1802,7 +1802,12 @@ namespace UnityEngine
                     for (int k = 0; k < 3; k++)
                     {
                         bool onSide = shell ? k == axis : k != axis;
-                        if (onSide) pos[k] = pos[k] >= 0f ? 0.5f : -0.5f;
+                        if (onSide)
+                        {
+                            float sign = pos[k] >= 0f ? 1f : -1f;
+                            float bt = Mathf.Clamp01(S.boxThickness[k]);
+                            pos[k] = bt == 0f ? sign * 0.5f : sign * Mathf.Lerp(0.5f, Mathf.Abs(pos[k]), bt);
+                        }
                     }
                     dir = Vector3.forward;
                     SetShapeUv(pos.x + 0.5f, pos.y + 0.5f);
