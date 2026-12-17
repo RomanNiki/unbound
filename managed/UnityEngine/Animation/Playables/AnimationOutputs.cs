@@ -590,8 +590,12 @@ namespace Unbound.Runtime.Playables
         static bool DefaultOnlyOver(AnimStream to, AnimStream from, int c) => from.DefaultOnly[c] && !to.IsSet(c);
 
         /// <summary>to = lerp(to, from, w) on the channels <paramref name="from"/> animates
-        /// (quaternions by normalized lerp in the same hemisphere); marks them animated.</summary>
-        internal static void BlendOver(AnimStream to, AnimStream from, float w, bool[] mask = null)
+        /// (quaternions by normalized lerp in the same hemisphere); marks them animated. When
+        /// <paramref name="preserveOwnParameters"/> is true, channels owned by the Animator's own
+        /// controller (<see cref="ParameterCurveGroup.OwnDriven"/>) keep <paramref name="to"/>'s
+        /// values so external default-values outputs do not overwrite controller-driven float
+        /// parameters (matches Unity 6000.0.71f1).</summary>
+        internal static void BlendOver(AnimStream to, AnimStream from, float w, bool[] mask = null, bool preserveOwnParameters = false)
         {
             var b = to.Bindings;
             int n = Math.Min(to.FloatCount, from.FloatCount);
@@ -613,6 +617,7 @@ namespace Unbound.Runtime.Playables
                     continue;
                 }
                 if (!from.Animated[c] || (mask != null && !mask[c])) continue;
+                if (preserveOwnParameters && b.IsOwnParameterChannel(c)) continue;
                 to.DefaultOnly[c] = DefaultOnlyOver(to, from, c);
                 to.Values[c] = w >= 1f ? from.Values[c] : to.Values[c] + (from.Values[c] - to.Values[c]) * w;
                 to.Animated[c] = true;
@@ -1196,7 +1201,7 @@ namespace Unbound.Runtime.Playables
                 KeepBound(o, s);
                 // Outputs blend their goals relative to their bodies (several outputs are unmeasured).
                 GoalsToBody(s, s.BodyMotion);
-                BlendOver(result, s, o.Weight);
+                BlendOver(result, s, o.Weight, preserveOwnParameters: withController && source == AnimationStreamSource.DefaultValues);
                 if (Compat.AnimationStreamVelocityWrites)
                 {
                     if (s.BodyMotion.HasMotion && o.Weight > 0f)

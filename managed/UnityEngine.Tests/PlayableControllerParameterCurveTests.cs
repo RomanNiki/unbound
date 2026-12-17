@@ -440,11 +440,10 @@ namespace UnityEngine.Tests
             Near.Equal(0.8f, playable.GetFloat("Speed"));
         }
 
-        /// <summary>Guard, not a red (green at fae056c2 and, for the Animator, at 0f003eed): the
-        /// Animator's own controller has the curve Speed (0.8) and a playable's controller another
-        /// (0.2). The own update drives the own parameter to 0.8; the output then drives it as any
-        /// curve of the name on its bindings did before (0.2, kept from 0f003eed, unmeasured); the
-        /// playable has its own 0.2.</summary>
+        /// <summary>The Animator's own controller has the curve Speed (0.8) and a playable's
+        /// controller another (0.2). Evaluating the default-values playable output updates the
+        /// playable's own Speed to 0.2 while leaving the Animator's own controller-driven Speed at
+        /// 0.8 (matches the Unity 6000.0.71f1 Editor).</summary>
         [Fact]
         public void TheAnimatorsOwnParameterKeepsItsPathBesideAPlayable()
         {
@@ -453,7 +452,7 @@ namespace UnityEngine.Tests
             animator.Update(0f);
             Near.Equal(0.8f, animator.GetFloat("Speed"));
             g.Evaluate(0f);
-            Near.Equal(0.2f, animator.GetFloat("Speed"));
+            Near.Equal(0.8f, animator.GetFloat("Speed"));
             Near.Equal(0.2f, playable.GetFloat("Speed"));
             Assert.True(animator.IsParameterControlledByCurve("Speed"));
             Assert.True(playable.IsParameterControlledByCurve("Speed"));
@@ -831,6 +830,29 @@ namespace UnityEngine.Tests
             Near.Equal(0.25f, ReadCustomCurveJob.SeenBoolName);
             Assert.False(animator.GetBool("Run"));
             Assert.DoesNotContain(m_Logs, l => l.Contains("is not supported yet"));
+        }
+
+        [Fact]
+        public void DefaultValuesOutputClipDoesNotOverwriteAnimatorsControllerFloatParameter()
+        {
+            var animator = Character(SpeedCurveController(2.5f));
+            var overlayClip = Keep(new AnimationClip { name = "OverlayIdle" });
+            overlayClip.SetCurve("", typeof(Animator), "Speed", AnimationCurve.Constant(0f, 1f, 0.1f));
+
+            var graph = animator.playableGraph;
+            var output = AnimationPlayableOutput.Create(graph, "Overlay", animator);
+            UnityEngine.Experimental.Animations.AnimationPlayableOutputExtensions.SetAnimationStreamSource(
+                output, UnityEngine.Experimental.Animations.AnimationStreamSource.DefaultValues);
+            output.SetWeight(1f);
+            output.SetSourcePlayable(AnimationClipPlayable.Create(graph, overlayClip));
+
+            // Advance the Animator with its deferred controller pose and extra playable output:
+            // the overlay clip's Speed curve must not clobber the controller's own Speed (2.5).
+            Time.s_DeltaTime = 0.016f;
+            Unbound.Runtime.Playables.PlayableGraphData.UpdateAll();
+            AnimationSystem.UpdateAnimators(fixedStep: false);
+            AnimationPhases.WritePoses();
+            Near.Equal(2.5f, animator.GetFloat("Speed"));
         }
     }
 }

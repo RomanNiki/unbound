@@ -1739,6 +1739,8 @@ namespace Unbound.Runtime
 
         List<int> m_QuaternionStarts = new List<int>();
         int m_QuaternionGroupsSeen;
+        HashSet<int> m_OwnParameterChannels;
+        int m_OwnParameterGroupsSeen;
 
         /// <summary>The first channels of the rotation groups (blended as quaternions).</summary>
         internal List<int> QuaternionStarts
@@ -1749,6 +1751,16 @@ namespace Unbound.Runtime
                     if (Groups[m_QuaternionGroupsSeen].IsQuaternion) m_QuaternionStarts.Add(Groups[m_QuaternionGroupsSeen].First);
                 return m_QuaternionStarts;
             }
+        }
+
+        /// <summary>True when <paramref name="channel"/> belongs to a <see cref="ParameterCurveGroup"/>
+        /// owned by the Animator's own controller.</summary>
+        internal bool IsOwnParameterChannel(int channel)
+        {
+            for (; m_OwnParameterGroupsSeen < Groups.Count; m_OwnParameterGroupsSeen++)
+                if (Groups[m_OwnParameterGroupsSeen] is ParameterCurveGroup { OwnDriven: true } g)
+                    (m_OwnParameterChannels ??= new HashSet<int>()).Add(g.First);
+            return m_OwnParameterChannels != null && m_OwnParameterChannels.Contains(channel);
         }
 
         int BindCurve(CurveBinding binding, bool objectValued, AnimationClip clip, bool create = true, BoundClip into = null)
