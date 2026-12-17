@@ -1011,6 +1011,58 @@ impl UnityRenderer {
         Some(view)
     }
 
+    /// Cached stencil-aspect view (`TextureAspect::StencilOnly`) of a depth-stencil render target
+    /// (`RenderTextureSubElement.Stencil`), created lazily and reused until texture generation
+    /// changes.
+    pub(super) fn stencil_element_view(&mut self, handle: u64) -> Option<wgpu::TextureView> {
+        let t = self.resources.textures.get(&handle)?;
+        let generation = t.generation;
+        if let Some((cached_gen, view)) = self.shaders.stencil_views.get(&handle)
+            && *cached_gen == generation
+        {
+            return Some(view.clone());
+        }
+        let depth_tex = t.depth_texture.as_ref()?;
+        if !matches!(
+            depth_tex.format(),
+            wgpu::TextureFormat::Depth24PlusStencil8 | wgpu::TextureFormat::Depth32FloatStencil8
+        ) || !depth_tex
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        {
+            return None;
+        }
+        let view = if t.samples > 1 {
+            if !t.bind_ms || t.layers != 1 || t.volume {
+                return None;
+            }
+            depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::StencilOnly,
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                mip_level_count: Some(1),
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        } else {
+            let dim = if t.cube {
+                Some(wgpu::TextureViewDimension::Cube)
+            } else if t.cube_array {
+                Some(wgpu::TextureViewDimension::CubeArray)
+            } else {
+                None
+            };
+            depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::StencilOnly,
+                dimension: dim,
+                ..Default::default()
+            })
+        };
+        self.shaders
+            .stencil_views
+            .insert(handle, (generation, view.clone()));
+        Some(view)
+    }
+
     /// The texture a [`ChannelCopy`] draws its source level into, kept for later copies of that
     /// format and size (the copies of one submission follow each other on the GPU, so they can
     /// share it; a camera seeded from the screen copies it every frame).

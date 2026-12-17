@@ -159,29 +159,28 @@ namespace Unbound.Tests
             }
         }
 
-        /// <summary>Depth by id: reported once per call; the binding stays the plain one.</summary>
+        /// <summary>Depth by id: binds the DepthElement handle without emitting a stub warning.</summary>
         [Fact]
-        public void ADepthElementIsReportedAndKeepsThePlainBinding()
+        public void ADepthElementBindsDepthHandleWithoutStubWarning()
         {
             var rt = Target();
             try
             {
-                var plain = Shader("DepthPlain");
                 var cs = Shader("DepthElement");
                 int kernel = cs.FindKernel("CSMain");
                 int id = UnityEngine.Shader.PropertyToID("_ElementDepthTex");
-                plain.SetTexture(kernel, id, rt, 0);
                 int before = Hits(DepthMember), stencilBefore = Hits(StencilMember);
                 var capture = Captured(() =>
                 {
                     cs.SetTexture(kernel, id, rt, 0, RenderTextureSubElement.Depth);
                     cs.SetTexture(kernel, id, rt, 0, RenderTextureSubElement.Depth);
                 });
-                Assert.Equal(before + 2, Hits(DepthMember));
+                Assert.Equal(before, Hits(DepthMember));
                 Assert.Equal(stencilBefore, Hits(StencilMember));
-                // Logged on the member's first use in the process only.
-                Assert.Equal(before == 0 ? 1 : 0, capture.DepthWarnings);
-                Assert.Equal(Bound(plain, kernel), Bound(cs, kernel));
+                Assert.Equal(0, capture.DepthWarnings);
+                var bound = Assert.Single(Bound(cs, kernel));
+                Assert.Equal(GfxStream.TextureKind, bound.Kind);
+                Assert.Equal(rt.EnsureCreated() | TextureElements.DepthElement, bound.Handle);
             }
             finally
             {
@@ -189,26 +188,31 @@ namespace Unbound.Tests
             }
         }
 
-        /// <summary>Stencil by name: reported under its own member; the binding stays the plain one.</summary>
+        /// <summary>Stencil by name: binds the StencilElement handle on stencil-sampling devices
+        /// (or nothing / 0 on devices without stencil sampling) without emitting a stub warning.</summary>
         [Fact]
-        public void AStencilElementByNameIsReportedAndKeepsThePlainBinding()
+        public void AStencilElementByNameBindsStencilHandleWithoutStubWarning()
         {
+            var prev = GraphicsDeviceProfile.Current;
             var rt = Target();
             try
             {
-                var plain = Shader("StencilPlain");
+                GraphicsDeviceProfile.Select("Vulkan");
                 var cs = Shader("StencilElement");
                 int kernel = cs.FindKernel("CSOther");
-                plain.SetTexture(kernel, "_ElementStencilTex", rt, 0);
                 int before = Hits(StencilMember), depthBefore = Hits(DepthMember);
                 var capture = Captured(() => cs.SetTexture(kernel, "_ElementStencilTex", rt, 0, RenderTextureSubElement.Stencil));
-                Assert.Equal(before + 1, Hits(StencilMember));
+                Assert.Equal(before, Hits(StencilMember));
                 Assert.Equal(depthBefore, Hits(DepthMember));
-                Assert.Equal(before == 0 ? 1 : 0, capture.StencilWarnings);
-                Assert.Equal(Bound(plain, kernel), Bound(cs, kernel));
+                Assert.Equal(0, capture.StencilWarnings);
+                var bound = Assert.Single(Bound(cs, kernel));
+                Assert.Equal(GfxStream.TextureKind, bound.Kind);
+                ulong expected = TextureElements.MaterialHandle(rt, RenderTextureSubElement.Stencil);
+                Assert.Equal(expected, bound.Handle);
             }
             finally
             {
+                GraphicsDeviceProfile.Select(prev.Type.ToString());
                 Object.DestroyImmediate(rt);
             }
         }
@@ -270,46 +274,42 @@ namespace Unbound.Tests
             }
         }
 
-        /// <summary>Depth and Stencil through a command buffer: nothing is bound or reported while
-        /// the commands are only recorded (Unbound resolves the identifier when the command runs);
-        /// each execution reports each command and binds as the plain overload.</summary>
+        /// <summary>Depth and Stencil through a command buffer: nothing is bound while the commands
+        /// are only recorded; executing binds the Depth and Stencil element handles cleanly.</summary>
         [Fact]
-        public void CommandDepthAndStencilAreReportedWhenTheCommandRuns()
+        public void CommandDepthAndStencilBindElementHandlesWhenTheCommandRuns()
         {
+            var prev = GraphicsDeviceProfile.Current;
             var rt = Target();
             try
             {
-                var plain = Shader("CommandElementPlain");
+                GraphicsDeviceProfile.Select("Vulkan");
                 var cs = Shader("CommandElement");
                 int kernel = cs.FindKernel("CSMain");
                 int depthId = UnityEngine.Shader.PropertyToID("_CommandDepthTex");
-                plain.SetTexture(kernel, depthId, rt, 0);
-                plain.SetTexture(kernel, "_CommandStencilTex", rt, 0);
                 using var buffer = new CommandBuffer();
                 int depthBefore = Hits(DepthMember), stencilBefore = Hits(StencilMember);
-                int depthRecorded = -1, stencilRecorded = -1, boundRecorded = -1;
+                int boundRecorded = -1;
                 var capture = Captured(() =>
                 {
                     buffer.SetComputeTextureParam(cs, kernel, depthId, rt, 0, RenderTextureSubElement.Depth);
                     buffer.SetComputeTextureParam(cs, kernel, "_CommandStencilTex", rt, 0, RenderTextureSubElement.Stencil);
-                    depthRecorded = Hits(DepthMember);
-                    stencilRecorded = Hits(StencilMember);
                     boundRecorded = Bound(cs, kernel).Length;
-                    Graphics.ExecuteCommandBuffer(buffer);
                     Graphics.ExecuteCommandBuffer(buffer);
                 });
                 Assert.Equal(0, capture.Exceptions);
-                Assert.Equal(depthBefore, depthRecorded);
-                Assert.Equal(stencilBefore, stencilRecorded);
                 Assert.Equal(0, boundRecorded);
-                Assert.Equal(depthBefore + 2, Hits(DepthMember));
-                Assert.Equal(stencilBefore + 2, Hits(StencilMember));
-                Assert.Equal(depthBefore == 0 ? 1 : 0, capture.DepthWarnings);
-                Assert.Equal(stencilBefore == 0 ? 1 : 0, capture.StencilWarnings);
-                Assert.Equal(Bound(plain, kernel), Bound(cs, kernel));
+                Assert.Equal(depthBefore, Hits(DepthMember));
+                Assert.Equal(stencilBefore, Hits(StencilMember));
+                Assert.Equal(0, capture.DepthWarnings);
+                Assert.Equal(0, capture.StencilWarnings);
+                var bound = Bound(cs, kernel);
+                Assert.Contains(bound, p => p.Name == "_CommandDepthTex" && p.Kind == GfxStream.TextureKind && p.Handle == (rt.EnsureCreated() | TextureElements.DepthElement));
+                Assert.Contains(bound, p => p.Name == "_CommandStencilTex" && p.Kind == GfxStream.TextureKind && p.Handle == TextureElements.MaterialHandle(rt, RenderTextureSubElement.Stencil));
             }
             finally
             {
+                GraphicsDeviceProfile.Select(prev.Type.ToString());
                 Object.DestroyImmediate(rt);
             }
         }

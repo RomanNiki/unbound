@@ -256,29 +256,21 @@ namespace UnityEngine
         public void SetTexture(int kernelIndex, string name, Texture texture) => SetTexture(kernelIndex, Shader.PropertyToID(name), texture, 0);
         public void SetTexture(int kernelIndex, string name, Texture texture, int mipLevel) => SetTexture(kernelIndex, Shader.PropertyToID(name), texture, mipLevel);
 
-        /// <summary>A render texture and the element of it the kernel reads. Multisampled Depth
-        /// bindings select the samples of a bindTextureMS target on the measured rendering profile.
-        /// Other Depth and Stencil bindings remain unsupported and report their default binding.</summary>
+        /// <summary>A render texture and the element of it the kernel reads: Default/Color bind
+        /// the texture itself, Depth binds its depth view (single-sample or multisampled), and
+        /// Stencil binds its stencil view when supported by the device.</summary>
         public void SetTexture(int kernelIndex, int nameID, RenderTexture texture, int mipLevel, RenderTextureSubElement element)
         {
-            if (Compat.RenderingMeasured && texture != null && texture.bindTextureMS
-                && texture.antiAliasing > 1 && element == RenderTextureSubElement.Depth)
+            if (texture != null && element is RenderTextureSubElement.Depth or RenderTextureSubElement.Stencil)
             {
                 Kernel(kernelIndex);
                 m_Bound[(kernelIndex, nameID)] = new ComputeBinding { Kind = BindingKind.TextureElement, Obj = texture, Int = mipLevel, Element = element };
                 return;
             }
             SetTexture(kernelIndex, nameID, texture, mipLevel);
-            if (texture == null) return;
-            if (element == RenderTextureSubElement.Depth)
-                Stubs.Ignored("ComputeShader.SetTexture(RenderTextureSubElement.Depth)", UnselectedElement);
-            else if (element == RenderTextureSubElement.Stencil)
-                Stubs.Ignored("ComputeShader.SetTexture(RenderTextureSubElement.Stencil)", UnselectedElement);
         }
 
         public void SetTexture(int kernelIndex, string name, RenderTexture texture, int mipLevel, RenderTextureSubElement element) => SetTexture(kernelIndex, Shader.PropertyToID(name), texture, mipLevel, element);
-
-        const string UnselectedElement = "is not honoured yet: the render texture is bound to the kernel as with RenderTextureSubElement.Default";
 
         public void SetTextureFromGlobal(int kernelIndex, int nameID, int globalTextureNameID)
         {

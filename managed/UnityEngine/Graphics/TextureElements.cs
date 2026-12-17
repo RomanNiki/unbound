@@ -78,9 +78,7 @@ namespace Unbound.Runtime
             {
                 case Binding.Nothing: return nothing;
                 case Binding.Depth: return DepthHandle((UnityEngine.RenderTexture)texture);
-                case Binding.Stencil:
-                    UnityEngine.Debug.LogWarning($"Unbound: sampling the stencil of render texture '{texture.name}' is not supported; its color is bound.");
-                    return TextureHandles.Of(texture);
+                case Binding.Stencil: return StencilHandle((UnityEngine.RenderTexture)texture);
                 default: return TextureHandles.Of(texture);
             }
         }
@@ -90,8 +88,15 @@ namespace Unbound.Runtime
         /// return the texture.</summary>
         internal const ulong DepthElement = 1UL << 62;
 
+        /// <summary>A sampled binding's handle bit naming the render texture's stencil element.
+        /// Exists only on the wire; getters return the texture.</summary>
+        internal const ulong StencilElement = 1UL << 63;
+
         /// <summary>The depth element of a target with color and depth.</summary>
         static ulong DepthHandle(UnityEngine.RenderTexture rt) => TextureHandles.Of(rt) | DepthElement;
+
+        /// <summary>The stencil element of a depth-stencil target.</summary>
+        static ulong StencilHandle(UnityEngine.RenderTexture rt) => TextureHandles.Of(rt) | StencilElement;
 
         static UnityEngine.Texture2D s_Gray;
         static UnityEngine.Texture2D s_Destroyed;

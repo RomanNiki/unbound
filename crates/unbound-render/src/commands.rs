@@ -2886,12 +2886,27 @@ mod tests {
             w.write(&command);
             parse(&w.bytes)
         };
+        let stencil = 7 | handle::STENCIL_ELEMENT;
         assert!(encode(Command::Global("_Src".into(), texture(depth))).is_ok());
-        assert!(encode(Command::Global("_Src".into(), texture(7 | 1 << 63))).is_err());
+        assert!(encode(Command::Global("_Src".into(), texture(stencil))).is_ok());
+        assert!(
+            encode(Command::Global(
+                "_Src".into(),
+                texture(7 | handle::DEPTH_ELEMENT | handle::STENCIL_ELEMENT)
+            ))
+            .is_err()
+        );
         assert!(
             encode(Command::Global(
                 "_Src".into(),
                 texture(handle::DEPTH_ELEMENT)
+            ))
+            .is_err()
+        );
+        assert!(
+            encode(Command::Global(
+                "_Src".into(),
+                texture(handle::STENCIL_ELEMENT)
             ))
             .is_err()
         );
@@ -2946,10 +2961,15 @@ mod tests {
             w.write_batch(&b);
             parse(&w.bytes)
         };
+        let stencil = 7 | handle::STENCIL_ELEMENT;
         assert!(encode_dispatch(texture(7)).is_ok());
         assert!(encode_dispatch(texture(depth)).is_ok());
+        assert!(encode_dispatch(texture(stencil)).is_ok());
         assert!(encode_dispatch(texture(handle::DEPTH_ELEMENT)).is_err());
-        assert!(encode_dispatch(texture(7 | 1 << 63)).is_err());
+        assert!(encode_dispatch(texture(handle::STENCIL_ELEMENT)).is_err());
+        assert!(
+            encode_dispatch(texture(7 | handle::DEPTH_ELEMENT | handle::STENCIL_ELEMENT)).is_err()
+        );
         assert!(
             encode_dispatch(PropertyValue::Image {
                 handle: depth,
@@ -2959,6 +2979,13 @@ mod tests {
             "writable images require a plain handle"
         );
         assert_eq!(handle::split(depth), (7, true));
+        assert_eq!(handle::split(stencil), (7, false));
+        assert_eq!(handle::split_element(depth), (7, handle::Element::Depth));
+        assert_eq!(
+            handle::split_element(stencil),
+            (7, handle::Element::Stencil)
+        );
+        assert_eq!(handle::split_element(7), (7, handle::Element::Default));
         assert_eq!(handle::split(7), (7, false));
         // The renderer's own textures keep their handles through a sampled binding.
         let grab = handle::PLAIN_MAX - 3;

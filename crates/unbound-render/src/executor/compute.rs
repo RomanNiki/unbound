@@ -1370,11 +1370,12 @@ fn main() {
                         sample,
                         multisampled,
                     } => {
-                        let handle = match value {
+                        let raw_handle = match value {
                             Some(PropertyValue::Texture { handle, .. }) => *handle,
                             Some(PropertyValue::Image { handle, .. }) => *handle,
                             _ => 0,
                         };
+                        let (handle, element) = crate::protocol::handle::split_element(raw_handle);
                         self.mark_pending_texture(handle);
                         if *multisampled {
                             let kind = match sample.as_str() {
@@ -1383,8 +1384,15 @@ fn main() {
                                 "depth" => unbound_shaders::SampleKind::Depth,
                                 _ => unbound_shaders::SampleKind::Float,
                             };
-                            let Some(view) = self.multisampled_view(handle, *dim, kind, space)
-                            else {
+                            let view = if element == crate::protocol::handle::Element::Stencil
+                                && sample == "uint"
+                                && *dim == TextureDim::D2
+                            {
+                                self.stencil_element_view(handle)
+                            } else {
+                                self.multisampled_view(raw_handle, *dim, kind, space)
+                            };
+                            let Some(view) = view else {
                                 self.warn_once(
                                     super::WarnKey::NamedTwo(
                                         super::WarnKind::KernelMultisampled,
@@ -1397,6 +1405,24 @@ fn main() {
                             };
                             bound
                                 .push((r.binding, Bound::View(Some(view.texture().clone()), view)));
+                            continue;
+                        }
+                        if element == crate::protocol::handle::Element::Stencil {
+                            if sample == "uint" && *dim == TextureDim::D2 {
+                                let (source, view) = match self.stencil_element_view(handle) {
+                                    Some(view) => (Some(view.texture().clone()), view),
+                                    None => (None, self.integer_default(false)),
+                                };
+                                bound.push((r.binding, Bound::View(source, view)));
+                                continue;
+                            }
+                            let view = match sample.as_str() {
+                                "sint" => self.integer_default(true),
+                                "uint" => self.integer_default(false),
+                                "depth" => self.depth_default(*dim == TextureDim::Cube),
+                                _ => self.dim_default(*dim, "white"),
+                            };
+                            bound.push((r.binding, Bound::View(None, view)));
                             continue;
                         }
                         // A depth slot (compared, or read as depth): the texture's depth buffer when
@@ -1441,6 +1467,36 @@ fn main() {
                                 }
                             };
                             bound.push((r.binding, Bound::View(source, view)));
+                            continue;
+                        }
+                        if element == crate::protocol::handle::Element::Depth {
+                            if sample != "sint" && sample != "uint" && *dim == TextureDim::D2 {
+                                let created = self.fill_depth_copy(handle);
+                                if let Some(view) = self.depth_element_view(handle) {
+                                    let dirty = self
+                                        .resources
+                                        .textures
+                                        .get(&handle)
+                                        .is_some_and(|t| t.depth_copy_dirty);
+                                    if created || dirty {
+                                        self.batch.depth_reads.remove(&handle);
+                                        if !self.batch.dispatch_fills.contains(&handle) {
+                                            self.batch.dispatch_fills.push(handle);
+                                        }
+                                    }
+                                    bound.push((
+                                        r.binding,
+                                        Bound::View(Some(view.texture().clone()), view),
+                                    ));
+                                    continue;
+                                }
+                            }
+                            let view = match sample.as_str() {
+                                "sint" => self.integer_default(true),
+                                "uint" => self.integer_default(false),
+                                _ => self.dim_default(*dim, "white"),
+                            };
+                            bound.push((r.binding, Bound::View(None, view)));
                             continue;
                         }
                         // Integer textures are read by 2D integer slots of their signedness; any
@@ -1604,7 +1660,10 @@ fn main() {
                                 Some(
                                     PropertyValue::Texture { handle, .. }
                                     | PropertyValue::Image { handle, .. },
-                                ) => self.resources.textures.get(handle),
+                                ) => self
+                                    .resources
+                                    .textures
+                                    .get(&crate::protocol::handle::split(*handle).0),
                                 _ => None,
                             },
                         );

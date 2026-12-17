@@ -400,6 +400,7 @@ impl UnityRenderer {
                 selection_outline_uniform: None,
                 selection_outline_bind_group: None,
                 bit_views: HashMap::default(),
+                stencil_views: HashMap::default(),
                 depth_main_groups: HashMap::default(),
                 program_texture_groups: Default::default(),
                 program_buffer_groups: Default::default(),
@@ -626,6 +627,7 @@ impl UnityRenderer {
                     self.release_resolve_history(previous);
                 }
                 self.shaders.bit_views.retain(|(h, _), _| *h != handle);
+                self.shaders.stencil_views.remove(&handle);
                 self.shaders
                     .depth_main_groups
                     .retain(|(h, _), _| *h != handle);
@@ -1601,6 +1603,7 @@ impl UnityRenderer {
                 self.resources.texture_mip_biases.remove(&handle);
                 self.resources.texture_mip_limits.remove(&handle);
                 self.shaders.bit_views.retain(|(h, _), _| *h != handle);
+                self.shaders.stencil_views.remove(&handle);
                 self.shaders
                     .depth_main_groups
                     .retain(|(h, _), _| *h != handle);

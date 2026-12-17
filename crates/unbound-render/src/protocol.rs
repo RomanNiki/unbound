@@ -115,11 +115,21 @@ pub struct MeshPacket {
 pub mod handle {
     /// The render texture's depth buffer, sampled as `(d, 0, 0, 1)` (`RenderTextureSubElement.Depth`).
     pub const DEPTH_ELEMENT: u64 = 1 << 62;
+    /// The render texture's stencil buffer, sampled as unsigned integer (`RenderTextureSubElement.Stencil`).
+    pub const STENCIL_ELEMENT: u64 = 1 << 63;
     /// The bits no allocated handle uses.
-    pub const RESERVED: u64 = 3 << 62;
+    pub const RESERVED: u64 = DEPTH_ELEMENT | STENCIL_ELEMENT;
     /// The largest plain handle. Textures the renderer makes itself (`GrabPass` textures) count
     /// down from it, clear of the element bits and of the "no texture" `u64::MAX`.
     pub const PLAIN_MAX: u64 = !RESERVED;
+
+    /// Which sub-element of a render texture a sampled handle selects.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Element {
+        Default,
+        Depth,
+        Stencil,
+    }
 
     /// A handle with no element bits (`what` names its use in the error).
     pub fn plain(h: u64, what: &str) -> Result<u64, String> {
@@ -132,7 +142,7 @@ pub mod handle {
         }
     }
 
-    /// A sampled binding's handle: [`DEPTH_ELEMENT`] is allowed, other reserved bits are not.
+    /// A sampled binding's handle: plain, [`DEPTH_ELEMENT`], or [`STENCIL_ELEMENT`] (never both).
     pub fn sampled(h: u64, what: &str) -> Result<u64, String> {
         sampled_with(h, || what)
     }
@@ -143,13 +153,14 @@ pub mod handle {
         h: u64,
         what: impl FnOnce() -> D,
     ) -> Result<u64, String> {
-        if h & RESERVED & !DEPTH_ELEMENT != 0 {
+        let elem = h & RESERVED;
+        if elem == RESERVED {
             Err(format!(
-                "{}: texture handle {h:#x} carries unknown element bits",
+                "{}: texture handle {h:#x} carries conflicting element bits",
                 what()
             ))
-        } else if h == DEPTH_ELEMENT {
-            Err(format!("{}: a depth element names no texture", what()))
+        } else if elem != 0 && (h & !RESERVED) == 0 {
+            Err(format!("{}: a sub-element names no texture", what()))
         } else {
             Ok(h)
         }
@@ -157,7 +168,18 @@ pub mod handle {
 
     /// A sampled binding's texture and whether it samples the depth element.
     pub fn split(h: u64) -> (u64, bool) {
-        (h & !RESERVED, h & DEPTH_ELEMENT != 0)
+        (h & !RESERVED, (h & RESERVED) == DEPTH_ELEMENT)
+    }
+
+    /// A sampled binding's texture handle and its selected sub-element.
+    pub fn split_element(h: u64) -> (u64, Element) {
+        let base = h & !RESERVED;
+        let elem = match h & RESERVED {
+            DEPTH_ELEMENT => Element::Depth,
+            STENCIL_ELEMENT => Element::Stencil,
+            _ => Element::Default,
+        };
+        (base, elem)
     }
 }
 

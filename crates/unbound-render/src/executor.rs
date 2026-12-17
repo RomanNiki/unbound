@@ -671,6 +671,9 @@ struct ShaderAndBindingCache {
         Option<(u64, u64, wgpu::TextureFormat, u32, u32, wgpu::BindGroup)>,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
     bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
+    /// Cached stencil-aspect texture views (`RenderTextureSubElement.Stencil`), keyed by handle
+    /// and validated against texture generation.
+    stencil_views: HashMap<u64, (u64, wgpu::TextureView)>,
     /// Main-texture bind groups of render targets' depth elements, by texture and color space,
     /// with the texture's generation they were made at (apart from its color's).
     depth_main_groups: HashMap<(u64, usize), (u64, wgpu::BindGroup)>,

@@ -760,6 +760,7 @@ impl GpuMaterial {
 impl UnityRenderer {
     /// Drops cached program texture bind groups referencing `handle`.
     pub(super) fn evict_texture_groups(&mut self, handle: u64) {
+        self.shaders.stencil_views.remove(&handle);
         self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1).max(1);
         self.shaders.program_texture_groups.retain(|key, _| {
             !key.slots
@@ -1725,15 +1726,17 @@ impl UnityRenderer {
                 });
                 continue;
             }
-            let (mut base, depth) = handle::split(raw_h);
+            let (mut base, element) = handle::split_element(raw_h);
+            let depth = element == handle::Element::Depth;
+            let stencil = element == handle::Element::Stencil;
             let slot = entry.slot;
             let dim = entry.dim;
             let needs_depth_copy_check =
                 entry.is_2d && !slot.comparison && !slot.depth() && !slot.multisampled;
 
             // Fast path: single `self.resources.textures` lookup for ordinary color textures (no depth
-            // element, no native depth resolve, no depth-only format, no integer-in-float slot).
-            if !depth
+            // or stencil element, no native depth resolve, no depth-only format, no integer-in-float slot).
+            if element == handle::Element::Default
                 && let Some(t) = self.resources.textures.get(&base)
                 && t.native_depth.is_none()
                 && !(needs_depth_copy_check && t.format == 5)
@@ -1783,7 +1786,7 @@ impl UnityRenderer {
                     });
                 }
             }
-            if !slot.integer() && !depth && self.unreadable_as_float(base, name) {
+            if !slot.integer() && !depth && !stencil && self.unreadable_as_float(base, name) {
                 base = 0;
                 if !slot.multisampled {
                     raw_h = 0;
@@ -1856,13 +1859,15 @@ impl UnityRenderer {
         let mut samplers = Vec::with_capacity(count);
         for (k, slot_key) in slot_keys.iter().enumerate() {
             let raw_h = slot_key.raw;
-            let (mut h, depth_element) = handle::split(raw_h);
+            let (mut h, element) = handle::split_element(raw_h);
+            let depth_element = element == handle::Element::Depth;
+            let stencil_element = element == handle::Element::Stencil;
             let name = &program.textures[k];
             let entry = &plan.slots[k];
             let default = &entry.default_name;
             let dim = entry.dim;
             let slot = entry.slot;
-            if slot.multisampled && !slot.integer() && !depth_element {
+            if slot.multisampled && !slot.integer() && !depth_element && !stencil_element {
                 let is_int = self
                     .resources
                     .textures
@@ -1922,10 +1927,12 @@ impl UnityRenderer {
             }
 
             if slot.multisampled {
-                let Some(view) = self
-                    .multisampled_view(raw_h, dim, slot.sample, space)
-                    .filter(|_| !self.drawn_into(h))
-                else {
+                let resolved = if stencil_element && slot.sample == SampleKind::Uint && is_2d(dim) {
+                    self.stencil_element_view(h)
+                } else {
+                    self.multisampled_view(raw_h, dim, slot.sample, space)
+                };
+                let Some(view) = resolved.filter(|_| !self.drawn_into(h)) else {
                     let name = name.clone();
                     self.warn_once(
                         WarnKey::NamedPair(
@@ -1946,18 +1953,21 @@ impl UnityRenderer {
                 }));
                 views.push(view);
             } else if slot.integer() {
-                // Integer slots read a float texture's values as their bits, within its size, and
-                // zeros where nothing is bound (as Unity does on OpenGL Core: tests/projects/rtdepth
-                // fmt.*.stencil.uint, fmt.*.globalStencil.uint). The bits are copied before every draw.
+                // Integer slots read stencil views when bound with StencilElement, or integer
+                // textures / bit-copied float values otherwise.
                 let signed = slot.sample == SampleKind::Sint;
                 let texture = self.resources.textures.get(&h);
-                let integer_view = if dim == unbound_shaders::TextureDim::D2Array
+                let integer_view = if stencil_element && !signed && is_2d(dim) {
+                    self.stencil_element_view(h)
+                } else if dim == unbound_shaders::TextureDim::D2Array
                     && texture.is_none()
                     && !depth_element
+                    && !stencil_element
                 {
                     Some(self.integer_array_default(signed, space))
                 } else if !is_2d(dim)
                     || depth_element
+                    || stencil_element
                     || texture.is_some_and(|t| t.layers > 1 || t.volume)
                 {
                     let name = name.clone();
@@ -2078,8 +2088,8 @@ impl UnityRenderer {
                     None => self.texture_or_default(0, default).view_for(space).clone(),
                 };
                 views.push(view);
-            } else if depth_element && !slot.depth() {
-                // A depth element the slot or the texture cannot provide: the slot's default.
+            } else if (depth_element && !slot.depth()) || stencil_element {
+                // A depth or stencil element the slot or the texture cannot provide: the slot's default.
                 samplers.push(self.sampler(key));
                 views.push(match is_2d(dim) {
                     true => self.texture_or_default(0, default).view_for(space).clone(),
