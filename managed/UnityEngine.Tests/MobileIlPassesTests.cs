@@ -73,7 +73,7 @@ public static class MobileProbe
                     PluginDllNames = new List<string>(),
                 });
 
-                Assert.Equal(9, resp.PassesExecuted.Count);
+                Assert.Equal(10, resp.PassesExecuted.Count);
                 Assert.Equal(
                     new[]
                     {
@@ -86,6 +86,7 @@ public static class MobileProbe
                         "WideFloats",
                         "LifetimeChecks",
                         "MissingImplementations",
+                        "GenericInterfaceDelegates",
                     },
                     resp.PassesExecuted);
                 Assert.True(resp.Rewritten >= 1, "expected MobileProbeGame.dll to be rewritten");
@@ -172,7 +173,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(9, defaultResp.PassesExecuted.Count);
+                Assert.Equal(10, defaultResp.PassesExecuted.Count);
                 Assert.True(defaultResp.Rewritten >= 1);
                 Assert.Null(defaultResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(defaultDir, "Unbound.EngineMath.dll")));
@@ -191,7 +192,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(9, controlResp.PassesExecuted.Count);
+                Assert.Equal(10, controlResp.PassesExecuted.Count);
                 Assert.Null(controlResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(controlDir, "Unbound.EngineMath.dll")));
             }
@@ -274,6 +275,102 @@ namespace StalePlugin
             {
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        [Fact]
+        public void GenericInterfaceDelegates_PromotesPrivateGenericInterfaceDelegateTargetsToVirtual()
+        {
+            const string src = @"
+using System;
+
+public class Emitter
+{
+    public event Action<Emitter> Loaded;
+    public void Fire() => Loaded?.Invoke(this);
+}
+
+public interface IBaseRenderer<T> where T : IBaseRenderer<T>
+{
+    int CallCount { get; set; }
+    protected void Register(Emitter e) => CallCount++;
+}
+
+public interface IActorRenderer<T> : IBaseRenderer<T> where T : IActorRenderer<T>
+{
+    Emitter Host { get; }
+    public void Enable() => Host.Loaded += OnLoaded;
+    public void Disable() => Host.Loaded -= OnLoaded;
+    public void DirectCall() => OnLoaded(Host);
+    private void OnLoaded(Emitter e) => Register(e);
+    private void UntouchedHelper() { }
+}
+
+public sealed class Impl : IActorRenderer<Impl>
+{
+    public Emitter Host { get; } = new Emitter();
+    public int CallCount { get; set; }
+}
+
+public static class Harness
+{
+    public static int Run()
+    {
+        var impl = new Impl();
+        IActorRenderer<Impl> r = impl;
+        r.Enable();
+        impl.Host.Fire();
+        r.DirectCall();
+        r.Disable();
+        impl.Host.Fire();
+        return impl.CallCount;
+    }
+}
+";
+            byte[] original = BuildDll("GenericDimDelegateTest", src);
+            byte[] repaired = GenericInterfaceDelegates.Repair(original);
+            Assert.NotSame(original, repaired);
+
+            // Idempotence: running again on repaired image returns the exact same reference.
+            Assert.Same(repaired, GenericInterfaceDelegates.Repair(repaired));
+
+            // Control: clean assembly without generic interfaces stays untouched.
+            byte[] clean = BuildDll("CleanNoDimTest", "public static class C { public static int X() => 1; }");
+            Assert.Same(clean, GenericInterfaceDelegates.Repair(clean));
+
+            using (var mod = ModuleDefinition.ReadModule(new MemoryStream(repaired)))
+            {
+                var iface = mod.GetType("IActorRenderer`1");
+                Assert.NotNull(iface);
+
+                var onLoaded = iface!.Methods.Single(m => m.Name == "OnLoaded");
+                Assert.True(onLoaded.IsVirtual);
+                Assert.True(onLoaded.IsNewSlot);
+                Assert.True(onLoaded.IsFamily);
+
+                var untouched = iface.Methods.Single(m => m.Name == "UntouchedHelper");
+                Assert.False(untouched.IsVirtual);
+                Assert.True(untouched.IsPrivate);
+
+                foreach (string mName in new[] { "Enable", "Disable" })
+                {
+                    var m = iface.Methods.Single(x => x.Name == mName);
+                    Assert.DoesNotContain(m.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Ldftn);
+                    Assert.Contains(m.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Dup);
+                    Assert.Contains(m.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Ldvirtftn);
+                }
+
+                var direct = iface.Methods.Single(x => x.Name == "DirectCall");
+                Assert.Contains(direct.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Callvirt
+                    && i.Operand is MethodReference mr && mr.Name == "OnLoaded");
+            }
+
+            // Runtime execution: subscribe (+1), direct call (+1), unsubscribe (fire -> +0) == 2.
+            UnityEngine.Tests.CollectibleContexts.Use("GenericDimDelegateRun", ctx =>
+            {
+                var asm = ctx.LoadFromStream(new MemoryStream(repaired));
+                var result = (int)asm.GetType("Harness")!.GetMethod("Run")!.Invoke(null, null)!;
+                Assert.Equal(2, result);
+            });
         }
 
         static byte[] BuildDll(string name, string source, params byte[][] references)

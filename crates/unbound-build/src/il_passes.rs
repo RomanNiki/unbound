@@ -22,8 +22,8 @@ pub struct MobileIlRewriteReport {
     pub engine_math_dll: Option<String>,
 }
 
-/// Expected ordered list of all 9 Cecil IL passes executed on mobile assemblies.
-pub const ALL_MOBILE_IL_PASSES: [&str; 9] = [
+/// Expected ordered list of all 10 Cecil IL passes executed on mobile assemblies.
+pub const ALL_MOBILE_IL_PASSES: [&str; 10] = [
     "ModuleNestedTypes",
     "GenericConstraints",
     "AccessChecks",
@@ -33,6 +33,7 @@ pub const ALL_MOBILE_IL_PASSES: [&str; 9] = [
     "WideFloats",
     "LifetimeChecks",
     "MissingImplementations",
+    "GenericInterfaceDelegates",
 ];
 
 /// Runs all 9 Cecil IL passes from `Unbound.Host` on staged game and plugin DLLs under
@@ -92,8 +93,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mobile_il_pass_list_matches_all_nine_desktop_passes() {
-        assert_eq!(ALL_MOBILE_IL_PASSES.len(), 9);
+    fn mobile_il_pass_list_matches_all_mobile_passes() {
+        assert_eq!(ALL_MOBILE_IL_PASSES.len(), 10);
         assert_eq!(
             ALL_MOBILE_IL_PASSES,
             [
@@ -106,6 +107,7 @@ mod tests {
                 "WideFloats",
                 "LifetimeChecks",
                 "MissingImplementations",
+                "GenericInterfaceDelegates",
             ]
         );
     }

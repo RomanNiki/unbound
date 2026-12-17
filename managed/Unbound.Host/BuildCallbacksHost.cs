@@ -667,6 +667,7 @@ public static class BuildCallbacksHost
                 "WideFloats",
                 "LifetimeChecks",
                 "MissingImplementations",
+                "GenericInterfaceDelegates",
             });
 
             var pluginSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -718,6 +719,7 @@ public static class BuildCallbacksHost
                     updated = LifetimeChecks.TryInstrument(updated);
                     if (pluginSet.Contains(fileName))
                         updated = MissingImplementations.Repair(updated);
+                    updated = GenericInterfaceDelegates.Repair(updated);
 
                     if (!ReferenceEquals(updated, original))
                     {
