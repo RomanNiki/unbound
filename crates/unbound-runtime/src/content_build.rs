@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use unbound_assets::bundle::{Bundle, BundleFile, NODE_SERIALIZED};
-use unbound_assets::serialized::{External, SerializedFile, write_serialized_file};
+use unbound_assets::serialized::{
+    External, SerializedFile, documents_with_object_filter, write_serialized_file,
+};
 use unbound_yaml::{Document, Guid, Map, Value};
 
 use crate::state::RuntimeState;
@@ -332,10 +334,17 @@ fn resolve_asset_file(
 
 pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
     let req: InspectAssetRequest = serde_json::from_str(request)?;
+    let req_guid = req.guid.to_ascii_lowercase();
+    if req_guid == BUILTIN_EXTRA_GUID || req_guid == BUILTIN_DEFAULT_GUID {
+        return Ok(serde_json::to_string(&inspect_builtin_resource(
+            &s.unity_data,
+            &req_guid,
+        ))?);
+    }
     let Some((guid, file)) = resolve_asset_file(s, &req.guid, &req.scene_path, &req.file_path)
     else {
         return Ok(serde_json::to_string(&InspectAssetResponse {
-            guid: req.guid.to_ascii_lowercase(),
+            guid: req_guid,
             file_type: 0,
             objects: Vec::new(),
             references: Vec::new(),
@@ -1572,7 +1581,84 @@ fn build_shader_doc(file_id: i64, shader_name: &str) -> Document {
     }
 }
 
-fn load_builtin_shader_docs(
+fn builtin_resource_path(unity_data: &Path, guid: &str) -> Option<PathBuf> {
+    if guid.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID) {
+        Some(unity_data.join("Resources/unity_builtin_extra"))
+    } else if guid.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID) {
+        Some(unity_data.join("Resources/unity default resources"))
+    } else {
+        None
+    }
+}
+
+fn builtin_external_guid(ext: &External) -> String {
+    let lower = ext.path.to_ascii_lowercase();
+    if lower.ends_with("unity_builtin_extra") {
+        BUILTIN_EXTRA_GUID.to_string()
+    } else if lower.ends_with("unity default resources") {
+        BUILTIN_DEFAULT_GUID.to_string()
+    } else {
+        ext.guid_hex()
+    }
+}
+
+fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetResponse {
+    let mut objects = Vec::new();
+    let mut references = Vec::new();
+    let Some(path) = builtin_resource_path(unity_data, guid) else {
+        return InspectAssetResponse {
+            guid: guid.to_string(),
+            file_type: 0,
+            objects,
+            references,
+        };
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return InspectAssetResponse {
+            guid: guid.to_string(),
+            file_type: 0,
+            objects,
+            references,
+        };
+    };
+    let Ok(file) = SerializedFile::parse(&bytes) else {
+        return InspectAssetResponse {
+            guid: guid.to_string(),
+            file_type: 0,
+            objects,
+            references,
+        };
+    };
+    objects.reserve(file.objects.len());
+    for o in &file.objects {
+        objects.push(InspectedObject {
+            local_id: o.path_id,
+            class_id: o.class_id,
+            is_main: false,
+            is_representation: true,
+            script_guid: None,
+            script_local_id: None,
+        });
+    }
+    // Decode only non-shader built-in objects (Materials, Sprites, Textures, etc.) to collect
+    // their internal PPtr dependencies (e.g. `Sprites-Default` -> `Sprites/Default`, `UISprite`
+    // -> its Texture2D) while skipping multi-megabyte compiled shader blobs.
+    if let Ok(docs) =
+        documents_with_object_filter(&bytes, builtin_external_guid, |cid, _| cid != 48)
+    {
+        for doc in &docs {
+            extract_pptr_refs(doc.file_id, guid, &doc.body, &mut references);
+        }
+    }
+    InspectAssetResponse {
+        guid: guid.to_string(),
+        file_type: 0,
+        objects,
+        references,
+    }
+}
+
+fn load_builtin_docs(
     unity_data: &Path,
     guid: &str,
     needed_ids: &HashSet<i64>,
@@ -1581,25 +1667,25 @@ fn load_builtin_shader_docs(
     if needed_ids.is_empty() {
         return out;
     }
-    let rel = if guid.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID) {
-        "Resources/unity_builtin_extra"
-    } else if guid.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID) {
-        "Resources/unity default resources"
-    } else {
+    let Some(path) = builtin_resource_path(unity_data, guid) else {
         return out;
     };
-    let path = unity_data.join(rel);
     let Ok(bytes) = fs::read(&path) else {
         return out;
     };
     let Ok(file) = SerializedFile::parse(&bytes) else {
         return out;
     };
+    let mut has_non_shader = false;
     for object in file
         .objects
         .iter()
-        .filter(|o| o.class_id == 48 && needed_ids.contains(&o.path_id))
+        .filter(|o| needed_ids.contains(&o.path_id))
     {
+        if object.class_id != 48 {
+            has_non_shader = true;
+            continue;
+        }
         let Ok(shader) = file.read(object.path_id) else {
             continue;
         };
@@ -1611,6 +1697,15 @@ fn load_builtin_shader_docs(
             .unwrap_or("");
         if !name.is_empty() {
             out.insert(object.path_id, build_shader_doc(object.path_id, name));
+        }
+    }
+    if has_non_shader
+        && let Ok(docs) = documents_with_object_filter(&bytes, builtin_external_guid, |cid, pid| {
+            cid != 48 && needed_ids.contains(&pid)
+        })
+    {
+        for doc in docs {
+            out.insert(doc.file_id, doc);
         }
     }
     out
@@ -2036,7 +2131,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                 .filter(|o| o.guid.eq_ignore_ascii_case(&guid))
                 .map(|o| o.local_id)
                 .collect();
-            let by_id = load_builtin_shader_docs(&s.unity_data, &guid, &needed_ids);
+            let by_id = load_builtin_docs(&s.unity_data, &guid, &needed_ids);
             if !by_id.is_empty() {
                 loaded_assets.insert(guid, by_id);
             }
@@ -3236,9 +3331,9 @@ mod tests {
     }
 
     #[test]
-    fn load_builtin_shader_docs_reads_shader_names_from_unity_builtin_extra() {
+    fn load_builtin_docs_reads_shaders_materials_textures_and_sprites_from_unity_builtin_extra() {
         let dir = std::env::temp_dir().join(format!(
-            "unbound_content_build_builtin_shaders_{}",
+            "unbound_content_build_builtin_docs_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -3246,86 +3341,197 @@ mod tests {
         fs::create_dir_all(&resources_dir).unwrap();
 
         let std_doc = build_shader_doc(46, "Standard");
-        let cutout_doc = build_shader_doc(10752, "Unlit/Transparent Cutout");
+        let sprites_shader_doc = build_shader_doc(10753, "Sprites/Default");
         let unrequested_shader = build_shader_doc(103, "Skybox/Cubemap");
-        let mat_doc = Document {
+        let sprites_mat_doc = Document {
             class_id: 21,
-            file_id: 10303,
+            file_id: 10754,
             stripped: false,
             type_name: "Material".to_string(),
-            body: Value::Map(Map::from(vec![(
-                "m_Name".to_string(),
-                scalar("Default-Material"),
-            )])),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), scalar("Sprites-Default")),
+                ("m_Shader".to_string(), make_pptr(0, 10753)),
+                ("m_CustomRenderQueue".to_string(), scalar(-1)),
+            ])),
+        };
+        let tex_doc = Document {
+            class_id: 28,
+            file_id: 10904,
+            stripped: false,
+            type_name: "Texture2D".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), scalar("UISprite")),
+                ("m_Width".to_string(), scalar(2)),
+                ("m_Height".to_string(), scalar(2)),
+                ("m_TextureFormat".to_string(), scalar(4)),
+                (
+                    "image data".to_string(),
+                    scalar("ffffffff000000ff00ff00ffff0000ff"),
+                ),
+            ])),
+        };
+        let sprite_doc = Document {
+            class_id: 213,
+            file_id: 10905,
+            stripped: false,
+            type_name: "Sprite".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), scalar("UISprite")),
+                (
+                    "m_RD".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("texture".to_string(), make_pptr(0, 10904)),
+                        (
+                            "m_VertexData".to_string(),
+                            Value::Map(Map::from(vec![(
+                                "m_DataSize".to_string(),
+                                scalar("01020304"),
+                            )])),
+                        ),
+                    ])),
+                ),
+            ])),
         };
         let written = write_serialized_file(
             "6000.0.71f1",
             BUILD_TARGET_ANDROID,
-            &[std_doc, cutout_doc, unrequested_shader, mat_doc],
+            &[
+                std_doc,
+                sprites_shader_doc,
+                unrequested_shader,
+                sprites_mat_doc,
+                tex_doc,
+                sprite_doc,
+            ],
             &[],
         )
         .unwrap();
         fs::write(resources_dir.join("unity_builtin_extra"), &written.bytes).unwrap();
 
-        let needed: HashSet<i64> = [46, 10752, 10303, 99999].into_iter().collect();
-        let loaded = load_builtin_shader_docs(&dir, BUILTIN_EXTRA_GUID, &needed);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[&46].class_id, 48);
-        assert_eq!(
-            loaded[&46].body.get("m_Name").and_then(Value::as_str),
-            Some("Standard")
-        );
-        assert_eq!(loaded[&10752].class_id, 48);
-        assert_eq!(
-            loaded[&10752]
-                .body
-                .get("m_ParsedForm")
-                .and_then(|v| v.get("m_Name"))
-                .and_then(Value::as_str),
-            Some("Unlit/Transparent Cutout")
-        );
-        assert!(!loaded.contains_key(&103));
-        assert!(!loaded.contains_key(&10303));
+        // Inspect discovers internal built-in dependencies (`Sprites-Default` -> `Sprites/Default`,
+        // `UISprite` -> Texture2D `10904`) so SBP packs both into the built-in bundle.
+        let inspected = inspect_builtin_resource(&dir, BUILTIN_EXTRA_GUID);
+        assert!(inspected.references.iter().any(|r| {
+            r.source_local_id == 10754
+                && r.target_guid == BUILTIN_EXTRA_GUID
+                && r.target_local_id == 10753
+        }));
+        assert!(inspected.references.iter().any(|r| {
+            r.source_local_id == 10905
+                && r.target_guid == BUILTIN_EXTRA_GUID
+                && r.target_local_id == 10904
+        }));
 
-        // Round-trip through UnityFS bundle to verify slim_shader preserves built-in shader names.
-        let mut remapped_std = loaded[&46].clone();
-        remapped_std.file_id = 1;
-        let mut remapped_cutout = loaded[&10752].clone();
-        remapped_cutout.file_id = 2;
+        let needed: HashSet<i64> = [46, 10753, 10754, 10904, 10905, 99999]
+            .into_iter()
+            .collect();
+        let loaded = load_builtin_docs(&dir, BUILTIN_EXTRA_GUID, &needed);
+        assert_eq!(loaded.len(), 5);
+        assert_eq!(loaded[&46].class_id, 48);
+        assert_eq!(loaded[&10753].class_id, 48);
+        assert_eq!(loaded[&10754].class_id, 21);
+        assert_eq!(loaded[&10904].class_id, 28);
+        assert_eq!(loaded[&10905].class_id, 213);
+        assert!(!loaded.contains_key(&103));
+
+        // Remap internal built-in references and round-trip through a UnityFS bundle.
+        let mut ref_map: HashMap<(String, i64), (String, i64)> = HashMap::new();
+        ref_map.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 10753),
+            ("CAB-builtin".into(), 10),
+        );
+        ref_map.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 10754),
+            ("CAB-builtin".into(), 11),
+        );
+        ref_map.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 10904),
+            ("CAB-builtin".into(), 12),
+        );
+        ref_map.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 10905),
+            ("CAB-builtin".into(), 13),
+        );
+        let empty_scripts = HashMap::new();
+        let mut remap = RemapContext {
+            owner_guid: BUILTIN_EXTRA_GUID.to_string(),
+            local_internal_name: "CAB-builtin",
+            ref_map: &ref_map,
+            external_index: HashMap::new(),
+            externals: Vec::new(),
+            synth_scripts: HashMap::new(),
+            synth_script_docs: Vec::new(),
+            next_synth_id: -1000,
+            used_path_ids: HashSet::new(),
+            scripts_meta: &empty_scripts,
+        };
+        let mut docs_out = Vec::new();
+        for (orig_id, ser_idx) in [(10753, 10), (10754, 11), (10904, 12), (10905, 13)] {
+            let mut d = loaded[&orig_id].clone();
+            d.file_id = ser_idx;
+            remap.remap_value(&mut d.body);
+            docs_out.push(d);
+        }
         let bundled_sf = write_serialized_file(
             "6000.0.71f1",
             BUILD_TARGET_ANDROID,
-            &[remapped_std, remapped_cutout],
-            &[],
+            &docs_out,
+            &remap.externals,
         )
         .unwrap();
         let bundle = Bundle {
             unity_version: "6000.0.71f1".to_string(),
             files: vec![BundleFile {
-                path: "CAB-builtin-shaders".to_string(),
+                path: "CAB-builtin".to_string(),
                 flags: NODE_SERIALIZED,
                 data: bundled_sf.bytes,
             }],
         };
         let (packed, crc) = bundle.write_with_compression(2, false).unwrap();
         let archive = unbound_assets::bundle::Archive::open_slice(&packed, crc).unwrap();
-        let decoded = archive.documents("CAB-builtin-shaders").unwrap();
-        let names: Vec<(i32, i64, Option<&str>)> = decoded
-            .iter()
-            .map(|d| {
-                (
-                    d.class_id,
-                    d.file_id,
-                    d.body.get("m_Name").and_then(Value::as_str),
-                )
-            })
-            .collect();
+        let decoded = archive.documents("CAB-builtin").unwrap();
+        let by_id: HashMap<i64, &Document> = decoded.iter().map(|d| (d.file_id, d)).collect();
+        assert_eq!(by_id[&10].class_id, 48);
         assert_eq!(
-            names,
-            vec![
-                (48, 1, Some("Standard")),
-                (48, 2, Some("Unlit/Transparent Cutout")),
-            ]
+            by_id[&10].body.get("m_Name").and_then(Value::as_str),
+            Some("Sprites/Default")
+        );
+        assert_eq!(by_id[&11].class_id, 21);
+        assert_eq!(
+            by_id[&11].body.get("m_Name").and_then(Value::as_str),
+            Some("Sprites-Default")
+        );
+        assert_eq!(
+            by_id[&11]
+                .body
+                .get("m_Shader")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("10")
+        );
+        assert_eq!(by_id[&12].class_id, 28);
+        assert_eq!(
+            by_id[&12].body.get("image data").and_then(Value::as_str),
+            Some("ffffffff000000ff00ff00ffff0000ff")
+        );
+        assert_eq!(by_id[&13].class_id, 213);
+        assert_eq!(
+            by_id[&13]
+                .body
+                .get("m_RD")
+                .and_then(|v| v.get("texture"))
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("12")
+        );
+        assert_eq!(
+            by_id[&13]
+                .body
+                .get("m_RD")
+                .and_then(|v| v.get("m_VertexData"))
+                .and_then(|v| v.get("_typelessdata"))
+                .and_then(Value::as_str),
+            Some("01020304")
         );
 
         let _ = fs::remove_dir_all(&dir);
