@@ -1916,54 +1916,52 @@ pub unsafe extern "C" fn unbound_android_call(
                 #[serde(default)]
                 eac16: bool,
             }
-            let decoded: anyhow::Result<Vec<u8>> = serde_json::from_str::<DecodeBlocksReq>(
-                &req_str,
-            )
-            .map_err(anyhow::Error::from)
-            .and_then(|r| {
-                let blocks = crate::bundles::decode_base64(&r.data)?;
-                if r.floats {
-                    anyhow::bail!(
-                        "unsupported Android float block texture decode for format {} ({}x{})",
-                        r.format,
-                        r.width,
-                        r.height
-                    );
-                }
-                if r.eac16 {
-                    let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
-                    unbound_bundle::bundle::decode_eac_norm_rgba_f32(
-                        r.format,
-                        &blocks,
-                        r.width as usize,
-                        r.height as usize,
-                        measured,
-                    )
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "failed decoding eac16 block format {} ({}x{})",
-                            r.format,
-                            r.width,
-                            r.height
-                        )
-                    })
-                } else {
-                    unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
-                        r.format,
-                        &blocks,
-                        r.width as usize,
-                        r.height as usize,
-                    )
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "failed decoding block format {} ({}x{})",
-                            r.format,
-                            r.width,
-                            r.height
-                        )
-                    })
-                }
-            });
+            let decoded: anyhow::Result<Vec<u8>> =
+                serde_json::from_str::<DecodeBlocksReq>(&req_str)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| {
+                        let blocks = crate::bundles::decode_base64(&r.data)?;
+                        if r.floats {
+                            unbound_bundle::bundle::decode_unity_blocks_to_rgba_f32(
+                                r.format,
+                                &blocks,
+                                r.width as usize,
+                                r.height as usize,
+                            )
+                        } else if r.eac16 {
+                            let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
+                            unbound_bundle::bundle::decode_eac_norm_rgba_f32(
+                                r.format,
+                                &blocks,
+                                r.width as usize,
+                                r.height as usize,
+                                measured,
+                            )
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "failed decoding eac16 block format {} ({}x{})",
+                                    r.format,
+                                    r.width,
+                                    r.height
+                                )
+                            })
+                        } else {
+                            unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+                                r.format,
+                                &blocks,
+                                r.width as usize,
+                                r.height as usize,
+                            )
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "failed decoding block format {} ({}x{})",
+                                    r.format,
+                                    r.width,
+                                    r.height
+                                )
+                            })
+                        }
+                    });
             match decoded {
                 Ok(rgba) => {
                     let reply = serde_json::json!({
@@ -2323,6 +2321,13 @@ pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
             width as usize,
             height as usize,
         ),
+        1 => unbound_bundle::bundle::decode_unity_blocks_to_rgba_f32(
+            format,
+            slice,
+            width as usize,
+            height as usize,
+        )
+        .ok(),
         2 => {
             let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
             unbound_bundle::bundle::decode_eac_norm_rgba_f32(

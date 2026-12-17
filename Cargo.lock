@@ -5778,6 +5778,7 @@ dependencies = [
  "tracing-subscriber",
  "unbound-assets",
  "unbound-audio",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-graphics",
  "unbound-plugin-api",

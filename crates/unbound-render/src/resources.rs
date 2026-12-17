@@ -1729,11 +1729,14 @@ fn decode_blocks(t: &owned::Texture) -> owned::Texture {
     }
 }
 
-/// Lightweight mobile block-compressed texture fallback using `texture2ddecoder` directly (no
-/// `unbound-assets` dependency). Handles ASTC, ETC1/ETC2/EAC, and BC1/BC3/BC4/BC5/BC7.
-#[cfg(not(feature = "desktop"))]
-fn decode_blocks(t: &owned::Texture) -> owned::Texture {
-    fn block_dims_bytes(code: i32) -> (u32, u32, usize) {
+/// Lightweight mobile block-compressed texture fallback using `texture2ddecoder` +
+/// `unbound-bundle` pure-Rust BC6H and ASTC HDR decoders (no `unbound-assets` C++ dependency).
+/// Preserves HDR float values (`> 1.0`) for BC6H and ASTC_HDR in `texture_format::RGBA_HALF`
+/// and fails loudly with explicit diagnostics on malformed blocks or unknown formats instead of
+/// silently zero-filling.
+#[allow(dead_code)]
+pub(crate) fn decode_blocks_mobile(t: &owned::Texture) -> anyhow::Result<owned::Texture> {
+    fn block_dims_bytes(code: i32) -> anyhow::Result<(u32, u32, usize)> {
         if let Some(u) = texture_format::astc_unity(code) {
             let (bw, bh) = match u {
                 48 | 54 | 66 => (4, 4),
@@ -1741,43 +1744,90 @@ fn decode_blocks(t: &owned::Texture) -> owned::Texture {
                 50 | 56 | 68 => (6, 6),
                 51 | 57 | 69 => (8, 8),
                 52 | 58 | 70 => (10, 10),
-                _ => (12, 12),
+                53 | 59 | 71 => (12, 12),
+                _ => anyhow::bail!("unsupported ASTC Unity format {u} (packet code {code})"),
             };
-            return (bw, bh, 16);
+            return Ok((bw, bh, 16));
         }
         if let Some(u) = texture_format::etc_unity(code) {
             let bytes = match u {
                 34 | 45 | 46 | 41 | 42 => 8,
-                _ => 16,
+                47 | 43 | 44 => 16,
+                _ => anyhow::bail!("unsupported ETC Unity format {u} (packet code {code})"),
             };
-            return (4, 4, bytes);
+            return Ok((4, 4, bytes));
         }
         match code {
-            texture_format::BC1_COLOR | texture_format::BC1_DATA | texture_format::BC4 => (4, 4, 8),
-            _ => (4, 4, 16),
+            texture_format::BC1_COLOR | texture_format::BC1_DATA | texture_format::BC4 => {
+                Ok((4, 4, 8))
+            }
+            texture_format::BC3_COLOR
+            | texture_format::BC3_DATA
+            | texture_format::BC5
+            | texture_format::BC6H
+            | texture_format::BC7_COLOR
+            | texture_format::BC7_DATA => Ok((4, 4, 16)),
+            other => anyhow::bail!("unsupported compressed texture packet format code {other}"),
         }
     }
 
-    let (bw, bh, bpb) = block_dims_bytes(t.format);
+    let is_astc_hdr = texture_format::astc_unity(t.format).is_some_and(|u| (66..=71).contains(&u));
+    let is_hdr = t.format == texture_format::BC6H || is_astc_hdr;
+    let (bw, bh, bpb) = block_dims_bytes(t.format)?;
     let (width, height) = (t.width.max(1) as u32, t.height.max(1) as u32);
     let mut data = Vec::new();
     let mut offset = 0usize;
-    'faces: for _ in 0..packet_images(t) {
-        for level in 0..t.mip_count.max(1) as u32 {
+    let images = packet_images(t);
+    let mips = t.mip_count.max(1) as u32;
+
+    for image in 0..images {
+        for level in 0..mips {
             let (w, h) = ((width >> level).max(1), (height >> level).max(1));
             let depth = if t.dimension == 3 {
                 (t.layers.max(1) as u32 >> level).max(1)
             } else {
                 1
             };
-            let len = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * bpb;
-            for _ in 0..depth {
-                let Some(blocks) = t.data.get(offset..offset + len) else {
-                    break 'faces;
-                };
+            let len = (w.div_ceil(bw) as usize)
+                .checked_mul(h.div_ceil(bh) as usize)
+                .and_then(|n| n.checked_mul(bpb))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "compressed texture size overflow for format {} ({w}x{h})",
+                        t.format
+                    )
+                })?;
+            for slice in 0..depth {
+                let blocks = t.data.get(offset..offset + len).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "truncated compressed texture payload for format {} at image {image} mip {level} slice {slice} (need {len} bytes at offset {offset}, total {})",
+                        t.format,
+                        t.data.len()
+                    )
+                })?;
                 offset += len;
+
+                if t.format == texture_format::BC6H {
+                    let f32s = unbound_bundle::bundle::decode_bc6h_to_rgba_f32(
+                        blocks, w as usize, h as usize, false,
+                    )?;
+                    data.extend_from_slice(&f32s);
+                    continue;
+                }
+                if is_astc_hdr {
+                    let f32s = unbound_bundle::astc_hdr::decode_astc_hdr_to_rgba_f32(
+                        blocks,
+                        w as usize,
+                        h as usize,
+                        bw as usize,
+                        bh as usize,
+                    )?;
+                    data.extend_from_slice(&f32s);
+                    continue;
+                }
+
                 let mut bgra = vec![0u32; (w * h) as usize];
-                let ok = if texture_format::astc_unity(t.format).is_some() {
+                let res = if texture_format::astc_unity(t.format).is_some() {
                     texture2ddecoder::decode_astc(
                         blocks,
                         w as usize,
@@ -1786,86 +1836,113 @@ fn decode_blocks(t: &owned::Texture) -> owned::Texture {
                         bh as usize,
                         &mut bgra,
                     )
-                    .is_ok()
                 } else if let Some(u) = texture_format::etc_unity(t.format) {
                     match u {
                         34 => {
                             texture2ddecoder::decode_etc1(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
                         45 => texture2ddecoder::decode_etc2_rgb(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
+                        ),
                         46 => texture2ddecoder::decode_etc2_rgba1(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
+                        ),
                         47 => texture2ddecoder::decode_etc2_rgba8(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
+                        ),
                         41 => {
                             texture2ddecoder::decode_eacr(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
                         42 => texture2ddecoder::decode_eacr_signed(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
+                        ),
                         43 => texture2ddecoder::decode_eacrg(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
-                        _ => texture2ddecoder::decode_eacrg_signed(
+                        ),
+                        44 => texture2ddecoder::decode_eacrg_signed(
                             blocks, w as usize, h as usize, &mut bgra,
-                        )
-                        .is_ok(),
+                        ),
+                        other => anyhow::bail!("unsupported ETC Unity format {other}"),
                     }
                 } else {
                     match t.format {
                         texture_format::BC1_COLOR | texture_format::BC1_DATA => {
                             texture2ddecoder::decode_bc1(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
                         texture_format::BC3_COLOR | texture_format::BC3_DATA => {
                             texture2ddecoder::decode_bc3(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
                         texture_format::BC4 => {
                             texture2ddecoder::decode_bc4(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
                         texture_format::BC5 => {
                             texture2ddecoder::decode_bc5(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
-                        _ => {
+                        texture_format::BC7_COLOR | texture_format::BC7_DATA => {
                             texture2ddecoder::decode_bc7(blocks, w as usize, h as usize, &mut bgra)
-                                .is_ok()
                         }
+                        other => anyhow::bail!("unsupported compressed texture format {other}"),
                     }
                 };
-                if ok {
-                    data.reserve((w * h * 4) as usize);
-                    for px in bgra {
-                        let [b, g, r, a] = px.to_le_bytes();
-                        data.extend_from_slice(&[r, g, b, a]);
-                    }
-                } else {
-                    data.resize(data.len() + (w * h * 4) as usize, 0);
+                if let Err(err) = res {
+                    anyhow::bail!(
+                        "failed decoding compressed texture format {} ({w}x{h}) at image {image} mip {level} slice {slice}: {err}",
+                        t.format
+                    );
+                }
+                data.reserve((w * h * 4) as usize);
+                for px in bgra {
+                    let [b, g, r, a] = px.to_le_bytes();
+                    data.extend_from_slice(&[r, g, b, a]);
                 }
             }
         }
     }
-    owned::Texture {
-        format: if texture_format::block_color(t.format) {
+
+    Ok(owned::Texture {
+        format: if is_hdr {
+            texture_format::RGBA_HALF
+        } else if texture_format::block_color(t.format) {
             texture_format::SRGB_RGBA8
         } else {
             texture_format::LINEAR_RGBA8
         },
         data,
         ..t.clone()
+    })
+}
+
+#[cfg(not(feature = "desktop"))]
+fn decode_blocks(t: &owned::Texture) -> owned::Texture {
+    match decode_blocks_mobile(t) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            tracing::error!(
+                "mobile block texture decode failed (format={}, {}x{}, mips={}, layers={}): {err:#}",
+                t.format,
+                t.width,
+                t.height,
+                t.mip_count,
+                t.layers
+            );
+            report_fallback(
+                t.format,
+                &FormatFallback::Unsupported(format!(
+                    "mobile block texture decode failed: {err:#}"
+                )),
+            );
+            // Return an explicit 1x1 diagnostic magenta pixel instead of silently zero-filling.
+            owned::Texture {
+                width: 1,
+                height: 1,
+                mip_count: 1,
+                layers: 1,
+                dimension: 2,
+                format: texture_format::LINEAR_RGBA8,
+                data: vec![0xFF, 0x00, 0xFF, 0xFF],
+                ..t.clone()
+            }
+        }
     }
 }
 
@@ -3761,6 +3838,160 @@ mod tests {
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
         assert_eq!(pixels, [1.5, 2.25, 3.5, 0.5].repeat(6));
+    }
+
+    #[test]
+    fn mobile_decode_blocks_preserves_bc6h_and_astc_hdr_and_rejects_malformed() {
+        // 1) ASTC_HDR void-extent block (radiance > 1.0) decodes to RGBA_HALF (4×f32/texel).
+        let astc_hdr = owned::Texture {
+            width: 3,
+            height: 2,
+            format: texture_format::ASTC_HDR_FIRST + 2, // ASTC_HDR_6x6
+            mip_count: 1,
+            data: vec![
+                0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3e, 0x80, 0x40, 0x00, 0x43,
+                0x00, 0x38,
+            ],
+            ..owned::Texture::default()
+        };
+        let dec_astc = decode_blocks_mobile(&astc_hdr).expect("ASTC_HDR decode");
+        assert_eq!(dec_astc.format, texture_format::RGBA_HALF);
+        let astc_px: Vec<f32> = dec_astc
+            .data
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(astc_px, [1.5, 2.25, 3.5, 0.5].repeat(6));
+
+        // 2) BC6H unsigned HDR block (Mode 11 = 0b00011, 1-subset 10-bit endpoints) encoding
+        //    ~(4.0, 2.0, 0.5) must decode to RGBA_HALF preserving HDR values > 1.0 (not misrouted to BC7!).
+        let bc6h_bits: u128 = 0x03u128
+            | (561u128 << 5)   // R0 ≈ 4.0
+            | (528u128 << 15)  // G0 ≈ 2.0
+            | (462u128 << 25)  // B0 ≈ 0.5
+            | (561u128 << 35)  // R1 ≈ 4.0
+            | (528u128 << 45)  // G1 ≈ 2.0
+            | (462u128 << 55); // B1 ≈ 0.5
+        let bc6h_blocks = bc6h_bits.to_le_bytes().to_vec();
+        let bc6h_tex = owned::Texture {
+            width: 4,
+            height: 4,
+            format: texture_format::BC6H,
+            mip_count: 1,
+            data: bc6h_blocks.clone(),
+            ..owned::Texture::default()
+        };
+        let dec_bc6h = decode_blocks_mobile(&bc6h_tex).expect("BC6H decode");
+        assert_eq!(dec_bc6h.format, texture_format::RGBA_HALF);
+        let r = f32::from_le_bytes(dec_bc6h.data[0..4].try_into().unwrap());
+        let g = f32::from_le_bytes(dec_bc6h.data[4..8].try_into().unwrap());
+        let b = f32::from_le_bytes(dec_bc6h.data[8..12].try_into().unwrap());
+        let a = f32::from_le_bytes(dec_bc6h.data[12..16].try_into().unwrap());
+        assert!(
+            (r - 4.0).abs() < 0.15 && (g - 2.0).abs() < 0.1 && (b - 0.5).abs() < 0.05,
+            "BC6H HDR decode mismatch: ({r}, {g}, {b}, {a})"
+        );
+        assert_eq!(a, 1.0);
+
+        // Signed BC6H control via shared unbound-bundle decoder (must decode negative/signed endpoints).
+        let signed_bc6h_bits: u128 = 0x03u128
+            | (0x380u128 << 5)  // negative signed 10-bit R0
+            | (0x100u128 << 15) // positive signed 10-bit G0
+            | (0x080u128 << 25) // positive signed 10-bit B0
+            | (0x380u128 << 35)
+            | (0x100u128 << 45)
+            | (0x080u128 << 55);
+        let signed_f32 = unbound_bundle::bundle::decode_bc6h_to_rgba_f32(
+            &signed_bc6h_bits.to_le_bytes(),
+            4,
+            4,
+            true,
+        )
+        .expect("signed BC6H decode");
+        let sr = f32::from_le_bytes(signed_f32[0..4].try_into().unwrap());
+        assert!(sr < 0.0, "signed BC6H red={sr} should be negative");
+
+        #[cfg(feature = "desktop")]
+        {
+            // Non-void-extent ASTC_HDR block compressed by astcenc (gradient > 1.0):
+            let mut grad_hdr = Vec::with_capacity(4 * 4 * 4);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let t = (x + y * 4) as f32 / 15.0;
+                    grad_hdr.extend_from_slice(&[1.0 + t * 5.0, 0.5 + t * 2.0, 0.25, 1.0]);
+                }
+            }
+            let grad_bytes: Vec<u8> = grad_hdr.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let astc_blocks = unbound_assets::texture::compress_level(
+                unbound_assets::texture::BlockFormat::AstcHdr4x4,
+                &grad_bytes,
+                4,
+                4,
+            );
+            let astc_grad = owned::Texture {
+                width: 4,
+                height: 4,
+                format: texture_format::ASTC_HDR_FIRST,
+                mip_count: 1,
+                data: astc_blocks,
+                ..owned::Texture::default()
+            };
+            let dec_grad = decode_blocks_mobile(&astc_grad).expect("ASTC_HDR gradient decode");
+            assert_eq!(dec_grad.format, texture_format::RGBA_HALF);
+            let r_hi = f32::from_le_bytes(dec_grad.data[15 * 16..15 * 16 + 4].try_into().unwrap());
+            assert!(
+                r_hi > 4.0,
+                "ASTC_HDR gradient max red={r_hi} should exceed 4.0"
+            );
+        }
+
+        // 3) BC7 LDR block (mode 6 constant color) decodes to SRGB_RGBA8 cleanly.
+        let bc7_block: Vec<u8> = vec![
+            0x40, 0xFE, 0xFF, 0x80, 0x40, 0x20, 0x10, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let bc7_tex = owned::Texture {
+            width: 4,
+            height: 4,
+            format: texture_format::BC7_COLOR,
+            mip_count: 1,
+            data: bc7_block,
+            ..owned::Texture::default()
+        };
+        let dec_bc7 = decode_blocks_mobile(&bc7_tex).expect("BC7 decode");
+        assert_eq!(dec_bc7.format, texture_format::SRGB_RGBA8);
+        assert_eq!(dec_bc7.data.len(), 4 * 4 * 4);
+
+        // 4) Malformed/truncated blocks and unknown format codes must fail loudly (never silent black).
+        let truncated_bc6h = owned::Texture {
+            width: 4,
+            height: 4,
+            format: texture_format::BC6H,
+            mip_count: 1,
+            data: vec![0u8; 4],
+            ..owned::Texture::default()
+        };
+        assert!(decode_blocks_mobile(&truncated_bc6h).is_err());
+
+        let bad_astc_hdr = owned::Texture {
+            width: 4,
+            height: 4,
+            format: texture_format::ASTC_HDR_FIRST,
+            mip_count: 1,
+            data: vec![0u8; 16], // reserved R=0 block mode
+            ..owned::Texture::default()
+        };
+        assert!(decode_blocks_mobile(&bad_astc_hdr).is_err());
+
+        let unknown_fmt = owned::Texture {
+            width: 4,
+            height: 4,
+            format: 999,
+            mip_count: 1,
+            data: vec![0u8; 16],
+            ..owned::Texture::default()
+        };
+        assert!(decode_blocks_mobile(&unknown_fmt).is_err());
     }
 
     /// Block-compressed imports keep their format (render targets never are), and a device
