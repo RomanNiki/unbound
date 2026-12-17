@@ -3996,3 +3996,101 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn downscaled_hdr_panorama_cubemap_preserves_subtexel_peak_energy() {
+    // 512x256 LatLong panorama (natural face size = 256) with a dim sky (0.2) and a small 4x4 HDR
+    // sun (1000.0) placed between direct 32x32 sample points. Downscaling to maxTextureSize 32
+    // must project at natural face resolution and filter down so the sun's energy is preserved.
+    let (w, h) = (512u32, 256u32);
+    let mut raw = vec![0.2f32; (w * h * 4) as usize];
+    for p in raw.chunks_exact_mut(4) {
+        p[3] = 1.0;
+    }
+    // Place the 4x4 sun disk near +Z/+Y (u ~ 0.506 -> x in 258..262, y in 66..70), which falls
+    // strictly between the sparse 32x32 direct bilinear sample coordinates.
+    for y in 66..70u32 {
+        for x in 258..262u32 {
+            let off = ((y * w + x) * 4) as usize;
+            raw[off] = 1000.0;
+            raw[off + 1] = 900.0;
+            raw[off + 2] = 800.0;
+        }
+    }
+    let mut exr = Vec::new();
+    image::DynamicImage::ImageRgba32F(image::Rgba32FImage::from_raw(w, h, raw).unwrap())
+        .write_to(
+            &mut std::io::Cursor::new(&mut exr),
+            image::ImageFormat::OpenExr,
+        )
+        .unwrap();
+
+    let meta_32 = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureShape: 2\n\
+         \x20 generateCubemap: 6\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - serializedVersion: 4\n\
+         \x20   buildTarget: DefaultTexturePlatform\n\
+         \x20   maxTextureSize: 32\n\
+         \x20   resizeAlgorithm: 0\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 0\n",
+    )
+    .unwrap();
+    let importer = TextureImporter {
+        compress: false,
+        ..TextureImporter::default()
+    };
+    let tex32 = importer
+        .import(Path::new("SunSky.exr"), &exr, &meta_32)
+        .unwrap();
+    assert_eq!(tex32.width, 32);
+    assert_eq!(tex32.height, 32);
+    let max_r_32 = tex32
+        .mips
+        .iter()
+        .flat_map(|m| m.data.chunks_exact(16))
+        .map(|px| f32::from_le_bytes(px[..4].try_into().unwrap()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_r_32 > 5.0,
+        "downscaled 32x32 panorama cubemap lost sub-texel HDR sun peak (max_r={max_r_32})"
+    );
+
+    // Control: when maxTextureSize >= natural face size (256), direct projection is used and
+    // preserves full peak radiance.
+    let meta_256 = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureShape: 2\n\
+         \x20 generateCubemap: 6\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - serializedVersion: 4\n\
+         \x20   buildTarget: DefaultTexturePlatform\n\
+         \x20   maxTextureSize: 256\n\
+         \x20   resizeAlgorithm: 0\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 0\n",
+    )
+    .unwrap();
+    let tex256 = importer
+        .import(Path::new("SunSky.exr"), &exr, &meta_256)
+        .unwrap();
+    assert_eq!(tex256.width, 256);
+    let max_r_256 = tex256
+        .mips
+        .iter()
+        .flat_map(|m| m.data.chunks_exact(16))
+        .map(|px| f32::from_le_bytes(px[..4].try_into().unwrap()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_r_256 > 500.0,
+        "full-size 256x256 panorama cubemap should retain HDR sun peak (max_r={max_r_256})"
+    );
+}

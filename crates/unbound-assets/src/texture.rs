@@ -2382,7 +2382,9 @@ impl Importer for TextureImporter {
     //     desktop rendering bypasses that skip CPU ASTC/ETC2 encode->decode round-trips.
     // 69: desktop mobile compression bypass also skips CPU BC7 encoding on unsupported mobile
     //     storage fallbacks (such as automatic NPOT ETC_RGB4).
-    const VERSION: u32 = 70;
+    // 71: downscaled LatLong/SphereMap cubemaps project at natural face size before resizing to
+    //     maxTextureSize so sub-texel HDR peaks (such as solar disks) are filtered instead of missed.
+    const VERSION: u32 = 71;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
@@ -3400,6 +3402,11 @@ fn cube_convolves(image: &Image, settings: &TextureSettings) -> Result<bool> {
     Ok(cube_size(image, settings, layout).2 > 1)
 }
 
+/// Upper bound on the intermediate face size when projecting a LatLong or SphereMap cubemap prior
+/// to downscaling to `maxTextureSize`, bounding peak single-face RAM (256 MiB for RGBA32F) on
+/// extreme panoramas while covering 4K/8K HDRIs at full native face resolution.
+const MAX_PROJECTED_CUBEMAP_FACE: u32 = 4096;
+
 /// A cubemap: its faces cut from (or projected out of) the image, scaled as a texture of the
 /// face size would be, each with its mips (glossy-convolved when `cubemapConvolution` says so).
 fn import_cubemap(
@@ -3409,19 +3416,39 @@ fn import_cubemap(
     original: (u32, u32),
 ) -> Result<ImportedTexture> {
     let layout = cubemap::layout(image.width, image.height, settings.cubemap_layout)?;
-    let (_, size, levels) = cube_size(&image, &settings, layout);
+    let (face, size, levels) = cube_size(&image, &settings, layout);
     let convolve = convolves(&settings) && levels > 1;
     // A gamma project's convolved HDR cube is gamma-encoded after the convolution (the others
     // were before their faces were cut, import_texture).
     let gamma = settings.gamma_hdr && image.format == TextureFormat::Rgba32F;
-    let mut faces = cubemap::faces(&image, layout, size);
+    let natural = face.max(1).next_power_of_two();
+    let faces = if matches!(
+        layout,
+        cubemap::Layout::LatLong | cubemap::Layout::SphereMap
+    ) && size < natural
+    {
+        // Project at the natural face size one face at a time and resize down to `size` so
+        // sub-texel HDR features (e.g. a bright sun disk in a 4K panorama downscaled to 32x32)
+        // are filtered into the cubemap instead of skipped by sparse point sampling (matches the
+        // Unity 6000.0.71f1 Editor).
+        let proj_size = natural.min(MAX_PROJECTED_CUBEMAP_FACE).max(size);
+        (0..6)
+            .map(|fi| {
+                let projected = cubemap::project_face(&image, layout, fi, proj_size);
+                projected.resize(size, size, settings.resize_algorithm)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let mut faces = cubemap::faces(&image, layout, size);
+        if faces[0].width != size {
+            faces = faces
+                .into_iter()
+                .map(|f| f.resize(size, size, settings.resize_algorithm))
+                .collect::<Result<_>>()?;
+        }
+        faces
+    };
     drop(image);
-    if faces[0].width != size {
-        faces = faces
-            .into_iter()
-            .map(|f| f.resize(size, size, settings.resize_algorithm))
-            .collect::<Result<_>>()?;
-    }
     let has_alpha = faces.iter().any(Image::has_alpha);
     let srgb = settings.srgb;
     let chains: Vec<Vec<Image>> = if convolve {

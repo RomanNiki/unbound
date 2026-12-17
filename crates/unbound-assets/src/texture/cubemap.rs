@@ -239,6 +239,17 @@ pub(super) fn faces(image: &Image, layout: Layout, size: u32) -> Vec<Image> {
     }
 }
 
+/// Projects a single face (`0..6`) of a [`Layout::LatLong`] or [`Layout::SphereMap`] image at
+/// `size` texels square, allowing callers that downscale to `maxTextureSize` to resize and drop
+/// each face in turn rather than holding all six full-resolution faces in memory at once.
+pub(super) fn project_face(image: &Image, layout: Layout, face: usize, size: u32) -> Image {
+    match layout {
+        Layout::LatLong => project(image, face, size, panorama),
+        Layout::SphereMap => project(image, face, size, sphere_map),
+        _ => unreachable!("project_face is only valid for LatLong and SphereMap layouts"),
+    }
+}
+
 /// The direction through a face texel's center, `s`, `t` from the face's top-left.
 pub(super) fn direction(face: usize, s: f32, t: f32) -> [f32; 3] {
     let (sc, tc) = (2.0 * s - 1.0, 2.0 * t - 1.0);
