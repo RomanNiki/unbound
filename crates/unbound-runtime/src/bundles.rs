@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use unbound_assets::bundle::Archive;
+use unbound_assets::bundle::{Archive, OpenBundle, parse_documents_key};
 
-fn bundles() -> &'static Mutex<HashMap<u64, Arc<Archive>>> {
-    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Archive>>>> = OnceLock::new();
+fn bundles() -> &'static Mutex<HashMap<u64, Arc<OpenBundle>>> {
+    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<OpenBundle>>>> = OnceLock::new();
     BUNDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -36,7 +36,10 @@ fn register_archive(archive: Archive) -> String {
         .collect();
     let id = next_id();
     let version = archive.unity_version.clone();
-    bundles().lock().unwrap().insert(id, Arc::new(archive));
+    bundles()
+        .lock()
+        .unwrap()
+        .insert(id, Arc::new(OpenBundle::new(archive)));
     json!({ "id": id, "files": files, "unityVersion": version }).to_string()
 }
 
@@ -66,42 +69,18 @@ pub fn close(id: u64) {
 /// The documents of a serialized file of a loaded archive, encoded for the managed side.
 /// Prefixing `key` with `header:` decodes only `AssetBundle` (142) and `MonoScript` (115)
 /// objects so opening an archive does not eagerly decode every asset payload; prefixing with
-/// `ids:` and suffixing `#id1,id2,...` decodes only those `path_id` objects.
+/// `ids:` and suffixing `#id1,id2,...` decodes only those `path_id` objects; prefixing with
+/// `closure:` and suffixing `#seed1,seed2,...[|skip1,skip2,...]` decodes the transitive local
+/// PPtr closure reachable from `seeds` without touching unrelated assets in the archive.
 pub fn documents(key: &str) -> Result<Vec<u8>> {
-    enum Mode {
-        Full,
-        Header,
-        Ids(Vec<i64>),
-    }
-    let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
-        (Mode::Header, rest)
-    } else if let Some(rest) = key.strip_prefix("ids:") {
-        let (target, ids_str) = rest
-            .rsplit_once('#')
-            .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
-        let mut ids = Vec::new();
-        for part in ids_str.split(',').filter(|s| !s.is_empty()) {
-            ids.push(part.parse::<i64>().context("bad bundle object path_id")?);
-        }
-        (Mode::Ids(ids), target)
-    } else {
-        (Mode::Full, key)
-    };
-    let (id, file) = rest
-        .split_once('/')
-        .context("a bundle document key is bundle:<id>/<file>")?;
-    let id: u64 = id.parse().context("a bundle id is a number")?;
+    let (id, file, mode) = parse_documents_key(key)?;
     let bundle = bundles()
         .lock()
         .unwrap()
         .get(&id)
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
-    let docs = match mode {
-        Mode::Header => bundle.header_documents(file)?,
-        Mode::Ids(ids) => bundle.documents_for_ids(file, &ids)?,
-        Mode::Full => bundle.documents(file)?,
-    };
+    let docs = bundle.documents_for_request(file, mode, false)?;
     Ok(unbound_scene::encode_documents(&docs))
 }
 
@@ -126,6 +105,7 @@ pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
     let bytes = bundle
+        .archive
         .stream(stream, offset.parse()?, size.parse()?)
         .with_context(|| {
             format!("the bundle has no audio data at {stream}:{offset} ({size} bytes)")
@@ -164,7 +144,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|b| b.nodes.iter().any(|f| names.contains(&f.path)))
+                .filter(|b| b.archive.nodes.iter().any(|f| names.contains(&f.path)))
                 .count()
         };
         assert_eq!(loaded(), 0);
@@ -188,14 +168,14 @@ mod tests {
         let id = next_id();
         bundles().lock().unwrap().insert(
             id,
-            Arc::new(Archive::from_bundle(Bundle {
+            Arc::new(OpenBundle::new(Archive::from_bundle(Bundle {
                 unity_version: "6000.0.71f1".to_string(),
                 files: vec![unbound_assets::bundle::BundleFile {
                     path: "tracker.resS".to_string(),
                     flags: 0,
                     data: xm,
                 }],
-            })),
+            }))),
         );
         let result = audio(&format!("bundle:{id}/tracker.resS:0:{len}:0"));
         close(id);

@@ -153,6 +153,7 @@ mod app_loop {
         android_app: AndroidApp,
         manifest: AndroidPackManifest,
         prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+        prefetched_shaders: Option<std::thread::JoinHandle<()>>,
         window: Option<Arc<Window>>,
         renderer: Option<AndroidUnifiedRenderer>,
         managed: Option<AndroidManagedHost>,
@@ -171,11 +172,13 @@ mod app_loop {
             android_app: AndroidApp,
             manifest: AndroidPackManifest,
             prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+            prefetched_shaders: Option<std::thread::JoinHandle<()>>,
         ) -> Self {
             Self {
                 android_app,
                 manifest,
                 prefetched_extract,
+                prefetched_shaders,
                 window: None,
                 renderer: None,
                 managed: None,
@@ -260,7 +263,12 @@ mod app_loop {
                     }
                 }
             }
-            match AndroidUnifiedRenderer::new(window.clone(), &self.android_app, &self.manifest) {
+            match AndroidUnifiedRenderer::new(
+                window.clone(),
+                &self.android_app,
+                &self.manifest,
+                self.prefetched_shaders.take(),
+            ) {
                 Ok(renderer) => {
                     crate::android_log_info(&format!(
                         "Unbound: resumed '{}' ({}) on {:?}",
@@ -562,6 +570,8 @@ mod app_loop {
 
         let prefetched_extract = (!manifest.managed_assemblies.is_empty())
             .then(|| crate::managed_host::spawn_payload_extract(app.clone(), manifest.clone()));
+        let prefetched_shaders = (!crate::unified_render::precompiled_shaders_loaded())
+            .then(|| crate::unified_render::spawn_precompiled_shader_load(app.clone()));
         let app_clone = app.clone();
         let event_loop = match EventLoop::builder().with_android_app(app).build() {
             Ok(el) => el,
@@ -573,7 +583,8 @@ mod app_loop {
             }
         };
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut handler = UnboundAndroidApp::new(app_clone, manifest, prefetched_extract);
+        let mut handler =
+            UnboundAndroidApp::new(app_clone, manifest, prefetched_extract, prefetched_shaders);
         if let Err(err) = event_loop.run_app(&mut handler) {
             crate::android_log_error(&format!("Unbound: Android event loop error: {err}"));
         }

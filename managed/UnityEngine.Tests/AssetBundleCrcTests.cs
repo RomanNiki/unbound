@@ -421,11 +421,16 @@ namespace UnityEngine.Tests
                 requestedKeys.Add(key);
                 if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
                     return EncodeUyb1(headerDoc, scriptDoc);
-                if (key.StartsWith("bundle:ids:", StringComparison.Ordinal))
+                if (key.StartsWith("bundle:closure:", StringComparison.Ordinal) || key.StartsWith("bundle:ids:", StringComparison.Ordinal))
                 {
                     int hash = key.LastIndexOf('#');
-                    var wanted = new HashSet<long>(key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
-                    return EncodeUyb1(allDocs.Where(d => wanted.Contains(d.Item2)).ToArray());
+                    var spec = key.Substring(hash + 1);
+                    int bar = spec.IndexOf('|');
+                    var seedsPart = bar >= 0 ? spec.Substring(0, bar) : spec;
+                    var skipPart = bar >= 0 ? spec.Substring(bar + 1) : "";
+                    var wanted = new HashSet<long>(seedsPart.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    var skipped = new HashSet<long>(skipPart.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    return EncodeUyb1(allDocs.Where(d => wanted.Contains(d.Item2) && !skipped.Contains(d.Item2)).ToArray());
                 }
                 return EncodeUyb1(allDocs);
             };

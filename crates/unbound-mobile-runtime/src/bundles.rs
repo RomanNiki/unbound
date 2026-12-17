@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use unbound_bundle::bundle::{Archive, CrcMismatch, NODE_SERIALIZED, cache_form};
+use unbound_bundle::bundle::{
+    Archive, CrcMismatch, NODE_SERIALIZED, OpenBundle, cache_form, parse_documents_key,
+};
 
-fn bundles() -> &'static Mutex<HashMap<u64, Arc<Archive>>> {
-    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Archive>>>> = OnceLock::new();
+fn bundles() -> &'static Mutex<HashMap<u64, Arc<OpenBundle>>> {
+    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<OpenBundle>>>> = OnceLock::new();
     BUNDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -36,7 +38,7 @@ fn register_archive(archive: Archive) -> String {
     bundles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id, Arc::new(archive));
+        .insert(id, Arc::new(OpenBundle::new(archive)));
     json!({ "id": id, "files": files, "unityVersion": version }).to_string()
 }
 
@@ -108,7 +110,8 @@ pub fn percent_decode(input: &str) -> Option<String> {
 }
 
 /// Opens an AssetBundle from a file path starting at byte `offset` using lazy chunked storage
-/// when supported (`crc == 0` and LZ4/uncompressed blocks).
+/// when supported (LZ4/uncompressed blocks above threshold, with streaming CRC verification when
+/// `crc != 0`).
 pub fn open_file(path: &str, offset: u64, crc: u32, data_dir: Option<&Path>) -> Result<String> {
     let resolved = resolve_bundle_path(path, data_dir);
     let archive = Archive::open_file(&resolved, offset, crc)?;
@@ -137,7 +140,10 @@ pub fn read_stream_slice(
         .get(&bundle_id)
         .cloned()
         .with_context(|| format!("AssetBundle {bundle_id} is not open"))?;
-    let bytes = bundle.stream(stream_name, offset, size).with_context(|| {
+    let bytes = bundle
+        .archive
+        .stream(stream_name, offset, size)
+        .with_context(|| {
         format!(
             "stream '{stream_name}' slice {offset}..{} out of bounds in AssetBundle {bundle_id}",
             offset.saturating_add(size)
@@ -263,44 +269,18 @@ pub fn load_umesh_documents(key: &str, unbound_dir: &Path) -> Result<Vec<u8>> {
 
 /// Loads and binary-encodes the documents of a serialized file inside an open bundle.
 /// Supports `bundle:<id>/<file>` (full), `bundle:header:<id>/<file>` (`AssetBundle` 142 and
-/// `MonoScript` 115 only), and `bundle:ids:<id>/<file>#id1,id2,...` (selective object decode)
+/// `MonoScript` 115 only), `bundle:ids:<id>/<file>#id1,id2,...` (selective object decode), and
+/// `bundle:closure:<id>/<file>#seed1,seed2,...[|skip1,skip2,...]` (transitive local PPtr closure)
 /// matching desktop `unbound-runtime::bundles`.
 pub fn documents(key: &str) -> Result<Vec<u8>> {
-    enum Mode {
-        Full,
-        Header,
-        Ids(Vec<i64>),
-    }
-    let key = key.strip_prefix("bundle:").unwrap_or(key);
-    let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
-        (Mode::Header, rest)
-    } else if let Some(rest) = key.strip_prefix("ids:") {
-        let (target, ids_str) = rest
-            .rsplit_once('#')
-            .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
-        let mut ids = Vec::new();
-        for part in ids_str.split(',').filter(|s| !s.is_empty()) {
-            ids.push(part.parse::<i64>().context("bad bundle object path_id")?);
-        }
-        (Mode::Ids(ids), target)
-    } else {
-        (Mode::Full, key)
-    };
-    let (id_str, file) = rest
-        .split_once('/')
-        .context("a bundle document key is bundle:<id>/<file>")?;
-    let id: u64 = id_str.parse().context("a bundle id is a number")?;
+    let (id, file, mode) = parse_documents_key(key)?;
     let bundle = bundles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
-    let docs = match mode {
-        Mode::Header => bundle.header_documents(file)?,
-        Mode::Ids(ids) => bundle.documents_for_ids_compact(file, &ids)?,
-        Mode::Full => bundle.documents_compact(file)?,
-    };
+    let docs = bundle.documents_for_request(file, mode, true)?;
     Ok(unbound_scene::encode_documents(&docs))
 }
 
@@ -468,6 +448,27 @@ mod tests {
         let empty_ids = documents(&format!("bundle:ids:{id}/{file_path}#")).unwrap();
         assert!(!empty_ids.is_empty());
         assert!(documents(&format!("bundle:ids:{id}/{file_path}")).is_err());
+
+        // Closure routing: malformed keys fail cleanly, valid closure decodes fewer bytes than
+        // full, and repeating the same closure seed automatically skips already-decoded objects.
+        assert!(documents(&format!("bundle:closure:{id}/{file_path}")).is_err());
+        assert!(documents(&format!("bundle:closure:{id}/{file_path}#notanid")).is_err());
+        assert!(documents(&format!("bundle:closure:{id}/{file_path}#1|badskip")).is_err());
+        let arch = Archive::open_file(&path, 0, 0).unwrap();
+        let full_docs = arch.documents(&file_path).unwrap();
+        let go_id = full_docs.iter().find(|d| d.class_id == 1).unwrap().file_id;
+        let first_closure = documents(&format!("bundle:closure:{id}/{file_path}#{go_id}")).unwrap();
+        assert!(first_closure.len() < full_bytes.len());
+        let repeat_closure =
+            documents(&format!("bundle:closure:{id}/{file_path}#{go_id}")).unwrap();
+        assert!(
+            repeat_closure.len() < first_closure.len(),
+            "repeating the same closure seed should skip already-decoded objects natively"
+        );
+        // Explicit `|skip` syntax is also accepted and honored.
+        let explicit_skip =
+            documents(&format!("bundle:closure:{id}/{file_path}#{go_id}|{go_id}")).unwrap();
+        assert_eq!(explicit_skip, repeat_closure);
 
         close(id);
         assert!(documents(&format!("bundle:header:{id}/{file_path}")).is_err());

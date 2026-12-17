@@ -1800,6 +1800,8 @@ namespace Unbound.Runtime
                     MethodInfo[] methods;
                     try
                     {
+                        if (type.IsInterface || type.IsEnum || typeof(MulticastDelegate).IsAssignableFrom(type))
+                            continue;
                         methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                     }
                     catch (Exception)
@@ -1808,9 +1810,13 @@ namespace Unbound.Runtime
                     }
                     foreach (var method in methods)
                     {
+                        if (method.IsAbstract || method.IsSpecialName)
+                            continue;
                         bool hasAttr = false;
                         try
                         {
+                            if (method.ContainsGenericParameters)
+                                continue;
                             foreach (var data in method.CustomAttributes)
                             {
                                 if (typeof(RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(data.AttributeType))
@@ -1827,7 +1833,6 @@ namespace Unbound.Runtime
                         if (!hasAttr) continue;
                         try
                         {
-                            if (method.ContainsGenericParameters) continue;
                             if (method.GetParameters().Length != 0) continue;
                         }
                         catch (Exception)

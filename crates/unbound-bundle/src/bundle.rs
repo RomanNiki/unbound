@@ -5,15 +5,16 @@
 //! inline and block-compressed formats decoded to RGBA32.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
 use unbound_yaml::{Map, Value};
 
-use crate::serialized::{External, SerializedFile};
+use crate::serialized::{External, SerializedFile, SerializedFileIndex};
 
 /// A file of an archive: its path (`CAB-…`, `CAB-….resS`, `BuildPlayer-Scene`, …) and bytes.
 #[derive(Debug, Clone)]
@@ -368,8 +369,11 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> 
 /// Minimum total uncompressed size before `Archive` uses lazy chunked reading instead of eager
 /// single-buffer decoding (for tiny archives eager decoding avoids holding an open file descriptor).
 const LAZY_ARCHIVE_THRESHOLD: u64 = 256 * 1024;
-/// Maximum uncompressed bytes kept in a chunked `Archive`'s bounded FIFO decoded-block cache.
-const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum uncompressed bytes kept across ALL open chunked `Archive`s in the global bounded
+/// decoded-block cache (prevents O(N_bundles * 16 MiB) RAM blowup with hundreds of Addressables).
+const GLOBAL_CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum uncompressed bytes decompressed per streaming batch during chunked CRC verification.
+const CRC_VERIFY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum blocks / uncompressed bytes before `Layout::content_from_blocks` fans out across rayon.
 #[cfg(feature = "parallel")]
 const PARALLEL_BLOCK_THRESHOLD: usize = 4;
@@ -472,11 +476,12 @@ impl Layout {
         }
     }
 
-    /// Whether the blocks are read on demand instead of decompressed all at once (see
-    /// [`Archive::open_bytes`]): only LZ4 and uncompressed blocks can be looked up by offset.
-    fn reads_on_demand(&self, total_uncompressed: u64, crc: u32) -> bool {
-        crc == 0
-            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+    /// Whether the blocks can be read on demand by offset (LZ4/uncompressed blocks larger than
+    /// [`LAZY_ARCHIVE_THRESHOLD`]). Nonzero CRC is verified via bounded streaming batches before
+    /// constructing a chunked archive so CRC-checked Addressables stay lazy without retaining full
+    /// uncompressed buffers in RAM.
+    fn is_chunk_seekable(&self, total_uncompressed: u64) -> bool {
+        total_uncompressed > LAZY_ARCHIVE_THRESHOLD
             && self
                 .blocks
                 .iter()
@@ -681,23 +686,25 @@ impl ChunkSource {
     }
 }
 
+type BlockCacheKey = (u64, usize);
+
 #[derive(Default)]
-struct BlockCache {
-    entries: HashMap<usize, Arc<[u8]>>,
-    order: VecDeque<usize>,
+struct GlobalBlockCache {
+    entries: HashMap<BlockCacheKey, Arc<[u8]>>,
+    order: VecDeque<BlockCacheKey>,
     bytes: usize,
 }
 
-impl BlockCache {
-    fn get(&self, block_idx: usize) -> Option<Arc<[u8]>> {
-        self.entries.get(&block_idx).cloned()
+impl GlobalBlockCache {
+    fn get(&self, key: BlockCacheKey) -> Option<Arc<[u8]>> {
+        self.entries.get(&key).cloned()
     }
 
-    fn insert(&mut self, block_idx: usize, data: Arc<[u8]>) {
-        if self.entries.contains_key(&block_idx) || data.len() > CHUNK_CACHE_MAX_BYTES {
+    fn insert(&mut self, key: BlockCacheKey, data: Arc<[u8]>) {
+        if self.entries.contains_key(&key) || data.len() > GLOBAL_CHUNK_CACHE_MAX_BYTES {
             return;
         }
-        while self.bytes + data.len() > CHUNK_CACHE_MAX_BYTES {
+        while self.bytes + data.len() > GLOBAL_CHUNK_CACHE_MAX_BYTES {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -706,18 +713,53 @@ impl BlockCache {
             }
         }
         self.bytes += data.len();
-        self.entries.insert(block_idx, data);
-        self.order.push_back(block_idx);
+        self.entries.insert(key, data);
+        self.order.push_back(key);
+    }
+
+    fn purge_archive(&mut self, archive_id: u64) {
+        let mut removed = false;
+        self.entries.retain(|&(id, _), data| {
+            if id == archive_id {
+                self.bytes = self.bytes.saturating_sub(data.len());
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if removed {
+            self.order.retain(|&(id, _)| id != archive_id);
+        }
     }
 }
 
+fn global_block_cache() -> &'static Mutex<GlobalBlockCache> {
+    static CACHE: OnceLock<Mutex<GlobalBlockCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GlobalBlockCache::default()))
+}
+
+fn next_chunked_archive_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct ChunkedArchive {
+    archive_id: u64,
     blocks: Vec<Block>,
     block_stored_offsets: Vec<u64>,
     block_uncompressed_offsets: Vec<u64>,
     total_uncompressed: u64,
     source: ChunkSource,
-    cache: Mutex<BlockCache>,
+}
+
+impl Drop for ChunkedArchive {
+    fn drop(&mut self) {
+        global_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_archive(self.archive_id);
+    }
 }
 
 impl ChunkedArchive {
@@ -733,17 +775,22 @@ impl ChunkedArchive {
             unpacked_cursor += u64::from(block.size);
         }
         Self {
+            archive_id: next_chunked_archive_id(),
             blocks: layout.blocks.clone(),
             block_stored_offsets: stored_offsets,
             block_uncompressed_offsets: unpacked_offsets,
             total_uncompressed,
             source,
-            cache: Mutex::new(BlockCache::default()),
         }
     }
 
     fn decode_cached_block(&self, idx: usize) -> Result<Arc<[u8]>> {
-        if let Some(hit) = self.cache.lock().unwrap().get(idx) {
+        let key = (self.archive_id, idx);
+        if let Some(hit) = global_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
             return Ok(hit);
         }
         let block = self.blocks[idx];
@@ -770,7 +817,10 @@ impl ChunkedArchive {
             }
         }
         let arc: Arc<[u8]> = Arc::from(decoded);
-        self.cache.lock().unwrap().insert(idx, arc.clone());
+        global_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, arc.clone());
         Ok(arc)
     }
 
@@ -908,20 +958,155 @@ impl ChunkedArchive {
 enum ArchiveStorage {
     /// Single contiguous decompressed stream shared across all nodes with zero per-file copies.
     Eager(Vec<u8>),
-    /// On-demand chunked UnityFS reader (LZ4/uncompressed, `crc == 0`) with bounded block cache.
+    /// On-demand chunked UnityFS reader (LZ4/uncompressed, with streaming CRC verification when
+    /// `crc != 0`) backed by a globally bounded decoded-block cache.
     Chunked(ChunkedArchive),
 }
 
 /// A runtime-opened UnityFS AssetBundle archive.
 ///
-/// For chunk-based archives (uncompressed / LZ4 / LZ4HC) opened with `crc == 0`, only the header
-/// and block/directory info table are read and validated at open time; data blocks decompress on
-/// demand as files or streams are accessed. For LZMA archives or nonzero `crc`, all blocks are
-/// decompressed once into a single contiguous buffer (without copying individual files).
+/// For chunk-based archives (uncompressed / LZ4 / LZ4HC), only the header and block/directory info
+/// table are read at open time (with nonzero `crc` verified via bounded streaming batches); data
+/// blocks decompress on demand through a globally bounded block cache. For LZMA or tiny archives,
+/// blocks are decompressed once into a single contiguous buffer.
 pub struct Archive {
     pub unity_version: String,
     pub nodes: Vec<Node>,
     storage: ArchiveStorage,
+    serialized_indices: Mutex<HashMap<String, Arc<SerializedFileIndex>>>,
+}
+
+enum CrcSpanSource<'a> {
+    Memory {
+        data: &'a [u8],
+        base: usize,
+    },
+    #[cfg(unix)]
+    File {
+        file: &'a File,
+        blocks_base: u64,
+    },
+}
+
+impl CrcSpanSource<'_> {
+    fn read_span<'s>(&'s self, rel: u64, len: usize, scratch: &'s mut Vec<u8>) -> Result<&'s [u8]> {
+        match self {
+            Self::Memory { data, base } => {
+                let start = *base + usize::try_from(rel).context("truncated bundle")?;
+                let end = start.checked_add(len).context("truncated bundle")?;
+                data.get(start..end).context("truncated bundle")
+            }
+            #[cfg(unix)]
+            Self::File { file, blocks_base } => {
+                if scratch.len() < len {
+                    scratch.resize(len, 0);
+                }
+                if len > 0 {
+                    read_exact_at_offset(file, *blocks_base + rel, &mut scratch[..len])?;
+                }
+                Ok(&scratch[..len])
+            }
+        }
+    }
+}
+
+fn verify_crc_chunked_blocks(blocks: &[Block], source: &CrcSpanSource<'_>, crc: u32) -> Result<()> {
+    if crc == 0 {
+        return Ok(());
+    }
+    let mut combined = crc32fast::Hasher::new();
+    let mut idx = 0usize;
+    let mut stored_cursor = 0u64;
+    let mut stored_scratch: Vec<u8> = Vec::new();
+    let mut unpacked_scratch: Vec<u8> = Vec::new();
+    while idx < blocks.len() {
+        let batch_start = idx;
+        let batch_stored_start = stored_cursor;
+        let mut batch_stored = 0usize;
+        let mut batch_unpacked = 0usize;
+        while idx < blocks.len() {
+            let b = blocks[idx];
+            let next_unpacked = batch_unpacked.saturating_add(b.size as usize);
+            if idx > batch_start && next_unpacked > CRC_VERIFY_BATCH_BYTES {
+                break;
+            }
+            batch_stored = batch_stored
+                .checked_add(b.stored as usize)
+                .context("bundle size overflow")?;
+            batch_unpacked = next_unpacked;
+            stored_cursor += u64::from(b.stored);
+            idx += 1;
+        }
+        let batch = &blocks[batch_start..idx];
+        let raw_span = source.read_span(batch_stored_start, batch_stored, &mut stored_scratch)?;
+        let all_uncompressed = batch.iter().all(|b| (b.flags & 0x3f) == 0);
+        if all_uncompressed {
+            combined.update(&raw_span);
+            continue;
+        }
+        if unpacked_scratch.len() < batch_unpacked {
+            unpacked_scratch.resize(batch_unpacked, 0);
+        }
+        let dst_slice = &mut unpacked_scratch[..batch_unpacked];
+
+        #[cfg(feature = "parallel")]
+        let use_parallel =
+            batch.len() >= PARALLEL_BLOCK_THRESHOLD && batch_unpacked >= PARALLEL_BYTES_THRESHOLD;
+        #[cfg(not(feature = "parallel"))]
+        let use_parallel = false;
+
+        if use_parallel {
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                let mut tasks: Vec<(&[u8], u32, &mut [u8])> = Vec::with_capacity(batch.len());
+                let mut s_at = 0usize;
+                let mut rest = dst_slice;
+                for b in batch {
+                    let s_len = b.stored as usize;
+                    let src = &raw_span[s_at..s_at + s_len];
+                    s_at += s_len;
+                    let (dst, tail) = rest.split_at_mut(b.size as usize);
+                    rest = tail;
+                    tasks.push((src, (b.flags & 0x3f) as u32, dst));
+                }
+                let hashers: Vec<crc32fast::Hasher> = tasks
+                    .into_par_iter()
+                    .map(|(src, comp, dst)| -> Result<crc32fast::Hasher> {
+                        decompress_into(src, comp, dst)?;
+                        let mut h = crc32fast::Hasher::new();
+                        h.update(dst);
+                        Ok(h)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for h in &hashers {
+                    combined.combine(h);
+                }
+            }
+        } else {
+            let mut s_at = 0usize;
+            let mut u_at = 0usize;
+            for b in batch {
+                let s_len = b.stored as usize;
+                let u_len = b.size as usize;
+                let src = &raw_span[s_at..s_at + s_len];
+                s_at += s_len;
+                let dst = &mut dst_slice[u_at..u_at + u_len];
+                decompress_into(src, (b.flags & 0x3f) as u32, dst)?;
+                combined.update(dst);
+                u_at += u_len;
+            }
+        }
+    }
+    let actual = combined.finalize();
+    if actual != crc {
+        return Err(CrcMismatch {
+            expected: crc,
+            actual,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn verify_crc_slice(content: &[u8], crc: u32) -> Result<()> {
@@ -961,49 +1146,72 @@ fn verify_crc_slice(content: &[u8], crc: u32) -> Result<()> {
 }
 
 impl Archive {
+    fn with_storage(unity_version: String, nodes: Vec<Node>, storage: ArchiveStorage) -> Self {
+        Self {
+            unity_version,
+            nodes,
+            storage,
+            serialized_indices: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Opens a UnityFS archive from an owned byte buffer (`LoadFromMemory` / `LoadFromStream`).
     pub fn open_bytes(data: Vec<u8>, crc: u32) -> Result<Self> {
         let layout = Layout::read(&data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
+        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
         if can_lazy {
+            if crc != 0 {
+                let source = CrcSpanSource::Memory {
+                    data: &data,
+                    base: layout.data_start,
+                };
+                verify_crc_chunked_blocks(&layout.blocks, &source, crc)?;
+            }
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(data));
-            return Ok(Self {
-                unity_version: layout.unity_version,
-                nodes: layout.nodes,
-                storage: ArchiveStorage::Chunked(chunked),
-            });
+            return Ok(Self::with_storage(
+                layout.unity_version,
+                layout.nodes,
+                ArchiveStorage::Chunked(chunked),
+            ));
         }
         let stream = layout.content(&data, crc)?;
-        Ok(Self {
-            unity_version: layout.unity_version,
-            nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(stream),
-        })
+        Ok(Self::with_storage(
+            layout.unity_version,
+            layout.nodes,
+            ArchiveStorage::Eager(stream),
+        ))
     }
 
     /// Opens a UnityFS archive from a borrowed byte slice.
     pub fn open_slice(data: &[u8], crc: u32) -> Result<Self> {
         let layout = Layout::read(data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
+        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
         if can_lazy {
+            if crc != 0 {
+                let source = CrcSpanSource::Memory {
+                    data: &data,
+                    base: layout.data_start,
+                };
+                verify_crc_chunked_blocks(&layout.blocks, &source, crc)?;
+            }
             let owned: Vec<u8> = data.to_vec();
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(owned));
-            return Ok(Self {
-                unity_version: layout.unity_version,
-                nodes: layout.nodes,
-                storage: ArchiveStorage::Chunked(chunked),
-            });
+            return Ok(Self::with_storage(
+                layout.unity_version,
+                layout.nodes,
+                ArchiveStorage::Chunked(chunked),
+            ));
         }
         let stream = layout.content(data, crc)?;
-        Ok(Self {
-            unity_version: layout.unity_version,
-            nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(stream),
-        })
+        Ok(Self::with_storage(
+            layout.unity_version,
+            layout.nodes,
+            ArchiveStorage::Eager(stream),
+        ))
     }
 
     /// Opens a UnityFS archive from a file on disk starting at byte `offset`.
@@ -1021,7 +1229,7 @@ impl Archive {
         let (total_stored, total_uncompressed) = layout.validate(archive_len)?;
 
         #[cfg(unix)]
-        let can_lazy = layout.reads_on_demand(total_uncompressed, crc);
+        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
         #[cfg(not(unix))]
         let can_lazy = {
             let _ = total_uncompressed;
@@ -1031,6 +1239,13 @@ impl Archive {
         if can_lazy {
             #[cfg(unix)]
             {
+                if crc != 0 {
+                    let source = CrcSpanSource::File {
+                        file: &file,
+                        blocks_base: offset + layout.data_start as u64,
+                    };
+                    verify_crc_chunked_blocks(&layout.blocks, &source, crc)?;
+                }
                 let chunked = ChunkedArchive::new(
                     &layout,
                     total_uncompressed,
@@ -1039,16 +1254,16 @@ impl Archive {
                         base_offset: offset,
                     },
                 );
-                return Ok(Self {
-                    unity_version: layout.unity_version,
-                    nodes: layout.nodes,
-                    storage: ArchiveStorage::Chunked(chunked),
-                });
+                return Ok(Self::with_storage(
+                    layout.unity_version,
+                    layout.nodes,
+                    ArchiveStorage::Chunked(chunked),
+                ));
             }
         }
 
-        // Eager path (LZMA, nonzero CRC, or tiny <=256 KiB archive): read only the stored blocks
-        // starting at `offset + layout.data_start` directly into one buffer.
+        // Eager path (LZMA or tiny <=256 KiB archive): read only the stored blocks starting at
+        // `offset + layout.data_start` directly into one buffer.
         let stored_len = usize::try_from(total_stored).context("bundle size overflow")?;
         let mut raw_blocks = vec![0u8; stored_len];
         if stored_len > 0 {
@@ -1061,11 +1276,11 @@ impl Archive {
         } else {
             layout.content_from_blocks(&raw_blocks, crc)?
         };
-        Ok(Self {
-            unity_version: layout.unity_version,
-            nodes: layout.nodes,
-            storage: ArchiveStorage::Eager(stream),
-        })
+        Ok(Self::with_storage(
+            layout.unity_version,
+            layout.nodes,
+            ArchiveStorage::Eager(stream),
+        ))
     }
 
     /// Wraps an already-constructed in-memory [`Bundle`] as an [`Archive`].
@@ -1084,11 +1299,7 @@ impl Archive {
                 path: f.path,
             });
         }
-        Self {
-            unity_version: bundle.unity_version,
-            nodes,
-            storage: ArchiveStorage::Eager(content),
-        }
+        Self::with_storage(bundle.unity_version, nodes, ArchiveStorage::Eager(content))
     }
 
     fn node(&self, path: &str) -> Option<&Node> {
@@ -1158,13 +1369,57 @@ impl Archive {
         Ok(docs)
     }
 
+    fn serialized_index(&self, path: &str) -> Result<(u64, usize, Arc<SerializedFileIndex>)> {
+        let node = self
+            .node(path)
+            .with_context(|| format!("the bundle has no file {path}"))?;
+        let node_offset = node.offset as u64;
+        let node_size = node.size as usize;
+        if let Some(hit) = self
+            .serialized_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned()
+        {
+            return Ok((node_offset, node_size, hit));
+        }
+        let probe_len = node_size.min(48);
+        let probe = self.slice_bytes(node_offset, probe_len)?;
+        let header_len = SerializedFileIndex::header_prefix_len(&probe, node_size)?;
+        let header = self.slice_bytes(node_offset, header_len)?;
+        let index = Arc::new(SerializedFileIndex::parse(&header)?);
+        self.serialized_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string(), index.clone());
+        Ok((node_offset, node_size, index))
+    }
+
+    fn read_serialized_slice(
+        &self,
+        node_offset: u64,
+        node_size: usize,
+        rel_offset: usize,
+        size: usize,
+    ) -> Result<Cow<'_, [u8]>> {
+        let end = rel_offset
+            .checked_add(size)
+            .filter(|&e| e <= node_size)
+            .context("the object lies outside the file")?;
+        let _ = end;
+        self.slice_bytes(node_offset + rel_offset as u64, size)
+    }
+
     /// Reads only the metadata objects (`AssetBundle` class 142 and `MonoScript` class 115) of a
     /// serialized file so opening a bundle avoids decoding every asset until one is requested.
     pub fn header_documents(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
-        let data = self.file_bytes(path)?;
-        crate::serialized::documents_with_filter(&data, external_reference, |class_id| {
-            class_id == 142 || class_id == 115
-        })
+        let (node_offset, node_size, index) = self.serialized_index(path)?;
+        index.documents_with_object_filter(
+            |off, len| self.read_serialized_slice(node_offset, node_size, off, len),
+            external_reference,
+            |class_id, _| class_id == 142 || class_id == 115,
+        )
     }
 
     /// Reads only the objects whose `path_id` is in `ids`, with texture/mesh/shader conversions
@@ -1197,15 +1452,219 @@ impl Archive {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let wanted: std::collections::HashSet<i64> = ids.iter().copied().collect();
-        let data = self.file_bytes(path)?;
-        let mut docs = crate::serialized::documents_with_object_filter(
-            &data,
+        let wanted: HashSet<i64> = ids.iter().copied().collect();
+        let (node_offset, node_size, index) = self.serialized_index(path)?;
+        let mut docs = index.documents_with_object_filter(
+            |off, len| self.read_serialized_slice(node_offset, node_size, off, len),
             external_reference,
             |_, path_id| wanted.contains(&path_id),
         )?;
         prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
         Ok(docs)
+    }
+
+    /// Reads the transitive local PPtr closure reachable from `seeds` (skipping IDs in `skip` and
+    /// bundle header objects 142/115), applying texture/mesh/shader conversions without touching
+    /// unrelated objects in the serialized file.
+    pub fn documents_for_closure(
+        &self,
+        path: &str,
+        seeds: &[i64],
+        skip: &[i64],
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        let skip_set: HashSet<i64> = skip.iter().copied().collect();
+        self.documents_for_closure_with_skip_set(path, seeds, &skip_set)
+    }
+
+    /// Like [`documents_for_closure`](Self::documents_for_closure), accepting a pre-built skip set
+    /// so callers tracking decoded IDs per open archive avoid rebuilding the set per call.
+    pub fn documents_for_closure_with_skip_set(
+        &self,
+        path: &str,
+        seeds: &[i64],
+        skip: &HashSet<i64>,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_for_closure_with_texture_mode(path, seeds, skip, false)
+    }
+
+    /// Like [`documents_for_closure`](Self::documents_for_closure), keeping plain block-compressed
+    /// textures in their compressed block representation for direct GPU block upload.
+    pub fn documents_for_closure_compact(
+        &self,
+        path: &str,
+        seeds: &[i64],
+        skip: &[i64],
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        let skip_set: HashSet<i64> = skip.iter().copied().collect();
+        self.documents_for_closure_compact_with_skip_set(path, seeds, &skip_set)
+    }
+
+    /// Like [`documents_for_closure_compact`](Self::documents_for_closure_compact), accepting a
+    /// pre-built skip set.
+    pub fn documents_for_closure_compact_with_skip_set(
+        &self,
+        path: &str,
+        seeds: &[i64],
+        skip: &HashSet<i64>,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        self.documents_for_closure_with_texture_mode(path, seeds, skip, true)
+    }
+
+    fn documents_for_closure_with_texture_mode(
+        &self,
+        path: &str,
+        seeds: &[i64],
+        skip: &HashSet<i64>,
+        keep_compressed_blocks: bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (node_offset, node_size, index) = self.serialized_index(path)?;
+        let mut docs = index.documents_for_closure(
+            |off, len| self.read_serialized_slice(node_offset, node_size, off, len),
+            external_reference,
+            seeds,
+            skip,
+        )?;
+        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
+        Ok(docs)
+    }
+}
+
+/// Parsed mode for a `bundle:[header:|ids:|closure:]<id>/<file>[#...]` document request key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DocumentsRequest {
+    Full,
+    Header,
+    Ids(Vec<i64>),
+    Closure { seeds: Vec<i64>, skip: Vec<i64> },
+}
+
+/// Parses a bundle document request key (with or without a leading `bundle:` prefix) shared
+/// between desktop (`unbound-runtime`) and mobile (`unbound-mobile-runtime`) bundle registries.
+pub fn parse_documents_key(key: &str) -> Result<(u64, &str, DocumentsRequest)> {
+    fn parse_id_list(text: &str) -> Result<Vec<i64>> {
+        let mut ids = Vec::new();
+        for part in text.split(',').filter(|s| !s.is_empty()) {
+            ids.push(part.parse::<i64>().context("bad bundle object path_id")?);
+        }
+        Ok(ids)
+    }
+    let key = key.strip_prefix("bundle:").unwrap_or(key);
+    let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
+        (DocumentsRequest::Header, rest)
+    } else if let Some(rest) = key.strip_prefix("closure:") {
+        let (target, spec) = rest
+            .rsplit_once('#')
+            .context("a bundle closure key is bundle:closure:<id>/<file>#<seeds>[|<skip>]")?;
+        let (seeds_str, skip_str) = spec.split_once('|').unwrap_or((spec, ""));
+        (
+            DocumentsRequest::Closure {
+                seeds: parse_id_list(seeds_str)?,
+                skip: parse_id_list(skip_str)?,
+            },
+            target,
+        )
+    } else if let Some(rest) = key.strip_prefix("ids:") {
+        let (target, ids_str) = rest
+            .rsplit_once('#')
+            .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
+        (DocumentsRequest::Ids(parse_id_list(ids_str)?), target)
+    } else {
+        (DocumentsRequest::Full, key)
+    };
+    let (id_str, file) = rest
+        .split_once('/')
+        .context("a bundle document key is bundle:<id>/<file>")?;
+    let id: u64 = id_str.parse().context("a bundle id is a number")?;
+    Ok((id, file, mode))
+}
+
+/// An open [`Archive`] paired with per-file tracking of object IDs already returned by
+/// `bundle:closure:` requests so incremental selective loads skip shared dependencies in O(1)
+/// amortized work without re-serializing all loaded IDs across FFI on every call.
+pub struct OpenBundle {
+    pub archive: Arc<Archive>,
+    closure_decoded: Mutex<HashMap<String, Arc<RwLock<HashSet<i64>>>>>,
+}
+
+impl OpenBundle {
+    pub fn new(archive: Archive) -> Self {
+        Self {
+            archive: Arc::new(archive),
+            closure_decoded: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn documents_for_request(
+        &self,
+        file: &str,
+        mode: DocumentsRequest,
+        compact: bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        match mode {
+            DocumentsRequest::Header => self.archive.header_documents(file),
+            DocumentsRequest::Ids(ids) => {
+                if compact {
+                    self.archive.documents_for_ids_compact(file, &ids)
+                } else {
+                    self.archive.documents_for_ids(file, &ids)
+                }
+            }
+            DocumentsRequest::Full => {
+                if compact {
+                    self.archive.documents_compact(file)
+                } else {
+                    self.archive.documents(file)
+                }
+            }
+            DocumentsRequest::Closure { seeds, skip } => {
+                if seeds.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let decoded_lock = {
+                    let mut map = self
+                        .closure_decoded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.entry(file.to_string())
+                        .or_insert_with(|| Arc::new(RwLock::new(HashSet::new())))
+                        .clone()
+                };
+                let docs = {
+                    let seen = decoded_lock.read().unwrap_or_else(|e| e.into_inner());
+                    if skip.is_empty() {
+                        if compact {
+                            self.archive
+                                .documents_for_closure_compact_with_skip_set(file, &seeds, &seen)?
+                        } else {
+                            self.archive
+                                .documents_for_closure_with_skip_set(file, &seeds, &seen)?
+                        }
+                    } else {
+                        let mut combined = HashSet::with_capacity(seen.len() + skip.len());
+                        combined.extend(seen.iter().copied());
+                        combined.extend(skip.iter().copied());
+                        if compact {
+                            self.archive.documents_for_closure_compact_with_skip_set(
+                                file, &seeds, &combined,
+                            )?
+                        } else {
+                            self.archive
+                                .documents_for_closure_with_skip_set(file, &seeds, &combined)?
+                        }
+                    }
+                };
+                if !docs.is_empty() {
+                    let mut seen = decoded_lock.write().unwrap_or_else(|e| e.into_inner());
+                    for doc in &docs {
+                        seen.insert(doc.file_id);
+                    }
+                }
+                Ok(docs)
+            }
+        }
     }
 }
 
@@ -2716,20 +3175,27 @@ mod crc_tests {
         std::fs::write(&file_path, &with_prefix).unwrap();
 
         let lazy_file = Archive::open_file(&file_path, offset, 0).unwrap();
-        let eager_file = Archive::open_file(&file_path, offset, crc).unwrap();
+        let crc_file = Archive::open_file(&file_path, offset, crc).unwrap();
         let lazy_mem = Archive::open_bytes(raw_archive.clone(), 0).unwrap();
+        let crc_mem = Archive::open_bytes(raw_archive.clone(), crc).unwrap();
         #[cfg(unix)]
-        assert!(matches!(lazy_file.storage, ArchiveStorage::Chunked(_)));
+        {
+            assert!(matches!(lazy_file.storage, ArchiveStorage::Chunked(_)));
+            assert!(matches!(crc_file.storage, ArchiveStorage::Chunked(_)));
+        }
         #[cfg(not(unix))]
-        assert!(matches!(lazy_file.storage, ArchiveStorage::Eager(_)));
-        assert!(matches!(eager_file.storage, ArchiveStorage::Eager(_)));
+        {
+            assert!(matches!(lazy_file.storage, ArchiveStorage::Eager(_)));
+            assert!(matches!(crc_file.storage, ArchiveStorage::Eager(_)));
+        }
         assert!(matches!(lazy_mem.storage, ArchiveStorage::Chunked(_)));
+        assert!(matches!(crc_mem.storage, ArchiveStorage::Chunked(_)));
 
         // Unlinking the backing file on Unix leaves an open lazy Archive completely readable.
         #[cfg(unix)]
         std::fs::remove_file(&file_path).unwrap();
 
-        for arch in [&lazy_file, &eager_file, &lazy_mem] {
+        for arch in [&lazy_file, &crc_file, &lazy_mem, &crc_mem] {
             assert_eq!(
                 arch.file_bytes("CAB-lazy").unwrap().as_ref(),
                 &content[..cab_len]
@@ -2900,6 +3366,123 @@ mod crc_tests {
                 assert_eq!(doc.type_name, full_doc.type_name);
             }
         }
+    }
+
+    #[test]
+    fn documents_for_closure_follows_local_refs_and_respects_skip_and_crc() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles");
+        for kind in ["lz4", "lzma"] {
+            let path = base.join(kind).join("things");
+            let arch = Archive::open_file(&path, 0, 0).unwrap();
+            let serialized = arch
+                .nodes
+                .iter()
+                .find(|n| n.flags & NODE_SERIALIZED != 0)
+                .expect("serialized node");
+            let full = arch.documents(&serialized.path).unwrap();
+            let go = full
+                .iter()
+                .find(|d| d.class_id == 1)
+                .expect("GameObject in things bundle");
+            let closure = arch
+                .documents_for_closure(&serialized.path, &[go.file_id], &[])
+                .unwrap();
+            // A GameObject's transitive closure includes itself and at least its Transform (class 4)
+            // while excluding bundle header objects (142/115) and unrelated assets in the file.
+            assert!(closure.iter().any(|d| d.file_id == go.file_id));
+            assert!(
+                closure.iter().any(|d| d.class_id == 4),
+                "expected Transform in GameObject closure for {kind}/things"
+            );
+            assert!(
+                closure
+                    .iter()
+                    .all(|d| d.class_id != 142 && d.class_id != 115),
+                "closure must exclude AssetBundle/MonoScript header objects"
+            );
+            assert!(
+                closure.len() < full.len(),
+                "closure ({}) should decode fewer objects than full file ({}) for {kind}/things",
+                closure.len(),
+                full.len()
+            );
+
+            // Passing a dependency in `skip` prevents re-decoding it while still returning `go`.
+            let transform_id = closure.iter().find(|d| d.class_id == 4).unwrap().file_id;
+            let skipped = arch
+                .documents_for_closure(&serialized.path, &[go.file_id], &[transform_id])
+                .unwrap();
+            assert!(skipped.iter().any(|d| d.file_id == go.file_id));
+            assert!(!skipped.iter().any(|d| d.file_id == transform_id));
+
+            // Empty seeds returns empty without error.
+            assert!(
+                arch.documents_for_closure(&serialized.path, &[], &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Control: chunked LZ4 archive (>4 MiB, exercising both rayon parallel Hasher::combine and
+        // multi-batch streaming CRC verification) validates cleanly via open_bytes, open_slice, and
+        // open_file, and rejects a mismatched CRC cleanly.
+        let mut payload = vec![0u8; 4 * 1024 * 1024 + 512 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 29 + 11) & 0xff) as u8;
+        }
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![BundleFile {
+                path: "CAB-crc-ctrl".into(),
+                flags: 0,
+                data: payload,
+            }],
+        };
+        let (bytes, crc) = bundle.write_with_compression(2, false).unwrap();
+        assert_ne!(crc, 0);
+        let ok = Archive::open_bytes(bytes.clone(), crc).unwrap();
+        assert!(matches!(ok.storage, ArchiveStorage::Chunked(_)));
+        let ok_slice = Archive::open_slice(&bytes, crc).unwrap();
+        assert!(matches!(ok_slice.storage, ArchiveStorage::Chunked(_)));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-crc-multi-batch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tmp_path = tmp_dir.join("multi.bundle");
+        std::fs::write(&tmp_path, &bytes).unwrap();
+        let ok_file = Archive::open_file(&tmp_path, 0, crc).unwrap();
+        #[cfg(unix)]
+        assert!(matches!(ok_file.storage, ArchiveStorage::Chunked(_)));
+        let err_file = Archive::open_file(&tmp_path, 0, crc ^ 1)
+            .err()
+            .expect("bad file CRC must fail");
+        assert!(err_file.downcast_ref::<CrcMismatch>().is_some());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let err = Archive::open_bytes(bytes, crc ^ 1)
+            .err()
+            .expect("bad CRC must fail");
+        assert!(err.downcast_ref::<CrcMismatch>().is_some());
+    }
+
+    #[test]
+    fn global_block_cache_enforces_cap_and_purges_archive() {
+        let mut cache = GlobalBlockCache::default();
+        let half = GLOBAL_CHUNK_CACHE_MAX_BYTES / 2;
+        cache.insert((1, 0), Arc::from(vec![1u8; half]));
+        cache.insert((1, 1), Arc::from(vec![2u8; half]));
+        assert_eq!(cache.bytes, half * 2);
+        // Inserting another half-cap block evicts the oldest entry to stay within the global cap.
+        cache.insert((2, 0), Arc::from(vec![3u8; half]));
+        assert!(cache.bytes <= GLOBAL_CHUNK_CACHE_MAX_BYTES);
+        assert!(cache.get((1, 0)).is_none());
+        assert!(cache.get((1, 1)).is_some());
+        assert!(cache.get((2, 0)).is_some());
+
+        // Purging archive 1 reclaims its remaining bytes while preserving archive 2.
+        cache.purge_archive(1);
+        assert!(cache.get((1, 1)).is_none());
+        assert!(cache.get((2, 0)).is_some());
+        assert_eq!(cache.bytes, half);
     }
 
     #[test]
@@ -3181,6 +3764,7 @@ mod crc_tests {
             unity_version: String::new(),
             nodes: Vec::new(),
             storage: ArchiveStorage::Eager(Vec::new()),
+            serialized_indices: Mutex::new(HashMap::new()),
         };
 
         let mut non_readable = make_etc2_tex(0);
@@ -3265,10 +3849,11 @@ mod storage_tests {
     use super::*;
 
     /// What `open_bytes` keeps for the archive it returns: the caller's buffer with blocks read on
-    /// demand, or the buffer plus the whole unpacked content. Only LZ4/uncompressed blocks can be
-    /// found by offset, and only without a CRC (every byte is hashed before anything is read).
+    /// demand, or the buffer plus the whole unpacked content. Only LZ4/uncompressed blocks larger
+    /// than `LAZY_ARCHIVE_THRESHOLD` can be found by offset; nonzero CRC is verified via streaming
+    /// batches while still keeping the archive chunked.
     #[test]
-    fn only_chunked_lz4_without_a_crc_is_read_on_demand() {
+    fn only_chunked_lz4_above_threshold_is_seekable() {
         let layout = |compressions: &[u16]| Layout {
             version: 8,
             player: String::new(),
@@ -3287,23 +3872,19 @@ mod storage_tests {
         };
         let above_threshold = 2 * (128 * 1024) + 1;
         assert!(
-            layout(&[2, 3]).reads_on_demand(above_threshold, 0),
+            layout(&[2, 3]).is_chunk_seekable(above_threshold),
             "LZ4 chunks"
         );
         assert!(
-            layout(&[0, 2]).reads_on_demand(above_threshold, 0),
+            layout(&[0, 2]).is_chunk_seekable(above_threshold),
             "uncompressed and LZ4 blocks"
         );
         assert!(
-            !layout(&[1]).reads_on_demand(above_threshold, 0),
+            !layout(&[1]).is_chunk_seekable(above_threshold),
             "an LZMA block is one stream, not a table of chunks"
         );
         assert!(
-            !layout(&[0, 2]).reads_on_demand(above_threshold, 1),
-            "a CRC needs every byte decompressed at once"
-        );
-        assert!(
-            !layout(&[0, 2]).reads_on_demand(128 * 1024, 0),
+            !layout(&[0, 2]).is_chunk_seekable(128 * 1024),
             "a tiny archive is decoded eagerly"
         );
     }

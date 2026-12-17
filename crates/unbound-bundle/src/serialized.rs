@@ -2,6 +2,8 @@
 //! the objects a file holds and, where the file carries type trees, each object's fields read
 //! into the same value tree a YAML asset parses to.
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use unbound_yaml::{Map, Value};
 
 /// A node of a type tree: a field (or array element) with its type, nesting level and flags.
@@ -225,7 +227,16 @@ impl<'a> SerializedFile<'a> {
     /// scalars, byte arrays as hexadecimal scalars, references as `{m_FileID, m_PathID}`.
     pub fn read(&self, path_id: i64) -> Result<Value> {
         let o = self.info(path_id)?;
-        let nodes = &self.types[o.type_index].1;
+        let nodes = &self
+            .types
+            .get(o.type_index)
+            .with_context(|| {
+                format!(
+                    "object {} has out-of-range type_index {}",
+                    o.path_id, o.type_index
+                )
+            })?
+            .1;
         if nodes.is_empty() {
             bail!("the file has no type tree for object {path_id}");
         }
@@ -244,7 +255,16 @@ impl<'a> SerializedFile<'a> {
         type_children: &[Vec<usize>],
         ref_children: &[Vec<Vec<usize>>],
     ) -> Result<Value> {
-        let nodes = &self.types[o.type_index].1;
+        let nodes = &self
+            .types
+            .get(o.type_index)
+            .with_context(|| {
+                format!(
+                    "object {} has out-of-range type_index {}",
+                    o.path_id, o.type_index
+                )
+            })?
+            .1;
         if nodes.is_empty() {
             bail!("the file has no type tree for object {}", o.path_id);
         }
@@ -681,6 +701,186 @@ impl<'a> SerializedFile<'a> {
     }
 }
 
+/// Owned metadata index of a Unity binary serialized file (`header + type trees + object table +
+/// externals + ref_types`, with zero raw payload bytes retained). Allows reading individual
+/// objects or transitive local PPtr closures directly from a chunked AssetBundle without
+/// decompressing the entire serialized file.
+pub struct SerializedFileIndex {
+    pub version: u32,
+    pub unity_version: String,
+    types: Vec<(i32, Vec<TypeNode>)>,
+    type_children: Vec<Vec<Vec<usize>>>,
+    ref_types: Vec<RefType>,
+    ref_children: Vec<Vec<Vec<usize>>>,
+    pub objects: Vec<ObjectInfo>,
+    id_to_index: HashMap<i64, usize>,
+    pub externals: Vec<External>,
+}
+
+impl SerializedFileIndex {
+    /// Returns the byte length of the header + metadata prefix required by [`Self::parse`] given
+    /// the first bytes (`>= 48` bytes when available) and total serialized file size.
+    pub fn header_prefix_len(head: &[u8], file_size: usize) -> Result<usize> {
+        let be32 = |o: usize| -> Result<u32> {
+            Ok(u32::from_be_bytes(
+                head.get(o..o + 4).context("truncated")?.try_into()?,
+            ))
+        };
+        let be64 = |o: usize| -> Result<u64> {
+            Ok(u64::from_be_bytes(
+                head.get(o..o + 8).context("truncated")?.try_into()?,
+            ))
+        };
+        let version = be32(8)?;
+        if !(9..=30).contains(&version) {
+            bail!("unsupported serialized file version {version}");
+        }
+        let (header_min, data_offset) = if version >= 22 {
+            (48usize, usize::try_from(be64(32)?).unwrap_or(file_size))
+        } else {
+            (20usize, be32(12)? as usize)
+        };
+        if data_offset >= header_min && data_offset <= file_size {
+            Ok(data_offset)
+        } else {
+            Ok(file_size)
+        }
+    }
+
+    /// Parses the serialized file metadata from its header prefix (`0..header_prefix_len`).
+    pub fn parse(header: &[u8]) -> Result<Self> {
+        let parsed = SerializedFile::parse(header)?;
+        let type_children: Vec<Vec<Vec<usize>>> = parsed
+            .types
+            .iter()
+            .map(|(_, nodes)| children_table(nodes))
+            .collect();
+        let ref_children: Vec<Vec<Vec<usize>>> = parsed
+            .ref_types
+            .iter()
+            .map(|r| children_table(&r.nodes))
+            .collect();
+        let mut id_to_index = HashMap::with_capacity(parsed.objects.len());
+        for (idx, obj) in parsed.objects.iter().enumerate() {
+            id_to_index.insert(obj.path_id, idx);
+        }
+        Ok(Self {
+            version: parsed.version,
+            unity_version: parsed.unity_version,
+            types: parsed.types,
+            type_children,
+            ref_types: parsed.ref_types,
+            ref_children,
+            objects: parsed.objects,
+            id_to_index,
+            externals: parsed.externals,
+        })
+    }
+
+    fn decode_object(
+        &self,
+        o: ObjectInfo,
+        slice: &[u8],
+        guid_of: &dyn Fn(&External) -> String,
+        local_refs: Option<&mut Vec<i64>>,
+    ) -> Result<unbound_yaml::Document> {
+        let nodes = &self
+            .types
+            .get(o.type_index)
+            .with_context(|| {
+                format!(
+                    "object {} has out-of-range type_index {}",
+                    o.path_id, o.type_index
+                )
+            })?
+            .1;
+        if nodes.is_empty() {
+            bail!("the file has no type tree for object {}", o.path_id);
+        }
+        let type_name = nodes
+            .first()
+            .map(|n| n.type_name.clone())
+            .with_context(|| format!("object {} has no type tree", o.path_id))?;
+        let mut r = Reader::new(slice);
+        let mut body = read_node(
+            nodes,
+            &self.type_children[o.type_index],
+            0,
+            &mut r,
+            &self.ref_types,
+            &self.ref_children,
+        )?;
+        yaml_references_with_locals(&mut body, &self.externals, guid_of, local_refs);
+        Ok(unbound_yaml::Document {
+            class_id: o.class_id,
+            file_id: o.path_id,
+            stripped: false,
+            type_name,
+            body,
+        })
+    }
+
+    /// Decodes only objects whose `(class_id, path_id)` satisfies `include_object`, fetching only
+    /// those objects' byte ranges through `read_slice`.
+    pub fn documents_with_object_filter<'b>(
+        &self,
+        mut read_slice: impl FnMut(usize, usize) -> Result<Cow<'b, [u8]>>,
+        guid_of: impl Fn(&External) -> String,
+        include_object: impl Fn(i32, i64) -> bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        let mut docs = Vec::new();
+        for &o in &self.objects {
+            if !include_object(o.class_id, o.path_id) {
+                continue;
+            }
+            let slice = read_slice(o.offset, o.size)?;
+            docs.push(self.decode_object(o, &slice, &guid_of, None)?);
+        }
+        Ok(docs)
+    }
+
+    /// Decodes the transitive local PPtr closure reachable from `seeds` (skipping IDs in `skip`
+    /// and bundle-header classes `142` `AssetBundle` / `115` `MonoScript`), reading only the
+    /// visited objects' byte ranges and returning documents in original serialized object order.
+    pub fn documents_for_closure<'b>(
+        &self,
+        mut read_slice: impl FnMut(usize, usize) -> Result<Cow<'b, [u8]>>,
+        guid_of: impl Fn(&External) -> String,
+        seeds: &[i64],
+        skip: &HashSet<i64>,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        let mut visited = HashSet::with_capacity(seeds.len().saturating_mul(2));
+        let mut queue = VecDeque::with_capacity(seeds.len());
+        for &seed in seeds {
+            if seed != 0 && !skip.contains(&seed) && visited.insert(seed) {
+                queue.push_back(seed);
+            }
+        }
+        let mut collected: Vec<(usize, unbound_yaml::Document)> = Vec::new();
+        let mut local_refs = Vec::new();
+        while let Some(path_id) = queue.pop_front() {
+            let Some(&obj_idx) = self.id_to_index.get(&path_id) else {
+                continue;
+            };
+            let o = self.objects[obj_idx];
+            if o.class_id == 142 || o.class_id == 115 {
+                continue;
+            }
+            let slice = read_slice(o.offset, o.size)?;
+            local_refs.clear();
+            let doc = self.decode_object(o, &slice, &guid_of, Some(&mut local_refs))?;
+            for &dep in &local_refs {
+                if dep != 0 && !skip.contains(&dep) && visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+            collected.push((obj_idx, doc));
+        }
+        collected.sort_by_key(|(idx, _)| *idx);
+        Ok(collected.into_iter().map(|(_, doc)| doc).collect())
+    }
+}
+
 /// Like [`documents_with`], but decodes only objects whose `(class_id, path_id)` satisfies
 /// `include_object`. Used both for header-only bundle opens and selective `LoadAsset` decoding.
 pub fn documents_with_object_filter(
@@ -698,17 +898,28 @@ fn yaml_references(
     externals: &[External],
     guid_of: &dyn Fn(&External) -> String,
 ) {
+    yaml_references_with_locals(value, externals, guid_of, None);
+}
+
+fn yaml_references_with_locals(
+    value: &mut Value,
+    externals: &[External],
+    guid_of: &dyn Fn(&External) -> String,
+    mut local_refs: Option<&mut Vec<i64>>,
+) {
     match value {
-        Value::Seq(items) => items
-            .iter_mut()
-            .for_each(|v| yaml_references(v, externals, guid_of)),
+        Value::Seq(items) => {
+            for v in items.iter_mut() {
+                yaml_references_with_locals(v, externals, guid_of, local_refs.as_deref_mut());
+            }
+        }
         Value::Map(map) => {
             let is_reference =
                 map.0.len() == 2 && map.0[0].0 == "m_FileID" && map.0[1].0 == "m_PathID";
             if !is_reference {
-                map.0
-                    .iter_mut()
-                    .for_each(|(_, v)| yaml_references(v, externals, guid_of));
+                for (_, v) in map.0.iter_mut() {
+                    yaml_references_with_locals(v, externals, guid_of, local_refs.as_deref_mut());
+                }
                 return;
             }
             let scalar = |v: &Value| match v {
@@ -726,6 +937,10 @@ fn yaml_references(
                     .unwrap_or_else(|| "0".repeat(32));
                 out.0.push(("guid".into(), Value::Scalar(guid)));
                 out.0.push(("type".into(), Value::Scalar("2".into())));
+            } else if path != 0
+                && let Some(locals) = local_refs.as_deref_mut()
+            {
+                locals.push(path);
             }
             *map = out;
         }

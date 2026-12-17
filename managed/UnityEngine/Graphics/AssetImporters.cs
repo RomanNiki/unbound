@@ -498,7 +498,7 @@ namespace Unbound.Runtime
         /// side; null when it cannot be read.</summary>
         internal static Mesh SerializedMesh(string guid, long fileId)
         {
-            if (!Native.IsReady) return null;
+            if (!Native.IsReady || ProjectInfo.IsStandalonePlayer) return null;
             try
             {
                 var root = System.Text.Json.JsonDocument.Parse(Native.Call("mesh-object", System.Text.Json.JsonSerializer.Serialize(new { guid, fileId }))).RootElement;

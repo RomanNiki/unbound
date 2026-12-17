@@ -113,5 +113,101 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { "assets/scenes/level1.unity" }, legacyBundle.GetAllScenePaths());
             Assert.Equal("bundle:7/BuildPlayer-Level1", legacyBundle.m_Scenes[0].Key);
         }
+
+        [Fact]
+        public void BundleFilesLoadRequestsSelectiveClosureWithInvariantNegativeIdsAndSingleFallback()
+        {
+            var prevLoader = Unbound.Runtime.Native.DocumentLoaderOverride;
+            var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+            var bundle = new AssetBundle { m_NativeId = 9001 };
+            const string file = "CAB-closure-test";
+            const string guid = "bundle:" + file;
+            var requestedKeys = new System.Collections.Generic.List<string>();
+
+            static Unbound.Runtime.YDocument MakeMaterialDoc(long fileId, string name)
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(
+                    $"{{\"m_Name\":\"{name}\"}}");
+                return new Unbound.Runtime.YDocument
+                {
+                    ClassId = 21,
+                    FileId = fileId,
+                    TypeName = "Material",
+                    Body = Unbound.Runtime.YNode.FromJson(doc.RootElement),
+                };
+            }
+
+            try
+            {
+                // Locale with Unicode minus U+2212 verifies negative path_id formatting stays ASCII '-'.
+                var unicodeMinus = (System.Globalization.CultureInfo)System.Globalization.CultureInfo.InvariantCulture.Clone();
+                unicodeMinus.NumberFormat.NegativeSign = "\u2212";
+                System.Globalization.CultureInfo.CurrentCulture = unicodeMinus;
+
+                Unbound.Runtime.BundleFiles.Register(bundle, file);
+                Unbound.Runtime.Native.DocumentLoaderOverride = key =>
+                {
+                    requestedKeys.Add(key);
+                    if (key == "bundle:closure:9001/CAB-closure-test#-101")
+                        return new System.Collections.Generic.List<Unbound.Runtime.YDocument> { MakeMaterialDoc(-101, "MatA") };
+                    if (key == "bundle:closure:9001/CAB-closure-test#202")
+                        return new System.Collections.Generic.List<Unbound.Runtime.YDocument> { MakeMaterialDoc(202, "MatB") };
+                    throw new System.InvalidOperationException($"unexpected full decode key: {key}");
+                };
+
+                var matA = Unbound.Runtime.BundleFiles.Load(guid, -101);
+                Assert.NotNull(matA);
+                Assert.Equal("MatA", matA.name);
+                // Second lookup of the same ID hits the loaded cache with zero native calls.
+                Assert.Same(matA, Unbound.Runtime.BundleFiles.Load(guid, -101));
+
+                var matB = Unbound.Runtime.BundleFiles.Load(guid, 202);
+                Assert.NotNull(matB);
+                Assert.Equal("MatB", matB.name);
+
+                Assert.Equal(
+                    new[] { "bundle:closure:9001/CAB-closure-test#-101", "bundle:closure:9001/CAB-closure-test#202" },
+                    requestedKeys);
+            }
+            finally
+            {
+                System.Globalization.CultureInfo.CurrentCulture = prevCulture;
+                Unbound.Runtime.Native.DocumentLoaderOverride = prevLoader;
+                Unbound.Runtime.BundleFiles.Unregister(file, true);
+            }
+
+            // Fallback control: when closure is unsupported, LoadSubset falls back to full once and
+            // the subsequent Load hits the loaded cache without repeating the failing closure call.
+            const string fallbackFile = "CAB-closure-fallback";
+            const string fallbackGuid = "bundle:" + fallbackFile;
+            var fallbackKeys = new System.Collections.Generic.List<string>();
+            var fallbackBundle = new AssetBundle { m_NativeId = 9002 };
+            try
+            {
+                Unbound.Runtime.BundleFiles.Register(fallbackBundle, fallbackFile);
+                Unbound.Runtime.Native.DocumentLoaderOverride = key =>
+                {
+                    fallbackKeys.Add(key);
+                    if (key.StartsWith("bundle:closure:", System.StringComparison.Ordinal))
+                        throw new System.InvalidOperationException("closure unsupported");
+                    if (key == "bundle:9002/CAB-closure-fallback")
+                        return new System.Collections.Generic.List<Unbound.Runtime.YDocument> { MakeMaterialDoc(303, "MatFallback") };
+                    throw new System.InvalidOperationException($"unexpected key: {key}");
+                };
+
+                Unbound.Runtime.BundleFiles.LoadSubset(fallbackGuid, new System.Collections.Generic.List<long> { 303 });
+                var loaded = Unbound.Runtime.BundleFiles.Load(fallbackGuid, 303);
+                Assert.NotNull(loaded);
+                Assert.Equal("MatFallback", loaded.name);
+                Assert.Equal(
+                    new[] { "bundle:closure:9002/CAB-closure-fallback#303", "bundle:9002/CAB-closure-fallback" },
+                    fallbackKeys);
+            }
+            finally
+            {
+                Unbound.Runtime.Native.DocumentLoaderOverride = prevLoader;
+                Unbound.Runtime.BundleFiles.Unregister(fallbackFile, true);
+            }
+        }
     }
 }

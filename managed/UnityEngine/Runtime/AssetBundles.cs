@@ -552,6 +552,18 @@ namespace UnityEngine
         {
             if (type == null) throw new NullReferenceException("The input type cannot be null.");
             ThrowIfUnloaded();
+            if (m_AssetFile != null && m_Container.Count > 1)
+            {
+                var allSeeds = new List<long>(m_Container.Count);
+                var seen = new HashSet<long>();
+                for (int i = 0; i < m_Container.Count; i++)
+                {
+                    long assetId = m_Container[i].Asset;
+                    if (assetId != 0 && seen.Add(assetId)) allSeeds.Add(assetId);
+                }
+                if (allSeeds.Count > 0)
+                    BundleFiles.LoadSubset("bundle:" + m_AssetFile, allSeeds);
+            }
             var result = new List<Object>();
             foreach (var entry in m_Container)
             {
@@ -872,6 +884,7 @@ namespace Unbound.Runtime
             internal LoadedFile Loaded;
             internal HashSet<long> NonObjectIds;
             internal bool FullyLoaded;
+            internal bool ClosureUnsupported;
         }
 
         static readonly Dictionary<string, Entry> s_Files = new Dictionary<string, Entry>(StringComparer.Ordinal);
@@ -1000,89 +1013,148 @@ namespace Unbound.Runtime
             NameBuiltGraphs(entry);
         }
 
-        /// <summary>Selectively decodes and builds only the requested local object IDs (an asset
-        /// and its preload closure) so <see cref="UnityEngine.AssetBundle.LoadAsset"/> avoids
-        /// decoding every unrelated asset in a large bundle.</summary>
-        internal static void LoadSubset(string guid, List<long> ids)
+        /// <summary>Selectively decodes and builds the transitive local PPtr closure reachable from
+        /// <paramref name="ids"/> so <see cref="UnityEngine.AssetBundle.LoadAsset"/> and external
+        /// bundle references avoid decoding unrelated assets in large shared bundles. Returns false
+        /// only when the host does not support <c>bundle:closure:</c> or documents are pre-populated
+        /// by a unit test.</summary>
+        static bool LoadClosure(Entry entry, string guid, IReadOnlyList<long> ids)
         {
-            if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry) || entry.FullyLoaded) return;
+            if (ids == null || ids.Count == 0 || entry.FullyLoaded) return true;
+            if (entry.ClosureUnsupported) return false;
             // Pre-populated full documents (unit tests) already exist in memory.
-            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)) return;
+            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _))
+                return false;
             var missing = new List<long>(ids.Count);
-            foreach (var id in ids)
+            for (int i = 0; i < ids.Count; i++)
+            {
+                long id = ids[i];
                 if (id != 0
                     && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
                     && (entry.NonObjectIds == null || !entry.NonObjectIds.Contains(id)))
                     missing.Add(id);
-            if (missing.Count == 0) return;
+            }
+            if (missing.Count == 0) return true;
             List<YDocument> docs;
             try
             {
-                var sb = new System.Text.StringBuilder($"bundle:ids:{entry.Bundle.m_NativeId}/{entry.File}#");
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                var sb = new System.Text.StringBuilder("bundle:closure:");
+                sb.Append(entry.Bundle.m_NativeId.ToString(inv));
+                sb.Append('/');
+                sb.Append(entry.File);
+                sb.Append('#');
                 for (int i = 0; i < missing.Count; i++)
                 {
                     if (i > 0) sb.Append(',');
-                    sb.Append(missing[i]);
+                    sb.Append(missing[i].ToString(inv));
                 }
                 docs = Native.LoadDocuments(sb.ToString());
             }
             catch (InvalidOperationException)
             {
-                return;
+                entry.ClosureUnsupported = true;
+                return false;
             }
             if (docs.Count == 0)
             {
                 var nonObj = entry.NonObjectIds ??= new HashSet<long>();
-                foreach (var id in missing) nonObj.Add(id);
-                return;
+                for (int i = 0; i < missing.Count; i++) nonObj.Add(missing[i]);
+                return true;
             }
-            // ObjectGraphBuilder attaches components and constructs Transform hierarchies before
-            // MergeLoaded merges entry.Loaded.Objects into file.Objects. Require strict
-            // self-containment within this subset for every GameObject's local components, every
-            // Component's owner GameObject, and every Transform/RectTransform's local parent and
-            // children; otherwise bail out so the full-file path builds the hierarchy intact.
-            var presentIds = new HashSet<long>(docs.Count);
-            for (int i = 0; i < docs.Count; i++) presentIds.Add(docs[i].FileId);
-            for (int i = 0; i < docs.Count; i++)
+            if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
             {
-                var doc = docs[i];
-                if (doc.ClassId == EngineTypes.GameObjectId)
-                {
-                    foreach (var compRef in ObjectGraphBuilder.ComponentReferences(doc.Body))
-                    {
-                        if (!compRef.IsLocal || compRef.FileId == 0) continue;
-                        if (!presentIds.Contains(compRef.FileId)) return;
-                    }
-                    continue;
-                }
-                var owner = doc.Body.Ref("m_GameObject");
-                if (!owner.IsNull)
-                {
-                    if (!owner.IsLocal || !presentIds.Contains(owner.FileId)) return;
-                }
-                if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
-                {
-                    var father = ObjectGraphBuilder.ParentOf(doc.Body);
-                    if (!father.IsNull && father.IsLocal && !presentIds.Contains(father.FileId)) return;
-                    foreach (var childRef in ObjectGraphBuilder.ChildReferences(doc.Body))
-                    {
-                        if (!childRef.IsNull && childRef.IsLocal && !presentIds.Contains(childRef.FileId))
-                            return;
-                    }
-                }
+                var filtered = new List<YDocument>(docs.Count);
+                for (int i = 0; i < docs.Count; i++)
+                    if (!entry.Loaded.Objects.ContainsKey(docs[i].FileId))
+                        filtered.Add(docs[i]);
+                docs = filtered;
             }
-            ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            if (docs.Count > 0)
+            {
+                // ObjectGraphBuilder attaches components and constructs Transform hierarchies before
+                // MergeLoaded merges entry.Loaded.Objects into file.Objects. Require strict
+                // self-containment within this closure for every GameObject's local components,
+                // every Component's owner GameObject, and every Transform/RectTransform's local
+                // parent and children; otherwise fall back to full-file loading.
+                var presentIds = new HashSet<long>(docs.Count);
+                for (int i = 0; i < docs.Count; i++) presentIds.Add(docs[i].FileId);
+                for (int i = 0; i < docs.Count; i++)
+                {
+                    var doc = docs[i];
+                    if (doc.ClassId == EngineTypes.GameObjectId)
+                    {
+                        foreach (var compRef in ObjectGraphBuilder.ComponentReferences(doc.Body))
+                        {
+                            if (!compRef.IsLocal || compRef.FileId == 0) continue;
+                            if (!presentIds.Contains(compRef.FileId)) return false;
+                        }
+                        continue;
+                    }
+                    var owner = doc.Body.Ref("m_GameObject");
+                    if (!owner.IsNull)
+                    {
+                        if (!owner.IsLocal || !presentIds.Contains(owner.FileId)) return false;
+                    }
+                    if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
+                    {
+                        var father = ObjectGraphBuilder.ParentOf(doc.Body);
+                        if (!father.IsNull && father.IsLocal && !presentIds.Contains(father.FileId)) return false;
+                        foreach (var childRef in ObjectGraphBuilder.ChildReferences(doc.Body))
+                        {
+                            if (!childRef.IsNull && childRef.IsLocal && !presentIds.Contains(childRef.FileId))
+                                return false;
+                        }
+                    }
+                }
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            }
             // Remember requested IDs that do not produce UnityEngine.Object instances (such as
-            // MonoScript 115, AssetBundle 142, or missing scripts) so repeated LoadAsset calls do
-            // not re-decode them on every invocation.
-            foreach (var id in missing)
+            // MonoScript 115, AssetBundle 142, or missing scripts) so repeated lookups do not
+            // re-decode them on every invocation.
+            for (int i = 0; i < missing.Count; i++)
             {
+                long id = missing[i];
                 if (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
                     (entry.NonObjectIds ??= new HashSet<long>()).Add(id);
             }
+            return true;
         }
 
-        /// <summary>An object of a bundle file, its objects made on first use.</summary>
+        static void LoadFull(Entry entry, string guid)
+        {
+            if (entry.FullyLoaded) return;
+            entry.FullyLoaded = true;
+            var docs = Documents(entry.Bundle, entry.File);
+            if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
+            {
+                var remaining = new List<YDocument>(docs.Count);
+                foreach (var doc in docs)
+                    if (!entry.Loaded.Objects.ContainsKey(doc.FileId))
+                        remaining.Add(doc);
+                docs = remaining;
+            }
+            if (docs.Count > 0)
+            {
+                // Named as soon as the file's objects exist, before any of them is read or a
+                // script's callback can run an effect.
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            }
+        }
+
+        /// <summary>Selectively decodes and builds only the requested local object IDs and their
+        /// transitive local closure so <see cref="UnityEngine.AssetBundle.LoadAsset"/> avoids
+        /// decoding every unrelated asset in a large bundle.</summary>
+        internal static void LoadSubset(string guid, List<long> ids)
+        {
+            if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry) || entry.FullyLoaded) return;
+            if (!LoadClosure(entry, guid, ids))
+                LoadFull(entry, guid);
+        }
+
+        /// <summary>An object of a bundle file, loaded selectively by transitive local closure on
+        /// first use (falling back to full-file decoding only for pre-populated test documents or
+        /// hosts without closure support).</summary>
         internal static UnityEngine.Object Load(string guid, long fileId)
         {
             if (!s_Files.TryGetValue(guid, out var entry)) return null;
@@ -1090,22 +1162,9 @@ namespace Unbound.Runtime
             if (entry.NonObjectIds != null && entry.NonObjectIds.Contains(fileId)) return null;
             if (!entry.FullyLoaded)
             {
-                entry.FullyLoaded = true;
-                var docs = Documents(entry.Bundle, entry.File);
-                if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
-                {
-                    var remaining = new List<YDocument>(docs.Count);
-                    foreach (var doc in docs)
-                        if (!entry.Loaded.Objects.ContainsKey(doc.FileId))
-                            remaining.Add(doc);
-                    docs = remaining;
-                }
-                if (docs.Count > 0)
-                {
-                    // Named as soon as the file's objects exist, before any of them is read or a
-                    // script's callback can run an effect.
-                    ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
-                }
+                if (LoadClosure(entry, guid, new[] { fileId }))
+                    return entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var selective) ? selective : null;
+                LoadFull(entry, guid);
             }
             return entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var obj) ? obj : null;
         }

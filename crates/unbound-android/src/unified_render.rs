@@ -134,6 +134,24 @@ pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> 
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn precompiled_shaders_loaded() -> bool {
+    precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .is_some()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn spawn_precompiled_shader_load(
+    android_app: AndroidApp,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        load_precompiled_shaders_from_apk(&android_app);
+    })
+}
+
+#[cfg(target_os = "android")]
 fn load_precompiled_shaders_from_apk(android_app: &AndroidApp) {
     use std::ffi::CString;
     let Ok(cname) = CString::new("unbound/shaders.ushader") else {
@@ -292,8 +310,15 @@ impl AndroidUnifiedRenderer {
         window: Arc<Window>,
         android_app: &AndroidApp,
         manifest: &AndroidPackManifest,
+        prefetched_shaders: Option<std::thread::JoinHandle<()>>,
     ) -> Result<Self> {
-        load_precompiled_shaders_from_apk(android_app);
+        // Start decoding `shaders.ushader` on a background thread if not already prefetched in
+        // `android_main` so LZ4 decompression and ShaderIndex construction overlap with Vulkan/GLES3
+        // device and surface initialization.
+        let shader_load = prefetched_shaders.or_else(|| {
+            (!precompiled_shaders_loaded())
+                .then(|| spawn_precompiled_shader_load(android_app.clone()))
+        });
 
         let size = window.inner_size();
         let w = size.width.max(1);
@@ -351,6 +376,15 @@ impl AndroidUnifiedRenderer {
 
         let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
         gpu_span.finish("gpu_device_init");
+
+        if let Some(handle) = shader_load
+            && handle.join().is_err()
+        {
+            crate::android_log_warn(
+                "Unbound: background shader bundle loader panicked; retrying on main thread",
+            );
+            load_precompiled_shaders_from_apk(android_app);
+        }
 
         let latest = {
             // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity
