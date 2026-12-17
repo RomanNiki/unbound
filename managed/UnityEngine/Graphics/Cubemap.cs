@@ -204,7 +204,7 @@ namespace UnityEngine
                     pixels[f] = new Color[m_MipCount][];
                     for (int mip = 0; mip < m_MipCount; mip++)
                     {
-                        var json = Native.Call("texture-pixels", JsonSerializer.Serialize(new { guid = m_AssetGuid, mip, layer = f }));
+                        var json = Native.Call("texture-pixels", $"{{\"guid\":\"{JsonEncodedText.Encode(m_AssetGuid ?? string.Empty)}\",\"mip\":{mip},\"layer\":{f}}}");
                         using var doc = JsonDocument.Parse(json);
                         var root = doc.RootElement;
                         var bytes = Convert.FromBase64String(root.GetProperty("rgba").GetString());
@@ -454,7 +454,7 @@ namespace UnityEngine
         /// <summary>The import's blocks: each face's mip chain in turn, rows top-down.</summary>
         byte[] FetchBlocks()
         {
-            var json = Native.Call("texture-raw", JsonSerializer.Serialize(new { guid = m_SourceGuid }));
+            var json = Native.Call("texture-raw", $"{{\"guid\":\"{JsonEncodedText.Encode(m_SourceGuid ?? string.Empty)}\"}}");
             using var doc = JsonDocument.Parse(json);
             var raw = Convert.FromBase64String(doc.RootElement.GetProperty("raw").GetString());
             if (m_SourceFormat is TextureFormat blocks && raw.Length < BlockLevelOffset(blocks, 6, 0))

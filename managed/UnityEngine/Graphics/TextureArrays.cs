@@ -607,7 +607,7 @@ namespace UnityEngine
         /// <summary>An imported texture's images, mips and mip bias (<c>texture-layers</c>).</summary>
         internal static (int Layers, int Mips, float MipBias) ImportedLayers(string guid)
         {
-            var json = Native.Call("texture-layers", JsonSerializer.Serialize(new { guid }));
+            var json = Native.Call("texture-layers", $"{{\"guid\":\"{JsonEncodedText.Encode(guid ?? string.Empty)}\"}}");
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             return (root.GetProperty("layers").GetInt32(), root.GetProperty("mipCount").GetInt32(),
@@ -624,7 +624,7 @@ namespace UnityEngine
                 for (int image = 0; image < pixels.Images; image++)
                     for (int mip = 0; mip < mips; mip++)
                     {
-                        var json = Native.Call("texture-pixels", JsonSerializer.Serialize(new { guid, mip, layer = image }));
+                        var json = Native.Call("texture-pixels", $"{{\"guid\":\"{JsonEncodedText.Encode(guid ?? string.Empty)}\",\"mip\":{mip},\"layer\":{image}}}");
                         using var doc = JsonDocument.Parse(json);
                         var root = doc.RootElement;
                         var bytes = Convert.FromBase64String(root.GetProperty("rgba").GetString());

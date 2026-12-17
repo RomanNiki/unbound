@@ -22,7 +22,7 @@ namespace UnityEngine
         {
             if (m_SourceRaw == null && m_AssetGuid != null)
             {
-                var json = Native.Call("texture-raw", JsonSerializer.Serialize(new { guid = m_AssetGuid }));
+                var json = Native.Call("texture-raw", $"{{\"guid\":\"{JsonEncodedText.Encode(m_AssetGuid)}\"}}");
                 using var doc = JsonDocument.Parse(json);
                 m_SourceRaw = Convert.FromBase64String(doc.RootElement.GetProperty("raw").GetString());
             }

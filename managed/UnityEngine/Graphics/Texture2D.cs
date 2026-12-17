@@ -609,7 +609,7 @@ namespace UnityEngine
             {
                 for (int mip = 0; mip < m_MipCount; mip++)
                 {
-                    var json = Native.Call("texture-pixels", JsonSerializer.Serialize(new { guid = m_AssetGuid, mip }));
+                    var json = Native.Call("texture-pixels", $"{{\"guid\":\"{JsonEncodedText.Encode(m_AssetGuid ?? string.Empty)}\",\"mip\":{mip}}}");
                     using var doc = JsonDocument.Parse(json);
                     var root = doc.RootElement;
                     var bytes = Convert.FromBase64String(root.GetProperty("rgba").GetString());
