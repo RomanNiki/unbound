@@ -3503,15 +3503,23 @@ fn compress_android_textures(
         matches!(shape, 2 | 4 | 8)
     }
 
-    fn count_3d_mips(depth: u32, total_entries: usize) -> u16 {
-        let mut sum = 0usize;
-        for level in 0u16..16 {
-            sum += (depth >> level).max(1) as usize;
-            if sum >= total_entries {
-                return level + 1;
-            }
+    fn read_meta_sampler(meta_bytes: &[u8]) -> (u32, u32, u32, u32) {
+        if meta_bytes.is_empty() {
+            return (0, 0, 0, 1);
         }
-        1
+        let Ok(text) = std::str::from_utf8(meta_bytes) else {
+            return (0, 0, 0, 1);
+        };
+        let Ok(val) = unbound_yaml::parse_meta_value(text) else {
+            return (0, 0, 0, 1);
+        };
+        let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
+        (
+            settings.wrap_u as u32,
+            settings.wrap_v as u32,
+            settings.wrap_w as u32,
+            settings.filter as u32,
+        )
     }
 
     struct TexJob {
@@ -3584,12 +3592,8 @@ fn compress_android_textures(
             let source_bytes = fs::read(&job.source_path).ok()?;
             let is_psd_magic = source_bytes.starts_with(b"8BPS");
             let use_importer = job.requires_host_decode || is_psd_magic;
-            let meta_bytes = if use_importer {
-                fs::read(PathBuf::from(format!("{}.meta", job.source_path.display())))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let meta_bytes = fs::read(PathBuf::from(format!("{}.meta", job.source_path.display())))
+                .unwrap_or_default();
             let mut hasher = blake3::Hasher::new();
             hasher.update(&ANDROID_UTEX_CACHE_VERSION.to_le_bytes());
             hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
@@ -3638,60 +3642,35 @@ fn compress_android_textures(
                         settings.max_size = 16384;
                         settings.npot_scale = unbound_assets::texture::NpotScale::None;
                     }
-                    let imported = unbound_assets::texture::import_texture(
+                    let imported = match unbound_assets::texture::import_texture(
                         &job.source_path,
                         &source_bytes,
                         &meta_val,
                         settings,
-                    )
-                    .ok()?;
+                    ) {
+                        Ok(img) => img,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android .utex import failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            return None;
+                        }
+                    };
                     let top = imported.mips.first()?;
                     let tw = top.width.max(1);
                     let th = top.height.max(1);
-                    let (dim, layer_count, mip_count) = match imported.settings.shape {
-                        unbound_assets::texture::TextureShape::Cube => {
-                            let layers = imported.layers.max(1);
-                            if layers == 6 && imported.mips.len() % 6 == 0 {
-                                (
-                                    UtexDimension::Cube,
-                                    6u32,
-                                    (imported.mips.len() / 6).max(1) as u16,
-                                )
-                            } else {
-                                (
-                                    UtexDimension::Tex2D,
-                                    1u32,
-                                    imported.mips.len().max(1) as u16,
-                                )
+                    let (dim, layer_count, mip_count, flat_subs) =
+                        match crate::build_ios_assets::flatten_imported_subresources(&imported) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Android .utex subresource layout failed for {}: {err:#}",
+                                    job.source_path.display()
+                                );
+                                return None;
                             }
-                        }
-                        unbound_assets::texture::TextureShape::Texture2DArray => {
-                            let layers = imported.layers.max(1);
-                            if imported.mips.len() % (layers as usize) == 0 {
-                                (
-                                    UtexDimension::Tex2DArray,
-                                    layers,
-                                    (imported.mips.len() / (layers as usize)).max(1) as u16,
-                                )
-                            } else {
-                                (
-                                    UtexDimension::Tex2D,
-                                    1u32,
-                                    imported.mips.len().max(1) as u16,
-                                )
-                            }
-                        }
-                        unbound_assets::texture::TextureShape::Texture3D => {
-                            let depth = imported.layers.max(1);
-                            let mc = count_3d_mips(depth, imported.mips.len());
-                            (UtexDimension::Tex3D, depth, mc)
-                        }
-                        unbound_assets::texture::TextureShape::Texture2D => (
-                            UtexDimension::Tex2D,
-                            1u32,
-                            imported.mips.len().max(1) as u16,
-                        ),
-                    };
+                        };
                     let wrap_u = imported.wrap_u as u32;
                     let wrap_v = imported.wrap_v as u32;
                     let wrap_w = imported.wrap_w as u32;
@@ -3699,12 +3678,10 @@ fn compress_android_textures(
 
                     if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
                         // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3).
-                        let mut subs = Vec::with_capacity(imported.mips.len());
+                        let mut subs = Vec::with_capacity(flat_subs.len());
                         let mut total_bytes = 0usize;
-                        for mip in &imported.mips {
-                            let mw = mip.width.max(1);
-                            let mh = mip.height.max(1);
-                            let half = unbound_bundle::utex::rgba32f_to_rgba16f(&mip.data);
+                        for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+                            let half = unbound_bundle::utex::rgba32f_to_rgba16f(slice_data);
                             total_bytes += half.len();
                             subs.push((mw, mh, half));
                         }
@@ -3713,7 +3690,7 @@ fn compress_android_textures(
                             Ordering::Relaxed,
                         );
                         total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
-                        unbound_bundle::utex::encode_layered(
+                        match unbound_bundle::utex::encode_layered(
                             UtexFormat::Rgba16F,
                             false,
                             dim,
@@ -3726,13 +3703,20 @@ fn compress_android_textures(
                             wrap_w,
                             filter_mode,
                             &subs,
-                        )
-                        .ok()?
+                        ) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Android HDR .utex encode failed for {}: {err:#}",
+                                    job.source_path.display()
+                                );
+                                return None;
+                            }
+                        }
                     } else {
-                        let opaque = imported
-                            .mips
+                        let opaque = flat_subs
                             .iter()
-                            .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255));
+                            .all(|&(_, _, _, d)| d.chunks_exact(4).all(|p| p[3] == 255));
                         let can_block_compress = dim != UtexDimension::Tex3D
                             && mode != AndroidTextureCompression::None
                             && !job.uncompressed
@@ -3754,36 +3738,33 @@ fn compress_android_textures(
                                     AndroidTextureCompression::Astc4x4 => UtexFormat::Astc4x4,
                                     AndroidTextureCompression::None => UtexFormat::Rgba8,
                                 };
-                                let mut out_subs = Vec::with_capacity(imported.mips.len());
-                                for mip in &imported.mips {
-                                    let mw = mip.width.max(1);
-                                    let mh = mip.height.max(1);
+                                let mut out_subs = Vec::with_capacity(flat_subs.len());
+                                for &(mw, mh, _level_idx, slice_data) in &flat_subs {
                                     let data = match target_fmt {
                                         UtexFormat::Etc2Rgb8 => {
                                             unbound_assets::texture::compress_etc2_rgb8(
-                                                &mip.data, mw, mh,
+                                                slice_data, mw, mh,
                                             )
                                         }
                                         UtexFormat::Etc2Rgba8 => {
                                             unbound_assets::texture::compress_etc2_rgba8(
-                                                &mip.data, mw, mh,
+                                                slice_data, mw, mh,
                                             )
                                         }
                                         UtexFormat::Astc4x4 => {
                                             unbound_assets::texture::compress_astc_4x4(
-                                                &mip.data, mw, mh,
+                                                slice_data, mw, mh,
                                             )
                                         }
-                                        _ => mip.data.clone(),
+                                        _ => slice_data.to_vec(),
                                     };
                                     out_subs.push((mw, mh, data));
                                 }
                                 (target_fmt, out_subs)
                             } else {
-                                let out_subs = imported
-                                    .mips
+                                let out_subs = flat_subs
                                     .iter()
-                                    .map(|m| (m.width.max(1), m.height.max(1), m.data.clone()))
+                                    .map(|&(mw, mh, _, d)| (mw, mh, d.to_vec()))
                                     .collect();
                                 (UtexFormat::Rgba8, out_subs)
                             };
@@ -3793,7 +3774,7 @@ fn compress_android_textures(
                             Ordering::Relaxed,
                         );
                         total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
-                        unbound_bundle::utex::encode_layered(
+                        match unbound_bundle::utex::encode_layered(
                             fmt,
                             job.srgb,
                             dim,
@@ -3806,8 +3787,16 @@ fn compress_android_textures(
                             wrap_w,
                             filter_mode,
                             &subs,
-                        )
-                        .ok()?
+                        ) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Android layered .utex encode failed for {}: {err:#}",
+                                    job.source_path.display()
+                                );
+                                return None;
+                            }
+                        }
                     }
                 } else {
                     let mut decoded =
@@ -3879,9 +3868,32 @@ fn compress_android_textures(
                     } else {
                         return None;
                     };
+                    let (wrap_u, wrap_v, wrap_w, filter_mode) = read_meta_sampler(&meta_bytes);
                     total_rgba_bytes.fetch_add((w as usize) * (h as usize) * 4, Ordering::Relaxed);
                     total_compressed_bytes.fetch_add(blocks.len(), Ordering::Relaxed);
-                    unbound_bundle::utex::encode(fmt, job.srgb, w, h, &blocks).ok()?
+                    match unbound_bundle::utex::encode_layered(
+                        fmt,
+                        job.srgb,
+                        UtexDimension::Tex2D,
+                        w,
+                        h,
+                        1,
+                        1,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &[(w, h, blocks)],
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android 2D .utex encode failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            return None;
+                        }
+                    }
                 };
                 let tmp = PathBuf::from(format!(
                     "{}.{}.{}.tmp",

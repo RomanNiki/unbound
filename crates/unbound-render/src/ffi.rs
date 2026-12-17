@@ -2,22 +2,28 @@
 //! (`unbound-android` and `unbound-ios`) to execute Unity's binary `CommandStream` and
 //! `RenderProtocol` uploads through the unified [`crate::executor::UnityRenderer`].
 
+use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
+use anyhow::Result;
+use serde::Deserialize;
+use unbound_shaders::bundle::PrecompiledShaderIndex;
+
+#[cfg(feature = "gpu")]
+pub use crate::protocol::submit_direct_world_stream;
+#[cfg(feature = "gpu")]
 use crate::{
     backend::GpuBackend,
     commands,
     protocol::{
         AsyncReadbackPoll, ExternalTextureInfo, MaterialPacket, MeshPacket, RenderBackend,
-        SubMeshPacket, TexturePacket, TextureReadOptions, Vector3, Vector4, handle, owned,
+        TexturePacket, TextureReadOptions, handle,
     },
 };
-
-pub use crate::protocol::submit_direct_world_stream;
-use anyhow::Result;
-use serde::Deserialize;
+#[cfg(feature = "gpu")]
 use std::collections::HashMap;
+#[cfg(feature = "gpu")]
 use std::ffi::c_void;
+#[cfg(feature = "gpu")]
 use std::sync::{Mutex, OnceLock};
-use unbound_shaders::bundle::PrecompiledShaderIndex;
 
 pub const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
 pub const SUBMIT_FLAG_HAS_PLUGIN: u32 = 1 << 1;
@@ -25,400 +31,417 @@ pub const SUBMIT_FLAG_PERSISTENT_STRINGS: u32 = 1 << 2;
 pub const SUBMIT_FLAG_HAS_DEFINES: u32 = 1 << 3;
 pub const SUBMIT_FLAG_RESET_SESSION_STRINGS: u32 = 1 << 4;
 
-fn mip_biases() -> &'static Mutex<HashMap<u64, f32>> {
-    static MAP: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
+#[cfg(feature = "gpu")]
+mod gpu_ops {
+    use super::*;
 
-/// Executes a legacy (non-persistent-string) binary `CommandStream` slice against `backend`.
-///
-/// # Safety
-/// `bytes`, if non-null, must point to at least `length` valid bytes.
-pub unsafe fn submit_commands(backend: &GpuBackend, bytes: *const u8, length: i64) {
-    unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
-}
-
-/// Executes an extended `CommandStream` slice (`NativeApi.SubmitCommandsEx`) against `backend`,
-/// preserving persistent `SESSION_STRINGS` and using the zero-copy raw command fast path when
-/// eligible.
-///
-/// # Safety
-/// `bytes`, if non-null, must point to at least `length` valid bytes.
-pub unsafe fn submit_commands_ex(
-    backend: &GpuBackend,
-    bytes: *const u8,
-    length: i64,
-    end_frames: i32,
-    flags: u32,
-) {
-    if bytes.is_null() || length <= 0 {
-        return;
+    pub(super) fn mip_biases() -> &'static Mutex<HashMap<u64, f32>> {
+        static MAP: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
-    let persistent = (flags & SUBMIT_FLAG_PERSISTENT_STRINGS) != 0;
-    let has_defines = (flags & SUBMIT_FLAG_HAS_DEFINES) != 0;
-    let reset_strings = (flags & SUBMIT_FLAG_RESET_SESSION_STRINGS) != 0;
-    if persistent {
-        if reset_strings {
-            backend.flush_commands();
-            commands::reset_session_strings();
+
+    /// Executes a legacy (non-persistent-string) binary `CommandStream` slice against `backend`.
+    ///
+    /// # Safety
+    /// `bytes`, if non-null, must point to at least `length` valid bytes.
+    pub unsafe fn submit_commands(backend: &GpuBackend, bytes: *const u8, length: i64) {
+        unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
+    }
+
+    /// Executes an extended `CommandStream` slice (`NativeApi.SubmitCommandsEx`) against `backend`,
+    /// preserving persistent `SESSION_STRINGS` and using the zero-copy raw command fast path when
+    /// eligible.
+    ///
+    /// # Safety
+    /// `bytes`, if non-null, must point to at least `length` valid bytes.
+    pub unsafe fn submit_commands_ex(
+        backend: &GpuBackend,
+        bytes: *const u8,
+        length: i64,
+        end_frames: i32,
+        flags: u32,
+    ) {
+        if bytes.is_null() || length <= 0 {
+            return;
         }
-        if !has_defines
-            && !reset_strings
-            && (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0
-            && end_frames >= 0
-        {
-            let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-            if backend.submit_raw_commands(slice, end_frames as usize) {
+        let persistent = (flags & SUBMIT_FLAG_PERSISTENT_STRINGS) != 0;
+        let has_defines = (flags & SUBMIT_FLAG_HAS_DEFINES) != 0;
+        let reset_strings = (flags & SUBMIT_FLAG_RESET_SESSION_STRINGS) != 0;
+        if persistent {
+            if reset_strings {
+                backend.flush_commands();
+                commands::reset_session_strings();
+            }
+            if !has_defines
+                && !reset_strings
+                && (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0
+                && end_frames >= 0
+            {
+                let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+                if backend.submit_raw_commands(slice, end_frames as usize) {
+                    return;
+                }
+            }
+            unsafe { submit_commands_parsed(backend, bytes, length, true, has_defines) };
+            return;
+        }
+        unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
+    }
+
+    unsafe fn submit_commands_parsed(
+        backend: &GpuBackend,
+        bytes: *const u8,
+        length: i64,
+        persistent: bool,
+        has_defines: bool,
+    ) {
+        if bytes.is_null() || length <= 0 {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+        let parsed = if persistent {
+            commands::parse_session(slice, has_defines)
+        } else {
+            commands::parse(slice)
+        };
+        match parsed {
+            Ok(cmds) => backend.submit_commands(cmds),
+            Err(err) => tracing::error!("rendering command stream is malformed: {err}"),
+        }
+    }
+
+    /// Uploads a mesh (full packet, `MESH_PACKET_DEFORMED_ONLY`, `MESH_PACKET_DEFORMED_NATIVE`, or
+    /// `MESH_PACKET_PARTICLE_NATIVE` fast path) to `backend`.
+    ///
+    /// # Safety
+    /// `mesh`, if non-null, must point to a valid [`MeshPacket`].
+    pub unsafe fn upload_mesh(backend: &GpuBackend, handle: u64, mesh: *const MeshPacket) {
+        unsafe { crate::protocol::upload_mesh_packet(backend, handle, mesh) };
+    }
+
+    pub fn release_mesh(backend: &GpuBackend, handle: u64) {
+        crate::protocol::release_mesh_packet(backend, handle);
+    }
+
+    /// Uploads a texture packet to `backend`.
+    ///
+    /// # Safety
+    /// `texture`, if non-null, must point to a valid [`TexturePacket`].
+    pub unsafe fn upload_texture(
+        backend: &GpuBackend,
+        tex_handle: u64,
+        texture: *const TexturePacket,
+    ) {
+        if texture.is_null() {
+            return;
+        }
+        if let Err(err) = handle::plain(tex_handle, "upload_texture") {
+            tracing::error!("{err}");
+            return;
+        }
+        let owned_tex = unsafe { owned::Texture::from_packet(&*texture) };
+        backend.upload_texture(tex_handle, owned_tex);
+    }
+
+    pub fn release_texture(backend: &GpuBackend, tex_handle: u64) {
+        if let Err(err) = handle::plain(tex_handle, "release_texture") {
+            tracing::error!("{err}");
+            return;
+        }
+        if let Ok(mut map) = mip_biases().lock() {
+            map.remove(&tex_handle);
+        }
+        backend.release_texture(tex_handle);
+    }
+
+    /// Returns the backend's native texture pointer (`MTLTexture` / `VkImage` / GL name) for
+    /// `Texture.GetNativeTexturePtr` / `RenderTexture.GetNativeDepthBufferPtr`.
+    pub fn native_texture(backend: &GpuBackend, tex_handle: u64, depth: bool) -> u64 {
+        if let Err(err) = handle::plain(tex_handle, "native_texture") {
+            tracing::error!("{err}");
+            return 0;
+        }
+        backend.native_texture(tex_handle, depth)
+    }
+
+    /// Binds a native plugin texture (`Texture2D.CreateExternalTexture` / `UpdateExternalTexture`)
+    /// to `tex_handle` inside `backend`.
+    ///
+    /// # Safety
+    /// `info`, if non-null, must point to an initialized [`ExternalTextureInfo`].
+    pub unsafe fn external_texture(
+        backend: &GpuBackend,
+        tex_handle: u64,
+        native: u64,
+        info: *const ExternalTextureInfo,
+    ) -> std::result::Result<(), String> {
+        let tex_handle = handle::plain(tex_handle, "external_texture")?;
+        let info = unsafe { info.as_ref() }
+            .ok_or_else(|| "external texture metadata is null".to_string())?;
+        info.validate()?;
+        backend.external_texture(tex_handle, native, info)
+    }
+
+    /// Updates a material packet on `backend`.
+    ///
+    /// # Safety
+    /// `material`, if non-null, must point to a valid [`MaterialPacket`].
+    pub unsafe fn update_material(
+        backend: &GpuBackend,
+        mat_handle: u64,
+        material: *const MaterialPacket,
+    ) {
+        if material.is_null() {
+            return;
+        }
+        let owned_mat = unsafe { owned::material_from_packet(&*material) };
+        for (name, value) in &owned_mat.properties {
+            if let owned::PropertyValue::Texture { handle: h, .. } = value
+                && let Err(err) = handle::sampled_with(*h, || {
+                    format!("material {mat_handle} texture `{}`", name.as_str())
+                })
+            {
+                tracing::error!("{err}; the material update is rejected");
                 return;
             }
         }
-        unsafe { submit_commands_parsed(backend, bytes, length, true, has_defines) };
-        return;
+        backend.update_material(mat_handle, owned_mat);
     }
-    unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
-}
 
-unsafe fn submit_commands_parsed(
-    backend: &GpuBackend,
-    bytes: *const u8,
-    length: i64,
-    persistent: bool,
-    has_defines: bool,
-) {
-    if bytes.is_null() || length <= 0 {
-        return;
+    pub fn release_material(backend: &GpuBackend, mat_handle: u64) {
+        backend.release_material(mat_handle);
     }
-    let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-    let parsed = if persistent {
-        commands::parse_session(slice, has_defines)
-    } else {
-        commands::parse(slice)
-    };
-    match parsed {
-        Ok(cmds) => backend.submit_commands(cmds),
-        Err(err) => tracing::error!("rendering command stream is malformed: {err}"),
-    }
-}
 
-/// Uploads a mesh (full packet, `MESH_PACKET_DEFORMED_ONLY`, `MESH_PACKET_DEFORMED_NATIVE`, or
-/// `MESH_PACKET_PARTICLE_NATIVE` fast path) to `backend`.
-///
-/// # Safety
-/// `mesh`, if non-null, must point to a valid [`MeshPacket`].
-pub unsafe fn upload_mesh(backend: &GpuBackend, handle: u64, mesh: *const MeshPacket) {
-    unsafe { crate::protocol::upload_mesh_packet(backend, handle, mesh) };
-}
-
-pub fn release_mesh(backend: &GpuBackend, handle: u64) {
-    crate::protocol::release_mesh_packet(backend, handle);
-}
-
-/// Uploads a texture packet to `backend`.
-///
-/// # Safety
-/// `texture`, if non-null, must point to a valid [`TexturePacket`].
-pub unsafe fn upload_texture(backend: &GpuBackend, tex_handle: u64, texture: *const TexturePacket) {
-    if texture.is_null() {
-        return;
+    pub fn read_pixels(
+        backend: &GpuBackend,
+        texture: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        float: bool,
+    ) -> Option<Vec<u8>> {
+        if handle::plain(texture, "read_pixels").is_err() {
+            return None;
+        }
+        backend.read_pixels(texture, [x, y, width, height], float)
     }
-    if let Err(err) = handle::plain(tex_handle, "upload_texture") {
-        tracing::error!("{err}");
-        return;
-    }
-    let owned_tex = unsafe { owned::Texture::from_packet(&*texture) };
-    backend.upload_texture(tex_handle, owned_tex);
-}
 
-pub fn release_texture(backend: &GpuBackend, tex_handle: u64) {
-    if let Err(err) = handle::plain(tex_handle, "release_texture") {
-        tracing::error!("{err}");
-        return;
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_texture(
+        backend: &GpuBackend,
+        texture: u64,
+        mip: i32,
+        layer: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: i32,
+    ) -> Option<Vec<u8>> {
+        if mip < 0 || layer < 0 || handle::plain(texture, "read_texture").is_err() {
+            return None;
+        }
+        backend.read_texture(
+            texture,
+            mip as u32,
+            layer as u32,
+            [x, y, width, height],
+            TextureReadOptions {
+                float: flags & 1 != 0,
+                current_attachment: flags & 2 != 0,
+                unorm16_reciprocal: flags & 4 != 0,
+            },
+        )
     }
-    if let Ok(mut map) = mip_biases().lock() {
-        map.remove(&tex_handle);
-    }
-    backend.release_texture(tex_handle);
-}
 
-/// Returns the backend's native texture pointer (`MTLTexture` / `VkImage` / GL name) for
-/// `Texture.GetNativeTexturePtr` / `RenderTexture.GetNativeDepthBufferPtr`.
-pub fn native_texture(backend: &GpuBackend, tex_handle: u64, depth: bool) -> u64 {
-    if let Err(err) = handle::plain(tex_handle, "native_texture") {
-        tracing::error!("{err}");
-        return 0;
+    pub fn read_buffer(
+        backend: &GpuBackend,
+        buffer: u64,
+        offset: i64,
+        size: i64,
+    ) -> Option<Vec<u8>> {
+        backend.read_buffer(buffer, offset.max(0) as u64, size.max(0) as u64)
     }
-    backend.native_texture(tex_handle, depth)
-}
 
-/// Binds a native plugin texture (`Texture2D.CreateExternalTexture` / `UpdateExternalTexture`)
-/// to `tex_handle` inside `backend`.
-///
-/// # Safety
-/// `info`, if non-null, must point to an initialized [`ExternalTextureInfo`].
-pub unsafe fn external_texture(
-    backend: &GpuBackend,
-    tex_handle: u64,
-    native: u64,
-    info: *const ExternalTextureInfo,
-) -> std::result::Result<(), String> {
-    let tex_handle = handle::plain(tex_handle, "external_texture")?;
-    let info =
-        unsafe { info.as_ref() }.ok_or_else(|| "external texture metadata is null".to_string())?;
-    info.validate()?;
-    backend.external_texture(tex_handle, native, info)
-}
-
-/// Updates a material packet on `backend`.
-///
-/// # Safety
-/// `material`, if non-null, must point to a valid [`MaterialPacket`].
-pub unsafe fn update_material(
-    backend: &GpuBackend,
-    mat_handle: u64,
-    material: *const MaterialPacket,
-) {
-    if material.is_null() {
-        return;
+    pub fn read_buffer_async(backend: &GpuBackend, buffer: u64, offset: i64, size: i64) -> u64 {
+        backend.read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
     }
-    let owned_mat = unsafe { owned::material_from_packet(&*material) };
-    for (name, value) in &owned_mat.properties {
-        if let owned::PropertyValue::Texture { handle: h, .. } = value
-            && let Err(err) = handle::sampled_with(*h, || {
-                format!("material {mat_handle} texture `{}`", name.as_str())
-            })
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_texture_async(
+        backend: &GpuBackend,
+        texture: u64,
+        mip: i32,
+        layer: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: i32,
+    ) -> u64 {
+        if mip < 0 || layer < 0 || handle::plain(texture, "read_texture_async").is_err() {
+            return 0;
+        }
+        backend.read_texture_async(
+            texture,
+            mip as u32,
+            layer as u32,
+            [x, y, width, height],
+            TextureReadOptions {
+                float: flags & 1 != 0,
+                current_attachment: flags & 2 != 0,
+                unorm16_reciprocal: flags & 4 != 0,
+            },
+        )
+    }
+
+    pub fn poll_async_readbacks(backend: &GpuBackend) {
+        backend.poll_async_readbacks();
+    }
+
+    pub fn try_take_async_readback(backend: &GpuBackend, id: u64) -> AsyncReadbackPoll {
+        if id == 0 {
+            return AsyncReadbackPoll::Error;
+        }
+        backend.try_take_async_readback(id)
+    }
+
+    pub fn wait_async_readback(backend: &GpuBackend, id: u64) -> Option<Vec<u8>> {
+        if id == 0 {
+            return None;
+        }
+        backend.wait_async_readback(id)
+    }
+
+    pub fn cancel_async_readback(backend: &GpuBackend, id: u64) {
+        if id != 0 {
+            backend.cancel_async_readback(id);
+        }
+    }
+
+    pub fn gpu_submitted_frame_id(backend: &GpuBackend) -> u64 {
+        backend.gpu_submitted_frame_id()
+    }
+
+    pub fn gpu_frame_time_ns(backend: &GpuBackend, gpu_frame_id: u64) -> u64 {
+        backend.gpu_frame_time_ns(gpu_frame_id)
+    }
+
+    pub fn graphics_fence_completed(backend: &GpuBackend) -> u64 {
+        backend.graphics_fence_completed()
+    }
+
+    /// Builds and uploads queued particle meshes across `unbound-jobs` workers into `backend`.
+    ///
+    /// # Safety
+    /// `request` must point to a valid `NativeParticleMeshBatchRequest` or be null.
+    pub unsafe fn build_and_upload_particle_meshes_batch(
+        backend: &GpuBackend,
+        request: *const c_void,
+    ) -> u32 {
+        unsafe { crate::protocol::build_and_upload_particle_meshes_batch(backend, request) }
+    }
+
+    /// Merges contiguous compatible 2D sprite meshes into pooled SoA vertex/index buffers and uploads
+    /// them into `backend`.
+    ///
+    /// # Safety
+    /// `items_ptr` must point to `item_count` `NativeSpriteBatchItem`s and `out_chunks_ptr` must
+    /// point to `max_chunks` writable `NativeSpriteBatchChunk`s.
+    pub unsafe fn build_and_upload_sprite_batch(
+        backend: &GpuBackend,
+        items_ptr: *const c_void,
+        item_count: u32,
+        out_chunks_ptr: *mut c_void,
+        max_chunks: u32,
+    ) -> u32 {
+        if items_ptr.is_null()
+            || out_chunks_ptr.is_null()
+            || item_count == 0
+            || max_chunks == 0
+            || !backend.supports_prepacked_mesh()
         {
-            tracing::error!("{err}; the material update is rejected");
-            return;
+            return 0;
         }
-    }
-    backend.update_material(mat_handle, owned_mat);
-}
-
-pub fn release_material(backend: &GpuBackend, mat_handle: u64) {
-    backend.release_material(mat_handle);
-}
-
-pub fn read_pixels(
-    backend: &GpuBackend,
-    texture: u64,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    float: bool,
-) -> Option<Vec<u8>> {
-    if handle::plain(texture, "read_pixels").is_err() {
-        return None;
-    }
-    backend.read_pixels(texture, [x, y, width, height], float)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn read_texture(
-    backend: &GpuBackend,
-    texture: u64,
-    mip: i32,
-    layer: i32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    flags: i32,
-) -> Option<Vec<u8>> {
-    if mip < 0 || layer < 0 || handle::plain(texture, "read_texture").is_err() {
-        return None;
-    }
-    backend.read_texture(
-        texture,
-        mip as u32,
-        layer as u32,
-        [x, y, width, height],
-        TextureReadOptions {
-            float: flags & 1 != 0,
-            current_attachment: flags & 2 != 0,
-            unorm16_reciprocal: flags & 4 != 0,
-        },
-    )
-}
-
-pub fn read_buffer(backend: &GpuBackend, buffer: u64, offset: i64, size: i64) -> Option<Vec<u8>> {
-    backend.read_buffer(buffer, offset.max(0) as u64, size.max(0) as u64)
-}
-
-pub fn read_buffer_async(backend: &GpuBackend, buffer: u64, offset: i64, size: i64) -> u64 {
-    backend.read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn read_texture_async(
-    backend: &GpuBackend,
-    texture: u64,
-    mip: i32,
-    layer: i32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    flags: i32,
-) -> u64 {
-    if mip < 0 || layer < 0 || handle::plain(texture, "read_texture_async").is_err() {
-        return 0;
-    }
-    backend.read_texture_async(
-        texture,
-        mip as u32,
-        layer as u32,
-        [x, y, width, height],
-        TextureReadOptions {
-            float: flags & 1 != 0,
-            current_attachment: flags & 2 != 0,
-            unorm16_reciprocal: flags & 4 != 0,
-        },
-    )
-}
-
-pub fn poll_async_readbacks(backend: &GpuBackend) {
-    backend.poll_async_readbacks();
-}
-
-pub fn try_take_async_readback(backend: &GpuBackend, id: u64) -> AsyncReadbackPoll {
-    if id == 0 {
-        return AsyncReadbackPoll::Error;
-    }
-    backend.try_take_async_readback(id)
-}
-
-pub fn wait_async_readback(backend: &GpuBackend, id: u64) -> Option<Vec<u8>> {
-    if id == 0 {
-        return None;
-    }
-    backend.wait_async_readback(id)
-}
-
-pub fn cancel_async_readback(backend: &GpuBackend, id: u64) {
-    if id != 0 {
-        backend.cancel_async_readback(id);
-    }
-}
-
-pub fn gpu_submitted_frame_id(backend: &GpuBackend) -> u64 {
-    backend.gpu_submitted_frame_id()
-}
-
-pub fn gpu_frame_time_ns(backend: &GpuBackend, gpu_frame_id: u64) -> u64 {
-    backend.gpu_frame_time_ns(gpu_frame_id)
-}
-
-pub fn graphics_fence_completed(backend: &GpuBackend) -> u64 {
-    backend.graphics_fence_completed()
-}
-
-/// Builds and uploads queued particle meshes across `unbound-jobs` workers into `backend`.
-///
-/// # Safety
-/// `request` must point to a valid `NativeParticleMeshBatchRequest` or be null.
-pub unsafe fn build_and_upload_particle_meshes_batch(
-    backend: &GpuBackend,
-    request: *const c_void,
-) -> u32 {
-    unsafe { crate::protocol::build_and_upload_particle_meshes_batch(backend, request) }
-}
-
-/// Merges contiguous compatible 2D sprite meshes into pooled SoA vertex/index buffers and uploads
-/// them into `backend`.
-///
-/// # Safety
-/// `items_ptr` must point to `item_count` `NativeSpriteBatchItem`s and `out_chunks_ptr` must
-/// point to `max_chunks` writable `NativeSpriteBatchChunk`s.
-pub unsafe fn build_and_upload_sprite_batch(
-    backend: &GpuBackend,
-    items_ptr: *const c_void,
-    item_count: u32,
-    out_chunks_ptr: *mut c_void,
-    max_chunks: u32,
-) -> u32 {
-    if items_ptr.is_null()
-        || out_chunks_ptr.is_null()
-        || item_count == 0
-        || max_chunks == 0
-        || !backend.supports_prepacked_mesh()
-    {
-        return 0;
-    }
-    let items = unsafe {
-        std::slice::from_raw_parts(
-            items_ptr as *const unbound_world::sprite_batch::NativeSpriteBatchItem,
-            item_count as usize,
-        )
-    };
-    let out_chunks = unsafe {
-        std::slice::from_raw_parts_mut(
-            out_chunks_ptr as *mut unbound_world::sprite_batch::NativeSpriteBatchChunk,
-            max_chunks as usize,
-        )
-    };
-    let Ok(cache) = unbound_world::sprite_batch::global_cache().read() else {
-        return 0;
-    };
-    let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() else {
-        return 0;
-    };
-    let mut first_upload: Option<(u64, owned::PrepackedMesh)> = None;
-    let mut extra_uploads: Vec<(u64, owned::PrepackedMesh)> = Vec::new();
-    let count = unbound_world::sprite_batch::build_sprite_batch(
-        &cache,
-        &mut pool,
-        items,
-        out_chunks,
-        |handle, total_verts, total_indices, pack| {
-            let mut prepacked = owned::alloc_prepacked_mesh(total_verts, total_indices);
-            debug_assert_eq!(
-                prepacked.sections.total_bytes,
-                unbound_world::sprite_batch::SoaSections::of(total_verts).total_bytes
-            );
-            prepacked.all_positions_zero =
-                pack(&mut prepacked.vertex_bytes, &mut prepacked.indices);
-            prepacked.index_count = prepacked.indices.len() as u32;
-            if let Some(first) = first_upload.take() {
-                if extra_uploads.is_empty() {
-                    extra_uploads.reserve(4);
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                items_ptr as *const unbound_world::sprite_batch::NativeSpriteBatchItem,
+                item_count as usize,
+            )
+        };
+        let out_chunks = unsafe {
+            std::slice::from_raw_parts_mut(
+                out_chunks_ptr as *mut unbound_world::sprite_batch::NativeSpriteBatchChunk,
+                max_chunks as usize,
+            )
+        };
+        let Ok(cache) = unbound_world::sprite_batch::global_cache().read() else {
+            return 0;
+        };
+        let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() else {
+            return 0;
+        };
+        let mut first_upload: Option<(u64, owned::PrepackedMesh)> = None;
+        let mut extra_uploads: Vec<(u64, owned::PrepackedMesh)> = Vec::new();
+        let count = unbound_world::sprite_batch::build_sprite_batch(
+            &cache,
+            &mut pool,
+            items,
+            out_chunks,
+            |handle, total_verts, total_indices, pack| {
+                let mut prepacked = owned::alloc_prepacked_mesh(total_verts, total_indices);
+                debug_assert_eq!(
+                    prepacked.sections.total_bytes,
+                    unbound_world::sprite_batch::SoaSections::of(total_verts).total_bytes
+                );
+                prepacked.all_positions_zero =
+                    pack(&mut prepacked.vertex_bytes, &mut prepacked.indices);
+                prepacked.index_count = prepacked.indices.len() as u32;
+                if let Some(first) = first_upload.take() {
+                    if extra_uploads.is_empty() {
+                        extra_uploads.reserve(4);
+                    }
+                    extra_uploads.push(first);
+                    extra_uploads.push((handle, prepacked));
+                } else if extra_uploads.is_empty() {
+                    first_upload = Some((handle, prepacked));
+                } else {
+                    extra_uploads.push((handle, prepacked));
                 }
-                extra_uploads.push(first);
-                extra_uploads.push((handle, prepacked));
-            } else if extra_uploads.is_empty() {
-                first_upload = Some((handle, prepacked));
-            } else {
-                extra_uploads.push((handle, prepacked));
-            }
-        },
-    );
-    drop(pool);
-    drop(cache);
-    if let Some((h, m)) = first_upload {
-        backend.upload_mesh_prepacked(h, m);
-    } else if !extra_uploads.is_empty() {
-        backend.upload_meshes_prepacked_batch(extra_uploads);
+            },
+        );
+        drop(pool);
+        drop(cache);
+        if let Some((h, m)) = first_upload {
+            backend.upload_mesh_prepacked(h, m);
+        } else if !extra_uploads.is_empty() {
+            backend.upload_meshes_prepacked_batch(extra_uploads);
+        }
+        count as u32
     }
-    count as u32
-}
 
-/// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU meshes.
-pub fn sprite_batch_end_frame(backend: &GpuBackend, release_all: bool) {
-    let mut retired = Vec::new();
-    if let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() {
-        if release_all {
-            pool.release_all(&mut retired);
-        } else {
-            pool.end_frame(&mut retired);
+    /// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU meshes.
+    pub fn sprite_batch_end_frame(backend: &GpuBackend, release_all: bool) {
+        let mut retired = Vec::new();
+        if let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() {
+            if release_all {
+                pool.release_all(&mut retired);
+            } else {
+                pool.end_frame(&mut retired);
+            }
+        }
+        if release_all && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+            cache.clear();
+        }
+        for handle in retired {
+            backend.release_mesh(handle);
         }
     }
-    if release_all && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
-        cache.clear();
-    }
-    for handle in retired {
-        backend.release_mesh(handle);
-    }
-}
+} // mod gpu_ops
+
+#[cfg(feature = "gpu")]
+pub use gpu_ops::*;
 
 /// Converts a `.umesh` mesh JSON payload directly into an [`owned::Mesh`] matching desktop
 /// `model_mesh_owned` (including UNorm8 vertex-color quantization and dropped mismatched channels).
@@ -679,6 +702,7 @@ pub fn handle_precompiled_declarations_call(
 
 /// Handles rendering-related `Native.Call` JSON RPCs directly against `backend`.
 /// Returns `None` if `method` belongs to another subsystem.
+#[cfg(feature = "gpu")]
 pub fn handle_render_call(
     backend: &GpuBackend,
     method: &str,
@@ -775,7 +799,7 @@ pub fn handle_render_call(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu"))]
 mod tests {
     use super::*;
     use crate::shaderlab::{SelectionRules, ShaderIndex};

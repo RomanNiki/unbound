@@ -1575,10 +1575,7 @@ pub unsafe extern "C" fn unbound_android_call(
                 let file_bytes = read_asset_bytes(&indexed.pack_path, &indexed.local_file)?;
                 if unbound_bundle::utex::is_utex(&file_bytes) {
                     let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
-                    let sub = match layer_opt {
-                        Some(layer) => utex.subresource(layer, mip_idx),
-                        None => utex.mips.get(usize::from(mip_idx)),
-                    }?;
+                    let sub = utex.subresource(layer_opt.unwrap_or(0), mip_idx)?;
                     if utex.format.is_hdr() {
                         let f32s = unbound_bundle::utex::decode_to_rgba32f(
                             utex.format,

@@ -1738,12 +1738,12 @@ pub fn decode_unity_blocks_to_rgba8(
         47 => t::decode_etc2_rgba8(data, width, height, &mut image),
         41 => t::decode_eacr(data, width, height, &mut image),
         43 => t::decode_eacrg(data, width, height, &mut image),
-        48 | 66 => t::decode_astc_4_4(data, width, height, &mut image),
-        49 | 67 => t::decode_astc_5_5(data, width, height, &mut image),
-        50 | 68 => t::decode_astc_6_6(data, width, height, &mut image),
-        51 | 69 => t::decode_astc_8_8(data, width, height, &mut image),
-        52 | 70 => t::decode_astc_10_10(data, width, height, &mut image),
-        53 | 71 => t::decode_astc_12_12(data, width, height, &mut image),
+        48 | 54 | 66 => t::decode_astc_4_4(data, width, height, &mut image),
+        49 | 55 | 67 => t::decode_astc_5_5(data, width, height, &mut image),
+        50 | 56 | 68 => t::decode_astc_6_6(data, width, height, &mut image),
+        51 | 57 | 69 => t::decode_astc_8_8(data, width, height, &mut image),
+        52 | 58 | 70 => t::decode_astc_10_10(data, width, height, &mut image),
+        53 | 59 | 71 => t::decode_astc_12_12(data, width, height, &mut image),
         _ => return None,
     };
     result.ok()?;

@@ -1010,11 +1010,13 @@ fn try_render_raster_color_glyph(
         }
         _ => return None,
     }
+    const MAX_COLOR_GLYPH_DIM: usize = 4096;
     let strike_ppem = f32::from(raster.pixels_per_em.max(1));
     let scale = (pixel_size.max(1) as f32) / strike_ppem;
-    let dst_w = ((src_w as f32 * scale).round() as usize).max(1);
-    let dst_h = ((src_h as f32 * scale).round() as usize).max(1);
-    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, MAX_COLOR_GLYPH_DIM);
+    let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, MAX_COLOR_GLYPH_DIM);
+    let out_len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
     for y in 0..dst_h {
         let sy = ((y as f32 / scale) as usize).min(src_h - 1);
         for x in 0..dst_w {
@@ -1089,8 +1091,9 @@ impl ttf_parser::colr::Painter<'_> for ColrLayerCollector {
     fn pop_clip(&mut self) {}
 }
 
-/// Renders a COLR v0/v1 layered color glyph by rasterizing each layer with `ab_glyph` and
-/// alpha-compositing into a premultiplied RGBA8 bitmap (`width * height * 4`).
+/// Renders a COLR v0 (and solid/first-stop COLR v1) layered color glyph by rasterizing each
+/// layer with `ab_glyph` and alpha-compositing into a premultiplied RGBA8 bitmap (`width * height * 4`).
+/// Note: COLR v1 per-layer affine transforms and clip boxes are not yet raster-warped.
 fn try_render_colr_glyph(
     loaded: &LoadedFont,
     ttf: &ttf_parser::Face<'_>,
@@ -1132,11 +1135,16 @@ fn try_render_colr_glyph(
     if outlined_layers.is_empty() || !min_x.is_finite() {
         return None;
     }
+    const MAX_COLOR_GLYPH_DIM: usize = 4096;
     let origin_x = min_x.floor();
     let origin_y = min_y.floor();
     let gw = (max_x.ceil() - origin_x).max(1.0) as usize;
     let gh = (max_y.ceil() - origin_y).max(1.0) as usize;
-    let mut rgba = vec![0.0f32; gw * gh * 4];
+    if gw > MAX_COLOR_GLYPH_DIM || gh > MAX_COLOR_GLYPH_DIM {
+        return None;
+    }
+    let buf_len = gw.checked_mul(gh)?.checked_mul(4)?;
+    let mut rgba = vec![0.0f32; buf_len];
     for (outlined, color) in outlined_layers {
         let bb = outlined.px_bounds();
         let ox = (bb.min.x - origin_x).round() as isize;

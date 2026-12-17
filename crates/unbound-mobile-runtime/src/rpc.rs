@@ -187,12 +187,12 @@ pub fn decode_blocks_json(request: &str, measured_eac16: bool) -> Result<String>
 pub fn unity_block_geometry(format: i32) -> Option<(usize, usize, usize)> {
     match format {
         10 | 26 | 34 | 41 | 45 | 46 => Some((4, 4, 8)),
-        12 | 24 | 25 | 27 | 43 | 47 | 48 | 66 => Some((4, 4, 16)),
-        49 | 67 => Some((5, 5, 16)),
-        50 | 68 => Some((6, 6, 16)),
-        51 | 69 => Some((8, 8, 16)),
-        52 | 70 => Some((10, 10, 16)),
-        53 | 71 => Some((12, 12, 16)),
+        12 | 24 | 25 | 27 | 43 | 47 | 48 | 54 | 66 => Some((4, 4, 16)),
+        49 | 55 | 67 => Some((5, 5, 16)),
+        50 | 56 | 68 => Some((6, 6, 16)),
+        51 | 57 | 69 => Some((8, 8, 16)),
+        52 | 58 | 70 => Some((10, 10, 16)),
+        53 | 59 | 71 => Some((12, 12, 16)),
         _ => None,
     }
 }

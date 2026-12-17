@@ -3913,36 +3913,91 @@ mod tests {
 
         #[cfg(feature = "desktop")]
         {
-            // Non-void-extent ASTC_HDR block compressed by astcenc (gradient > 1.0):
-            let mut grad_hdr = Vec::with_capacity(4 * 4 * 4);
-            for y in 0..4 {
-                for x in 0..4 {
-                    let t = (x + y * 4) as f32 / 15.0;
-                    grad_hdr.extend_from_slice(&[1.0 + t * 5.0, 0.5 + t * 2.0, 0.25, 1.0]);
+            // Compare pure-Rust ASTC HDR decoder against astcenc decompression across 4x4, 6x6,
+            // 8x8, 10x10, and 12x12 footprints on rich multi-partition HDR+alpha gradients.
+            let cases = [
+                (
+                    unbound_assets::texture::BlockFormat::AstcHdr4x4,
+                    texture_format::ASTC_HDR_FIRST,
+                    8u32,
+                    8u32,
+                ),
+                (
+                    unbound_assets::texture::BlockFormat::AstcHdr6x6,
+                    texture_format::ASTC_HDR_FIRST + 2,
+                    12u32,
+                    12u32,
+                ),
+                (
+                    unbound_assets::texture::BlockFormat::AstcHdr8x8,
+                    texture_format::ASTC_HDR_FIRST + 3,
+                    16u32,
+                    16u32,
+                ),
+                (
+                    unbound_assets::texture::BlockFormat::AstcHdr10x10,
+                    texture_format::ASTC_HDR_FIRST + 4,
+                    10u32,
+                    10u32,
+                ),
+                (
+                    unbound_assets::texture::BlockFormat::AstcHdr12x12,
+                    texture_format::ASTC_HDR_FIRST + 5,
+                    12u32,
+                    12u32,
+                ),
+            ];
+            for (bf, proto_fmt, w, h) in cases {
+                let mut src_hdr = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let u = x as f32 / (w - 1).max(1) as f32;
+                        let v = y as f32 / (h - 1).max(1) as f32;
+                        // Two-quadrant high-contrast HDR + varying alpha exercises multi-partition,
+                        // dual-plane, and trit/quint BISE modes in astcenc.
+                        let (r, g, b, a) = if (x + y) % 5 < 2 {
+                            (0.25 + u * 6.0, 2.5 * v, 0.1 + 0.8 * u * v, 0.25 + 0.75 * v)
+                        } else {
+                            (
+                                4.5 * (1.0 - u),
+                                0.2 + 3.0 * u,
+                                1.8 * (1.0 - v),
+                                1.0 - 0.5 * u,
+                            )
+                        };
+                        src_hdr.extend_from_slice(&[r, g, b, a]);
+                    }
+                }
+                let src_bytes: Vec<u8> = src_hdr.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let astc_blocks = unbound_assets::texture::compress_level(bf, &src_bytes, w, h);
+                let tex = owned::Texture {
+                    width: w as i32,
+                    height: h as i32,
+                    format: proto_fmt,
+                    mip_count: 1,
+                    data: astc_blocks,
+                    ..owned::Texture::default()
+                };
+                let mobile = decode_blocks_mobile(&tex)
+                    .unwrap_or_else(|e| panic!("mobile decode failed for {bf:?}: {e:#}"));
+                let desktop = decode_blocks(&tex);
+                assert_eq!(mobile.format, texture_format::RGBA_HALF);
+                assert_eq!(mobile.data.len(), desktop.data.len());
+                for (i, (mb, db)) in mobile
+                    .data
+                    .chunks_exact(4)
+                    .zip(desktop.data.chunks_exact(4))
+                    .enumerate()
+                {
+                    let mv = f32::from_le_bytes(mb.try_into().unwrap());
+                    let dv = f32::from_le_bytes(db.try_into().unwrap());
+                    let tol = 1e-2f32.max(dv.abs() * 1e-2);
+                    assert!(
+                        (mv - dv).abs() <= tol,
+                        "ASTC HDR {bf:?} mismatch at channel {i}: mobile={mv} vs astcenc={dv}"
+                    );
                 }
             }
-            let grad_bytes: Vec<u8> = grad_hdr.iter().flat_map(|f| f.to_le_bytes()).collect();
-            let astc_blocks = unbound_assets::texture::compress_level(
-                unbound_assets::texture::BlockFormat::AstcHdr4x4,
-                &grad_bytes,
-                4,
-                4,
-            );
-            let astc_grad = owned::Texture {
-                width: 4,
-                height: 4,
-                format: texture_format::ASTC_HDR_FIRST,
-                mip_count: 1,
-                data: astc_blocks,
-                ..owned::Texture::default()
-            };
-            let dec_grad = decode_blocks_mobile(&astc_grad).expect("ASTC_HDR gradient decode");
-            assert_eq!(dec_grad.format, texture_format::RGBA_HALF);
-            let r_hi = f32::from_le_bytes(dec_grad.data[15 * 16..15 * 16 + 4].try_into().unwrap());
-            assert!(
-                r_hi > 4.0,
-                "ASTC_HDR gradient max red={r_hi} should exceed 4.0"
-            );
         }
 
         // 3) BC7 LDR block (mode 6 constant color) decodes to SRGB_RGBA8 cleanly.

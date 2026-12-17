@@ -276,6 +276,18 @@ impl PrecompiledShaderIndex {
                 v.uav_formats.clone(),
             );
             exact.entry(key).or_insert_with(|| compiled.clone());
+            // Alias the first declared-UAV variant under `uav_formats: []` in memory so callers
+            // without explicit UAV format overrides get an O(1) hit without duplicating WGSL in
+            // the serialized bundle.
+            if !v.uav_formats.is_empty() {
+                let default_key = (
+                    v.program_key.clone(),
+                    v.keywords.clone(),
+                    v.linear,
+                    Vec::new(),
+                );
+                exact.entry(default_key).or_insert_with(|| compiled.clone());
+            }
             by_program
                 .entry(v.program_key)
                 .or_default()
@@ -322,18 +334,16 @@ impl PrecompiledShaderIndex {
                     kw_list.push(kw.clone());
                 }
             }
-            for file_key in [k.file.clone(), norm_file] {
-                compute_exact
-                    .entry((file_key.clone(), k.kernel.clone(), k.keywords.clone()))
-                    .or_insert_with(|| compiled.clone());
-                compute_by_kernel
-                    .entry((file_key, k.kernel.clone()))
-                    .or_default()
-                    .push(IndexedCompute {
-                        keywords: k.keywords.clone(),
-                        compiled: compiled.clone(),
-                    });
-            }
+            compute_exact
+                .entry((norm_file.clone(), k.kernel.clone(), k.keywords.clone()))
+                .or_insert_with(|| compiled.clone());
+            compute_by_kernel
+                .entry((norm_file, k.kernel))
+                .or_default()
+                .push(IndexedCompute {
+                    keywords: k.keywords,
+                    compiled,
+                });
         }
 
         let mut shader_guid_by_name = HashMap::new();
@@ -465,18 +475,15 @@ impl PrecompiledShaderIndex {
         norm_kw.sort();
         norm_kw.dedup();
         let norm_file = normalize_compute_file_key(file);
-        for key in [file, norm_file.as_str()] {
-            if let Some(hit) =
-                self.compute_exact
-                    .get(&(key.to_string(), kernel.to_string(), norm_kw.clone()))
-            {
-                return Some(hit.clone());
-            }
+        if let Some(hit) =
+            self.compute_exact
+                .get(&(norm_file.clone(), kernel.to_string(), norm_kw.clone()))
+        {
+            return Some(hit.clone());
         }
         let candidates = self
             .compute_by_kernel
-            .get(&(file.to_string(), kernel.to_string()))
-            .or_else(|| self.compute_by_kernel.get(&(norm_file, kernel.to_string())))?;
+            .get(&(norm_file, kernel.to_string()))?;
         let best = candidates
             .iter()
             .max_by_key(|c| keyword_match_score(&c.keywords, &norm_kw))?;

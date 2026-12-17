@@ -806,10 +806,7 @@ fn handle_texture_pixels(request: &str) -> Result<String> {
     }
     let utex = unbound_bundle::utex::decode(&bytes)
         .with_context(|| format!("decoding .utex for '{guid}'"))?;
-    let Some(mip) = (match layer_opt {
-        Some(layer) => utex.subresource(layer, mip_index),
-        None => utex.mips.get(usize::from(mip_index)),
-    }) else {
+    let Some(mip) = utex.subresource(layer_opt.unwrap_or(0), mip_index) else {
         bail!(
             "texture-pixels: mip {mip_index} (layer {layer_opt:?}) out of range for '{guid}' (mips={}, layers={})",
             utex.mip_count,

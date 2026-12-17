@@ -1098,47 +1098,39 @@ fn compile_job_variants(
                     uav_formats: declared_uavs.clone(),
                     compiled: (*compiled).clone(),
                 });
-                // If the pass declares storage textures (UAVs), also pack the default-keyed
-                // (`uav_formats: []`) lookup entry and an HDR `Rgba16Float` UAV specialization
-                // when any slot defaults to `Rgba8Unorm`.
-                if !declared_uavs.is_empty() {
-                    out.push(PrecompiledVariant {
-                        shader_name: job.shader_name.clone(),
-                        program_key: job.program_key.clone(),
-                        keywords: selected.clone(),
-                        linear: job.linear,
-                        uav_formats: Vec::new(),
-                        compiled: (*compiled).clone(),
-                    });
-                    if declared_uavs.iter().any(|(_, f)| f == "Rgba8Unorm") {
-                        let hdr_uavs: Vec<(u32, String)> = declared_uavs
-                            .iter()
-                            .map(|(reg, f)| {
-                                (
-                                    *reg,
-                                    if f == "Rgba8Unorm" {
-                                        "Rgba16Float".to_string()
-                                    } else {
-                                        f.clone()
-                                    },
-                                )
-                            })
-                            .collect();
-                        if let Ok(hdr_compiled) = compiler.compile_with_uav_formats(
-                            &job.program,
-                            &selected,
-                            job.linear,
-                            &hdr_uavs,
-                        ) {
-                            out.push(PrecompiledVariant {
-                                shader_name: job.shader_name.clone(),
-                                program_key: job.program_key.clone(),
-                                keywords: selected,
-                                linear: job.linear,
-                                uav_formats: hdr_uavs,
-                                compiled: (*hdr_compiled).clone(),
-                            });
-                        }
+                // If the pass declares storage textures (UAVs) defaulting to `Rgba8Unorm`, also
+                // precompile an HDR `Rgba16Float` UAV specialization (`PrecompiledShaderIndex`
+                // aliases the default variant under `uav_formats: []` in memory without duplicating
+                // serialized bytes).
+                if !declared_uavs.is_empty() && declared_uavs.iter().any(|(_, f)| f == "Rgba8Unorm")
+                {
+                    let hdr_uavs: Vec<(u32, String)> = declared_uavs
+                        .iter()
+                        .map(|(reg, f)| {
+                            (
+                                *reg,
+                                if f == "Rgba8Unorm" {
+                                    "Rgba16Float".to_string()
+                                } else {
+                                    f.clone()
+                                },
+                            )
+                        })
+                        .collect();
+                    if let Ok(hdr_compiled) = compiler.compile_with_uav_formats(
+                        &job.program,
+                        &selected,
+                        job.linear,
+                        &hdr_uavs,
+                    ) {
+                        out.push(PrecompiledVariant {
+                            shader_name: job.shader_name.clone(),
+                            program_key: job.program_key.clone(),
+                            keywords: selected,
+                            linear: job.linear,
+                            uav_formats: hdr_uavs,
+                            compiled: (*hdr_compiled).clone(),
+                        });
                     }
                 }
             }

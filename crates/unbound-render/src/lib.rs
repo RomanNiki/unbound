@@ -68,7 +68,6 @@ pub mod device;
 pub mod dots;
 #[cfg(feature = "gpu")]
 pub mod executor;
-#[cfg(feature = "gpu")]
 pub mod ffi;
 #[cfg(all(
     test,

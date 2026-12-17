@@ -1396,6 +1396,105 @@ fn compute_asset_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Flattens an [`unbound_assets::texture::ImportedTexture`] into the `.utex` v3 subresource order
+/// `(dimension, layer_count, mip_count, Vec<(width, height, level_idx, slice_bytes)>)`.
+///
+/// For `Texture3D`, `unbound_assets::texture::volume_chain` packs each mip level's depth slices
+/// back-to-back in a single `MipLevel::data` buffer (`w * h * depth_at_mip * bpp`), which this
+/// helper splits into `depth_at_mip` individual 2D slices so `utex::encode_layered` receives the
+/// exact expected slice count.
+pub(crate) fn flatten_imported_subresources<'a>(
+    imported: &'a unbound_assets::texture::ImportedTexture,
+) -> Result<(UtexDimension, u32, u16, Vec<(u32, u32, u16, &'a [u8])>)> {
+    if imported.mips.is_empty() {
+        anyhow::bail!("imported texture has no mip levels");
+    }
+    match imported.settings.shape {
+        unbound_assets::texture::TextureShape::Cube => {
+            let layers = imported.layers.max(1);
+            if layers == 6 && imported.mips.len() % 6 == 0 {
+                let mip_count = (imported.mips.len() / 6).max(1) as u16;
+                let subs = imported
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        (
+                            m.width.max(1),
+                            m.height.max(1),
+                            (i % usize::from(mip_count)) as u16,
+                            m.data.as_slice(),
+                        )
+                    })
+                    .collect();
+                return Ok((UtexDimension::Cube, 6, mip_count, subs));
+            }
+        }
+        unbound_assets::texture::TextureShape::Texture2DArray => {
+            let layers = imported.layers.max(1);
+            if imported.mips.len() % (layers as usize) == 0 {
+                let mip_count = (imported.mips.len() / (layers as usize)).max(1) as u16;
+                let subs = imported
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        (
+                            m.width.max(1),
+                            m.height.max(1),
+                            (i % usize::from(mip_count)) as u16,
+                            m.data.as_slice(),
+                        )
+                    })
+                    .collect();
+                return Ok((UtexDimension::Tex2DArray, layers, mip_count, subs));
+            }
+        }
+        unbound_assets::texture::TextureShape::Texture3D => {
+            let depth = imported.layers.max(1);
+            let mip_count = imported.mips.len().max(1) as u16;
+            let bpp: usize = match imported.format {
+                unbound_assets::texture::TextureFormat::Rgba32F => 16,
+                unbound_assets::texture::TextureFormat::Rgba8 => 4,
+            };
+            let mut subs = Vec::new();
+            for (level, mip) in imported.mips.iter().enumerate() {
+                let mw = mip.width.max(1);
+                let mh = mip.height.max(1);
+                let d_l = (depth >> level).max(1) as usize;
+                let slice_bytes = (mw as usize)
+                    .checked_mul(mh as usize)
+                    .and_then(|n| n.checked_mul(bpp))
+                    .ok_or_else(|| anyhow::anyhow!("Texture3D slice byte count overflow"))?;
+                let expected = slice_bytes
+                    .checked_mul(d_l)
+                    .ok_or_else(|| anyhow::anyhow!("Texture3D mip byte count overflow"))?;
+                if mip.data.len() != expected {
+                    anyhow::bail!(
+                        "Texture3D mip {level} ({mw}x{mh}x{d_l}) byte length {} != expected {expected}",
+                        mip.data.len()
+                    );
+                }
+                for z in 0..d_l {
+                    let start = z * slice_bytes;
+                    subs.push((mw, mh, level as u16, &mip.data[start..start + slice_bytes]));
+                }
+            }
+            return Ok((UtexDimension::Tex3D, depth, mip_count, subs));
+        }
+        unbound_assets::texture::TextureShape::Texture2D => {}
+    }
+
+    let mip_count = imported.mips.len().max(1) as u16;
+    let subs = imported
+        .mips
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.width.max(1), m.height.max(1), i as u16, m.data.as_slice()))
+        .collect();
+    Ok((UtexDimension::Tex2D, 1, mip_count, subs))
+}
+
 fn pack_single_texture(
     path: &Path,
     guid: &str,
@@ -1489,70 +1588,14 @@ fn pack_single_texture(
         unbound_assets::texture::FilterMode::Trilinear => 2u32,
     };
 
-    let count_3d_mips = |depth: u32, total_entries: usize| -> u16 {
-        let mut sum = 0usize;
-        for level in 0u16..16 {
-            sum += (depth >> level).max(1) as usize;
-            if sum >= total_entries {
-                return level + 1;
-            }
-        }
-        1
-    };
-    let (dimension, layer_count, mip_count) = match imported.settings.shape {
-        unbound_assets::texture::TextureShape::Cube => {
-            let layers = imported.layers.max(1);
-            if layers == 6 && imported.mips.len() % 6 == 0 {
-                (
-                    UtexDimension::Cube,
-                    6u32,
-                    (imported.mips.len() / 6).max(1) as u16,
-                )
-            } else {
-                (
-                    UtexDimension::Tex2D,
-                    1u32,
-                    imported.mips.len().max(1) as u16,
-                )
-            }
-        }
-        unbound_assets::texture::TextureShape::Texture2DArray => {
-            let layers = imported.layers.max(1);
-            if imported.mips.len() % (layers as usize) == 0 {
-                (
-                    UtexDimension::Tex2DArray,
-                    layers,
-                    (imported.mips.len() / (layers as usize)).max(1) as u16,
-                )
-            } else {
-                (
-                    UtexDimension::Tex2D,
-                    1u32,
-                    imported.mips.len().max(1) as u16,
-                )
-            }
-        }
-        unbound_assets::texture::TextureShape::Texture3D => {
-            let depth = imported.layers.max(1);
-            (
-                UtexDimension::Tex3D,
-                depth,
-                count_3d_mips(depth, imported.mips.len()),
-            )
-        }
-        unbound_assets::texture::TextureShape::Texture2D => (
-            UtexDimension::Tex2D,
-            1u32,
-            imported.mips.len().max(1) as u16,
-        ),
-    };
+    let (dimension, layer_count, mip_count, flat_subs) = flatten_imported_subresources(&imported)?;
 
-    // Honor `.meta` iOS platform ASTC block-size overrides (48=4x4, 50=6x6, 52=8x8;
+    // Honor `.meta` iOS platform ASTC block-size overrides (48/54=4x4, 50/56=6x6, 51/57=8x8;
     // 66/68/69=ASTC_HDR 4x4/6x6/8x8; compression == 0 disables compression).
     let override_astc_side = match imported.settings.explicit_format {
         Some(48 | 54 | 66) => Some(4u32),
         Some(50 | 56 | 68) => Some(6u32),
-        Some(51 | 52 | 57 | 58 | 69) => Some(8u32),
+        Some(51 | 57 | 69) => Some(8u32),
         _ => None,
     };
     let astc_block_side = override_astc_side.unwrap_or_else(|| {
@@ -1584,24 +1627,19 @@ fn pack_single_texture(
         Vec<(u32, u32, Vec<u8>)>,
     ) = if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
         // Preserve unclamped HDR dynamic range (> 1.0) in compact RGBA16F (.utex v3).
-        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-        for mip in &imported.mips {
-            let mw = mip.width.max(1);
-            let mh = mip.height.max(1);
-            mips.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(&mip.data)));
+        let mut mips = Vec::with_capacity(flat_subs.len().max(1));
+        for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+            mips.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(slice_data)));
         }
         (UtexFormat::Rgba16F, "RGBA16F", false, mips)
     } else if use_astc {
         let quality = imported.settings.compression_quality.clamp(0, 100);
-        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-        for (sub_idx, mip) in imported.mips.iter().enumerate() {
-            let mw = mip.width.max(1);
-            let mh = mip.height.max(1);
-            let level_idx = sub_idx % usize::from(mip_count.max(1));
+        let mut mips = Vec::with_capacity(flat_subs.len().max(1));
+        for &(mw, mh, level_idx, slice_data) in &flat_subs {
             let dilated;
             let rgba_slice = if dilate_mips && level_idx > 0 {
                 dilated = {
-                    let mut buf = mip.data.clone();
+                    let mut buf = slice_data.to_vec();
                     unbound_assets::texture::dilate_rgba8(
                         &mut buf,
                         mw as usize,
@@ -1612,7 +1650,7 @@ fn pack_single_texture(
                 };
                 &dilated
             } else {
-                &mip.data
+                slice_data
             };
             let blocks = unbound_assets::texture::compress_astc_rgba(
                 rgba_slice,
@@ -1635,12 +1673,9 @@ fn pack_single_texture(
         summary.astc_texture_count += 1;
         (fmt, label, srgb, mips)
     } else {
-        let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-        for (sub_idx, mip) in imported.mips.iter().enumerate() {
-            let mw = mip.width.max(1);
-            let mh = mip.height.max(1);
-            let level_idx = sub_idx % usize::from(mip_count.max(1));
-            let mut rgba = mip.data.clone();
+        let mut mips = Vec::with_capacity(flat_subs.len().max(1));
+        for &(mw, mh, level_idx, slice_data) in &flat_subs {
+            let mut rgba = slice_data.to_vec();
             if dilate_mips && level_idx > 0 {
                 unbound_assets::texture::dilate_rgba8(&mut rgba, mw as usize, mh as usize, false);
             }
@@ -2661,12 +2696,12 @@ mod tests {
         assert_ne!(f0, f2, "cubemap face 2 must differ from face 0");
         assert_ne!(f1, f2, "cubemap face 2 must differ from face 1");
 
-        // 3) iOS platform override to ASTC_8x8 (format 52) on a 16x16 texture must override default 4x4.
+        // 3) iOS platform override to ASTC_8x8 (format 51) on a 16x16 texture must override default 4x4.
         let sq = image::RgbaImage::from_pixel(16, 16, image::Rgba([80, 120, 160, 255]));
         let sq_path = dir.join("OverrideAstc8.png");
         sq.save(&sq_path).unwrap();
         let ov_meta = unbound_yaml::parse_meta_value(
-            "fileFormatVersion: 2\nguid: 10000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: iPhone\n    overridden: 1\n    textureFormat: 52\n",
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: iPhone\n    overridden: 1\n    textureFormat: 51\n",
         )
         .unwrap();
         pack_single_texture(
@@ -2684,6 +2719,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded_ov.format, UtexFormat::Astc8x8);
+        assert_eq!(decoded_ov.format.unity_texture_format(), 51);
+
+        // 4) Texture3D (2x2 flipbook -> 4x4x4 with full mip chain: 4 + 2 + 1 = 7 slices).
+        let mut flipbook = image::RgbaImage::new(8, 8);
+        let slice_colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        for (idx_s, col) in slice_colors.iter().enumerate() {
+            let ox = ((idx_s % 2) * 4) as u32;
+            let oy = ((idx_s / 2) * 4) as u32;
+            for y in 0..4 {
+                for x in 0..4 {
+                    flipbook.put_pixel(ox + x, oy + y, image::Rgba(*col));
+                }
+            }
+        }
+        let vol_path = dir.join("Volume.png");
+        flipbook.save(&vol_path).unwrap();
+        let vol_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  textureShape: 8\n  flipbookColumns: 2\n  flipbookRows: 2\n  enableMipMap: 1\n",
+        )
+        .unwrap();
+        pack_single_texture(
+            &vol_path,
+            "10000000000000000000000000000004",
+            &vol_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        let decoded_vol = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("10000000000000000000000000000004.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_vol.dimension, UtexDimension::Tex3D);
+        assert_eq!(decoded_vol.width, 4);
+        assert_eq!(decoded_vol.height, 4);
+        assert_eq!(decoded_vol.layer_count, 4);
+        assert_eq!(decoded_vol.mip_count, 3);
+        assert_eq!(decoded_vol.mips.len(), 7);
+        assert_ne!(
+            decoded_vol.subresource(0, 0).unwrap().data,
+            decoded_vol.subresource(1, 0).unwrap().data
+        );
+        assert!(decoded_vol.subresource(0, 2).is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

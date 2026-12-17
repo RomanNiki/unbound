@@ -162,15 +162,11 @@ pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i
     let mut buf = Vec::with_capacity(total_bytes);
     for mip in &utex.mips {
         match utex.format {
-            U::Rgba16F => {
-                buf.extend_from_slice(&unbound_bundle::utex::rgba16f_to_rgba32f(&mip.data));
-            }
+            U::Rgba16F => unbound_bundle::utex::extend_rgba16f_as_rgba32f(&mip.data, &mut buf),
             U::R11G11B10F => {
-                buf.extend_from_slice(&unbound_bundle::utex::r11g11b10f_to_rgba32f(&mip.data));
+                unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(&mip.data, &mut buf)
             }
-            _ => {
-                buf.extend_from_slice(&mip.data);
-            }
+            _ => buf.extend_from_slice(&mip.data),
         }
     }
     (dimension, layers, mip_count, buf)

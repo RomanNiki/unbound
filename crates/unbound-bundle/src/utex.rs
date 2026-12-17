@@ -142,7 +142,7 @@ impl UtexFormat {
             Self::Etc2Rgba8 => 47,
             Self::Astc4x4 => 48,
             Self::Astc6x6 => 50,
-            Self::Astc8x8 => 52,
+            Self::Astc8x8 => 51,
             Self::Rgba8 => 4,
             Self::Rgba16F | Self::R11G11B10F => 17, // TextureFormat.RGBAHalf
             Self::Rgba32F => 20,                    // TextureFormat.RGBAFloat
@@ -160,9 +160,9 @@ impl UtexFormat {
             20 => Some(Self::Rgba32F),       // RGBAFloat
             34 | 45 => Some(Self::Etc2Rgb8), // ETC_RGB4 | ETC2_RGB
             47 => Some(Self::Etc2Rgba8),     // ETC2_RGBA8
-            48 => Some(Self::Astc4x4),       // ASTC_4x4
-            50 => Some(Self::Astc6x6),       // ASTC_6x6
-            52 => Some(Self::Astc8x8),       // ASTC_8x8
+            48 | 54 => Some(Self::Astc4x4),  // ASTC_4x4 | ASTC_RGBA_4x4
+            50 | 56 => Some(Self::Astc6x6),  // ASTC_6x6 | ASTC_RGBA_6x6
+            51 | 57 => Some(Self::Astc8x8),  // ASTC_8x8 | ASTC_RGBA_8x8
             66 => Some(Self::AstcHdr4x4),    // ASTC_HDR_4x4
             68 => Some(Self::AstcHdr6x6),    // ASTC_HDR_6x6
             69 => Some(Self::AstcHdr8x8),    // ASTC_HDR_8x8
@@ -575,13 +575,19 @@ pub fn rgba32f_to_rgba16f(rgba32f: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Expands tightly packed RGBA16F (8 bytes/pixel) to RGBA32F (16 bytes/pixel).
-pub fn rgba16f_to_rgba32f(rgba16f: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba16f.len() * 2);
+/// Appends RGBA16F (8 bytes/pixel) expanded to RGBA32F (16 bytes/pixel) directly into `out`.
+pub fn extend_rgba16f_as_rgba32f(rgba16f: &[u8], out: &mut Vec<u8>) {
+    out.reserve(rgba16f.len() * 2);
     for ch in rgba16f.chunks_exact(2) {
         let h = u16::from_le_bytes([ch[0], ch[1]]);
         out.extend_from_slice(&f16_to_f32(h).to_le_bytes());
     }
+}
+
+/// Expands tightly packed RGBA16F (8 bytes/pixel) to RGBA32F (16 bytes/pixel).
+pub fn rgba16f_to_rgba32f(rgba16f: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba16f.len() * 2);
+    extend_rgba16f_as_rgba32f(rgba16f, &mut out);
     out
 }
 
@@ -596,9 +602,13 @@ pub fn pack_r11g11b10f(r: f32, g: f32, b: f32) -> u32 {
         }
         let h = u32::from(f32_to_f16(v));
         let exp = (h >> 10) & 0x1F;
-        let mant = h & 0x03FF;
+        if exp == 0x1F {
+            return 0x1Fu32 << mant_bits; // +Inf
+        }
         let shift = 10 - mant_bits;
-        (exp << mant_bits) | (mant >> shift)
+        let rounded = ((h & 0x7FFF) + (1u32 << (shift - 1))) >> shift;
+        let max_inf = 0x1Fu32 << mant_bits;
+        rounded.min(max_inf)
     }
     pack_ufloat(r, 6) | (pack_ufloat(g, 6) << 11) | (pack_ufloat(b, 5) << 22)
 }
@@ -618,9 +628,10 @@ pub fn unpack_r11g11b10f(packed: u32) -> [f32; 3] {
     ]
 }
 
-/// Expands packed R11G11B10F (4 bytes/pixel) to RGBA32F (16 bytes/pixel, alpha = 1.0).
-pub fn r11g11b10f_to_rgba32f(packed: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(packed.len() * 4);
+/// Appends packed R11G11B10F (4 bytes/pixel) expanded to RGBA32F (16 bytes/pixel, alpha = 1.0)
+/// directly into `out`.
+pub fn extend_r11g11b10f_as_rgba32f(packed: &[u8], out: &mut Vec<u8>) {
+    out.reserve(packed.len() * 4);
     for px in packed.chunks_exact(4) {
         let u = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
         let [r, g, b] = unpack_r11g11b10f(u);
@@ -629,6 +640,12 @@ pub fn r11g11b10f_to_rgba32f(packed: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&b.to_le_bytes());
         out.extend_from_slice(&1.0f32.to_le_bytes());
     }
+}
+
+/// Expands packed R11G11B10F (4 bytes/pixel) to RGBA32F (16 bytes/pixel, alpha = 1.0).
+pub fn r11g11b10f_to_rgba32f(packed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(packed.len() * 4);
+    extend_r11g11b10f_as_rgba32f(packed, &mut out);
     out
 }
 
