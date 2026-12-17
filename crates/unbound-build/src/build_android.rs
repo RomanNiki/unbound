@@ -529,6 +529,7 @@ struct PackManifest {
     color_space: i32,
     transparency_sort_mode: i32,
     transparency_sort_axis: [f32; 3],
+    tier_use_hdr: [bool; 3],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shader_headers: BTreeMap<String, String>,
 }
@@ -1092,6 +1093,11 @@ pub(crate) fn build_android_with_runtime(
         color_space: project_runtime_settings.color_space,
         transparency_sort_mode: project_runtime_settings.transparency_sort_mode,
         transparency_sort_axis: project_runtime_settings.transparency_sort_axis,
+        tier_use_hdr: [
+            settings.tier_settings(7, 0).hdr,
+            settings.tier_settings(7, 1).hdr,
+            settings.tier_settings(7, 2).hdr,
+        ],
         shader_headers,
     };
     fs::write(

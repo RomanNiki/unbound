@@ -64,6 +64,10 @@ pub struct AndroidPackManifest {
     pub transparency_sort_mode: i32,
     #[serde(default = "default_transparency_sort_axis")]
     pub transparency_sort_axis: [f32; 3],
+    /// Resolved `TierSettings.hdr` (`useHDR`) for Android `Tier1..Tier3` (defaults to `false` on
+    /// Android unless overridden in `GraphicsSettings.asset` `m_TierSettings`).
+    #[serde(default)]
+    pub tier_use_hdr: [bool; 3],
     /// Compact ShaderLab pass/queue headers keyed by declared shader name (matching iOS `resources.json`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shader_headers: BTreeMap<String, String>,
@@ -217,6 +221,7 @@ impl Default for AndroidPackManifest {
             color_space: 0,
             transparency_sort_mode: 0,
             transparency_sort_axis: default_transparency_sort_axis(),
+            tier_use_hdr: [false; 3],
             shader_headers: BTreeMap::new(),
         }
     }
@@ -357,6 +362,7 @@ mod tests {
                 guid: "11111111222222223333333344444444".into(),
                 file_id: 11400000,
             }],
+            tier_use_hdr: [false, true, false],
             ..AndroidPackManifest::default()
         };
         let json = serde_json::to_vec(&manifest).unwrap();

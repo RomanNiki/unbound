@@ -243,6 +243,8 @@ pub struct PackedIosProjectSettings {
     pub color_space: i32,
     pub transparency_sort_mode: i32,
     pub transparency_sort_axis: [f32; 3],
+    #[serde(default)]
+    pub tier_use_hdr: [bool; 3],
 }
 
 impl Default for PackedIosProjectSettings {
@@ -258,6 +260,7 @@ impl Default for PackedIosProjectSettings {
             color_space: 0,
             transparency_sort_mode: 0,
             transparency_sort_axis: [0.0, 0.0, 1.0],
+            tier_use_hdr: [false; 3],
         }
     }
 }
@@ -1189,6 +1192,11 @@ fn stage_ios_project_settings(
     let mut out = PackedIosProjectSettings {
         tags: project.settings.tags.clone(),
         layers: project.settings.layers.clone(),
+        tier_use_hdr: [
+            project.settings.tier_settings(4, 0).hdr,
+            project.settings.tier_settings(4, 1).hdr,
+            project.settings.tier_settings(4, 2).hdr,
+        ],
         ..Default::default()
     };
 

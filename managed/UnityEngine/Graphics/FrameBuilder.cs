@@ -7611,7 +7611,8 @@ namespace Unbound.Runtime
                 // float targets. Quality AA belongs to the screen or to the camera's HDR
                 // intermediate when converting into an LDR target. Buffer bindings bypass that
                 // intermediate. This also explains graphics' quality-AA single-sample LDR target.
-                bool hdrIntermediate = buffers == null && camera.allowHDR &&
+                bool effectiveHdr = EffectiveAllowHDR(camera);
+                bool hdrIntermediate = buffers == null && effectiveHdr &&
                     (cameraTarget == null || !GraphicsFormatUtility.IsHDRFormat(cameraTarget.graphicsFormat));
                 bool qualitySamples = buffers == null && (cameraTarget == null || hdrIntermediate);
                 int cameraSamples = qualitySamples
@@ -7641,7 +7642,7 @@ namespace Unbound.Runtime
                     // source. Only an HDR-to-LDR camera changes its format before the effects.
                     var format = hdrIntermediate ? RenderTextureFormat.DefaultHDR
                         : cameraTarget != null ? cameraTarget.format
-                        : camera.allowHDR ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.Default;
+                        : effectiveHdr ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.Default;
                     var readWrite = hdrIntermediate ? RenderTextureReadWrite.Linear
                         : cameraTarget != null ? (cameraTarget.sRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear)
                         : RenderTextureReadWrite.Default;
@@ -7705,7 +7706,7 @@ namespace Unbound.Runtime
                     bool pixelSize = onScreen && !fullScreen;
                     int w = pixelSize ? Math.Max(1, cameraPixelWidth) : sceneTarget != null ? sceneTarget.ScaledWidth : Math.Max(1, Screen.width);
                     int h = pixelSize ? Math.Max(1, cameraPixelHeight) : sceneTarget != null ? sceneTarget.ScaledHeight : Math.Max(1, Screen.height);
-                    msaaTarget = temporaries.Own(camera.allowHDR
+                    msaaTarget = temporaries.Own(effectiveHdr
                         ? RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
                         : RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.Default, RenderTextureReadWrite.Default));
                     sceneTarget = msaaTarget;
@@ -7804,7 +7805,7 @@ namespace Unbound.Runtime
                     // target buffers set from script, a target depth without stencil (16-bit) or
                     // with samples (the G-buffer has one).
                     ownTargetDepth = !onScreen && buffers == null && effects.Count == 0 && opaqueEffects.Count == 0
-                        && DrawsWithTargetDepth(camera.allowHDR, cameraTarget, width, height);
+                        && DrawsWithTargetDepth(effectiveHdr, cameraTarget, width, height);
                     var gbufferDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
                     depthAttachment = TextureHandles.Of(ownTargetDepth ? cameraTarget : gbufferDepth);
                     // Don't Clear on the screen: the G-buffer's depth as an intermediate's (above),
@@ -8329,11 +8330,16 @@ namespace Unbound.Runtime
                     samples = 1;
                 }
                 if (first == null) continue;
-                hdr |= c.allowHDR;
+                hdr |= EffectiveAllowHDR(c);
                 samples = Math.Max(samples, c.allowMSAA ? Math.Max(1, QualitySettings.antiAliasing) : 1);
             }
             if (first != null) s_StackNeeds[first] = (hdr, samples);
         }
+
+        /// <summary>Effective Built-in RP HDR state for <paramref name="camera"/>: requires both
+        /// <see cref="Camera.allowHDR"/> and the active graphics tier's <c>useHDR</c> setting.</summary>
+        internal static bool EffectiveAllowHDR(Camera camera) =>
+            camera != null && camera.allowHDR && GraphicsSettings.ActiveTierUseHDR;
 
         static bool ContinuesStackDeferred(Camera c) =>
             c.targetTexture == null && c.BufferTarget == null && c.rect == new Rect(0f, 0f, 1f, 1f)

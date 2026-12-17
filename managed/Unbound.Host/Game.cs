@@ -610,6 +610,13 @@ public static unsafe class Game
         QualitySettings.vSyncCount = c.VSyncCount;
         if (c.ShaderDefines.Count > 0) UnityEngine.Rendering.GraphicsSettings.SetPlatformShaderDefines(c.ShaderDefines);
         UnityEditor.Rendering.EditorGraphicsSettings.SetTierTable(c.TierSettings.Select(t => (t.Group, t.Tier, t.ToTierSettings())));
+        if (c.TierSettings.Count > 0)
+        {
+            UnityEngine.Rendering.GraphicsSettings.SetActivePlatformTierHDR(
+                UnityEditor.Rendering.EditorGraphicsSettings.GetTierSettings(UnityEditor.BuildTargetGroup.Standalone, UnityEngine.Rendering.GraphicsTier.Tier1).hdr,
+                UnityEditor.Rendering.EditorGraphicsSettings.GetTierSettings(UnityEditor.BuildTargetGroup.Standalone, UnityEngine.Rendering.GraphicsTier.Tier2).hdr,
+                UnityEditor.Rendering.EditorGraphicsSettings.GetTierSettings(UnityEditor.BuildTargetGroup.Standalone, UnityEngine.Rendering.GraphicsTier.Tier3).hdr);
+        }
         if (c.RenderingLayers.Count > 0) RenderingLayerMask.s_Names = c.RenderingLayers.ToArray();
         var rp = c.RenderPipeline;
         static (string, long)? Ref(AssetRefConfig? r) => r == null || string.IsNullOrEmpty(r.Guid) ? null : (r.Guid, r.FileId);

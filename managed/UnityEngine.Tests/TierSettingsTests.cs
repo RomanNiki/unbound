@@ -62,6 +62,49 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void BuiltinCameraEffectiveHdrHonorsActiveTierUseHdr()
+        {
+            var prevTier = Graphics.activeTier;
+            var go = new GameObject("TierHdrCam");
+            var cam = go.AddComponent<Camera>();
+            cam.allowHDR = true;
+            try
+            {
+                // Mobile default: all tiers disable HDR even when Camera.allowHDR is true.
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
+                Graphics.activeTier = GraphicsTier.Tier3;
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
+                Assert.False(FrameBuilder.s_StackNeeds[cam].Hdr);
+
+                // Control: enabling HDR on the active tier turns EffectiveAllowHDR and stack HDR on.
+                GraphicsSettings.SetActivePlatformTierHDR(false, true, false);
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+                Graphics.activeTier = GraphicsTier.Tier2;
+                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
+                FrameBuilder.PlanScreenStacks(new System.Collections.Generic.List<Camera> { cam });
+                Assert.True(FrameBuilder.s_StackNeeds[cam].Hdr);
+
+                // Camera.allowHDR == false still disables HDR even when the tier allows it.
+                cam.allowHDR = false;
+                Assert.False(FrameBuilder.EffectiveAllowHDR(cam));
+
+                // Out-of-range activeTier clamps safely to [Tier1, Tier3].
+                cam.allowHDR = true;
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, true);
+                Graphics.activeTier = (GraphicsTier)99;
+                Assert.True(FrameBuilder.EffectiveAllowHDR(cam));
+            }
+            finally
+            {
+                Graphics.activeTier = prevTier;
+                GraphicsSettings.SetActivePlatformTierHDR(true, true, true);
+                FrameBuilder.s_StackNeeds.Clear();
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
         public void TheLightingDataAssetIsOneObjectPerAssetNamedAsItsFile()
         {
             Assert.Null(LightingDataAsset.Of(default));

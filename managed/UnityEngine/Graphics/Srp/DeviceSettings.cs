@@ -66,6 +66,27 @@ namespace UnityEngine.Rendering
             _ => s_PlatformDefines.Contains(defineHash),
         };
 
+        static readonly bool[] s_TierUseHDR = { true, true, true };
+
+        /// <summary>Whether the active graphics tier enables HDR rendering for Built-in RP cameras
+        /// (<c>TierSettings.hdr</c>; Unity 6000.0 defaults to <c>true</c> on Desktop Tier1/Tier3 and
+        /// <c>false</c> on Android/iOS tiers unless overridden in <c>GraphicsSettings.asset</c>).</summary>
+        internal static bool ActiveTierUseHDR
+        {
+            get
+            {
+                int idx = Math.Clamp((int)Graphics.activeTier, 0, 2);
+                return s_TierUseHDR[idx];
+            }
+        }
+
+        internal static void SetActivePlatformTierHDR(bool tier1, bool tier2, bool tier3)
+        {
+            s_TierUseHDR[0] = tier1;
+            s_TierUseHDR[1] = tier2;
+            s_TierUseHDR[2] = tier3;
+        }
+
         public static bool HasShaderDefine(GraphicsTier tier, BuiltinShaderDefine defineHash) => HasShaderDefine(defineHash);
     }
 

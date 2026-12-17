@@ -334,6 +334,15 @@ namespace Unbound.IosHost
                 UnityEngine.Rendering.GraphicsSettings.transparencySortAxis = new Vector3(
                     tsa[0].GetSingle(), tsa[1].GetSingle(), tsa[2].GetSingle());
             }
+            if (ps.TryGetProperty("tier_use_hdr", out var tuh) && tuh.ValueKind == JsonValueKind.Array && tuh.GetArrayLength() == 3)
+            {
+                UnityEngine.Rendering.GraphicsSettings.SetActivePlatformTierHDR(
+                    tuh[0].GetBoolean(), tuh[1].GetBoolean(), tuh[2].GetBoolean());
+            }
+            else
+            {
+                UnityEngine.Rendering.GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
+            }
             if (ps.TryGetProperty("input_axes", out var axesEl) && axesEl.ValueKind == JsonValueKind.Array)
             {
                 var axes = new List<Input.InputAxis>();

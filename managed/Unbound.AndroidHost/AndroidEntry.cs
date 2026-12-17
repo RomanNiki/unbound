@@ -45,6 +45,7 @@ internal sealed class AndroidBootConfig
     public int ColorSpace { get; set; }
     public int TransparencySortMode { get; set; }
     public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
+    public bool[] TierUseHdr { get; set; } = new[] { false, false, false };
     public Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> Builtins { get; set; } = new();
     public List<string> Features { get; set; } = new();
     public bool HasFeatures { get; set; }
@@ -812,6 +813,10 @@ public static unsafe class AndroidEntry
             GraphicsSettings.transparencySortMode = (TransparencySortMode)cfg.TransparencySortMode;
             if (cfg.TransparencySortAxis.Length == 3)
                 GraphicsSettings.transparencySortAxis = new Vector3(cfg.TransparencySortAxis[0], cfg.TransparencySortAxis[1], cfg.TransparencySortAxis[2]);
+            if (cfg.TierUseHdr.Length == 3)
+                GraphicsSettings.SetActivePlatformTierHDR(cfg.TierUseHdr[0], cfg.TierUseHdr[1], cfg.TierUseHdr[2]);
+            else
+                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
 
             int initW = Math.Max(cfg.ScreenWidth, 1);
             int initH = Math.Max(cfg.ScreenHeight, 1);
@@ -1332,6 +1337,13 @@ public static unsafe class AndroidEntry
             foreach (var v in axis.EnumerateArray())
                 if (v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f)) vals.Add(f);
             if (vals.Count == 3) cfg.TransparencySortAxis = vals.ToArray();
+        }
+        if (root.TryGetProperty("tierUseHdr", out var tierHdr) && tierHdr.ValueKind == JsonValueKind.Array)
+        {
+            var vals = new List<bool>(3);
+            foreach (var v in tierHdr.EnumerateArray())
+                if (v.ValueKind is JsonValueKind.True or JsonValueKind.False) vals.Add(v.GetBoolean());
+            if (vals.Count == 3) cfg.TierUseHdr = vals.ToArray();
         }
         if (root.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
         {
