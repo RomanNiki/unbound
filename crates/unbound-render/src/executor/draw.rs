@@ -713,6 +713,7 @@ impl UnityRenderer {
         };
         let buffers = &self.resources.buffers;
         let global_buffers = &self.shader_state.global_buffers;
+        let cbuffer_range_names = &self.shader_state.cbuffer_range_names;
         let mat_has_buffer_props = cached.mat_has_buffer_props;
         let has_any_cb = self.shader_state.shadow_buffer_count > 0
             && (mat_has_buffer_props
@@ -725,22 +726,65 @@ impl UnityRenderer {
             if !has_any_cb {
                 return None;
             }
-            let handle = if dots_data_buf != 0 && name == dots_data_prop {
-                Some(dots_data_buf)
+            enum Source {
+                Dots,
+                Material,
+                Global,
+            }
+            let (handle, source) = if dots_data_buf != 0 && name == dots_data_prop {
+                Some((dots_data_buf, Source::Dots))
             } else if dots_ind_vis_buf != 0 && name == dots_ind_vis_prop {
-                Some(dots_ind_vis_buf)
+                Some((dots_ind_vis_buf, Source::Dots))
             } else if mat_has_buffer_props
                 && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_buffer_prop(name)
             {
-                Some(*h)
+                Some((*h, Source::Material))
             } else {
-                global_buffers.get(&name).copied()
+                global_buffers
+                    .get(&name)
+                    .copied()
+                    .map(|h| (h, Source::Global))
             }?;
             let b = buffers.get(&handle)?;
-            let bytes = b.shadow.as_deref()?;
+            let raw = b.shadow.as_deref()?;
+            let (offset_bytes, size_bytes) = match source {
+                Source::Dots => (0, 0),
+                Source::Material => cbuffer_range_names
+                    .get(&name)
+                    .map(|&(off_name, sz_name)| {
+                        (
+                            material_props
+                                .get_prop(off_name)
+                                .and_then(prop_int)
+                                .unwrap_or(0),
+                            material_props
+                                .get_prop(sz_name)
+                                .and_then(prop_int)
+                                .unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or((0, 0)),
+                Source::Global => cbuffer_range_names
+                    .get(&name)
+                    .map(|&(off_name, sz_name)| {
+                        (
+                            globals_index
+                                .find(globals, off_name)
+                                .and_then(prop_int)
+                                .unwrap_or(0),
+                            globals_index
+                                .find(globals, sz_name)
+                                .and_then(prop_int)
+                                .unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or((0, 0)),
+            };
+            let (offset, bytes) = slice_constant_buffer(raw, offset_bytes, size_bytes);
             Some(compiled::ConstantBufferRef {
                 handle,
                 revision: b.revision,
+                offset,
                 bytes,
             })
         };
@@ -2025,6 +2069,13 @@ impl UnityRenderer {
             ) else {
                 continue;
             };
+            if prop_summary.has_buffer_override {
+                for (prop_name, prop_val) in overrides {
+                    if matches!(prop_val, owned::PropertyValue::Buffer(_)) {
+                        self.ensure_cbuffer_range_names(*prop_name);
+                    }
+                }
+            }
             if !is_async_placeholder
                 && self
                     .resources
@@ -2071,6 +2122,7 @@ impl UnityRenderer {
             let draw_has_buffer = prop_summary.has_buffer_override;
             let buffers = &self.resources.buffers;
             let global_buffers = &self.shader_state.global_buffers;
+            let cbuffer_range_names = &self.shader_state.cbuffer_range_names;
             let has_any_cb = self.shader_state.shadow_buffer_count > 0
                 && (draw_has_buffer
                     || mat_has_buffer_props
@@ -2079,9 +2131,16 @@ impl UnityRenderer {
                 if !has_any_cb {
                     return None;
                 }
-                let handle = if draw_has_buffer {
+                enum Source {
+                    Override,
+                    Material,
+                    Global,
+                }
+                let (handle, source) = if draw_has_buffer {
                     overrides.iter().rev().find_map(|(n, v)| match v {
-                        owned::PropertyValue::Buffer(h) if *n == name => Some(*h),
+                        owned::PropertyValue::Buffer(h) if *n == name => {
+                            Some((*h, Source::Override))
+                        }
                         _ => None,
                     })
                 } else {
@@ -2092,15 +2151,68 @@ impl UnityRenderer {
                         && let Some(owned::PropertyValue::Buffer(h)) =
                             material_props.get_buffer_prop(name)
                     {
-                        return Some(*h);
+                        return Some((*h, Source::Material));
                     }
-                    global_buffers.get(&name).copied()
+                    global_buffers
+                        .get(&name)
+                        .copied()
+                        .map(|h| (h, Source::Global))
                 })?;
                 let b = buffers.get(&handle)?;
-                let bytes = b.shadow.as_deref()?;
+                let raw = b.shadow.as_deref()?;
+                let (offset_bytes, size_bytes) = match source {
+                    Source::Override => cbuffer_range_names
+                        .get(&name)
+                        .map(|&(off_name, sz_name)| {
+                            let off = overrides
+                                .iter()
+                                .rev()
+                                .find_map(|(n, v)| (*n == off_name).then(|| prop_int(v)).flatten())
+                                .unwrap_or(0);
+                            let sz = overrides
+                                .iter()
+                                .rev()
+                                .find_map(|(n, v)| (*n == sz_name).then(|| prop_int(v)).flatten())
+                                .unwrap_or(0);
+                            (off, sz)
+                        })
+                        .unwrap_or((0, 0)),
+                    Source::Material => cbuffer_range_names
+                        .get(&name)
+                        .map(|&(off_name, sz_name)| {
+                            (
+                                material_props
+                                    .get_prop(off_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                                material_props
+                                    .get_prop(sz_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0)),
+                    Source::Global => cbuffer_range_names
+                        .get(&name)
+                        .map(|&(off_name, sz_name)| {
+                            (
+                                globals_index
+                                    .find(globals, off_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                                globals_index
+                                    .find(globals, sz_name)
+                                    .and_then(prop_int)
+                                    .unwrap_or(0),
+                            )
+                        })
+                        .unwrap_or((0, 0)),
+                };
+                let (offset, bytes) = slice_constant_buffer(raw, offset_bytes, size_bytes);
                 Some(compiled::ConstantBufferRef {
                     handle,
                     revision: b.revision,
+                    offset,
                     bytes,
                 })
             };
@@ -2632,4 +2744,37 @@ impl UnityRenderer {
         self.batch.pass_indices_scratch = pass_indices;
         prop_summary.mesh_batch_limits
     }
+
+    pub(super) fn ensure_cbuffer_range_names(&mut self, name: PropName) {
+        self.shader_state
+            .cbuffer_range_names
+            .entry(name)
+            .or_insert_with(|| {
+                let s = name.as_str();
+                (
+                    PropName::intern(&format!("{s}@offset")),
+                    PropName::intern(&format!("{s}@size")),
+                )
+            });
+    }
+}
+
+#[inline]
+fn prop_int(v: &owned::PropertyValue) -> Option<i32> {
+    match *v {
+        owned::PropertyValue::Int(i) => Some(i),
+        owned::PropertyValue::Float(f) => Some(f as i32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn slice_constant_buffer<'a>(raw: &'a [u8], offset: i32, size: i32) -> (u32, &'a [u8]) {
+    let start = (offset.max(0) as usize).min(raw.len());
+    let end = if size > 0 {
+        start.saturating_add(size as usize).min(raw.len())
+    } else {
+        raw.len()
+    };
+    (start as u32, &raw[start..end])
 }

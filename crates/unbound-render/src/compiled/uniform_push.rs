@@ -657,6 +657,7 @@ pub(super) fn binding_cache_key(
                 bi.hash(h);
                 cb.handle.hash(h);
                 cb.revision.hash(h);
+                cb.offset.hash(h);
                 cb.bytes.len().hash(h);
             }
         }
@@ -988,7 +989,7 @@ pub(super) fn push_program_uniforms_with_hints(
             && cb.bytes.len() >= bp.size as usize
         {
             shared_mask |= bit;
-            let key = (cb.handle, cb.revision, bp.size);
+            let key = (cb.handle, cb.revision, cb.offset, bp.size);
             offsets[k] = *caches.shared_constants.entry(key).or_insert_with(|| {
                 let n = bp.size as usize;
                 sink.append_slice_padded(&cb.bytes[..n], alloc)

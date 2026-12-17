@@ -2181,15 +2181,39 @@ namespace UnityEngine
         public void GetVectorArray(int nameID, List<Vector4> values) => PropertyArrays.Get(m_Values, nameID, values);
         public void GetMatrixArray(string name, List<Matrix4x4> values) => PropertyArrays.Get(m_Values, Shader.PropertyToID(name), values);
         public void GetMatrixArray(int nameID, List<Matrix4x4> values) => PropertyArrays.Get(m_Values, nameID, values);
-        public void SetBuffer(string name, ComputeBuffer value) => Put(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, ComputeBuffer value) => Put(nameID, value);
-        public void SetBuffer(string name, GraphicsBuffer value) => Put(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, GraphicsBuffer value) => Put(nameID, value);
-        /// <summary>A constant buffer for the cbuffer of that name (read from its start).</summary>
-        public void SetConstantBuffer(string name, ComputeBuffer value, int offset, int size) => Put(Shader.PropertyToID(name), value);
-        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => Put(nameID, value);
-        public void SetConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => Put(Shader.PropertyToID(name), value);
-        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => Put(nameID, value);
+        public void SetBuffer(string name, ComputeBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
+        public void SetBuffer(int nameID, ComputeBuffer value) => SetBufferWithRange(nameID, value, 0, 0, clearRange: true);
+        public void SetBuffer(string name, GraphicsBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
+        public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferWithRange(nameID, value, 0, 0, clearRange: true);
+        /// <summary>A constant buffer for the cbuffer of that name, read from <paramref name="offset"/>
+        /// for up to <paramref name="size"/> bytes.</summary>
+        public void SetConstantBuffer(string name, ComputeBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
+        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferWithRange(nameID, value, offset, size, clearRange: value == null);
+        public void SetConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
+        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferWithRange(nameID, value, offset, size, clearRange: value == null);
+
+        void SetBufferWithRange(int nameID, object value, int offset, int size, bool clearRange)
+        {
+            Put(nameID, value);
+            if (Shader.TryGetConstantBufferRangeIds(nameID, out int offsetId, out int sizeId))
+            {
+                if (clearRange)
+                {
+                    m_Values.Remove(offsetId);
+                    m_Values.Remove(sizeId);
+                }
+                else if (offset != 0 || size != 0)
+                {
+                    Put(offsetId, Math.Max(0, offset));
+                    Put(sizeId, Math.Max(0, size));
+                }
+                else
+                {
+                    m_Values.Remove(offsetId);
+                    m_Values.Remove(sizeId);
+                }
+            }
+        }
 
         public bool HasProperty(string name) => m_Values.ContainsKey(Shader.PropertyToID(name));
         public bool HasProperty(int nameID) => m_Values.ContainsKey(nameID);

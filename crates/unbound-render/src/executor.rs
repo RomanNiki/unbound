@@ -859,6 +859,9 @@ struct ShaderGlobalState {
     /// Global `PropertyValue::Buffer` entries mirrored from `globals` for O(1) constant/storage
     /// buffer lookups without scanning all globals.
     global_buffers: rustc_hash::FxHashMap<PropName, u64>,
+    /// Pre-interned `(<name>@offset, <name>@size)` property names for bound constant buffers,
+    /// populated on bind so per-draw range lookups stay allocation-free.
+    cbuffer_range_names: rustc_hash::FxHashMap<PropName, (PropName, PropName)>,
     /// Monotonic revision incremented only when a global `PropertyValue::Buffer` changes.
     global_buffers_revision: u64,
     /// Number of live `GpuBuffer`s with CPU shadow storage (`buffer::CONSTANT`).

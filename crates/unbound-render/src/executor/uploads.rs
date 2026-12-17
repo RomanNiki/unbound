@@ -496,6 +496,7 @@ impl UnityRenderer {
                 globals_index_revision: u64::MAX,
                 global_textures_revision: 0,
                 global_buffers: Default::default(),
+                cbuffer_range_names: Default::default(),
                 global_buffers_revision: 0,
                 shadow_buffer_count: 0,
                 has_global_shadow_buffer: false,
@@ -1668,6 +1669,11 @@ impl UnityRenderer {
                 }
             }
             Upload::UpdateMaterial(handle, material) => {
+                for (prop_name, prop_val) in &material.properties {
+                    if matches!(prop_val, owned::PropertyValue::Buffer(_)) {
+                        self.ensure_cbuffer_range_names(*prop_name);
+                    }
+                }
                 if let Some(existing) = self.resources.materials.get_mut(&handle)
                     && existing.resolved.material.shader == material.shader
                 {

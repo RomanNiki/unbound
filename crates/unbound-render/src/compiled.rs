@@ -116,11 +116,13 @@ pub struct DrawOffsets {
     pub count: u8,
 }
 
-/// A constant buffer bound to a cbuffer's name: its handle, mutation revision and CPU shadow bytes.
+/// A constant buffer bound to a cbuffer's name: its handle, mutation revision, byte offset, and
+/// CPU shadow slice.
 #[derive(Clone, Copy)]
 pub struct ConstantBufferRef<'a> {
     pub handle: u64,
     pub revision: u64,
+    pub offset: u32,
     pub bytes: &'a [u8],
 }
 
@@ -348,8 +350,8 @@ struct UniformCaches {
     /// Destination byte offset where `data` starts when spilling past mapped chunks.
     fallback_dst_offset: u64,
     /// Standalone constant buffers already copied into `data` this submission:
-    /// `(buffer handle, buffer revision, binding size) -> byte offset in data`.
-    shared_constants: HashMap<(u64, u64, u32), u32>,
+    /// `(buffer handle, buffer revision, byte offset, binding size) -> byte offset in data`.
+    shared_constants: HashMap<(u64, u64, u32, u32), u32>,
     /// Shared non-per-draw bindings without draw overrides already packed into `data`.
     shared_bindings: HashMap<SharedBindingKey, u32>,
     /// Shared per-draw bindings for identity-model draws without overrides already packed into `data`.

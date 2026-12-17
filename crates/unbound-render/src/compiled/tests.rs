@@ -584,6 +584,7 @@ pub(super) fn fill_over_block_matches(program: &Compiled, bound_name: &str, boun
                 (name == bound_name).then_some(ConstantBufferRef {
                     handle: 1,
                     revision: 1,
+                    offset: 0,
                     bytes: bound,
                 })
             },
@@ -809,6 +810,7 @@ fn uniforms_are_filled_by_name() {
             (name == "Bound").then_some(ConstantBufferRef {
                 handle: 1,
                 revision: 1,
+                offset: 0,
                 bytes: &BOUND[..],
             })
         },
@@ -1148,6 +1150,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         (name == "urp_TileBuffer").then_some(ConstantBufferRef {
             handle: 42,
             revision: 1,
+            offset: 0,
             bytes: &tiles_v1,
         })
     };
@@ -1205,6 +1208,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         (name == "urp_TileBuffer").then_some(ConstantBufferRef {
             handle: 42,
             revision: 2,
+            offset: 0,
             bytes: &tiles_v2,
         })
     };
@@ -1274,6 +1278,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         (name == "urp_TileBuffer").then_some(ConstantBufferRef {
             handle: 99,
             revision: 1,
+            offset: 0,
             bytes: &short_tiles,
         })
     };
@@ -1428,6 +1433,7 @@ fn a_cached_binding_follows_materials_textures_and_bound_buffers() {
         (name == "Params").then_some(ConstantBufferRef {
             handle: 3,
             revision: 1,
+            offset: 0,
             bytes: &params_1,
         })
     };
@@ -1435,6 +1441,7 @@ fn a_cached_binding_follows_materials_textures_and_bound_buffers() {
         (name == "Params").then_some(ConstantBufferRef {
             handle: 3,
             revision: 2,
+            offset: 0,
             bytes: &params_2,
         })
     };
@@ -1958,4 +1965,178 @@ fn shared_global_binding_and_camera_cache_reuse_and_invalidate() {
         ),
         2.5
     );
+}
+
+#[test]
+fn constant_buffer_non_zero_offset_slices_and_separates_cache_entries() {
+    let program = Compiled {
+        vertex: String::new(),
+        fragment: String::new(),
+        vertex_entry: String::new(),
+        fragment_entry: String::new(),
+        uniforms: vec![
+            uniform("unity_ObjectToWorld", 0, 16, 1),
+            uniform("_SliceVal", 256, 4, 1),
+        ],
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 272,
+        uniform_bindings: vec![
+            unbound_shaders::UniformBinding {
+                offset: 0,
+                size: 64,
+            },
+            unbound_shaders::UniformBinding {
+                offset: 256,
+                size: 16,
+            },
+        ],
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        main_texture: false,
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        keywords: Vec::new(),
+        blocks: vec![unbound_shaders::BlockRange {
+            name: "SliceCBuffer".into(),
+            offset: 256,
+            size: 16,
+        }],
+        extra_vertex_inputs: false,
+        vertex_inputs: true,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+    let plan: Vec<Source> = program
+        .uniforms
+        .iter()
+        .map(|u| Source::of(&u.name))
+        .collect();
+    let layout = ProgramBindings::of(&program, &plan);
+    let lab = ShaderLab::default();
+    let mat = Material::default();
+    let block = material_block(&program, &plan, &layout, &mat, &lab, true);
+    let globals = Vec::new();
+    let globals_index = crate::protocol::owned::NameIndex::default();
+    let no_tex = |_name: PropName| None;
+    let mut backing = Vec::with_capacity(32);
+    for f in [1.0f32, 2.0, 3.0, 4.0, 9.0, 8.0, 7.0, 6.0] {
+        backing.extend_from_slice(&f.to_le_bytes());
+    }
+    let slice_0 = |name: PropName| {
+        (name == "SliceCBuffer").then_some(ConstantBufferRef {
+            handle: 77,
+            revision: 1,
+            offset: 0,
+            bytes: &backing[0..16],
+        })
+    };
+    let slice_1 = |name: PropName| {
+        (name == "SliceCBuffer").then_some(ConstantBufferRef {
+            handle: 77,
+            revision: 1,
+            offset: 16,
+            bytes: &backing[16..32],
+        })
+    };
+    let mut caches = UniformCaches::default();
+    let ident = {
+        let mut m = [0.0f32; 16];
+        for i in 0..4 {
+            m[i * 5] = 1.0;
+        }
+        m
+    };
+    let base = DrawValues {
+        gizmo_draw: false,
+        default_rendering_layer: 1,
+        color: [1.0; 4],
+        sprite_color: [1.0; 4],
+        model: ident,
+        view: ident,
+        proj: ident,
+        gpu_proj: ident,
+        flipped: false,
+        reversed_z: true,
+        camera_view: ident,
+        camera_proj: ident,
+        camera_clip_planes: None,
+        screen: [1280.0, 720.0],
+        time: 0.0,
+        linear: true,
+        material: &mat,
+        overrides: &[],
+        hidden: None,
+        lab: &lab,
+        globals: &globals,
+        globals_index: &globals_index,
+        globals_revision: 1,
+        textures_generation: 1,
+        main_texture_handle: 0,
+        texture_size: &no_tex,
+        constant_buffer: &slice_0,
+        instance: None,
+        instance_empty: false,
+        element: None,
+    };
+    let cam = CachedCamera::compute(1, CameraInput::from_values(&base), &base);
+    let d0 = push_program_uniforms(
+        1,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &base,
+        &cam,
+        &mut caches,
+    );
+    let d0_again = push_program_uniforms(
+        1,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &base,
+        &cam,
+        &mut caches,
+    );
+    assert_eq!(
+        d0.offsets[1], d0_again.offsets[1],
+        "same handle+revision+offset reuses cached slice"
+    );
+
+    let v1 = DrawValues {
+        constant_buffer: &slice_1,
+        ..base
+    };
+    let d1 = push_program_uniforms(
+        1,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v1,
+        &cam,
+        &mut caches,
+    );
+    assert_ne!(
+        d0.offsets[1], d1.offsets[1],
+        "same handle+revision at a different offset must not collide in shared_constants"
+    );
+    let read_f32 = |off: u32| {
+        f32::from_le_bytes(
+            caches.data[off as usize..off as usize + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert_eq!(read_f32(d0.offsets[1]), 1.0);
+    assert_eq!(read_f32(d1.offsets[1]), 9.0);
 }

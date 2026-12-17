@@ -1150,29 +1150,69 @@ namespace UnityEngine
         public static void SetGlobalBuffer(int nameID, GraphicsBuffer value) => SetGlobalBuffer(nameID, value?.Handle ?? 0, value);
         public static void SetGlobalBuffer(string name, GraphicsBuffer value) => SetGlobalBuffer(PropertyToID(name), value);
 
-        /// <summary>A constant buffer bound to a cbuffer by its name: the draws' cbuffer of that name
-        /// reads the buffer's bytes from <paramref name="offset"/>.</summary>
-        public static void SetGlobalConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetGlobalConstantBuffer(nameID, value?.Handle ?? 0, value, offset);
-        public static void SetGlobalConstantBuffer(string name, ComputeBuffer value, int offset, int size) => SetGlobalConstantBuffer(PropertyToID(name), value, offset, size);
-        public static void SetGlobalConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetGlobalConstantBuffer(nameID, value?.Handle ?? 0, value, offset);
-        public static void SetGlobalConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => SetGlobalConstantBuffer(PropertyToID(name), value, offset, size);
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<int, (int OffsetId, int SizeId)> s_ConstantBufferRangeIds =
+            new System.Collections.Concurrent.ConcurrentDictionary<int, (int, int)>();
 
-        static bool s_WarnedConstantOffset;
-
-        static void SetGlobalConstantBuffer(int nameID, ulong handle, object buffer, int offset)
+        internal static bool TryGetConstantBufferRangeIds(int nameID, out int offsetId, out int sizeId)
         {
-            if (offset != 0 && !s_WarnedConstantOffset)
+            if (s_ConstantBufferRangeIds.TryGetValue(nameID, out var ids))
             {
-                s_WarnedConstantOffset = true;
-                Debug.LogWarning("Unbound: constant buffers bound at an offset are not supported yet; the cbuffer reads the buffer from its start.");
+                offsetId = ids.OffsetId;
+                sizeId = ids.SizeId;
+                return true;
             }
-            SetGlobalBuffer(nameID, handle, buffer);
+            var name = IdToName(nameID);
+            if (name == null)
+            {
+                offsetId = sizeId = 0;
+                return false;
+            }
+            ids = (PropertyToID(name + "@offset"), PropertyToID(name + "@size"));
+            s_ConstantBufferRangeIds[nameID] = ids;
+            offsetId = ids.OffsetId;
+            sizeId = ids.SizeId;
+            return true;
+        }
+
+        /// <summary>A constant buffer bound to a cbuffer by its name: the draws' cbuffer of that name
+        /// reads the buffer's bytes from <paramref name="offset"/> for up to <paramref name="size"/> bytes.</summary>
+        public static void SetGlobalConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) =>
+            SetGlobalConstantBuffer(nameID, value?.Handle ?? 0, value, offset, size);
+        public static void SetGlobalConstantBuffer(string name, ComputeBuffer value, int offset, int size) =>
+            SetGlobalConstantBuffer(PropertyToID(name), value, offset, size);
+        public static void SetGlobalConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) =>
+            SetGlobalConstantBuffer(nameID, value?.Handle ?? 0, value, offset, size);
+        public static void SetGlobalConstantBuffer(string name, GraphicsBuffer value, int offset, int size) =>
+            SetGlobalConstantBuffer(PropertyToID(name), value, offset, size);
+
+        static void SetGlobalConstantBuffer(int nameID, ulong handle, object buffer, int offset, int size)
+        {
+            int off = buffer != null ? Math.Max(0, offset) : 0;
+            int sz = buffer != null ? Math.Max(0, size) : 0;
+            s_Globals[nameID] = buffer;
+            if (IsValidPropertyId(nameID))
+            {
+                if (TryGetConstantBufferRangeIds(nameID, out int offsetId, out int sizeId))
+                {
+                    GfxStream.GlobalInt(offsetId, off);
+                    GfxStream.GlobalInt(sizeId, sz);
+                }
+                GfxStream.GlobalBuffer(nameID, handle);
+            }
         }
 
         static void SetGlobalBuffer(int nameID, ulong handle, object buffer)
         {
             s_Globals[nameID] = buffer;
-            if (IsValidPropertyId(nameID)) GfxStream.GlobalBuffer(nameID, handle);
+            if (IsValidPropertyId(nameID))
+            {
+                if (s_ConstantBufferRangeIds.TryGetValue(nameID, out var ids))
+                {
+                    GfxStream.GlobalInt(ids.OffsetId, 0);
+                    GfxStream.GlobalInt(ids.SizeId, 0);
+                }
+                GfxStream.GlobalBuffer(nameID, handle);
+            }
         }
         public static void SetGlobalMatrix(int nameID, Matrix4x4 value) => SetGlobalMatrixCore(nameID, value);
 

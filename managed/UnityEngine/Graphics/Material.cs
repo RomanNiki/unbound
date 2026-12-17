@@ -214,6 +214,7 @@ namespace UnityEngine
             /// <summary>Slots a copy dropped (ClearForCopyOf), for the next slot this material needs.</summary>
             internal List<TextureSlot> m_SpareSlots;
             internal readonly Dictionary<int, object> m_Buffers = new Dictionary<int, object>();
+            internal Dictionary<int, (int Offset, int Size)> m_ConstantBufferRanges;
             internal readonly Dictionary<int, object> m_Arrays = new Dictionary<int, object>();
             internal readonly HashSet<string> m_Keywords = new HashSet<string>();
             internal readonly List<string> m_KeywordExtras = new List<string>();
@@ -731,6 +732,7 @@ namespace UnityEngine
         /// <summary>Buffers by property (ComputeBuffer or GraphicsBuffer): structured buffers, and
         /// constant buffers by their cbuffer's name.</summary>
         internal Dictionary<int, object> m_Buffers { get => m_State.m_Buffers; }
+        internal Dictionary<int, (int Offset, int Size)> m_ConstantBufferRanges => m_State.m_ConstantBufferRanges;
         /// <summary>Array properties: float[], Vector4[] (colors too) or Matrix4x4[].</summary>
         internal Dictionary<int, object> m_Arrays { get => m_State.m_Arrays; }
         internal HashSet<string> m_Keywords { get => m_State.m_Keywords; }
@@ -922,6 +924,12 @@ namespace UnityEngine
                 slot.Offset = p.Value.Offset;
             }
             foreach (var p in source.m_Buffers) m_Buffers[p.Key] = p.Value;
+            if (source.m_State.m_ConstantBufferRanges != null && source.m_State.m_ConstantBufferRanges.Count > 0)
+            {
+                m_State.m_ConstantBufferRanges ??= new Dictionary<int, (int, int)>();
+                foreach (var p in source.m_State.m_ConstantBufferRanges)
+                    m_State.m_ConstantBufferRanges[p.Key] = p.Value;
+            }
             foreach (var p in source.m_Arrays)
             {
                 // An array this material already has of the same type and length is reused (ResetToCopyOf).
@@ -2248,21 +2256,32 @@ namespace UnityEngine
         public void SetBuffer(string name, GraphicsBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
         public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferObject(nameID, value, isConstant: false);
         public void SetConstantBuffer(string name, ComputeBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset);
+        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset, size);
         public void SetConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset);
+        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferObject(nameID, value, isConstant: true, offset, size);
 
-        static bool s_WarnedBufferOffset;
-
-        void SetBufferObject(int nameID, object buffer, bool isConstant, int offset = 0)
+        void SetBufferObject(int nameID, object buffer, bool isConstant, int offset = 0, int size = 0)
         {
-            if (offset != 0 && !s_WarnedBufferOffset)
+            if (buffer == null)
             {
-                s_WarnedBufferOffset = true;
-                Debug.LogWarning("Unbound: constant buffers bound at an offset are not supported yet; the cbuffer reads the buffer from its start.");
+                m_Buffers.Remove(nameID);
+                m_State.m_ConstantBufferRanges?.Remove(nameID);
             }
-            if (buffer == null) m_Buffers.Remove(nameID);
-            else m_Buffers[nameID] = buffer;
+            else
+            {
+                m_Buffers[nameID] = buffer;
+                int off = isConstant ? Math.Max(0, offset) : 0;
+                int sz = isConstant ? Math.Max(0, size) : 0;
+                if (isConstant && (off != 0 || sz != 0))
+                {
+                    m_State.m_ConstantBufferRanges ??= new Dictionary<int, (int, int)>();
+                    m_State.m_ConstantBufferRanges[nameID] = (off, sz);
+                }
+                else
+                {
+                    m_State.m_ConstantBufferRanges?.Remove(nameID);
+                }
+            }
             RealizeProfilerPropertyStorage();
             RecordProfilerPropertyWrite(nameID, isConstant ? ShaderProfilerPropertyType.ConstantBuffer : ShaderProfilerPropertyType.Buffer);
             MarkDirty();
@@ -2900,6 +2919,7 @@ namespace UnityEngine
             m_State.m_ValidatedFloats = null;
             m_ScriptSet.Clear(); m_TextureNames.Clear(); m_RawBindings.Clear(); m_VectorsAfterTexture.Clear();
             m_Buffers.Clear();
+            m_State.m_ConstantBufferRanges?.Clear();
             foreach (var id in m_Arrays.Keys)
                 if (!source.m_Arrays.ContainsKey(id)) m_Arrays.Remove(id);
             foreach (var p in m_Textures)
@@ -3142,6 +3162,7 @@ namespace UnityEngine
                 m_Textures[p.Key] = slot;
             }
             m_Buffers.Clear(); foreach (var p in s.Buffers) m_Buffers[p.Key] = p.Value;
+            m_State.m_ConstantBufferRanges?.Clear();
             m_Arrays.Clear(); foreach (var p in s.Arrays) m_Arrays[p.Key] = p.Value is Array arr ? arr.Clone() : p.Value;
             m_Keywords.Clear(); foreach (var k in s.Keywords) m_Keywords.Add(k);
             m_KeywordExtras.Clear(); m_KeywordExtras.AddRange(s.KeywordExtras);
@@ -3934,6 +3955,15 @@ namespace UnityEngine
             m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;
             foreach (var p in m_Buffers)
                 scratch.AddProp(p.Key, 5, default, BufferHandle(p.Value), default);
+            if (m_State.m_ConstantBufferRanges != null)
+            {
+                foreach (var p in m_State.m_ConstantBufferRanges)
+                {
+                    if (!Shader.TryGetConstantBufferRangeIds(p.Key, out int offsetId, out int sizeId)) continue;
+                    scratch.AddProp(offsetId, 3, new Vector4(p.Value.Offset, 0, 0, 0), 0, default);
+                    scratch.AddProp(sizeId, 3, new Vector4(p.Value.Size, 0, 0, 0), 0, default);
+                }
+            }
             foreach (var p in m_Matrices)
             {
                 int dataOffset = scratch.WriteMatrix(p.Value);

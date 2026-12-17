@@ -698,6 +698,7 @@ impl UnityRenderer {
                                     }
                                     if old_is_buf || new_buf.is_some() {
                                         if let Some(h) = new_buf {
+                                            self.ensure_cbuffer_range_names(name);
                                             self.shader_state.global_buffers.insert(name, h);
                                         } else {
                                             self.shader_state.global_buffers.remove(&name);
@@ -719,6 +720,7 @@ impl UnityRenderer {
                                         self.shader_state.global_textures_revision.wrapping_add(1);
                                 }
                                 if let Some(h) = new_buf {
+                                    self.ensure_cbuffer_range_names(name);
                                     self.shader_state.global_buffers.insert(name, h);
                                     self.shader_state.global_buffers_revision =
                                         self.shader_state.global_buffers_revision.wrapping_add(1);
