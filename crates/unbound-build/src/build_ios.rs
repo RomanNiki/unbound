@@ -8543,14 +8543,25 @@ fn compile_ios_scripts(
                             .or_default()
                             .insert(full_name.clone());
                     }
-                    if text.contains("Serializable")
-                        || text.contains("JsonProperty")
+                    if text.contains("JsonProperty")
                         || text.contains("JsonConstructor")
                         || text.contains("JsonObject")
                         || text.contains("DataContract")
+                        || text.contains("DataMember")
                     {
-                        // Include the primary class so nested `[Serializable]`/`[JsonProperty]`
-                        // structs/classes declared inside it (e.g. `Outer/Settings`) are preserved.
+                        // JSON/DataContract DTOs frequently bind properties (getters/setters)
+                        // via reflection, so preserve all members rather than fields alone.
+                        preserved_types
+                            .entry(asm.name.clone())
+                            .or_default()
+                            .insert(full_name.clone());
+                        for ser_ty in extract_serializable_type_names(text, &namespace) {
+                            let entry = preserved_types.entry(asm.name.clone()).or_default();
+                            entry.insert(ser_ty.replace('+', "/"));
+                        }
+                    } else if text.contains("Serializable") {
+                        // Include the primary class so nested `[Serializable]` structs/classes
+                        // declared inside it (e.g. `Outer/Settings`) are preserved.
                         serializable_types
                             .entry(asm.name.clone())
                             .or_default()
@@ -8603,9 +8614,11 @@ fn compile_ios_scripts(
         }
     }
 
-    // Preserve constructors & fields on concrete player types referenced in DI container
-    // bindings (e.g. `Container.BindInterfacesAndSelfTo<T>()`, `.To<T>()`, `Register<T>()`) so
-    // reflection-based DI instantiation works under NativeAOT trimming.
+    // Preserve constructors, fields, and properties on concrete player types referenced in DI
+    // container bindings or JSON deserialization calls (e.g. `Container.Bind<T>()`, `.To<T>()`,
+    // `Register<T>()`, `DeserializeObject<T>()`) so reflection-based DI instantiation and
+    // property-binding attributes (`[Inject]`, `[JsonProperty]`, config binders) work under
+    // NativeAOT trimming.
     for di_ref in &di_bound_type_refs {
         let simple = di_ref.rsplit('.').next().unwrap_or(di_ref);
         let Some(candidates) = all_player_types_by_simple.get(simple) else {
@@ -8620,7 +8633,7 @@ fn compile_ios_scripts(
         if let Some(ref suf) = suffix {
             for (asm_name, full_name) in candidates {
                 if full_name == di_ref || full_name.ends_with(suf) {
-                    serializable_types
+                    preserved_types
                         .entry(asm_name.clone())
                         .or_default()
                         .insert(full_name.clone());
@@ -8630,7 +8643,7 @@ fn compile_ios_scripts(
         }
         if !matched_qualified {
             for (asm_name, full_name) in candidates {
-                serializable_types
+                preserved_types
                     .entry(asm_name.clone())
                     .or_default()
                     .insert(full_name.clone());
