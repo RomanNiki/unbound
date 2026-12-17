@@ -1160,7 +1160,9 @@ namespace UnityEngine.Tests
                 Assert.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1[[System.Int32, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ArrayFormatter`1[[System.Object, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ArrayFormatter`1[[UnityEngine.Color, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[UnityEngine.Color, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ListFormatter`1[[UnityEngine.Vector3, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ComplexTypeSerializer`1[[UnityEngine.Vector3, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
 
                 // Unity link.xml namespace/prefix wildcards expand to exact defined type names for NativeAOT.
                 var wildResp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
