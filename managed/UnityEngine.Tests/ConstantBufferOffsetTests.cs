@@ -46,6 +46,14 @@ namespace UnityEngine.Tests
                     Assert.Equal((256, 64), copy.m_ConstantBufferRanges[Shader.PropertyToID("_TestMatCBuffer")]);
                     Assert.Equal((512, 128), copy.m_ConstantBufferRanges[Shader.PropertyToID("_TestMatCBuffer2")]);
 
+                    // Undo snapshot preserves and restores constant buffer ranges.
+                    var snap = copy.CaptureUndoSnapshot();
+                    copy.SetConstantBuffer("_TestMatCBuffer", (ComputeBuffer)null, 0, 0);
+                    Assert.False(copy.m_ConstantBufferRanges.ContainsKey(Shader.PropertyToID("_TestMatCBuffer")));
+                    copy.RestoreUndoSnapshot(snap);
+                    Assert.Equal((256, 64), copy.m_ConstantBufferRanges[Shader.PropertyToID("_TestMatCBuffer")]);
+                    Assert.Equal((512, 128), copy.m_ConstantBufferRanges[Shader.PropertyToID("_TestMatCBuffer2")]);
+
                     // Clearing via SetBuffer or null removes the constant buffer range cleanly.
                     copy.SetConstantBuffer("_TestMatCBuffer", (ComputeBuffer)null, 0, 0);
                     Assert.False(copy.m_ConstantBufferRanges.ContainsKey(Shader.PropertyToID("_TestMatCBuffer")));

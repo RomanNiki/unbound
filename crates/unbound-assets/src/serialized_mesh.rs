@@ -192,9 +192,9 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
     let count = vd.map_or(0, |v| int(v, "m_VertexCount").max(0) as usize);
     let data = vd
         .and_then(|v| {
-            hex(v, "m_DataSize")
+            hex(v, "_typelessdata")
                 .ok()
-                .or_else(|| hex(v, "_typelessdata").ok())
+                .or_else(|| hex(v, "m_DataSize").ok())
         })
         .unwrap_or_default();
     let channels: Vec<(usize, usize, i64, usize)> = vd

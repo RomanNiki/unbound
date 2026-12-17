@@ -48,6 +48,31 @@ namespace UnityEngine.Tests
                 Assert.NotNull(seenForced);
                 Assert.Null(RenderTexture.active);
 
+                // Edge case: command buffer on a forceIntoRenderTexture screen camera sees the intermediate RT, not ScreenStandIn.
+                RenderTexture seenWithCb = null;
+                RenderTexture seenStandInWithCb = null;
+                using (var cb = new CommandBuffer { name = "ForceRtCheck" })
+                {
+                    cam.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, cb);
+                    Camera.CameraCallback captureCb = c =>
+                    {
+                        if (c == cam)
+                        {
+                            seenWithCb = RenderTexture.active;
+                            seenStandInWithCb = RenderTexture.ScreenStandIn;
+                        }
+                    };
+                    Camera.onPostRender += captureCb;
+                    try { cam.Render(); }
+                    finally
+                    {
+                        Camera.onPostRender -= captureCb;
+                        cam.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, cb);
+                    }
+                }
+                Assert.NotNull(seenWithCb);
+                Assert.Null(seenStandInWithCb);
+
                 // Edge case: when targetTexture is already set, forceIntoRenderTexture keeps using it directly.
                 cam.targetTexture = explicitRt;
                 Camera.onPostRender += captureExplicit;

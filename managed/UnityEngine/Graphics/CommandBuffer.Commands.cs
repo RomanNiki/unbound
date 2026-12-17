@@ -316,14 +316,17 @@ namespace UnityEngine.Rendering
                 }
                 case CmdKind.SetTargets:
                 {
-                    c.BoundTargets = true;
                     var color = m_Targets[cmd.Int0];
                     var depth = m_Targets[cmd.Int0 + 1];
                     if (color.Type == BuiltinRenderTextureType.None || depth.Type == BuiltinRenderTextureType.None)
                     {
+                        c.BoundTargets = true;
                         BindNothing();
                         return;
                     }
+                    if (WarnMissingBuiltin(color, c, "SetRenderTarget") || WarnMissingBuiltin(depth, c, "SetRenderTarget"))
+                        return;
+                    c.BoundTargets = true;
                     var colorTexture = Resolve(color, c);
                     ulong colorHandle = TextureHandles.Of(colorTexture);
                     ulong depthHandle = depth == color ? 0 : TextureHandles.Of(Resolve(depth, c));
@@ -333,18 +336,22 @@ namespace UnityEngine.Rendering
                 }
                 case CmdKind.SetColorTargets:
                 {
-                    c.BoundTargets = true;
                     if (cmd.Byte0 != 0)
                     {
+                        c.BoundTargets = true;
                         BindNothing();
                         return;
                     }
                     int start = cmd.Int0, count = cmd.Int1;
                     var targets = m_Targets;
+                    for (int i = 0; i < count; i++)
+                        if (WarnMissingBuiltin(targets[start + i], c, "SetRenderTarget")) return;
+                    var depth = targets[start + count];
+                    if (WarnMissingBuiltin(depth, c, "SetRenderTarget")) return;
+                    c.BoundTargets = true;
                     var first = Resolve(targets[start], c);
                     var handles = RentMrtHandles(count);
                     for (int i = 0; i < count; i++) handles[i] = TextureHandles.Of(Resolve(targets[start + i], c));
-                    var depth = targets[start + count];
                     ulong depthHandle = depth == targets[start] ? 0 : TextureHandles.Of(Resolve(depth, c));
                     RenderTexture.SetActiveQuietly(first as RenderTexture);
                     GfxStream.SetTargets(handles, depthHandle, cmd.Int2, cmd.Int3, GfxStream.LayersOf(first));

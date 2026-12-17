@@ -7622,7 +7622,7 @@ namespace Unbound.Runtime
                 // Blit from CameraTarget copies the camera's image (measured: tests/projects/rtdepth
                 // target.screen.*). Only full-screen cameras that clear their color take it;
                 // image effects keep their null destination.
-                if (cameraTarget == null && buffers == null && !deferred && camera.commandBufferCount > 0
+                if (cameraTarget == null && buffers == null && !deferred && !camera.forceIntoRenderTexture && camera.commandBufferCount > 0
                     && effects.Count == 0 && opaqueEffects.Count == 0 && camera.rect == new Rect(0f, 0f, 1f, 1f)
                     && camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor)
                 {
@@ -7858,7 +7858,7 @@ namespace Unbound.Runtime
                 RunEvent(camera, CameraEvent.BeforeImageEffectsOpaque, sceneTarget);
                 if (opaqueEffects.Count > 0) RunOpaqueImageEffects(opaqueEffects, sceneTarget, temporaries);
                 RunEvent(camera, CameraEvent.AfterImageEffectsOpaque, sceneTarget);
-                bool unjitterTransparent = !camera.useJitteredProjectionMatrixForTransparentRendering;
+                bool unjitterTransparent = !camera.useJitteredProjectionMatrixForTransparentRendering && !camera.m_CubeFaceCamera;
                 Matrix4x4 transparentProj = unjitterTransparent ? camera.nonJitteredProjectionMatrix : context.Projection;
                 bool swapTransparentProj = unjitterTransparent && transparentProj != context.Projection;
                 uint transparentCamFlags = swapTransparentProj ? Camera.CubeFaceInvertFlag(camera, context.View) : 0u;

@@ -502,45 +502,54 @@ namespace UnityEngine
                 if (cNormals.Length >= 2)
                 {
                     int nCount = cNormals.Length / 2;
-                    var nSigns = UnpackIntVector(compressed.Get("m_NormalSigns"));
-                    var normals = new Vector3[nCount];
-                    for (int i = 0; i < nCount; i++)
+                    if (count == 0 || nCount == count)
                     {
-                        uint sign = i < nSigns.Length ? nSigns[i] : 1u;
-                        normals[i] = ReconstructUnitVector(cNormals[i * 2], cNormals[i * 2 + 1], sign);
+                        var nSigns = UnpackIntVector(compressed.Get("m_NormalSigns"));
+                        var normals = new Vector3[nCount];
+                        for (int i = 0; i < nCount; i++)
+                        {
+                            uint sign = i < nSigns.Length ? nSigns[i] : 1u;
+                            normals[i] = ReconstructUnitVector(cNormals[i * 2], cNormals[i * 2 + 1], sign);
+                        }
+                        m_Normals = normals;
+                        InvalidatePackedChannel(VertexAttribute.Normal);
+                        compressedApplied = true;
                     }
-                    m_Normals = normals;
-                    InvalidatePackedChannel(VertexAttribute.Normal);
-                    compressedApplied = true;
                 }
 
                 var cTangents = UnpackFloatVector(compressed.Get("m_Tangents"));
                 if (cTangents.Length >= 2)
                 {
                     int tCount = cTangents.Length / 2;
-                    var tSigns = UnpackIntVector(compressed.Get("m_TangentSigns"));
-                    var tangents = new Vector4[tCount];
-                    for (int i = 0; i < tCount; i++)
+                    if (count == 0 || tCount == count)
                     {
-                        uint zSign = i * 2 < tSigns.Length ? tSigns[i * 2] : 1u;
-                        uint wSign = i * 2 + 1 < tSigns.Length ? tSigns[i * 2 + 1] : 1u;
-                        var xyz = ReconstructUnitVector(cTangents[i * 2], cTangents[i * 2 + 1], zSign);
-                        tangents[i] = new Vector4(xyz.x, xyz.y, xyz.z, wSign == 0 ? -1f : 1f);
+                        var tSigns = UnpackIntVector(compressed.Get("m_TangentSigns"));
+                        var tangents = new Vector4[tCount];
+                        for (int i = 0; i < tCount; i++)
+                        {
+                            uint zSign = i * 2 < tSigns.Length ? tSigns[i * 2] : 1u;
+                            uint wSign = i * 2 + 1 < tSigns.Length ? tSigns[i * 2 + 1] : 1u;
+                            var xyz = ReconstructUnitVector(cTangents[i * 2], cTangents[i * 2 + 1], zSign);
+                            tangents[i] = new Vector4(xyz.x, xyz.y, xyz.z, wSign == 0 ? -1f : 1f);
+                        }
+                        m_Tangents = tangents;
+                        InvalidatePackedChannel(VertexAttribute.Tangent);
+                        compressedApplied = true;
                     }
-                    m_Tangents = tangents;
-                    InvalidatePackedChannel(VertexAttribute.Tangent);
-                    compressedApplied = true;
                 }
 
                 var cFloatColors = UnpackFloatVector(compressed.Get("m_FloatColors"));
                 if (cFloatColors.Length >= 4)
                 {
                     int cCount = cFloatColors.Length / 4;
-                    var cols = new Color[cCount];
-                    for (int i = 0; i < cCount; i++)
-                        cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
-                    SetColorsFloatSpan(cols);
-                    compressedApplied = true;
+                    if (count == 0 || cCount == count)
+                    {
+                        var cols = new Color[cCount];
+                        for (int i = 0; i < cCount; i++)
+                            cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
+                        SetColorsFloatSpan(cols);
+                        compressedApplied = true;
+                    }
                 }
 
                 var cWeights = UnpackIntVector(compressed.Get("m_Weights"));

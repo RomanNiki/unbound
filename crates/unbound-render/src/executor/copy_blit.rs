@@ -1011,11 +1011,25 @@ impl UnityRenderer {
         Some(view)
     }
 
-    /// Cached stencil-aspect view (`TextureAspect::StencilOnly`) of a depth-stencil render target
-    /// (`RenderTextureSubElement.Stencil`), created lazily and reused until texture generation
-    /// changes.
-    pub(super) fn stencil_element_view(&mut self, handle: u64) -> Option<wgpu::TextureView> {
+    /// Cached 2D stencil-aspect view (`TextureAspect::StencilOnly`) of a depth-stencil render
+    /// target (`RenderTextureSubElement.Stencil`), created lazily and reused until texture
+    /// generation changes. Validates sample count against `multisampled` and restricts to 2D
+    /// single-layer targets matching the 2D `uint` / `Texture2DMS<uint>` shader slot.
+    pub(super) fn stencil_element_view(
+        &mut self,
+        handle: u64,
+        multisampled: bool,
+    ) -> Option<wgpu::TextureView> {
         let t = self.resources.textures.get(&handle)?;
+        if (t.samples > 1) != multisampled {
+            return None;
+        }
+        if t.layers != 1 || t.volume || t.cube || t.cube_array {
+            return None;
+        }
+        if multisampled && !t.bind_ms {
+            return None;
+        }
         let generation = t.generation;
         if let Some((cached_gen, view)) = self.shaders.stencil_views.get(&handle)
             && *cached_gen == generation
@@ -1032,31 +1046,13 @@ impl UnityRenderer {
         {
             return None;
         }
-        let view = if t.samples > 1 {
-            if !t.bind_ms || t.layers != 1 || t.volume {
-                return None;
-            }
-            depth_tex.create_view(&wgpu::TextureViewDescriptor {
-                aspect: wgpu::TextureAspect::StencilOnly,
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                mip_level_count: Some(1),
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        } else {
-            let dim = if t.cube {
-                Some(wgpu::TextureViewDimension::Cube)
-            } else if t.cube_array {
-                Some(wgpu::TextureViewDimension::CubeArray)
-            } else {
-                None
-            };
-            depth_tex.create_view(&wgpu::TextureViewDescriptor {
-                aspect: wgpu::TextureAspect::StencilOnly,
-                dimension: dim,
-                ..Default::default()
-            })
-        };
+        let view = depth_tex.create_view(&wgpu::TextureViewDescriptor {
+            aspect: wgpu::TextureAspect::StencilOnly,
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            mip_level_count: if multisampled { Some(1) } else { None },
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         self.shaders
             .stencil_views
             .insert(handle, (generation, view.clone()));

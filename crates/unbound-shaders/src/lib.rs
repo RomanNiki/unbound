@@ -634,17 +634,27 @@ impl Pragmas {
                     // pass has it (a renderer without a lightmap samples the probes: tests/projects/
                     // builtinfx deferred_volume_*, the flat ambient under no light), an HDR light
                     // buffer, the shadow mask.
-                    p.keyword_sets.push((
-                        words(&["LIGHTPROBE_SH", "LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"]),
-                        false,
-                    ));
+                    let no_lightmap = rest.iter().any(|w| w == "nolightmap");
+                    let no_dyn_lightmap = rest.iter().any(|w| w == "nodynlightmap");
+                    let mut gi_set = vec!["LIGHTPROBE_SH".to_string()];
+                    if !no_lightmap {
+                        gi_set.push("LIGHTMAP_ON".to_string());
+                    }
+                    if !no_dyn_lightmap {
+                        gi_set.push("DYNAMICLIGHTMAP_ON".to_string());
+                    }
+                    p.keyword_sets.push((gi_set, false));
                     if !rest.iter().any(|w| w == "nodirlightmap") {
                         p.keyword_sets
                             .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
                     }
-                    p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
+                    if !no_dyn_lightmap {
+                        p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
+                    }
                     p.keyword_sets.push((words(&["UNITY_HDR_ON"]), true));
-                    p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                    if !rest.iter().any(|w| w == "noshadowmask") {
+                        p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                    }
                 }
                 "multi_compile_shadowcaster" => {
                     p.keyword_sets

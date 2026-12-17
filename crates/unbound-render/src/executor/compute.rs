@@ -1388,7 +1388,7 @@ fn main() {
                                 && sample == "uint"
                                 && *dim == TextureDim::D2
                             {
-                                self.stencil_element_view(handle)
+                                self.stencil_element_view(handle, true)
                             } else {
                                 self.multisampled_view(raw_handle, *dim, kind, space)
                             };
@@ -1409,7 +1409,8 @@ fn main() {
                         }
                         if element == crate::protocol::handle::Element::Stencil {
                             if sample == "uint" && *dim == TextureDim::D2 {
-                                let (source, view) = match self.stencil_element_view(handle) {
+                                let (source, view) = match self.stencil_element_view(handle, false)
+                                {
                                     Some(view) => (Some(view.texture().clone()), view),
                                     None => (None, self.integer_default(false)),
                                 };
@@ -1417,9 +1418,34 @@ fn main() {
                                 continue;
                             }
                             let view = match sample.as_str() {
-                                "sint" => self.integer_default(true),
-                                "uint" => self.integer_default(false),
-                                "depth" => self.depth_default(*dim == TextureDim::Cube),
+                                "sint" | "uint" if *dim == TextureDim::D2 => {
+                                    self.integer_default(sample == "sint")
+                                }
+                                "sint" | "uint" => {
+                                    self.warn_once(
+                                        super::WarnKey::NamedTwo(
+                                            super::WarnKind::KernelIntDim,
+                                            d.kernel,
+                                            gpu.resource_names[resource_index],
+                                        ),
+                                        || format!("kernel `{}`: missing or incompatible integer texture `{}` ({dim:?}): the dispatch is skipped", d.kernel, r.name),
+                                    );
+                                    return None;
+                                }
+                                "depth" if matches!(*dim, TextureDim::D2 | TextureDim::Cube) => {
+                                    self.depth_default(*dim == TextureDim::Cube)
+                                }
+                                "depth" => {
+                                    self.warn_once(
+                                        super::WarnKey::NamedTwo(
+                                            super::WarnKind::KernelDepthArray,
+                                            d.kernel,
+                                            gpu.resource_names[resource_index],
+                                        ),
+                                        || format!("kernel `{}`: depth texture `{}` ({dim:?}) has no depth texture of its shape: the dispatch is skipped", d.kernel, r.name),
+                                    );
+                                    return None;
+                                }
                                 _ => self.dim_default(*dim, "white"),
                             };
                             bound.push((r.binding, Bound::View(None, view)));
@@ -1492,8 +1518,20 @@ fn main() {
                                 }
                             }
                             let view = match sample.as_str() {
-                                "sint" => self.integer_default(true),
-                                "uint" => self.integer_default(false),
+                                "sint" | "uint" if *dim == TextureDim::D2 => {
+                                    self.integer_default(sample == "sint")
+                                }
+                                "sint" | "uint" => {
+                                    self.warn_once(
+                                        super::WarnKey::NamedTwo(
+                                            super::WarnKind::KernelIntDim,
+                                            d.kernel,
+                                            gpu.resource_names[resource_index],
+                                        ),
+                                        || format!("kernel `{}`: missing or incompatible integer texture `{}` ({dim:?}): the dispatch is skipped", d.kernel, r.name),
+                                    );
+                                    return None;
+                                }
                                 _ => self.dim_default(*dim, "white"),
                             };
                             bound.push((r.binding, Bound::View(None, view)));

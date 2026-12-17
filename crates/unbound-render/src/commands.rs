@@ -1296,9 +1296,8 @@ impl<'a> Reader<'a> {
             kind::TEXTURE => {
                 let raw = self.u64()?;
                 let handle = if sampled {
-                    if raw & handle::RESERVED & !handle::DEPTH_ELEMENT == 0
-                        && raw != handle::DEPTH_ELEMENT
-                    {
+                    let elem = raw & handle::RESERVED;
+                    if elem != handle::RESERVED && (elem == 0 || (raw & !handle::RESERVED) != 0) {
                         raw
                     } else {
                         let what = format!("texture property `{name}`");

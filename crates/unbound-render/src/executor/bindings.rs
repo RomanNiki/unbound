@@ -1001,7 +1001,11 @@ impl UnityRenderer {
         space: i32,
     ) -> (wgpu::BindGroup, bool) {
         let slot = space.clamp(0, 1) as usize;
-        let (base, depth_element) = handle::split(handle);
+        let (base, element) = handle::split_element(handle);
+        if element == handle::Element::Stencil {
+            return self.main_bind_group(0, default, space);
+        }
+        let depth_element = element == handle::Element::Depth;
         if !depth_element
             && self
                 .resources
@@ -1928,7 +1932,7 @@ impl UnityRenderer {
 
             if slot.multisampled {
                 let resolved = if stencil_element && slot.sample == SampleKind::Uint && is_2d(dim) {
-                    self.stencil_element_view(h)
+                    self.stencil_element_view(h, true)
                 } else {
                     self.multisampled_view(raw_h, dim, slot.sample, space)
                 };
@@ -1958,7 +1962,7 @@ impl UnityRenderer {
                 let signed = slot.sample == SampleKind::Sint;
                 let texture = self.resources.textures.get(&h);
                 let integer_view = if stencil_element && !signed && is_2d(dim) {
-                    self.stencil_element_view(h)
+                    self.stencil_element_view(h, false)
                 } else if dim == unbound_shaders::TextureDim::D2Array
                     && texture.is_none()
                     && !depth_element

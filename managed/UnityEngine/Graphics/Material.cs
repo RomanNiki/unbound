@@ -2991,6 +2991,7 @@ namespace UnityEngine
             internal HashSet<int> RawBindings;
             internal HashSet<int> VectorsAfterTexture;
             internal HashSet<int> TextureNames;
+            internal Dictionary<int, (int Offset, int Size)> ConstantBufferRanges;
 
             internal bool SameAs(UndoSnapshot other)
             {
@@ -3009,7 +3010,7 @@ namespace UnityEngine
                     return false;
                 return DictEqual(Floats, other.Floats) && DictEqual(Ints, other.Ints) && DictEqual(Vectors, other.Vectors)
                     && DictEqual(Matrices, other.Matrices) && DictEqual(Textures, other.Textures) && DictEqual(Tags, other.Tags)
-                    && DictEqual(Buffers, other.Buffers) && ArraysEqual(Arrays, other.Arrays)
+                    && DictEqual(Buffers, other.Buffers) && EmptyOrDictEqual(ConstantBufferRanges, other.ConstantBufferRanges) && ArraysEqual(Arrays, other.Arrays)
                     && EmptyOrDictEqual(ValidatedFloats, other.ValidatedFloats)
                     && SetEqual(Keywords, other.Keywords) && ListEqual(KeywordExtras, other.KeywordExtras)
                     && SetEqual(Own, other.Own) && EmptyOrSetEqual(Locked, other.Locked)
@@ -3108,6 +3109,9 @@ namespace UnityEngine
                 Matrices = new Dictionary<int, Matrix4x4>(m_Matrices),
                 Textures = textures,
                 Buffers = new Dictionary<int, object>(m_Buffers),
+                ConstantBufferRanges = m_State.m_ConstantBufferRanges is { Count: > 0 }
+                    ? new Dictionary<int, (int Offset, int Size)>(m_State.m_ConstantBufferRanges)
+                    : null,
                 Arrays = arrays,
                 Keywords = new HashSet<string>(m_Keywords),
                 KeywordExtras = new List<string>(m_KeywordExtras),
@@ -3162,7 +3166,16 @@ namespace UnityEngine
                 m_Textures[p.Key] = slot;
             }
             m_Buffers.Clear(); foreach (var p in s.Buffers) m_Buffers[p.Key] = p.Value;
-            m_State.m_ConstantBufferRanges?.Clear();
+            if (s.ConstantBufferRanges is { Count: > 0 })
+            {
+                m_State.m_ConstantBufferRanges ??= new Dictionary<int, (int Offset, int Size)>(s.ConstantBufferRanges.Count);
+                m_State.m_ConstantBufferRanges.Clear();
+                foreach (var p in s.ConstantBufferRanges) m_State.m_ConstantBufferRanges[p.Key] = p.Value;
+            }
+            else
+            {
+                m_State.m_ConstantBufferRanges?.Clear();
+            }
             m_Arrays.Clear(); foreach (var p in s.Arrays) m_Arrays[p.Key] = p.Value is Array arr ? arr.Clone() : p.Value;
             m_Keywords.Clear(); foreach (var k in s.Keywords) m_Keywords.Add(k);
             m_KeywordExtras.Clear(); m_KeywordExtras.AddRange(s.KeywordExtras);
@@ -3579,9 +3592,12 @@ namespace UnityEngine
                     return slot.SentHandle == 0;
                 if (rt.HasPendingGpuSync)
                     return false;
-                ulong rtExpected = binding == TextureElements.Binding.Depth
-                    ? rt.m_NativeHandle | TextureElements.DepthElement
-                    : rt.m_NativeHandle;
+                ulong rtExpected = binding switch
+                {
+                    TextureElements.Binding.Depth => rt.m_NativeHandle | TextureElements.DepthElement,
+                    TextureElements.Binding.Stencil => rt.m_NativeHandle | TextureElements.StencilElement,
+                    _ => rt.m_NativeHandle,
+                };
                 return slot.SentHandle == rtExpected;
             }
             if (value.HasPendingGpuSync)
