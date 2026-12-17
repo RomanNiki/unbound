@@ -25,6 +25,46 @@ public static unsafe class Entry
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    /// <summary>Wires <see cref="UnityEditor.Build.Player.PlayerBuildInterface.s_CompilePlayerScripts"/>
+    /// to compile player assemblies via the native build-request RPC and <see cref="Compiler"/>.</summary>
+    internal static void InstallPlayerScriptCompiler()
+    {
+        UnityEditor.Build.Player.PlayerBuildInterface.s_CompilePlayerScripts = (settings, editorScripts) =>
+        {
+            if (!Unbound.Runtime.Native.IsReady) return null;
+            var payload = JsonSerializer.Serialize(new
+            {
+                target = (int)settings.target,
+                group = (int)settings.group,
+                options = (int)settings.options,
+                extraDefines = settings.extraScriptingDefines ?? Array.Empty<string>(),
+                editorScripts,
+            }, Json);
+            string raw;
+            try
+            {
+                raw = Unbound.Runtime.Native.Call("build-player-compile-request", payload);
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogWarning($"Unbound: build-player-compile-request unavailable ({ex.Message}); falling back to domain assemblies.");
+                return null;
+            }
+            var compileReq = JsonSerializer.Deserialize<CompileRequest>(raw, Json);
+            if (compileReq == null || compileReq.Assemblies.Count == 0) return Array.Empty<string>();
+            var result = Compiler.Compile(compileReq);
+            var dlls = new List<string>(result.Assemblies.Count);
+            foreach (var asm in result.Assemblies)
+            {
+                foreach (var err in asm.Errors)
+                    UnityEngine.Debug.LogError($"{err.File}({err.Line},{err.Column}): error {err.Id}: {err.Message}");
+                if (!string.IsNullOrEmpty(asm.Dll) && System.IO.File.Exists(asm.Dll))
+                    dlls.Add(asm.Dll);
+            }
+            return dlls;
+        };
+    }
+
     /// <summary>Returns 0 and a response, or 1 and an error message; the caller frees the response
     /// with <see cref="Free"/>.</summary>
     [UnmanagedCallersOnly]

@@ -188,6 +188,7 @@ public static unsafe class BuildPipelineHost
             if (req.CommandLineArgs.Any(a => string.Equals(a, "-batchmode", StringComparison.OrdinalIgnoreCase)))
                 Application.s_BatchMode = true;
         }
+        Entry.InstallPlayerScriptCompiler();
 
         if (!string.IsNullOrEmpty(req.ProductName))
             ProjectInfo.ProductName = req.ProductName;

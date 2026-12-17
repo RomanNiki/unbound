@@ -2195,6 +2195,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         "content-build-inspect-asset" => crate::content_build::inspect_asset(s, request),
         "content-build-write-serialized" => crate::content_build::write_serialized(s, request),
         "content-build-archive-bundle" => crate::content_build::archive_bundle(request),
+        "build-player-compile-request" => build_player_compile_request(s, request),
         // What shaders declare, served directly by `RuntimeState` (with or without a renderer).
         "shader-declarations" => s.shader_declarations_req()?.shader_request(request),
         "compute-declarations" => s.shader_declarations_req()?.compute_request(request),
@@ -6942,6 +6943,82 @@ fn importer_of_path(path: &str) -> Option<&'static str> {
         "" | "unity" | "rsp" | "modulecompilationtrigger" => "DefaultImporter",
         _ => return None,
     })
+}
+
+/// Builds a `CompileRequest` for `PlayerBuildInterface.CompilePlayerScripts`, compiling runtime
+/// assemblies for the requested `BuildTarget`/`BuildTargetGroup` without `UNITY_EDITOR` (unless
+/// `editorScripts` is requested) and with `DevelopmentBuild`/`Assertions`/`extraDefines` applied.
+fn build_player_compile_request(s: &RuntimeState, request: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        #[serde(default)]
+        target: i32,
+        #[serde(default)]
+        group: i32,
+        #[serde(default)]
+        options: i32,
+        #[serde(default)]
+        extra_defines: Vec<String>,
+        #[serde(default)]
+        editor_scripts: bool,
+    }
+    let req: Request = serde_json::from_str(request)?;
+    let target_name = match req.target {
+        13 => "Android",
+        9 => "iOS",
+        20 => "WebGL",
+        _ => match req.group {
+            7 => "Android",
+            4 => "iOS",
+            13 => "WebGL",
+            _ => "Standalone",
+        },
+    };
+    let project = Project::open(&s.project_root)
+        .with_context(|| format!("opening project at {}", s.project_root.display()))?;
+    let plugins = crate::prepare_plugins(&project);
+    let mode = if req.editor_scripts {
+        unbound_compat::CompileMode::EditorPlayMode
+    } else {
+        unbound_compat::CompileMode::Player
+    };
+    let graph = project.script_graph_with_plugins(mode, target_name, &plugins)?;
+    let development = (req.options & 1) != 0;
+    let assertions = (req.options & 2) != 0;
+    let opt = if development {
+        unbound_project::CodeOptimization::Debug
+    } else {
+        unbound_project::CodeOptimization::Release
+    };
+    let mut compile_req = project.compile_request(&graph, mode, req.editor_scripts, opt);
+    compile_req.path_map = crate::view::compile_path_map(&project);
+    for asm in &mut compile_req.assemblies {
+        if !req.editor_scripts {
+            asm.defines
+                .retain(|d| !d.starts_with("UNITY_EDITOR"));
+        }
+        if development {
+            for d in ["DEVELOPMENT_BUILD", "DEBUG"] {
+                if !asm.defines.iter().any(|x| x == d) {
+                    asm.defines.push(d.to_string());
+                }
+            }
+        } else {
+            asm.defines
+                .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+        }
+        if assertions && !asm.defines.iter().any(|x| x == "UNITY_ASSERTIONS") {
+            asm.defines.push("UNITY_ASSERTIONS".to_string());
+        }
+        for define in &req.extra_defines {
+            let trimmed = define.trim();
+            if !trimmed.is_empty() && !asm.defines.iter().any(|x| x == trimmed) {
+                asm.defines.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(serde_json::to_string(&compile_req)?)
 }
 
 /// Whether a listed asset is a folder of the database: a folder that is not one plug-in.

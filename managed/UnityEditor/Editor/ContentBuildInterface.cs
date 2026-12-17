@@ -935,13 +935,121 @@ namespace UnityEditor.Build.Content
             return builds.ToArray();
         }
 
-        [Unbound.EditorFaithful("headless content builds use default graphics global usage tags")]
-        public static BuildUsageTagGlobal GetGlobalUsageFromGraphicsSettings() => default;
+        static int ReadSettingInt(YText body, string key) =>
+            body?.Get(key) is { } node && int.TryParse(node.Text.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int v) ? v : 0;
 
-        [Unbound.EditorFaithful("headless content builds use default active-scene global usage tags")]
-        public static BuildUsageTagGlobal GetGlobalUsageFromActiveScene(BuildTarget target) => default;
+        public static BuildUsageTagGlobal GetGlobalUsageFromGraphicsSettings()
+        {
+            var tag = default(BuildUsageTagGlobal);
+            var body = EditorHooks.Current.ReadSettingsAssetBody("GraphicsSettings");
+            if (body != null)
+            {
+                int lightmapStripping = ReadSettingInt(body, "m_LightmapStripping");
+                if (lightmapStripping != 0)
+                {
+                    if (ReadSettingInt(body, "m_LightmapKeepPlain") != 0) tag.m_LightmapModesUsed |= 1u;
+                    if (ReadSettingInt(body, "m_LightmapKeepDirCombined") != 0) tag.m_LightmapModesUsed |= 2u;
+                    if (ReadSettingInt(body, "m_LightmapKeepDynamicPlain") != 0) tag.m_DynamicLightmapsUsed |= 1u;
+                    if (ReadSettingInt(body, "m_LightmapKeepDynamicDirCombined") != 0) tag.m_DynamicLightmapsUsed |= 2u;
+                    if (ReadSettingInt(body, "m_LightmapKeepShadowMask") != 0) tag.m_ShadowMasksUsed = true;
+                    if (ReadSettingInt(body, "m_LightmapKeepSubtractive") != 0) tag.m_SubtractiveUsed = true;
+                }
 
-        public static bool ObjectIsSupportedInBuild(Object targetObject) => targetObject != null;
+                int fogStripping = ReadSettingInt(body, "m_FogStripping");
+                if (fogStripping != 0)
+                {
+                    if (ReadSettingInt(body, "m_FogKeepLinear") != 0) tag.m_FogModesUsed |= 1u << (int)FogMode.Linear;
+                    if (ReadSettingInt(body, "m_FogKeepExp") != 0) tag.m_FogModesUsed |= 1u << (int)FogMode.Exponential;
+                    if (ReadSettingInt(body, "m_FogKeepExp2") != 0) tag.m_FogModesUsed |= 1u << (int)FogMode.ExponentialSquared;
+                }
+                else if (RenderSettings.fog)
+                {
+                    tag.m_FogModesUsed |= 1u << (int)RenderSettings.fogMode;
+                }
+
+                int instancingStripping = ReadSettingInt(body, "m_InstancingStripping");
+                tag.m_ForceInstancingStrip = instancingStripping == 1;
+                tag.m_ForceInstancingKeep = instancingStripping == 2;
+
+                int brgStripping = ReadSettingInt(body, "m_BrgStripping");
+                tag.m_BrgShaderStripModeMask = 1u << Math.Clamp(brgStripping, 0, 31);
+            }
+            else
+            {
+                if (RenderSettings.fog)
+                    tag.m_FogModesUsed |= 1u << (int)RenderSettings.fogMode;
+                tag.m_BrgShaderStripModeMask = 1u;
+            }
+
+            tag.m_HybridRendererPackageUsed =
+                PackageManager.PackageInfo.IsPackageRegistered("com.unity.rendering.hybrid")
+                || PackageManager.PackageInfo.IsPackageRegistered("com.unity.entities.graphics");
+            tag.m_LODFadeCrossfade = HasLodCrossFadeUsage();
+            return tag;
+        }
+
+        public static BuildUsageTagGlobal GetGlobalUsageFromActiveScene(BuildTarget target)
+        {
+            var tag = default(BuildUsageTagGlobal);
+            var lightmaps = LightmapSettings.lightmaps;
+            if (lightmaps != null && lightmaps.Length > 0)
+            {
+                tag.m_LightmapModesUsed |= LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional ? 2u : 1u;
+                for (int i = 0; i < lightmaps.Length; i++)
+                {
+                    if (lightmaps[i]?.shadowMask != null)
+                    {
+                        tag.m_ShadowMasksUsed = true;
+                        break;
+                    }
+                }
+#pragma warning disable CS0618
+                if (LightmapEditorSettings.mixedBakeMode == MixedLightingMode.Subtractive)
+                    tag.m_SubtractiveUsed = true;
+#pragma warning restore CS0618
+            }
+
+            if (RenderSettings.fog)
+                tag.m_FogModesUsed |= 1u << (int)RenderSettings.fogMode;
+
+            tag.m_LODFadeCrossfade = HasLodCrossFadeUsage();
+            return tag;
+        }
+
+        static bool HasLodCrossFadeUsage()
+        {
+            if (QualitySettings.enableLODCrossFade) return true;
+            var groups = Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < groups.Length; i++)
+            {
+                if (groups[i] != null && groups[i].fadeMode == LODFadeMode.CrossFade)
+                    return true;
+            }
+            return false;
+        }
+
+        public static bool ObjectIsSupportedInBuild(Object targetObject)
+        {
+            if (targetObject == null) return false;
+            if ((targetObject.HideFlagsNoThrow & HideFlags.DontSaveInBuild) != 0) return false;
+            var type = targetObject.GetType();
+            if (type.Assembly == typeof(Editor).Assembly) return false;
+            if (IsEditorOnlyGameAssembly(type.Assembly)) return false;
+            return true;
+        }
+
+        static bool IsEditorOnlyGameAssembly(Assembly assembly)
+        {
+            if (assembly == null) return false;
+            string name = assembly.GetName().Name;
+            if (string.IsNullOrEmpty(name)) return false;
+            foreach (var desc in GameDomain.Descriptions)
+            {
+                if (desc != null && desc.Editor && string.Equals(desc.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
 
         internal static ObjectIdentifier[] OrderObjectIdentifiers(
             string guid,
@@ -1303,6 +1411,8 @@ namespace UnityEditor.Build.Content
         public static Hash128 CalculatePlayerSerializationHashForType(Type type, TypeDB typeDB)
         {
             if (type == null) return default;
+            if (typeDB != null && typeDB.TryGetTypeSignature(type, out var playerSig))
+                return Hash128.Compute(playerSig);
             var sb = new StringBuilder(type.AssemblyQualifiedName ?? type.FullName ?? type.Name);
             if (typeDB != null) sb.Append('|').Append(typeDB.GetHash128().ToString());
             try
@@ -1323,7 +1433,9 @@ namespace UnityEditor.Build.Content
         [Unbound.EditorFaithful("profile capture returns no events outside interactive Editor profiling")]
         public static ContentBuildProfileEvent[] StopProfileCapture() => Array.Empty<ContentBuildProfileEvent>();
 
-        internal static bool IsBuildInProgress() => false;
+        internal static int s_BuildDepth;
+        internal static bool IsBuildInProgress() =>
+            s_BuildDepth > 0 || BuildPipeline.s_IsBuildingPlayer || BuildPipeline.s_InBuildPlayerCall;
 
         static Dictionary<string, (string Name, string ClassName, string Namespace, string AssemblyName)> CollectScriptMetadata(
             WriteCommand writeCommand,
@@ -1451,6 +1563,26 @@ namespace UnityEditor.Build.Content
             if (writeCommand == null) throw new ArgumentNullException(nameof(writeCommand));
             if (string.IsNullOrEmpty(outputFolder)) throw new ArgumentNullException(nameof(outputFolder));
 
+            s_BuildDepth++;
+            try
+            {
+                return WriteSerializedCoreBody(outputFolder, writeCommand, settings, referenceMap, bundleInfo, sceneBundleInfo, scenePath);
+            }
+            finally
+            {
+                s_BuildDepth--;
+            }
+        }
+
+        static WriteResult WriteSerializedCoreBody(
+            string outputFolder,
+            WriteCommand writeCommand,
+            BuildSettings settings,
+            BuildReferenceMap referenceMap,
+            AssetBundleInfo bundleInfo,
+            SceneBundleInfo sceneBundleInfo,
+            string scenePath)
+        {
             Directory.CreateDirectory(outputFolder);
             string fileName = string.IsNullOrEmpty(writeCommand.fileName)
                 ? Path.GetFileName(writeCommand.internalName ?? "CAB-0")
@@ -1736,9 +1868,17 @@ namespace UnityEditor.Build.Content
                 files = filesPayload,
             });
 
-            var rawResp = Native.Call("content-build-archive-bundle", reqJson);
-            using var respDoc = JsonDocument.Parse(rawResp);
-            return respDoc.RootElement.GetProperty("crc").GetUInt32();
+            s_BuildDepth++;
+            try
+            {
+                var rawResp = Native.Call("content-build-archive-bundle", reqJson);
+                using var respDoc = JsonDocument.Parse(rawResp);
+                return respDoc.RootElement.GetProperty("crc").GetUInt32();
+            }
+            finally
+            {
+                s_BuildDepth--;
+            }
         }
     }
 }
