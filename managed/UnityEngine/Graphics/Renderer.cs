@@ -144,7 +144,10 @@ namespace UnityEngine
         {
             m_IsVisible = false;
             OnEngineDisable();
-            foreach (var m in m_OwnedMaterials) if (m) Destroy(m);
+            // Unity Scripting API (Renderer.material / Renderer.materials, 6000.0):
+            // instanced materials are NOT destroyed when the renderer is destroyed; callers
+            // own their lifetime (or Resources.UnloadUnusedAssets collects unreferenced ones),
+            // so another renderer referencing them via sharedMaterials keeps a live material.
             m_OwnedMaterials.Clear();
             if (m_BlockMaterials != null)
                 foreach (var b in m_BlockMaterials) if (b.Drawn) Destroy(b.Drawn);
