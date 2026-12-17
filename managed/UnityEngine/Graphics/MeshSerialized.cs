@@ -61,10 +61,16 @@ namespace UnityEngine
             int numItems = vector.Int("m_NumItems");
             if (numItems <= 0) return Array.Empty<uint>();
             int bitSize = vector.Int("m_BitSize");
-            var result = new uint[numItems];
-            if (bitSize <= 0) return result;
+            if (bitSize <= 0) return new uint[numItems];
             if (bitSize > 32) bitSize = 32;
             var data = PackedBytes(vector, "m_Data");
+            long requiredBytes = ((long)numItems * bitSize + 7L) / 8L;
+            if (requiredBytes > data.Length)
+            {
+                Debug.LogWarning($"Unbound: compressed mesh packed int vector truncated (need {requiredBytes} bytes, have {data.Length}).");
+                return Array.Empty<uint>();
+            }
+            var result = new uint[numItems];
             uint mask = bitSize == 32 ? uint.MaxValue : ((1u << bitSize) - 1u);
             int bytePos = 0, bitPos = 0;
             for (int i = 0; i < numItems; i++)
@@ -73,7 +79,7 @@ namespace UnityEngine
                 int bitsRead = 0;
                 while (bitsRead < bitSize)
                 {
-                    int b = bytePos < data.Length ? data[bytePos] : 0;
+                    int b = data[bytePos];
                     value |= (uint)(b >> bitPos) << bitsRead;
                     int take = Math.Min(bitSize - bitsRead, 8 - bitPos);
                     bitPos += take;
@@ -97,15 +103,21 @@ namespace UnityEngine
             int bitSize = vector.Int("m_BitSize");
             double start = vector.Float("m_Start");
             double range = vector.Float("m_Range");
-            var result = new float[numItems];
             if (bitSize <= 0)
             {
-                float s = (float)start;
-                Array.Fill(result, s);
-                return result;
+                var filled = new float[numItems];
+                Array.Fill(filled, (float)start);
+                return filled;
             }
             if (bitSize > 32) bitSize = 32;
             var data = PackedBytes(vector, "m_Data");
+            long requiredBytes = ((long)numItems * bitSize + 7L) / 8L;
+            if (requiredBytes > data.Length)
+            {
+                Debug.LogWarning($"Unbound: compressed mesh packed float vector truncated (need {requiredBytes} bytes, have {data.Length}).");
+                return Array.Empty<float>();
+            }
+            var result = new float[numItems];
             uint mask = bitSize == 32 ? uint.MaxValue : ((1u << bitSize) - 1u);
             double scale = range / mask;
             int bytePos = 0, bitPos = 0;
@@ -115,7 +127,7 @@ namespace UnityEngine
                 int bitsRead = 0;
                 while (bitsRead < bitSize)
                 {
-                    int b = bytePos < data.Length ? data[bytePos] : 0;
+                    int b = data[bytePos];
                     value |= (uint)(b >> bitPos) << bitsRead;
                     int take = Math.Min(bitSize - bitsRead, 8 - bitPos);
                     bitPos += take;
@@ -130,6 +142,8 @@ namespace UnityEngine
             }
             return result;
         }
+
+        static byte FloatColorToByte(float v) => float.IsNaN(v) ? (byte)0 : (byte)(Math.Clamp(v, 0f, 1f) * 255f + 0.5f);
 
         static Vector3 ReconstructUnitVector(float x, float y, uint sign)
         {
@@ -180,7 +194,8 @@ namespace UnityEngine
             // multiple of 16 bytes.
             var strides = new int[8];
             foreach (var c in channels)
-                if (c.Dimension > 0) strides[c.Stream] = Math.Max(strides[c.Stream], c.Offset + FormatSize(c.Format) * c.Dimension);
+                if (c.Dimension > 0 && c.Stream >= 0 && c.Stream < 8)
+                    strides[c.Stream] = Math.Max(strides[c.Stream], c.Offset + FormatSize(c.Format) * c.Dimension);
             var starts = new int[8];
             int at = 0;
             for (int s = 0; s < 8; s++)
@@ -190,10 +205,11 @@ namespace UnityEngine
             }
             float ReadAt(int stream, int offset, int format, int size, int v, int k)
             {
+                if (stream < 0 || stream >= 8) return 0f;
                 int p = starts[stream] + v * strides[stream] + offset + k * size;
                 return p >= 0 && p + size <= data.Length ? ReadComponent(data, p, format) : 0f;
             }
-            bool HasChannel(int index) => index < channels.Count && channels[index].Dimension > 0;
+            bool HasChannel(int index) => index < channels.Count && channels[index].Dimension > 0 && channels[index].Stream >= 0 && channels[index].Stream < 8;
             static bool BoundsFit(int start, int stride, int count, int width, int len) =>
                 count > 0 && start >= 0 && (long)start + (long)(count - 1) * stride + width <= len;
 
@@ -388,6 +404,26 @@ namespace UnityEngine
                 }
                 SetLegacyBoneWeights(bw);
             }
+            else if (count > 0 && body.Get("m_Skin") is YNode skinNode && skinNode.Kind == YKind.Seq)
+            {
+                var skinList = new List<YNode>(skinNode.Seq());
+                if (skinList.Count == count)
+                {
+                    var bw = new BoneWeight[count];
+                    for (int v = 0; v < count; v++)
+                    {
+                        var e = skinList[v];
+                        bw[v] = new BoneWeight
+                        {
+                            weight0 = e.Float("weight[0]"), weight1 = e.Float("weight[1]"),
+                            weight2 = e.Float("weight[2]"), weight3 = e.Float("weight[3]"),
+                            boneIndex0 = e.Int("boneIndex[0]"), boneIndex1 = e.Int("boneIndex[1]"),
+                            boneIndex2 = e.Int("boneIndex[2]"), boneIndex3 = e.Int("boneIndex[3]"),
+                        };
+                    }
+                    SetLegacyBoneWeights(bw);
+                }
+            }
             var variable = Hex(body.Get("m_VariableBoneCountWeights")?.Str("m_Data"));
             if (variable.Length > 0)
             {
@@ -435,155 +471,211 @@ namespace UnityEngine
             if (compressed != null)
             {
                 bool compressedApplied = false;
+                bool corruptCompressed = false;
                 var cVerts = UnpackFloatVector(compressed.Get("m_Vertices"));
-                if (cVerts.Length >= 3)
+                if (cVerts.Length > 0)
                 {
-                    int vCount = cVerts.Length / 3;
-                    count = vCount;
-                    var vertsArr = new Vector3[vCount];
-                    for (int v = 0; v < vCount; v++)
-                        vertsArr[v] = new Vector3(cVerts[v * 3], cVerts[v * 3 + 1], cVerts[v * 3 + 2]);
-                    AdoptVertices(vertsArr);
-                    compressedApplied = true;
-                }
-
-                var cUvs = UnpackFloatVector(compressed.Get("m_UV"));
-                if (cUvs.Length > 0 && count > 0)
-                {
-                    uint uvInfo = (uint)compressed.Long("m_UVInfo");
-                    if (uvInfo != 0)
+                    if (cVerts.Length % 3 != 0)
                     {
-                        int uvOffset = 0;
-                        for (int ch = 0; ch < 8; ch++)
-                        {
-                            uint bits = (uvInfo >> (ch * 4)) & 0xFu;
-                            if ((bits & 4u) == 0) continue;
-                            int dim = (int)(bits & 3u) + 1;
-                            int needed = count * dim;
-                            if (uvOffset + needed > cUvs.Length) break;
-                            var arr = new Vector4[count];
-                            for (int v = 0; v < count; v++)
-                            {
-                                int p = uvOffset + v * dim;
-                                arr[v] = new Vector4(
-                                    cUvs[p],
-                                    dim > 1 ? cUvs[p + 1] : 0f,
-                                    dim > 2 ? cUvs[p + 2] : 0f,
-                                    dim > 3 ? cUvs[p + 3] : 0f);
-                            }
-                            SetUVsInternal(ch, arr, dim <= 2 ? 2 : (dim == 3 ? 3 : 4));
-                            uvOffset += needed;
-                            compressedApplied = true;
-                        }
+                        Debug.LogWarning($"Unbound: corrupt compressed mesh '{m_Name}' (vertex float count {cVerts.Length} is not divisible by 3).");
+                        corruptCompressed = true;
                     }
                     else
                     {
-                        // Legacy UV encoding without m_UVInfo: UV0 (2D), optionally followed by UV1 (2D).
-                        if (cUvs.Length >= count * 2)
-                        {
-                            var uv0 = new Vector4[count];
-                            for (int v = 0; v < count; v++)
-                                uv0[v] = new Vector4(cUvs[v * 2], cUvs[v * 2 + 1], 0f, 0f);
-                            SetUVsInternal(0, uv0, 2);
-                            compressedApplied = true;
-                        }
-                        if (cUvs.Length >= count * 4)
-                        {
-                            int baseIdx = count * 2;
-                            var uv1 = new Vector4[count];
-                            for (int v = 0; v < count; v++)
-                                uv1[v] = new Vector4(cUvs[baseIdx + v * 2], cUvs[baseIdx + v * 2 + 1], 0f, 0f);
-                            SetUVsInternal(1, uv1, 2);
-                        }
+                        int vCount = cVerts.Length / 3;
+                        count = vCount;
+                        var vertsArr = new Vector3[vCount];
+                        for (int v = 0; v < vCount; v++)
+                            vertsArr[v] = new Vector3(cVerts[v * 3], cVerts[v * 3 + 1], cVerts[v * 3 + 2]);
+                        AdoptVertices(vertsArr);
+                        if (m_Normals != null && m_Normals.Length != vCount) { m_Normals = null; InvalidatePackedChannel(VertexAttribute.Normal); }
+                        if (m_Tangents != null && m_Tangents.Length != vCount) { m_Tangents = null; InvalidatePackedChannel(VertexAttribute.Tangent); }
+                        if (m_Colors != null && m_Colors.Length != vCount) { m_Colors = null; InvalidatePackedChannel(VertexAttribute.Color); }
+                        for (int ch = 0; ch < 8; ch++)
+                            if (m_UVs[ch] != null && m_UVs[ch].Length != vCount) SetUVsInternal(ch, null, 0);
+                        if (m_BoneWeights != null && m_BoneWeights.Length != vCount) SetLegacyBoneWeights(null);
+                        compressedApplied = true;
                     }
                 }
 
-                var cNormals = UnpackFloatVector(compressed.Get("m_Normals"));
-                if (cNormals.Length >= 2)
+                if (!corruptCompressed)
                 {
-                    int nCount = cNormals.Length / 2;
-                    if (count == 0 || nCount == count)
+                    var cUvs = UnpackFloatVector(compressed.Get("m_UV"));
+                    if (cUvs.Length > 0 && count > 0)
+                    {
+                        uint uvInfo = (uint)compressed.Long("m_UVInfo");
+                        if (uvInfo != 0)
+                        {
+                            int uvOffset = 0;
+                            for (int ch = 0; ch < 8; ch++)
+                            {
+                                uint bits = (uvInfo >> (ch * 4)) & 0xFu;
+                                if ((bits & 4u) == 0) continue;
+                                int dim = (int)(bits & 3u) + 1;
+                                long neededLong = (long)count * dim;
+                                if (neededLong > cUvs.Length - uvOffset) break;
+                                int needed = (int)neededLong;
+                                var arr = new Vector4[count];
+                                for (int v = 0; v < count; v++)
+                                {
+                                    int p = uvOffset + v * dim;
+                                    arr[v] = new Vector4(
+                                        cUvs[p],
+                                        dim > 1 ? cUvs[p + 1] : 0f,
+                                        dim > 2 ? cUvs[p + 2] : 0f,
+                                        dim > 3 ? cUvs[p + 3] : 0f);
+                                }
+                                SetUVsInternal(ch, arr, dim);
+                                uvOffset += needed;
+                                compressedApplied = true;
+                            }
+                        }
+                        else
+                        {
+                            // Legacy UV encoding without m_UVInfo: UV0 (2D), optionally followed by UV1 (2D).
+                            if (cUvs.Length >= (long)count * 2)
+                            {
+                                var uv0 = new Vector4[count];
+                                for (int v = 0; v < count; v++)
+                                    uv0[v] = new Vector4(cUvs[v * 2], cUvs[v * 2 + 1], 0f, 0f);
+                                SetUVsInternal(0, uv0, 2);
+                                compressedApplied = true;
+                            }
+                            if (cUvs.Length >= (long)count * 4)
+                            {
+                                int baseIdx = count * 2;
+                                var uv1 = new Vector4[count];
+                                for (int v = 0; v < count; v++)
+                                    uv1[v] = new Vector4(cUvs[baseIdx + v * 2], cUvs[baseIdx + v * 2 + 1], 0f, 0f);
+                                SetUVsInternal(1, uv1, 2);
+                            }
+                        }
+                    }
+
+                    var cNormals = UnpackFloatVector(compressed.Get("m_Normals"));
+                    if (cNormals.Length > 0 && count > 0 && cNormals.Length == count * 2)
                     {
                         var nSigns = UnpackIntVector(compressed.Get("m_NormalSigns"));
-                        var normals = new Vector3[nCount];
-                        for (int i = 0; i < nCount; i++)
+                        if (nSigns.Length == count)
                         {
-                            uint sign = i < nSigns.Length ? nSigns[i] : 1u;
-                            normals[i] = ReconstructUnitVector(cNormals[i * 2], cNormals[i * 2 + 1], sign);
+                            var normals = new Vector3[count];
+                            for (int i = 0; i < count; i++)
+                                normals[i] = ReconstructUnitVector(cNormals[i * 2], cNormals[i * 2 + 1], nSigns[i]);
+                            m_Normals = normals;
+                            InvalidatePackedChannel(VertexAttribute.Normal);
+                            compressedApplied = true;
                         }
-                        m_Normals = normals;
-                        InvalidatePackedChannel(VertexAttribute.Normal);
-                        compressedApplied = true;
                     }
-                }
 
-                var cTangents = UnpackFloatVector(compressed.Get("m_Tangents"));
-                if (cTangents.Length >= 2)
-                {
-                    int tCount = cTangents.Length / 2;
-                    if (count == 0 || tCount == count)
+                    var cTangents = UnpackFloatVector(compressed.Get("m_Tangents"));
+                    if (cTangents.Length > 0 && count > 0 && cTangents.Length == count * 2)
                     {
                         var tSigns = UnpackIntVector(compressed.Get("m_TangentSigns"));
-                        var tangents = new Vector4[tCount];
-                        for (int i = 0; i < tCount; i++)
+                        if (tSigns.Length == count * 2)
                         {
-                            uint zSign = i * 2 < tSigns.Length ? tSigns[i * 2] : 1u;
-                            uint wSign = i * 2 + 1 < tSigns.Length ? tSigns[i * 2 + 1] : 1u;
-                            var xyz = ReconstructUnitVector(cTangents[i * 2], cTangents[i * 2 + 1], zSign);
-                            tangents[i] = new Vector4(xyz.x, xyz.y, xyz.z, wSign == 0 ? -1f : 1f);
+                            var tangents = new Vector4[count];
+                            for (int i = 0; i < count; i++)
+                            {
+                                uint zSign = tSigns[i * 2];
+                                uint wSign = tSigns[i * 2 + 1];
+                                var xyz = ReconstructUnitVector(cTangents[i * 2], cTangents[i * 2 + 1], zSign);
+                                tangents[i] = new Vector4(xyz.x, xyz.y, xyz.z, wSign == 0 ? -1f : 1f);
+                            }
+                            m_Tangents = tangents;
+                            InvalidatePackedChannel(VertexAttribute.Tangent);
+                            compressedApplied = true;
                         }
-                        m_Tangents = tangents;
-                        InvalidatePackedChannel(VertexAttribute.Tangent);
-                        compressedApplied = true;
                     }
-                }
 
-                var cFloatColors = UnpackFloatVector(compressed.Get("m_FloatColors"));
-                if (cFloatColors.Length >= 4)
-                {
-                    int cCount = cFloatColors.Length / 4;
-                    if (count == 0 || cCount == count)
+                    bool hasCompressedColors = false;
+                    var floatColorsNode = compressed.Get("m_FloatColors");
+                    var cFloatColors = UnpackFloatVector(floatColorsNode);
+                    if (cFloatColors.Length > 0 && count > 0 && cFloatColors.Length == count * 4)
                     {
-                        var cols = new Color[cCount];
-                        for (int i = 0; i < cCount; i++)
-                            cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
-                        SetColorsFloatSpan(cols);
-                        compressedApplied = true;
-                    }
-                }
-
-                var cWeights = UnpackIntVector(compressed.Get("m_Weights"));
-                var cBoneIndices = UnpackIntVector(compressed.Get("m_BoneIndices"));
-                if (cWeights.Length > 0 && cBoneIndices.Length > 0 && count > 0)
-                {
-                    var bw = new BoneWeight[count];
-                    int wPos = 0, bPos = 0;
-                    for (int v = 0; v < count; v++)
-                    {
-                        int sum = 0;
-                        BoneWeight entry = default;
-                        for (int j = 0; j < 4; j++)
+                        float start = floatColorsNode.Float("m_Start");
+                        float range = floatColorsNode.Float("m_Range");
+                        // Matches Unity 6000.0.71f1: colors whose packed range lies within [0, 1]
+                        // decompress as UNorm8 Color32; HDR/negative ranges stay Float32.
+                        if (start >= 0f && (start + range) <= 1f)
                         {
-                            if (j == 3)
+                            var cols32 = new Color32[count];
+                            for (int i = 0; i < count; i++)
+                                cols32[i] = new Color32(
+                                    FloatColorToByte(cFloatColors[i * 4]),
+                                    FloatColorToByte(cFloatColors[i * 4 + 1]),
+                                    FloatColorToByte(cFloatColors[i * 4 + 2]),
+                                    FloatColorToByte(cFloatColors[i * 4 + 3]));
+                            SetColors32Span(cols32);
+                        }
+                        else
+                        {
+                            var cols = new Color[count];
+                            for (int i = 0; i < count; i++)
+                                cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
+                            SetColorsFloatSpan(cols);
+                        }
+                        hasCompressedColors = true;
+                        compressedApplied = true;
+                    }
+                    if (!hasCompressedColors)
+                    {
+                        // Legacy Unity 3.5/4.x compressed mesh colors: PackedIntVector of RGBA32.
+                        var cLegacyColors = UnpackIntVector(compressed.Get("m_Colors"));
+                        if (cLegacyColors.Length > 0 && count > 0 && cLegacyColors.Length == count)
+                        {
+                            var cols32 = new Color32[count];
+                            for (int i = 0; i < count; i++)
+                            {
+                                uint rgba = cLegacyColors[i];
+                                cols32[i] = new Color32(
+                                    (byte)(rgba & 0xFFu),
+                                    (byte)((rgba >> 8) & 0xFFu),
+                                    (byte)((rgba >> 16) & 0xFFu),
+                                    (byte)((rgba >> 24) & 0xFFu));
+                            }
+                            SetColors32Span(cols32);
+                            compressedApplied = true;
+                        }
+                    }
+
+                    var cWeights = UnpackIntVector(compressed.Get("m_Weights"));
+                    var cBoneIndices = UnpackIntVector(compressed.Get("m_BoneIndices"));
+                    if (cWeights.Length > 0 && cBoneIndices.Length > 0 && count > 0)
+                    {
+                        const double WeightScale = 31.0;
+                        const int WeightSumMax = 31;
+                        var bw = new BoneWeight[count];
+                        int v = 0, j = 0, sum = 0, bPos = 0;
+                        for (int wPos = 0; wPos < cWeights.Length; wPos++)
+                        {
+                            if (v >= count || bPos >= cBoneIndices.Length) break;
+                            int w = (int)cWeights[wPos];
+                            int b = (int)cBoneIndices[bPos++];
+                            SetBoneSlot(ref bw[v], j, (float)(w / WeightScale), b);
+                            j++;
+                            sum += w;
+                            if (sum >= WeightSumMax)
+                            {
+                                v++;
+                                j = 0;
+                                sum = 0;
+                            }
+                            else if (j == 3)
                             {
                                 int bi = bPos < cBoneIndices.Length ? (int)cBoneIndices[bPos++] : 0;
-                                SetBoneSlot(ref entry, 3, (float)((31 - sum) / 31.0), bi);
-                                break;
+                                SetBoneSlot(ref bw[v], 3, (float)((WeightSumMax - sum) / WeightScale), bi);
+                                v++;
+                                j = 0;
+                                sum = 0;
                             }
-                            int w = wPos < cWeights.Length ? (int)cWeights[wPos++] : 0;
-                            int b = bPos < cBoneIndices.Length ? (int)cBoneIndices[bPos++] : 0;
-                            SetBoneSlot(ref entry, j, (float)(w / 31.0), b);
-                            sum += w;
-                            if (sum >= 31) break;
                         }
-                        bw[v] = entry;
+                        SetLegacyBoneWeights(bw);
+                        compressedApplied = true;
                     }
-                    SetLegacyBoneWeights(bw);
-                    compressedApplied = true;
-                }
 
-                var cTris = UnpackIntVector(compressed.Get("m_Triangles"));
-                if (cTris.Length > 0) compressedTriangles = cTris;
+                    var cTris = UnpackIntVector(compressed.Get("m_Triangles"));
+                    if (cTris.Length > 0) compressedTriangles = cTris;
+                }
 
                 if (compressedApplied) m_Layout = null;
             }
@@ -598,11 +690,7 @@ namespace UnityEngine
             if (wide) indexFormat = IndexFormat.UInt32;
             subMeshCount = Math.Max(1, submeshes.Count);
             if (submeshes.Count == 0 && compressedTriangles != null)
-            {
-                var tris = new int[compressedTriangles.Length];
-                for (int i = 0; i < tris.Length; i++) tris[i] = (int)compressedTriangles[i];
-                SetIndicesSpan(0, tris, MeshTopology.Triangles, true, 0);
-            }
+                SetIndicesSpan(0, MemoryMarshal.Cast<uint, int>(compressedTriangles.AsSpan()), MeshTopology.Triangles, true, 0);
             for (int s = 0; s < submeshes.Count; s++)
             {
                 var sm = submeshes[s];

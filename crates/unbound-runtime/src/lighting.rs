@@ -260,6 +260,8 @@ pub fn mesh_object(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) ->
         "tangents": flat(m.tangents.iter().flatten().copied().collect()),
         "colors": flat(m.colors.iter().flatten().copied().collect()),
         "uvs": m.uvs.iter().map(|uv| flat(uv.iter().flatten().copied().collect())).collect::<Vec<_>>(),
+        "boneWeights": flat(m.bone_weights.iter().flatten().copied().collect()),
+        "boneIndices": m.bone_indices.iter().flatten().copied().collect::<Vec<u32>>(),
         "indices": m.indices,
         "submeshes": m.submeshes,
         "readable": m.readable,

@@ -373,5 +373,296 @@ Mesh:
             }
             finally { Object.DestroyImmediate(mesh); }
         }
+
+        [Fact]
+        public void CompressedMeshMatchesUnity6000StaticColorsFormatMultiUvUInt32AndSkinned()
+        {
+            // Real Unity 6000.0.71f1 Medium-compressed static mesh: [0, 1] colors must decode as UNorm8 Color32,
+            // UV0/UV1/UV2(3D)/UV4(2D)/UV7(4D) must decode with exact dimensions, and multi-submesh baseVertex preserved.
+            string staticMedYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: Static_Med
+  serializedVersion: 11
+  m_SubMeshes:
+  - serializedVersion: 2
+    firstByte: 0
+    indexCount: 6
+    topology: 0
+    baseVertex: 0
+    firstVertex: 0
+    vertexCount: 4
+  - serializedVersion: 2
+    firstByte: 12
+    indexCount: 3
+    topology: 0
+    baseVertex: 3
+    firstVertex: 0
+    vertexCount: 3
+  m_MeshCompression: 2
+  m_IsReadable: 1
+  m_IndexFormat: 0
+  m_IndexBuffer:
+  m_VertexData:
+    serializedVersion: 3
+    m_VertexCount: 0
+    m_Channels: []
+    m_DataSize: 0
+    _typelessdata:
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 18
+      m_Range: 6.25
+      m_Start: -2
+      m_Data: b81eeb5151b847e1703de17a8fc2ffff7b140000cccc333366665c8f09d71e850000295c
+      m_BitSize: 16
+    m_UV:
+      m_NumItems: 78
+      m_Range: 24
+      m_Start: 0
+      m_Data: 000000405501005055a82a0000aa0aab8255415500809008880868064404ab829901ef8088d04c480444049a0989808880664044b02a9819f00e8808cd84aac0aa0080d04c4804ac0a3403338388c0aa0200525551d50080aa4aaa2a0058554d550700ac2a561556150090aa8aaa06005455525501c0aa6aaa3a0060555155f9ffacaaaa6affbf556555f5ff9baaaeaaffff03
+      m_BitSize: 15
+    m_Normals:
+      m_NumItems: 12
+      m_Range: 2
+      m_Start: -1
+      m_Data: 8080cc80ff8059b380004040
+      m_BitSize: 8
+    m_Tangents:
+      m_NumItems: 12
+      m_Range: 1
+      m_Start: 0
+      m_Data: 0000000099009900ff0000ff
+      m_BitSize: 8
+    m_Weights:
+      m_NumItems: 0
+      m_Data:
+      m_BitSize: 0
+    m_NormalSigns:
+      m_NumItems: 6
+      m_Data: 09
+      m_BitSize: 1
+    m_TangentSigns:
+      m_NumItems: 12
+      m_Data: 2702
+      m_BitSize: 1
+    m_FloatColors:
+      m_NumItems: 24
+      m_Range: 1
+      m_Start: 0
+      m_Data: 3f00fcc00f8000f0432008fe463ebd7293fd
+      m_BitSize: 6
+    m_BoneIndices:
+      m_NumItems: 0
+      m_Data:
+      m_BitSize: 0
+    m_Triangles:
+      m_NumItems: 9
+      m_Data: 244e02
+      m_BitSize: 2
+    m_UVInfo: 1879377493
+";
+            var mesh = new Mesh();
+            try
+            {
+                mesh.ReadSerialized(TestYaml.DocumentBody(staticMedYaml), new NullResolver());
+                Assert.Equal(6, mesh.vertexCount);
+                Assert.Equal(VertexAttributeFormat.UNorm8, mesh.GetVertexAttributeFormat(VertexAttribute.Color));
+                var c32 = mesh.colors32;
+                Assert.Equal(new Color32(0, 255, 0, 130), c32[1]);
+                Assert.Equal(new Color32(24, 231, 77, 190), c32[4]);
+                Assert.Equal(new Color32(202, 53, 101, 255), c32[5]);
+
+                Assert.Equal(2, mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord4));
+                Assert.Equal(4, mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord7));
+                var uv4 = new List<Vector2>();
+                var uv7 = new List<Vector4>();
+                mesh.GetUVs(4, uv4);
+                mesh.GetUVs(7, uv7);
+                Assert.Equal(6, uv4.Count);
+                Assert.Equal(6, uv7.Count);
+                Assert.InRange(MathF.Abs(uv4[5].x - 12.000366f), 0f, 1e-4f);
+                Assert.InRange(MathF.Abs(uv7[5].w - 24f), 0f, 1e-4f);
+
+                Assert.Equal(2, mesh.subMeshCount);
+                Assert.Equal(new[] { 0, 1, 2, 0, 2, 3 }, mesh.GetIndices(0, false));
+                Assert.Equal(new[] { 0, 1, 2 }, mesh.GetIndices(1, false));
+                Assert.Equal(3, mesh.GetSubMesh(1).baseVertex);
+            }
+            finally { Object.DestroyImmediate(mesh); }
+
+            // HDR m_FloatColors (m_Start < 0 or m_Start + m_Range > 1) must stay Float32.
+            string hdrYaml = staticMedYaml
+                .Replace("m_Name: Static_Med", "m_Name: HdrColor_Med")
+                .Replace("m_IndexFormat: 0", "m_IndexFormat: 1")
+                .Replace("firstByte: 12", "firstByte: 24")
+                .Replace("m_Range: 1\n      m_Start: 0\n      m_Data: 3f00fcc00f8000f0432008fe463ebd7293fd",
+                         "m_Range: 2.25\n      m_Start: -0.25\n      m_Data: f1718c805a55c7f13b55558d0af8705d238d");
+            var hdr = new Mesh();
+            try
+            {
+                hdr.ReadSerialized(TestYaml.DocumentBody(hdrYaml), new NullResolver());
+                Assert.Equal(IndexFormat.UInt32, hdr.indexFormat);
+                Assert.Equal(VertexAttributeFormat.Float32, hdr.GetVertexAttributeFormat(VertexAttribute.Color));
+                var cols = hdr.colors;
+                Assert.InRange(MathF.Abs(cols[0].r - 1.5f), 0f, 1e-5f);
+                Assert.InRange(MathF.Abs(cols[1].r - (-0.25f)), 0f, 1e-5f);
+                Assert.InRange(MathF.Abs(cols[2].b - 2.0f), 0f, 1e-5f);
+                Assert.Equal(new[] { 0, 1, 2 }, hdr.GetIndices(1, false));
+            }
+            finally { Object.DestroyImmediate(hdr); }
+
+            // Real Unity 6000.0.71f1 compressed skinned mesh.
+            string skinYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: Skinned_Med
+  serializedVersion: 11
+  m_SubMeshes:
+  - serializedVersion: 2
+    firstByte: 0
+    indexCount: 9
+    topology: 0
+    baseVertex: 0
+  m_MeshCompression: 2
+  m_IsReadable: 1
+  m_IndexFormat: 0
+  m_IndexBuffer:
+  m_VertexData:
+    serializedVersion: 3
+    m_VertexCount: 0
+    m_Channels: []
+    m_DataSize: 0
+    _typelessdata:
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 18
+      m_Range: 1
+      m_Start: 0
+      m_Data: 000000000000ffff00000000ffffffff00000000ffff000000000000ffffffffffffffff
+      m_BitSize: 16
+    m_Weights:
+      m_NumItems: 14
+      m_Data: 9fae970e4be69ce303
+      m_BitSize: 5
+    m_BoneIndices:
+      m_NumItems: 16
+      m_Data: 220c404e10454e650008
+      m_BitSize: 5
+    m_Triangles:
+      m_NumItems: 9
+      m_Data: 88a08905
+      m_BitSize: 3
+    m_UVInfo: 0
+";
+            var skinned = new Mesh();
+            try
+            {
+                skinned.ReadSerialized(TestYaml.DocumentBody(skinYaml), new NullResolver());
+                var bw = skinned.boneWeights;
+                Assert.Equal(6, bw.Length);
+                Assert.Equal(2, bw[0].boneIndex0);
+                Assert.InRange(MathF.Abs(bw[0].weight0 - 1f), 0f, 1e-6f);
+                Assert.Equal(18, bw[3].boneIndex3);
+                Assert.InRange(MathF.Abs(bw[3].weight3 - 4f / 31f), 0f, 1e-6f);
+                Assert.Equal(19, bw[4].boneIndex0);
+                Assert.InRange(MathF.Abs(bw[4].weight3 - 10f / 31f), 0f, 1e-6f);
+                Assert.Equal(1, bw[5].boneIndex1);
+                Assert.InRange(MathF.Abs(bw[5].weight1 - 1f / 31f), 0f, 1e-6f);
+            }
+            finally { Object.DestroyImmediate(skinned); }
+        }
+
+        [Fact]
+        public void CompressedMeshDecodesLegacyRgba32ColorsAndHardensEdgeCases()
+        {
+            // Legacy Unity 3.5/4.x PackedIntVector RGBA32 colors + 1D UV + no m_SubMeshes.
+            string legacyColorHex = PackIntsHex(new uint[] { 0xFF_33_66_CCu, 0x80_00_FF_11u, 0x40_AA_55_00u }, 32);
+            var puv = PackFloats(new[] { 0.25f, 0.5f, 0.75f }, 8);
+            // m_UVInfo: UV0 present (4) | (dim-1=0) = 4 (1D UV).
+            string yaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: LegacyColorsAnd1DUv
+  m_MeshCompression: 1
+  m_IsReadable: 1
+  m_IndexFormat: 0
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 9
+      m_Range: 0
+      m_Start: 0
+      m_Data:
+      m_BitSize: 0
+    m_UV:
+      m_NumItems: 3
+      m_Range: {puv.range:R}
+      m_Start: {puv.start:R}
+      m_Data: {puv.hex}
+      m_BitSize: 8
+    m_Colors:
+      m_NumItems: 3
+      m_Data: {legacyColorHex}
+      m_BitSize: 32
+    m_Weights:
+      m_NumItems: 1
+      m_Data: 1f
+      m_BitSize: 5
+    m_BoneIndices:
+      m_NumItems: 1
+      m_Data: 07
+      m_BitSize: 4
+    m_Triangles:
+      m_NumItems: 3
+      m_Data: 24
+      m_BitSize: 2
+    m_UVInfo: 4
+";
+            var mesh = new Mesh();
+            try
+            {
+                mesh.ReadSerialized(TestYaml.DocumentBody(yaml), new NullResolver());
+                Assert.Equal(3, mesh.vertexCount);
+                Assert.Equal(VertexAttributeFormat.UNorm8, mesh.GetVertexAttributeFormat(VertexAttribute.Color));
+                var c32 = mesh.colors32;
+                Assert.Equal(new Color32(0xCC, 0x66, 0x33, 0xFF), c32[0]);
+                Assert.Equal(new Color32(0x11, 0xFF, 0x00, 0x80), c32[1]);
+                Assert.Equal(new Color32(0x00, 0x55, 0xAA, 0x40), c32[2]);
+                Assert.Equal(1, mesh.GetVertexAttributeDimension(VertexAttribute.TexCoord0));
+                Assert.Equal(new[] { 0, 1, 2 }, mesh.GetIndices(0));
+                // Truncated m_Weights leaves vertices 1 and 2 zeroed rather than setting weight3 = 1.
+                var bw = mesh.boneWeights;
+                Assert.Equal(7, bw[0].boneIndex0);
+                Assert.Equal(1f, bw[0].weight0);
+                Assert.Equal(0f, bw[1].weight3);
+                Assert.Equal(0f, bw[2].weight3);
+            }
+            finally { Object.DestroyImmediate(mesh); }
+
+            // Corrupt/truncated packed vector must not throw or allocate huge buffers.
+            string truncatedYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: TruncatedMesh
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 9000000
+      m_Range: 1
+      m_Start: 0
+      m_Data: 00
+      m_BitSize: 16
+";
+            var truncated = new Mesh();
+            try
+            {
+                truncated.ReadSerialized(TestYaml.DocumentBody(truncatedYaml), new NullResolver());
+                Assert.Equal(0, truncated.vertexCount);
+            }
+            finally { Object.DestroyImmediate(truncated); }
+        }
     }
 }

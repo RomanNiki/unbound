@@ -549,6 +549,27 @@ namespace Unbound.Runtime
                     }
                     channel++;
                 }
+                if (root.TryGetProperty("boneWeights", out var bwElement) && root.TryGetProperty("boneIndices", out var biElement))
+                {
+                    var bw = Floats(bwElement);
+                    if (bw.Length == count * 4 && biElement.GetArrayLength() == count * 4)
+                    {
+                        var bi = new int[count * 4];
+                        int bIdx = 0;
+                        foreach (var x in biElement.EnumerateArray()) bi[bIdx++] = x.GetInt32();
+                        var weights = new BoneWeight[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            int p4 = i * 4;
+                            weights[i] = new BoneWeight
+                            {
+                                weight0 = bw[p4], weight1 = bw[p4 + 1], weight2 = bw[p4 + 2], weight3 = bw[p4 + 3],
+                                boneIndex0 = bi[p4], boneIndex1 = bi[p4 + 1], boneIndex2 = bi[p4 + 2], boneIndex3 = bi[p4 + 3],
+                            };
+                        }
+                        mesh.boneWeights = weights;
+                    }
+                }
                 var indexElement = root.GetProperty("indices");
                 var indices = new int[indexElement.GetArrayLength()];
                 int k = 0;
@@ -558,9 +579,11 @@ namespace Unbound.Runtime
                 int sub = 0;
                 foreach (var s in submeshes.EnumerateArray())
                 {
-                    int first = s[0].GetInt32(), length = s[1].GetInt32(), baseVertex = s[2].GetInt32();
+                    int first = Math.Clamp(s[0].GetInt32(), 0, indices.Length);
+                    int length = Math.Clamp(s[1].GetInt32(), 0, indices.Length - first);
+                    int baseVertex = s[2].GetInt32();
                     var part = new int[length];
-                    Array.Copy(indices, first, part, 0, length);
+                    if (length > 0) Array.Copy(indices, first, part, 0, length);
                     mesh.SetIndices(part, (MeshTopology)s[3].GetInt32(), sub++, true, baseVertex);
                 }
                 // As stored: the primitives are readable, the icosphere, icosahedron and pyramid
