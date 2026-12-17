@@ -470,6 +470,7 @@ namespace UnityEngine
             foreach (var stale in new System.Collections.Generic.List<SceneData>(s_SceneSettings.Keys))
                 if (stale != scene && !stale.IsLoaded && stale.LoadingState != UnityEngine.SceneManagement.Scene.LoadingState.Loading)
                     s_SceneSettings.Remove(stale);
+            PruneUnreferencedAutoSkyboxReflections();
         }
 
         internal static void ClearDomainState()
@@ -493,22 +494,20 @@ namespace UnityEngine
                 s_SettingsScene = null;
                 s_SettingsOwner = null;
                 s_PendingSun = null;
+                s_BakedReflection = null;
+                s_SerializedReflection = null;
                 s_PendingAutoSkyboxProbe = false;
                 s_PendingAutoSkyboxReflection = false;
                 s_AutoSkyboxProbeKey = null;
                 s_AutoSkyboxReflectionKey = null;
-                if (s_AutoSkyboxReflectionCached is not null)
-                {
-                    if (!s_AutoSkyboxReflectionCached.m_Destroyed)
-                        Object.DestroyImmediate(s_AutoSkyboxReflectionCached);
-                    s_AutoSkyboxReflectionCached = null;
-                }
+                s_AutoSkyboxReflectionCached = null;
             }
             if (s_AutoSkyboxReflectionCached is not null && s_AutoSkyboxReflectionCached.m_Destroyed)
             {
                 s_AutoSkyboxReflectionCached = null;
                 s_AutoSkyboxReflectionKey = null;
             }
+            PruneUnreferencedAutoSkyboxReflections();
             if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
             if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
         }
@@ -822,6 +821,7 @@ namespace UnityEngine
                 s_SerializedReflection = null;
                 s_PendingAutoSkyboxProbe = false;
                 s_PendingAutoSkyboxReflection = false;
+                PruneUnreferencedAutoSkyboxReflections();
             }
             var entry = new SceneSettings();
             if (!switchingFromOther && s_UnownedBaselines.TryGetValue(scene, out var baseline))
@@ -957,7 +957,6 @@ namespace UnityEngine
             s_EnvironmentProbe = probe;
             s_CustomProbe = null;
             s_PendingAutoSkyboxProbe = false;
-            s_PendingAutoSkyboxReflection = false;
         }
 
         /// <summary>What the stored ambient probe, kept at ambient intensity 1, is scaled by in the
@@ -984,9 +983,9 @@ namespace UnityEngine
         {
             get
             {
-                if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame)
+                if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
                     ResolvePendingAutoSkyboxReflection();
-                return s_BakedReflection;
+                return s_BakedReflection != null && !s_BakedReflection.m_Destroyed ? s_BakedReflection : null;
             }
         }
 
@@ -998,11 +997,13 @@ namespace UnityEngine
         {
             get
             {
-                if (s_DefaultReflectionMode == DefaultReflectionMode.Custom && s_CustomReflection != null)
+                if (s_DefaultReflectionMode == DefaultReflectionMode.Custom && s_CustomReflection != null && !s_CustomReflection.m_Destroyed)
                     return s_CustomReflection;
-                if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame)
+                if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
                     ResolvePendingAutoSkyboxReflection();
-                return s_BakedReflection ?? s_SerializedReflection ?? (Texture)ReflectionProbe.Black;
+                var baked = s_BakedReflection != null && !s_BakedReflection.m_Destroyed ? s_BakedReflection : null;
+                var serialized = s_SerializedReflection != null && !s_SerializedReflection.m_Destroyed ? s_SerializedReflection : null;
+                return baked ?? serialized ?? (Texture)ReflectionProbe.Black;
             }
         }
         /// <summary>The scene's lighting data's ambient probe (baked, or the built-in data's for
@@ -1023,6 +1024,7 @@ namespace UnityEngine
         static SphericalHarmonicsL2 s_AutoSkyboxProbeCached;
         static (int SkyId, int SkyVersion, int Resolution, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB, int SunI)? s_AutoSkyboxReflectionKey;
         static Cubemap s_AutoSkyboxReflectionCached;
+        static readonly System.Collections.Generic.HashSet<Cubemap> s_OwnedAutoSkyboxReflections = new System.Collections.Generic.HashSet<Cubemap>();
         internal static Func<int, bool, Cubemap> s_BakeAutoSkyboxReflectionForTests;
 
         internal static bool HasPendingAutoSkyboxProbe => s_PendingAutoSkyboxProbe;
@@ -1101,7 +1103,7 @@ namespace UnityEngine
 
         static void ResolvePendingAutoSkyboxAmbient()
         {
-            if (!s_PendingAutoSkyboxProbe) return;
+            if (!s_PendingAutoSkyboxProbe || DynamicGI.InSkyRender) return;
             if (!Native.IsReady) return;
             if (!CanAutoBakeSkyboxProbe())
             {
@@ -1151,7 +1153,7 @@ namespace UnityEngine
 
         internal static void ResolvePendingAutoSkyboxReflection()
         {
-            if (!s_PendingAutoSkyboxReflection) return;
+            if (!s_PendingAutoSkyboxReflection || DynamicGI.InSkyRender) return;
             var testHook = s_BakeAutoSkyboxReflectionForTests;
             if (testHook == null && !Native.IsReady) return;
             if (!CanAutoBakeSkyboxReflection())
@@ -1205,17 +1207,39 @@ namespace UnityEngine
                 }
                 if (cube != null && !cube.m_Destroyed)
                 {
-                    var previous = s_AutoSkyboxReflectionCached;
+                    s_OwnedAutoSkyboxReflections.Add(cube);
                     s_AutoSkyboxReflectionKey = key;
                     s_AutoSkyboxReflectionCached = cube;
-                    if (previous != null && previous != cube && !previous.m_Destroyed && !IsReflectionReferencedByAnyScene(previous))
-                        Object.DestroyImmediate(previous);
                 }
             }
             if (cube != null && !cube.m_Destroyed)
             {
                 s_BakedReflection = cube;
                 if (s_SettingsOwner != null) s_SettingsOwner.BakedReflection = cube;
+            }
+            PruneUnreferencedAutoSkyboxReflections();
+        }
+
+        static void PruneUnreferencedAutoSkyboxReflections()
+        {
+            if (s_OwnedAutoSkyboxReflections.Count == 0) return;
+            System.Collections.Generic.List<Cubemap> dead = null;
+            foreach (var owned in s_OwnedAutoSkyboxReflections)
+            {
+                if (owned == null || owned.m_Destroyed)
+                {
+                    (dead ??= new System.Collections.Generic.List<Cubemap>()).Add(owned);
+                    continue;
+                }
+                if (ReferenceEquals(owned, s_AutoSkyboxReflectionCached) || IsReflectionReferencedByAnyScene(owned))
+                    continue;
+                Object.DestroyImmediate(owned);
+                (dead ??= new System.Collections.Generic.List<Cubemap>()).Add(owned);
+            }
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                    s_OwnedAutoSkyboxReflections.Remove(dead[i]);
             }
         }
 
@@ -1677,7 +1701,7 @@ namespace UnityEngine
         {
             get
             {
-                if (s_PendingAutoSkyboxProbe && !FrameBuilder.InDrawingFrame)
+                if (s_PendingAutoSkyboxProbe && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
                     ResolvePendingAutoSkyboxAmbient();
                 var sh = new SphericalHarmonicsL2();
                 var sky = s_AmbientSky.linear;

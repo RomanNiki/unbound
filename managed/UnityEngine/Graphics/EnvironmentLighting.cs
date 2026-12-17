@@ -179,6 +179,10 @@ namespace UnityEngine
         internal static bool SkyIsGammaEncoded => QualitySettings.activeColorSpace == ColorSpace.Gamma;
 
         internal static Camera s_SkyCamera;
+        /// <summary>True while <see cref="RenderSky"/> is capturing a skybox face so lighting
+        /// global reads during capture cannot re-entrantly launch a nested sky capture on the same
+        /// <see cref="s_SkyCamera"/>.</summary>
+        internal static bool InSkyRender;
         /// <summary>The capture's targets by size: the ambient probe's and realtime GI's.</summary>
         static readonly Dictionary<int, RenderTexture> s_SkyTargets = new Dictionary<int, RenderTexture>();
 
@@ -192,19 +196,28 @@ namespace UnityEngine
             if (!s_SkyTargets.TryGetValue(n, out var target) || target == null)
                 s_SkyTargets[n] = target = new RenderTexture(n, n, 24, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
                     { hideFlags = HideFlags.HideAndDontSave };
-            camera.targetTexture = target;
-            camera.transform.SetPositionAndRotation(Vector3.zero, QuaternionMath.LookRotation(forward, up));
-            // The engine's own draw of the sky, whatever the render pipeline: a pipeline's
-            // camera would send its events and draw the sky its way (the Editor's ambient probe
-            // and realtime GI environment under the Universal Render Pipeline are the built-in
-            // pipeline's: tests/projects/realtimegi `--pipeline urp` pipeline-sky*).
-            FrameBuilder.EmitLightingGlobals();
-            FrameBuilder.RenderCamera(camera);
-            var previous = RenderTexture.SaveActive();
-            RenderTexture.active = target;
-            readback.ReadPixels(new Rect(0, 0, n, n), 0, 0, false);
-            RenderTexture.RestoreActiveAndBind(previous);
-            camera.targetTexture = null;
+            bool prevInSkyRender = InSkyRender;
+            InSkyRender = true;
+            try
+            {
+                camera.targetTexture = target;
+                camera.transform.SetPositionAndRotation(Vector3.zero, QuaternionMath.LookRotation(forward, up));
+                // The engine's own draw of the sky, whatever the render pipeline: a pipeline's
+                // camera would send its events and draw the sky its way (the Editor's ambient probe
+                // and realtime GI environment under the Universal Render Pipeline are the built-in
+                // pipeline's: tests/projects/realtimegi `--pipeline urp` pipeline-sky*).
+                FrameBuilder.EmitLightingGlobals();
+                FrameBuilder.RenderCamera(camera);
+                var previous = RenderTexture.SaveActive();
+                RenderTexture.active = target;
+                readback.ReadPixels(new Rect(0, 0, n, n), 0, 0, false);
+                RenderTexture.RestoreActiveAndBind(previous);
+            }
+            finally
+            {
+                camera.targetTexture = null;
+                InSkyRender = prevInSkyRender;
+            }
         }
 
         /// <summary>Whether the sky can be drawn and read back: false without a graphics device

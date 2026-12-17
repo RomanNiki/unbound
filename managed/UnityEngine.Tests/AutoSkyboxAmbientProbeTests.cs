@@ -327,5 +327,154 @@ namespace Unbound.Tests
                     if (c != null && !c.m_Destroyed) Object.DestroyImmediate(c);
             }
         }
+
+        [Fact]
+        public void DefaultSkyboxReflectionGuardsReentrancyEnvironmentProbeResolutionAndMultiSceneLifecycle()
+        {
+            QualitySettings.s_ColorSpace = ColorSpace.Linear;
+            SupportedRenderingFeatures.active.ambientProbeBaking = true;
+            SupportedRenderingFeatures.active.defaultReflectionProbeBaking = true;
+            ProjectInfo.IsAndroidPlayer = true;
+
+            var sceneA = SceneManager.CreateScene("AutoReflSceneA");
+            var dataA = sceneA.Data;
+            dataA.Path = "Assets/AutoReflSceneA.unity";
+            var sceneB = SceneManager.CreateScene("AutoReflSceneB");
+            var dataB = sceneB.Data;
+            dataB.Path = "Assets/AutoReflSceneB.unity";
+            SceneManager.SetActiveScene(sceneA);
+
+            var created = new List<Cubemap>();
+            var sizes = new List<int>();
+            RenderSettings.s_BakeAutoSkyboxReflectionForTests = (size, _) =>
+            {
+                sizes.Add(size);
+                var cube = new Cubemap(size, TextureFormat.RGBAHalf, true) { name = $"ReflectionProbe-{sizes.Count}" };
+                created.Add(cube);
+                return cube;
+            };
+            bool prevDrawing = FrameBuilder.InDrawingFrame;
+            bool prevSkyRender = DynamicGI.InSkyRender;
+            try
+            {
+                // 1. InDrawingFrame and DynamicGI.InSkyRender both suppress re-entrant auto-bake.
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 30);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                FrameBuilder.InDrawingFrame = true;
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Empty(sizes);
+                FrameBuilder.InDrawingFrame = false;
+
+                DynamicGI.InSkyRender = true;
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Empty(sizes);
+                DynamicGI.InSkyRender = false;
+
+                // 2. SetEnvironmentProbe (DynamicGI.UpdateEnvironment) clears pending ambient probe
+                //    but MUST NOT cancel pending default skybox reflection baking.
+                RenderSettings.SetEnvironmentProbe(new SphericalHarmonicsL2());
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // 3. Non-POT and clamped resolutions (30 -> 32, 0 -> 128, 4 -> 16, 4096 -> 2048)
+                //    resolve and invalidate cache key when resolution changes.
+                var cube32 = ReflectionProbe.defaultTexture;
+                Assert.Equal(32, sizes[0]);
+                Assert.Same(created[0], cube32);
+
+                ApplySceneLighting(dataA, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 0);
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(128, sizes[1]);
+
+                ApplySceneLighting(dataA, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 4);
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(16, sizes[2]);
+
+                ApplySceneLighting(dataA, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 4096);
+                var cubeHigh = ReflectionProbe.defaultTexture;
+                Assert.Equal(2048, sizes[3]);
+                Assert.Same(created[3], cubeHigh);
+
+                // 4. Destroying s_BakedReflection falls back cleanly to ReflectionProbe.Black instead of returning a destroyed object.
+                Object.DestroyImmediate(created[3]);
+                Assert.Null(RenderSettings.defaultReflection);
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+
+                // 5. Shared cached cubemap across Scene A and additive Scene B survives Scene A unload + ClearDomainState,
+                //    and distinct owned cubemap from an unloaded scene is pruned without leaking.
+                ApplySceneLighting(dataA, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 64);
+                var sharedCube = (Cubemap)ReflectionProbe.defaultTexture;
+                Assert.False(sharedCube.m_Destroyed);
+
+                SceneManager.SetActiveScene(sceneB);
+                ApplySceneLighting(dataB, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 64);
+                Assert.Same(sharedCube, ReflectionProbe.defaultTexture);
+
+                // Make Scene A active again with a distinct resolution (32) so Scene B holds sharedCube while Scene A holds distinctCube.
+                SceneManager.SetActiveScene(sceneA);
+                ApplySceneLighting(dataA, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 32);
+                var distinctCube = (Cubemap)ReflectionProbe.defaultTexture;
+                Assert.NotSame(sharedCube, distinctCube);
+                Assert.False(sharedCube.m_Destroyed);
+
+                // Unload Scene A (active) and run ClearDomainState: distinctCube is destroyed, sharedCube survives for Scene B!
+                RealtimeGI.SceneUnloaded(dataA.Handle.Value);
+                SceneManagerInternal.Close(dataA, remove: true);
+                RenderSettings.ClearDomainState();
+                Assert.True(distinctCube.m_Destroyed);
+                Assert.False(sharedCube.m_Destroyed);
+
+                // Switch active to Scene B -> still reflects live sharedCube; unloading Scene B + ClearDomainState destroys sharedCube.
+                SceneManager.SetActiveScene(sceneB);
+                Assert.Same(sharedCube, ReflectionProbe.defaultTexture);
+                RealtimeGI.SceneUnloaded(dataB.Handle.Value);
+                SceneManagerInternal.Close(dataB, remove: true);
+                RenderSettings.ClearDomainState();
+                Assert.True(sharedCube.m_Destroyed);
+            }
+            finally
+            {
+                FrameBuilder.InDrawingFrame = prevDrawing;
+                DynamicGI.InSkyRender = prevSkyRender;
+                RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
+                if (dataA.IsLoaded)
+                {
+                    RealtimeGI.SceneUnloaded(dataA.Handle.Value);
+                    SceneManagerInternal.Close(dataA, remove: true);
+                }
+                if (dataB.IsLoaded)
+                {
+                    RealtimeGI.SceneUnloaded(dataB.Handle.Value);
+                    SceneManagerInternal.Close(dataB, remove: true);
+                }
+                RenderSettings.ClearDomainState();
+                foreach (var c in created)
+                    if (c != null && !c.m_Destroyed) Object.DestroyImmediate(c);
+            }
+        }
     }
 }

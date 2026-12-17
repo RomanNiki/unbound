@@ -4030,24 +4030,12 @@ impl Image {
     /// LinearToGammaSpace (the sRGB curve, values above 1 raised to 1/2.2). Measured on the
     /// 6000.0 Editor: an EXR cubemap's 0.18, 0.10 and 1.19 import as 0.46, 0.35 and 1.08.
     fn linear_to_gamma(&mut self) {
-        fn encode(v: f32) -> f32 {
-            if v <= 0.0 {
-                0.0
-            } else if v <= 0.0031308 {
-                v * 12.92
-            } else if v < 1.0 {
-                1.055 * v.powf(0.416_666_67) - 0.055
-            } else if v == 1.0 {
-                1.0
-            } else {
-                v.powf(0.454_545_45)
-            }
-        }
         for texel in self.data.chunks_exact_mut(16) {
             for c in 0..3 {
                 let at = c * 4;
                 let v = f32::from_le_bytes(texel[at..at + 4].try_into().unwrap());
-                texel[at..at + 4].copy_from_slice(&encode(v).to_le_bytes());
+                let encoded = unbound_bundle::specular::linear_to_gamma_channel(v);
+                texel[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
             }
         }
     }

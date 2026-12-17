@@ -800,7 +800,11 @@ mod tests {
     fn default_reflection_rgba16f_supports_linear_and_gamma_encoding() {
         let size = 4u32;
         let texels = (size * size) as usize;
-        let faces = vec![0.25f32; 6 * texels * 3];
+        // Exercise linear toe (<= 0.0031308), mid-tone (0.25), and HDR (> 1.0) in R, G, B.
+        let mut faces = Vec::with_capacity(6 * texels * 3);
+        for _ in 0..6 * texels {
+            faces.extend_from_slice(&[0.002f32, 0.25f32, 2.0f32]);
+        }
         let (lin_levels, lin_bytes) =
             convolve_default_reflection_rgba16f(size, &faces, false).unwrap();
         let (gam_levels, gam_bytes) =
@@ -809,20 +813,42 @@ mod tests {
         assert_eq!(gam_levels, 3);
         assert_eq!(lin_bytes.len(), 6 * (16 + 4 + 1) * 8);
         assert_eq!(gam_bytes.len(), lin_bytes.len());
-        let decode_first = |buf: &[u8]| -> [f32; 4] {
+        let decode_at = |buf: &[u8], offset: usize| -> [f32; 4] {
             std::array::from_fn(|c| {
-                crate::astc_hdr::f16_to_f32(u16::from_le_bytes([buf[c * 2], buf[c * 2 + 1]]))
+                crate::astc_hdr::f16_to_f32(u16::from_le_bytes([
+                    buf[offset + c * 2],
+                    buf[offset + c * 2 + 1],
+                ]))
             })
         };
-        let lin0 = decode_first(&lin_bytes);
-        let gam0 = decode_first(&gam_bytes);
-        assert!((lin0[0] - 0.25).abs() < 1e-3 && (lin0[3] - 1.0).abs() < 1e-3);
-        let want_gam = linear_to_gamma_channel(0.25);
-        assert!(
-            (gam0[0] - want_gam).abs() < 2e-3 && (gam0[3] - 1.0).abs() < 1e-3,
-            "gam0={gam0:?} want={want_gam}"
-        );
-        // Reject non-power-of-two and wrong buffer lengths.
+        let want_r = linear_to_gamma_channel(0.002);
+        let want_g = linear_to_gamma_channel(0.25);
+        let want_b = linear_to_gamma_channel(2.0);
+        // Verify mip 0, mip 1, and mip 2 (1x1) all carry exact linear vs gamma encoding.
+        for (mip_name, offset) in [("mip0", 0usize), ("mip1", 6 * 16 * 8), ("mip2", 6 * 20 * 8)] {
+            let lin = decode_at(&lin_bytes, offset);
+            let gam = decode_at(&gam_bytes, offset);
+            assert!(
+                (lin[0] - 0.002).abs() < 1e-4
+                    && (lin[1] - 0.25).abs() < 1e-3
+                    && (lin[2] - 2.0).abs() < 5e-3
+                    && (lin[3] - 1.0).abs() < 1e-3,
+                "{mip_name}: lin={lin:?}"
+            );
+            assert!(
+                (gam[0] - want_r).abs() < 1e-3
+                    && (gam[1] - want_g).abs() < 2e-3
+                    && (gam[2] - want_b).abs() < 5e-3
+                    && (gam[3] - 1.0).abs() < 1e-3,
+                "{mip_name}: gam={gam:?} want=({want_r},{want_g},{want_b})"
+            );
+        }
+        // Negative/zero channels clamp cleanly to 0.0 in linear_to_gamma_channel.
+        assert_eq!(linear_to_gamma_channel(-0.5), 0.0);
+        assert_eq!(linear_to_gamma_channel(0.0), 0.0);
+        assert_eq!(linear_to_gamma_channel(1.0), 1.0);
+        // Reject zero, non-power-of-two, and wrong buffer lengths.
+        assert!(convolve_default_reflection_rgba16f(0, &[], false).is_err());
         assert!(convolve_default_reflection_rgba16f(3, &faces, false).is_err());
         assert!(convolve_default_reflection_rgba16f(4, &faces[..12], false).is_err());
     }

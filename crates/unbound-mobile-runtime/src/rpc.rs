@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -121,9 +122,9 @@ enum MobileBlobField {
 }
 
 impl MobileBlobField {
-    fn resolve(&self, blob: &[u8]) -> Result<Vec<u8>> {
+    fn resolve<'a>(&self, blob: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         match self {
-            Self::Base64(encoded) => crate::bundles::decode_base64(encoded),
+            Self::Base64(encoded) => Ok(Cow::Owned(crate::bundles::decode_base64(encoded)?)),
             Self::Slice { offset, len } => {
                 let end = offset
                     .checked_add(*len)
@@ -134,7 +135,7 @@ impl MobileBlobField {
                         blob.len()
                     );
                 }
-                Ok(blob[*offset..end].to_vec())
+                Ok(Cow::Borrowed(&blob[*offset..end]))
             }
         }
     }
