@@ -160,6 +160,7 @@ namespace Unbound.Runtime
                     case VFXValueType.Texture3D:
                     case VFXValueType.TextureCube:
                     case VFXValueType.TextureCubeArray:
+                    case VFXValueType.CameraBuffer:
                     {
                         object value = values.GetObject(expression);
                         if (m_Set[i] && ReferenceEquals(m_LastObject[i], value)) break;
@@ -168,8 +169,6 @@ namespace Unbound.Runtime
                         else m_Block.Remove(name);
                         break;
                     }
-                    // Values of other types (a boolean, a curve, a camera's buffer) are not set: not
-                    // measured.
                     default: continue;
                 }
                 m_Set[i] = true;

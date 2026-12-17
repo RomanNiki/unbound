@@ -169,9 +169,6 @@ namespace UnityEngine.VFX
                 }
             }
             if (data.UnplacedBake) return "a curve or gradient baked among the expressions of a spawn event";
-            // What the programs read in them is not measured (the effects still ask for them).
-            foreach (var op in data.Operations)
-                if (op == VFXExpressionOperation.GetBufferFromMainCamera) return "the main camera's buffers read by its programs";
             for (int i = 0; i < data.Systems.Length; i++)
             {
                 var system = data.Systems[i];

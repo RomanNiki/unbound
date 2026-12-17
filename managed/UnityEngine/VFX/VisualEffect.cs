@@ -168,7 +168,7 @@ namespace UnityEngine.VFX
         internal void RecreateData()
         {
             if (m_Asset == null) return;
-            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RecreateData");
+            AssetRebuilt();
         }
 
         internal void RegisterForProfiling()

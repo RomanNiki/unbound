@@ -114,7 +114,8 @@ namespace UnityEngine.Tests
                 Assert.Empty(list);
                 Assert.Contains(capture.Messages, m => m.Contains("VFXManager.GetBatchedEffectInfos", StringComparison.Ordinal));
 
-                // Bound-asset VisualEffect profiling, RecreateData, and marker queries emit loud Stubs.NotImplemented.
+                // Bound-asset VisualEffect profiling and marker queries emit loud Stubs.NotImplemented;
+                // RecreateData is implemented and emits no stub warning.
                 capture.Messages.Clear();
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.IsRegisteredForProfiling");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.RegisterForProfiling");
@@ -136,7 +137,7 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.IsRegisteredForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RegisterForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.UnregisterForProfiling", StringComparison.Ordinal));
-                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RecreateData", StringComparison.Ordinal));
+                Assert.DoesNotContain(capture.Messages, m => m.Contains("VisualEffect.RecreateData", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUEffectMarkerName", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUSystemMarkerName", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetGPUTaskMarkerName", StringComparison.Ordinal));

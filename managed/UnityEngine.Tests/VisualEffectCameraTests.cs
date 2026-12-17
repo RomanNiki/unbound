@@ -59,16 +59,16 @@ namespace UnityEngine.Tests
             var camera = CameraSheet();
             Assert.True(camera.ReadsMainCamera);
             Assert.Equal(VFXCameraBufferTypes.Depth | VFXCameraBufferTypes.Color, camera.CameraBuffers);
-            // A graph whose programs read the buffers does not run yet (it still asks for them).
-            Assert.Equal("the main camera's buffers read by its programs", VisualEffect.Unsupported(camera));
+            // Graphs reading main camera buffers are supported and simulate normally.
+            Assert.Null(VisualEffect.Unsupported(camera));
             var lens = Data(new[] { Op(VFXExpressionOperation.ExtractFOVFromMainCamera) }, Array.Empty<VFXExpressionValueContainerDesc>());
             Assert.True(lens.ReadsMainCamera);
             Assert.Null(VisualEffect.Unsupported(lens));
             Assert.Equal(VFXCameraBufferTypes.None, lens.CameraBuffers);
-            // Among the expressions of a spawn event, a buffer is refused all the same.
+            // Main camera buffers inside spawn-event expressions are also supported.
             var perEvent = Data(new[] { Value(VFXValueType.Float) }, new[] { Constant(0, 1f) },
                 perSpawnEvent: new[] { Op(VFXExpressionOperation.GetBufferFromMainCamera, -1, -1, -1, (int)VFXCameraBufferTypes.Depth) });
-            Assert.Equal("the main camera's buffers read by its programs", VisualEffect.Unsupported(perEvent));
+            Assert.Null(VisualEffect.Unsupported(perEvent));
         }
 
         [Fact]
@@ -184,6 +184,73 @@ namespace UnityEngine.Tests
                 VFXManager.UpdateMainCamera();
             }
             Assert.Null(VFXManager.MainCamera);
+        }
+
+        [Fact]
+        public void EffectReadingMainCameraBuffersSimulatesAndRecreatesData()
+        {
+            var eye = new GameObject("main-sim") { tag = "MainCamera" };
+            var main = eye.AddComponent<Camera>();
+            main.targetTexture = new RenderTexture(32, 32, 24);
+            var depth = new RenderTexture(32, 32, 0);
+            var normal = new RenderTexture(32, 32, 0);
+
+            var data = Data(
+                new[]
+                {
+                    Value(VFXValueType.Float),
+                    Op(VFXExpressionOperation.GetBufferFromMainCamera, -1, -1, -1, (int)VFXCameraBufferTypes.Depth),
+                    Op(VFXExpressionOperation.GetBufferFromMainCamera, -1, -1, -1, (int)VFXCameraBufferTypes.Normal),
+                },
+                new[] { Constant(0, 5f) },
+                exposed: new[] { new VFXExposedMapping { mapping = new VFXMapping("Rate", 0) } },
+                spawners: 1,
+                systems: new[]
+                {
+                    new VFXEditorSystemDesc
+                    {
+                        type = VFXSystemType.Spawner,
+                        name = "Spawn",
+                        layer = uint.MaxValue,
+                        buffers = new[] { new VFXMapping("spawner_output", 1) },
+                        tasks = new[] { new VFXEditorTaskDesc { type = VFXTaskType.ConstantRateSpawner, values = new[] { new VFXMapping("Rate", 0) } } },
+                    },
+                });
+            var asset = VisualEffectAsset.Create();
+            asset.m_Data = data;
+            var go = new GameObject("vfx-cam-sim");
+            var effect = go.AddComponent<VisualEffect>();
+            try
+            {
+                effect.visualEffectAsset = asset;
+                effect.SetFloat("Rate", 12f);
+                VFXManager.UpdateMainCamera();
+                Assert.Equal(VFXCameraBufferTypes.Depth | VFXCameraBufferTypes.Normal, VFXManager.IsCameraBufferNeeded(main));
+
+                VFXManager.SetCameraBuffer(main, VFXCameraBufferTypes.Depth, depth, 0, 0, 32, 32);
+                VFXManager.SetCameraBuffer(main, VFXCameraBufferTypes.Normal, normal, 0, 0, 32, 32);
+                VFXManager.UpdateMainCamera();
+
+                effect.Simulate(0.1f, 2);
+                effect.UpdateEffect(Thirtieth);
+                Assert.True(effect.time > 0f);
+                Assert.Same(depth, effect.Values.GetObject(1));
+                Assert.Same(normal, effect.Values.GetObject(2));
+
+                // RecreateData resets runtime simulation time and preserves property overrides.
+                effect.RecreateData();
+                Assert.Equal(0f, effect.time);
+                Assert.Equal(12f, effect.GetFloat("Rate"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(eye);
+                Object.DestroyImmediate(depth);
+                Object.DestroyImmediate(normal);
+                Object.DestroyImmediate(asset);
+                VFXManager.UpdateMainCamera();
+            }
         }
     }
 }
