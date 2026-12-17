@@ -428,7 +428,7 @@ namespace UnityEngine.TextCore.Text
 
         public TextColorGradient(Color color)
         {
-            colorMode = ColorGradientMode.Single;
+            colorMode = k_DefaultColorMode;
             topLeft = color;
             topRight = color;
             bottomLeft = color;
