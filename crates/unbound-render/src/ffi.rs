@@ -6,8 +6,8 @@ use crate::{
     backend::GpuBackend,
     commands,
     protocol::{
-        ExternalTextureInfo, MaterialPacket, MeshPacket, RenderBackend, TexturePacket,
-        TextureReadOptions, handle, owned,
+        AsyncReadbackPoll, ExternalTextureInfo, MaterialPacket, MeshPacket, RenderBackend,
+        SubMeshPacket, TexturePacket, TextureReadOptions, Vector3, Vector4, handle, owned,
     },
 };
 
@@ -15,7 +15,9 @@ pub use crate::protocol::submit_direct_world_stream;
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+use unbound_shaders::bundle::PrecompiledShaderIndex;
 
 pub const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
 pub const SUBMIT_FLAG_HAS_PLUGIN: u32 = 1 << 1;
@@ -241,6 +243,438 @@ pub fn read_texture(
 
 pub fn read_buffer(backend: &GpuBackend, buffer: u64, offset: i64, size: i64) -> Option<Vec<u8>> {
     backend.read_buffer(buffer, offset.max(0) as u64, size.max(0) as u64)
+}
+
+pub fn read_buffer_async(backend: &GpuBackend, buffer: u64, offset: i64, size: i64) -> u64 {
+    backend.read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn read_texture_async(
+    backend: &GpuBackend,
+    texture: u64,
+    mip: i32,
+    layer: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: i32,
+) -> u64 {
+    if mip < 0 || layer < 0 || handle::plain(texture, "read_texture_async").is_err() {
+        return 0;
+    }
+    backend.read_texture_async(
+        texture,
+        mip as u32,
+        layer as u32,
+        [x, y, width, height],
+        TextureReadOptions {
+            float: flags & 1 != 0,
+            current_attachment: flags & 2 != 0,
+            unorm16_reciprocal: flags & 4 != 0,
+        },
+    )
+}
+
+pub fn poll_async_readbacks(backend: &GpuBackend) {
+    backend.poll_async_readbacks();
+}
+
+pub fn try_take_async_readback(backend: &GpuBackend, id: u64) -> AsyncReadbackPoll {
+    if id == 0 {
+        return AsyncReadbackPoll::Error;
+    }
+    backend.try_take_async_readback(id)
+}
+
+pub fn wait_async_readback(backend: &GpuBackend, id: u64) -> Option<Vec<u8>> {
+    if id == 0 {
+        return None;
+    }
+    backend.wait_async_readback(id)
+}
+
+pub fn cancel_async_readback(backend: &GpuBackend, id: u64) {
+    if id != 0 {
+        backend.cancel_async_readback(id);
+    }
+}
+
+pub fn gpu_submitted_frame_id(backend: &GpuBackend) -> u64 {
+    backend.gpu_submitted_frame_id()
+}
+
+pub fn gpu_frame_time_ns(backend: &GpuBackend, gpu_frame_id: u64) -> u64 {
+    backend.gpu_frame_time_ns(gpu_frame_id)
+}
+
+pub fn graphics_fence_completed(backend: &GpuBackend) -> u64 {
+    backend.graphics_fence_completed()
+}
+
+/// Builds and uploads queued particle meshes across `unbound-jobs` workers into `backend`.
+///
+/// # Safety
+/// `request` must point to a valid `NativeParticleMeshBatchRequest` or be null.
+pub unsafe fn build_and_upload_particle_meshes_batch(
+    backend: &GpuBackend,
+    request: *const c_void,
+) -> u32 {
+    unsafe { crate::protocol::build_and_upload_particle_meshes_batch(backend, request) }
+}
+
+/// Merges contiguous compatible 2D sprite meshes into pooled SoA vertex/index buffers and uploads
+/// them into `backend`.
+///
+/// # Safety
+/// `items_ptr` must point to `item_count` `NativeSpriteBatchItem`s and `out_chunks_ptr` must
+/// point to `max_chunks` writable `NativeSpriteBatchChunk`s.
+pub unsafe fn build_and_upload_sprite_batch(
+    backend: &GpuBackend,
+    items_ptr: *const c_void,
+    item_count: u32,
+    out_chunks_ptr: *mut c_void,
+    max_chunks: u32,
+) -> u32 {
+    if items_ptr.is_null()
+        || out_chunks_ptr.is_null()
+        || item_count == 0
+        || max_chunks == 0
+        || !backend.supports_prepacked_mesh()
+    {
+        return 0;
+    }
+    let items = unsafe {
+        std::slice::from_raw_parts(
+            items_ptr as *const unbound_world::sprite_batch::NativeSpriteBatchItem,
+            item_count as usize,
+        )
+    };
+    let out_chunks = unsafe {
+        std::slice::from_raw_parts_mut(
+            out_chunks_ptr as *mut unbound_world::sprite_batch::NativeSpriteBatchChunk,
+            max_chunks as usize,
+        )
+    };
+    let Ok(cache) = unbound_world::sprite_batch::global_cache().read() else {
+        return 0;
+    };
+    let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() else {
+        return 0;
+    };
+    let mut first_upload: Option<(u64, owned::PrepackedMesh)> = None;
+    let mut extra_uploads: Vec<(u64, owned::PrepackedMesh)> = Vec::new();
+    let count = unbound_world::sprite_batch::build_sprite_batch(
+        &cache,
+        &mut pool,
+        items,
+        out_chunks,
+        |handle, total_verts, total_indices, pack| {
+            let mut prepacked = owned::alloc_prepacked_mesh(total_verts, total_indices);
+            debug_assert_eq!(
+                prepacked.sections.total_bytes,
+                unbound_world::sprite_batch::SoaSections::of(total_verts).total_bytes
+            );
+            prepacked.all_positions_zero =
+                pack(&mut prepacked.vertex_bytes, &mut prepacked.indices);
+            prepacked.index_count = prepacked.indices.len() as u32;
+            if let Some(first) = first_upload.take() {
+                if extra_uploads.is_empty() {
+                    extra_uploads.reserve(4);
+                }
+                extra_uploads.push(first);
+                extra_uploads.push((handle, prepacked));
+            } else if extra_uploads.is_empty() {
+                first_upload = Some((handle, prepacked));
+            } else {
+                extra_uploads.push((handle, prepacked));
+            }
+        },
+    );
+    drop(pool);
+    drop(cache);
+    if let Some((h, m)) = first_upload {
+        backend.upload_mesh_prepacked(h, m);
+    } else if !extra_uploads.is_empty() {
+        backend.upload_meshes_prepacked_batch(extra_uploads);
+    }
+    count as u32
+}
+
+/// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU meshes.
+pub fn sprite_batch_end_frame(backend: &GpuBackend, release_all: bool) {
+    let mut retired = Vec::new();
+    if let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() {
+        if release_all {
+            pool.release_all(&mut retired);
+        } else {
+            pool.end_frame(&mut retired);
+        }
+    }
+    if release_all && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+        cache.clear();
+    }
+    for handle in retired {
+        backend.release_mesh(handle);
+    }
+}
+
+/// Converts a `.umesh` mesh JSON payload directly into an [`owned::Mesh`] matching desktop
+/// `model_mesh_owned` (including UNorm8 vertex-color quantization and dropped mismatched channels).
+pub fn parse_umesh_json_to_owned_mesh(
+    json_bytes: &[u8],
+    decode_base64: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<owned::Mesh> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UmeshMeshJson {
+        #[serde(default)]
+        positions: String,
+        #[serde(default)]
+        normals: String,
+        #[serde(default)]
+        tangents: String,
+        #[serde(default)]
+        colors: String,
+        #[serde(default)]
+        uvs: Vec<String>,
+        #[serde(default)]
+        submeshes: Vec<String>,
+    }
+
+    fn quantize_color_channel(v: f32) -> f32 {
+        let clamped = if v < 0.0 {
+            0.0
+        } else if v > 1.0 {
+            1.0
+        } else {
+            v
+        };
+        let byte = (f64::from(clamped * 255.0_f32).round_ties_even() as f32) as u8;
+        f32::from(byte) / 255.0_f32
+    }
+
+    let decode_vec3 = |b64: &str| -> Result<Vec<Vector3>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = decode_base64(b64)?;
+        if raw.len() % 12 != 0 {
+            anyhow::bail!(
+                "umesh vec3 channel byte length {} not divisible by 12",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 12;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(12) {
+            out.push(Vector3 {
+                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            });
+        }
+        Ok(out)
+    };
+
+    let decode_vec4 = |b64: &str, quantize: bool| -> Result<Vec<Vector4>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = decode_base64(b64)?;
+        if raw.len() % 16 != 0 {
+            anyhow::bail!(
+                "umesh vec4 channel byte length {} not divisible by 16",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 16;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(16) {
+            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            out.push(if quantize {
+                Vector4 {
+                    x: quantize_color_channel(x),
+                    y: quantize_color_channel(y),
+                    z: quantize_color_channel(z),
+                    w: quantize_color_channel(w),
+                }
+            } else {
+                Vector4 { x, y, z, w }
+            });
+        }
+        Ok(out)
+    };
+
+    let decode_uv = |b64: &str| -> Result<Vec<Vector4>> {
+        if b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw = decode_base64(b64)?;
+        if raw.len() % 8 != 0 {
+            anyhow::bail!(
+                "umesh uv channel byte length {} not divisible by 8",
+                raw.len()
+            );
+        }
+        let count = raw.len() / 8;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(8) {
+            out.push(Vector4 {
+                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                z: 0.0,
+                w: 0.0,
+            });
+        }
+        Ok(out)
+    };
+
+    let parsed: UmeshMeshJson = serde_json::from_slice(json_bytes)?;
+    let positions = decode_vec3(&parsed.positions)?;
+    let n = positions.len();
+    let keep = |len: usize| n > 0 && len == n;
+
+    let normals = {
+        let v = decode_vec3(&parsed.normals)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let tangents = {
+        let v = decode_vec4(&parsed.tangents, false)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let colors = {
+        let v = decode_vec4(&parsed.colors, true)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let mut uv: [Vec<Vector4>; 8] = Default::default();
+    for (ch, slot) in uv.iter_mut().enumerate() {
+        if let Some(b64) = parsed.uvs.get(ch)
+            && !b64.is_empty()
+        {
+            let v = decode_uv(b64)?;
+            if keep(v.len()) {
+                *slot = v;
+            }
+        }
+    }
+
+    let mut indices = Vec::new();
+    let mut submeshes = Vec::with_capacity(parsed.submeshes.len().max(1));
+    if parsed.submeshes.is_empty() {
+        submeshes.push(SubMeshPacket {
+            index_start: 0,
+            index_count: 0,
+            topology: 0,
+            base_vertex: 0,
+        });
+    } else {
+        for b64 in &parsed.submeshes {
+            let start = indices.len() as i32;
+            let raw = if b64.is_empty() {
+                Vec::new()
+            } else {
+                decode_base64(b64)?
+            };
+            if raw.len() % 4 != 0 {
+                anyhow::bail!(
+                    "umesh submesh index byte length {} not divisible by 4",
+                    raw.len()
+                );
+            }
+            let count = raw.len() / 4;
+            indices.reserve(count);
+            for chunk in raw.chunks_exact(4) {
+                indices.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            submeshes.push(SubMeshPacket {
+                index_start: start,
+                index_count: count as i32,
+                topology: 0,
+                base_vertex: 0,
+            });
+        }
+    }
+
+    Ok(owned::Mesh {
+        positions,
+        normals,
+        tangents,
+        colors,
+        uv,
+        indices,
+        submeshes,
+    })
+}
+
+/// Handles precompiled shader/compute metadata RPCs (`shader-declarations`, `compute-declarations`,
+/// and `compute-kernel-threads` fallback) directly against a loaded [`PrecompiledShaderIndex`].
+pub fn handle_precompiled_declarations_call(
+    index: Option<&PrecompiledShaderIndex>,
+    method: &str,
+    request: &str,
+) -> Option<Result<String>> {
+    match method {
+        "shader-declarations" => Some((|| {
+            #[derive(Deserialize)]
+            struct Req {
+                name: String,
+            }
+            let r: Req = serde_json::from_str(request)?;
+            Ok(match index {
+                Some(idx) => idx.shader_declarations_json(&r.name),
+                None => serde_json::json!({
+                    "found": false,
+                    "subshaders_known": false,
+                    "keywords_known": false,
+                })
+                .to_string(),
+            })
+        })()),
+        "compute-declarations" => Some((|| {
+            #[derive(Deserialize)]
+            struct Req {
+                file: String,
+            }
+            let r: Req = serde_json::from_str(request)?;
+            Ok(match index {
+                Some(idx) => idx.compute_declarations_json(&r.file),
+                None => serde_json::json!({
+                    "found": false,
+                    "keywords_known": false,
+                })
+                .to_string(),
+            })
+        })()),
+        "compute-kernel-threads" => {
+            let idx = index?;
+            Some((|| {
+                #[derive(Deserialize)]
+                struct Req {
+                    file: String,
+                    kernel: String,
+                    #[serde(default)]
+                    keywords: Vec<String>,
+                }
+                let r: Req = serde_json::from_str(request)?;
+                let [x, y, z] = idx
+                    .compute_kernel_threads(&r.file, &r.kernel, &r.keywords)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "precompiled compute kernel '{}' not found in '{}'",
+                            r.kernel,
+                            r.file
+                        )
+                    })?;
+                Ok(serde_json::json!({ "x": x, "y": y, "z": z }).to_string())
+            })())
+        }
+        _ => None,
+    }
 }
 
 /// Handles rendering-related `Native.Call` JSON RPCs directly against `backend`.

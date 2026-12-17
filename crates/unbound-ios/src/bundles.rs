@@ -19,14 +19,55 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
             let models_dir = data_dir.join("unbound/assets/models");
             unbound_mobile_runtime::bundles::model_mesh_request(request, &models_dir)
         }
-        "model-messages" => Ok("{\"errors\":[]}".to_string()),
-        "upload-model-mesh" => Ok("false".to_string()),
+        "upload-model-mesh" => {
+            #[derive(serde::Deserialize)]
+            struct UploadModelMeshReq {
+                handle: u64,
+                guid: String,
+                #[serde(default)]
+                index: usize,
+            }
+            let models_dir = data_dir.join("unbound/assets/models");
+            let uploaded = serde_json::from_str::<UploadModelMeshReq>(request)
+                .map_err(anyhow::Error::from)
+                .and_then(|r| {
+                    let mesh_req = serde_json::json!({
+                        "guid": r.guid,
+                        "index": r.index,
+                    })
+                    .to_string();
+                    let mesh_json = unbound_mobile_runtime::bundles::model_mesh_request(
+                        &mesh_req,
+                        &models_dir,
+                    )?;
+                    let owned = unbound_render::ffi::parse_umesh_json_to_owned_mesh(
+                        mesh_json.as_bytes(),
+                        unbound_mobile_runtime::bundles::decode_base64,
+                    )?;
+                    crate::unified_render::upload_imported_mesh(r.handle, owned);
+                    Ok(())
+                });
+            match uploaded {
+                Ok(()) => Ok("{}".to_string()),
+                Err(err) => {
+                    crate::ios_log_error(&format!("upload-model-mesh fallback ({err:#})"));
+                    Ok("false".to_string())
+                }
+            }
+        }
         "lighting-data" => unbound_mobile_runtime::lighting::lighting_data_request(
             request,
             crate::resources::resolve_asset_raw_guid,
         ),
-        "realtime-gi-load" => Ok("null".to_string()),
-        _ => Ok("{}".to_string()),
+        other => {
+            if let Some(common_res) =
+                unbound_mobile_runtime::rpc::handle_common_mobile_call(other, request)
+            {
+                return common_res;
+            }
+            crate::ios_log_error(&format!("unsupported iOS native RPC method: {other}"));
+            anyhow::bail!("unsupported iOS native RPC method: {other}")
+        }
     }
 }
 
@@ -84,7 +125,55 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert!(val.is_object());
         assert_eq!(val["errors"].as_array().map(Vec::len), Some(0));
+        assert_eq!(val["warnings"].as_array().map(Vec::len), Some(0));
         assert!(handle_native_call("model-mesh", r#"{"guid":"../etc/passwd","index":0}"#).is_err());
         assert!(handle_native_call("model-mesh", r#"{"guid":"","index":0}"#).is_err());
+    }
+
+    #[test]
+    fn unknown_ios_rpc_fails_explicitly_and_clipboard_and_upload_model_mesh_work() {
+        let err = handle_native_call("nonexistent-ios-rpc", "{}").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported iOS native RPC"),
+            "unexpected error: {err:#}"
+        );
+
+        handle_native_call("clipboard-set", r#"{"text":"ios-clip"}"#).unwrap();
+        let clip: serde_json::Value =
+            serde_json::from_str(&handle_native_call("clipboard-get", "{}").unwrap()).unwrap();
+        assert_eq!(clip["text"], "ios-clip");
+
+        // Valid .umesh upload returns "{}" instead of hardcoded "false".
+        let _guard = crate::resources::TEST_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("unbound-ios-umesh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models_dir = dir.join("unbound/assets/models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let guid = "1234567890abcdef1234567890abcdef";
+        let pos: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let idx: Vec<u8> = [0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mesh_json = serde_json::json!({
+            "positions": unbound_mobile_runtime::bundles::base64_encode(&pos),
+            "submeshes": [unbound_mobile_runtime::bundles::base64_encode(&idx)],
+        })
+        .to_string();
+        let umesh_bytes =
+            unbound_bundle::umesh::encode(100000, &[0u8; 4], &[mesh_json.into_bytes()]).unwrap();
+        std::fs::write(models_dir.join(format!("{guid}.umesh")), umesh_bytes).unwrap();
+        crate::resources::load_from_data_dir(&dir, "6000.0.71f1");
+
+        let uploaded = handle_native_call(
+            "upload-model-mesh",
+            &serde_json::json!({ "handle": 7, "guid": guid, "index": 0 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(uploaded, "{}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

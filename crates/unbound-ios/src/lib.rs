@@ -707,6 +707,217 @@ pub unsafe extern "C" fn unbound_ios_call(
     }
 }
 
+/// Handles a binary `Native.CallBinary` request (`bundle-open`) on iOS without Base64 overhead.
+///
+/// # Safety
+/// Input pointers must be readable for their lengths; `out_json` and `out_blob` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_call_binary(
+    method: *const u8,
+    method_len: i32,
+    req: *const u8,
+    req_len: i32,
+    blob: *const u8,
+    blob_len: i64,
+    out_json: *mut NativeBuffer,
+    out_blob: *mut NativeBuffer,
+) -> i32 {
+    if out_json.is_null() || out_blob.is_null() {
+        return 1;
+    }
+    unsafe {
+        *out_json = NativeBuffer::empty();
+        *out_blob = NativeBuffer::empty();
+    }
+    if method.is_null() || method_len <= 0 {
+        unsafe { *out_json = NativeBuffer::from_vec(b"empty binary method".to_vec()) };
+        return 1;
+    }
+    let method_str =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(method, method_len as usize) });
+    let req_str = if !req.is_null() && req_len > 0 {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(req, req_len as usize) })
+            .into_owned()
+    } else {
+        String::new()
+    };
+    let blob_slice: &[u8] = if !blob.is_null() && blob_len > 0 {
+        unsafe { std::slice::from_raw_parts(blob, blob_len as usize) }
+    } else {
+        &[]
+    };
+
+    match method_str.as_ref() {
+        "bundle-open" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                #[serde(default)]
+                crc: u32,
+                #[serde(default)]
+                report_crc: bool,
+            }
+            let parsed: Req = match serde_json::from_str(&req_str) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("bundle-open invalid request: {err}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    return 1;
+                }
+            };
+            let opened =
+                unbound_mobile_runtime::bundles::open_owned(blob_slice.to_vec(), parsed.crc);
+            let reply = match opened {
+                Ok(ok) => Ok(ok),
+                Err(err) if parsed.report_crc => {
+                    match err.downcast_ref::<unbound_bundle::bundle::CrcMismatch>() {
+                        Some(m) => Ok(serde_json::json!({
+                            "crcMismatch": { "expected": m.expected, "actual": m.actual }
+                        })
+                        .to_string()),
+                        None => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match reply {
+                Ok(json_str) => {
+                    unsafe { *out_json = NativeBuffer::from_vec(json_str.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        other => {
+            let msg = format!("unsupported iOS binary call '{other}'");
+            ios_log_error(&msg);
+            unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
+        }
+    }
+}
+
+/// Decodes a Unity block-compressed texture level (BC/ETC2/ASTC/DXT) to RGBA8 (`flags == 0`),
+/// HDR RGBA32F (`flags == 1`), or unsigned EAC16 normalized RGBA32F (`flags == 2`) via binary FFI.
+///
+/// # Safety
+/// `blocks` must point to `blocks_len` readable bytes and `out_buf` must be a valid writable slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_texture_decode_blocks(
+    format: i32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    blocks: *const u8,
+    blocks_len: i64,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 1;
+    }
+    unsafe { *out_buf = NativeBuffer::empty() };
+    if blocks.is_null() || blocks_len <= 0 {
+        unsafe {
+            *out_buf = NativeBuffer::from_vec(b"invalid block texture decode arguments".to_vec())
+        };
+        return 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(blocks, blocks_len as usize) };
+    match unbound_mobile_runtime::rpc::decode_blocks_binary(
+        format,
+        width,
+        height,
+        flags,
+        slice,
+        resources::measured_eac16(),
+    ) {
+        Ok(decoded) => {
+            unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
+            0
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
+        }
+    }
+}
+
+/// Decodes one texel from a single compressed texture block (`NativeApi.DecodeBlockTexel`).
+///
+/// # Safety
+/// `block` must point to one complete compressed block for `format`; `output` must point to 4 `f32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_decode_block_texel(
+    format: i32,
+    block: *const u8,
+    index: u32,
+    output: *mut f32,
+) -> i32 {
+    if block.is_null() || output.is_null() {
+        return 0;
+    }
+    let Some((_, _, block_bytes)) = unbound_mobile_runtime::rpc::unity_block_geometry(format)
+    else {
+        return 0;
+    };
+    let slice = unsafe { std::slice::from_raw_parts(block, block_bytes) };
+    let Some(pixel) =
+        unbound_mobile_runtime::rpc::decode_block_texel(format, slice, index as usize)
+    else {
+        return 0;
+    };
+    unsafe { std::slice::from_raw_parts_mut(output, 4) }.copy_from_slice(&pixel);
+    1
+}
+
+/// Encodes Unity bottom-up RGBA8 or RGBA32F pixels (`0` PNG, `2` TGA) for `NativeApi.ImageEncode`.
+///
+/// # Safety
+/// `pixels` must point to `width * height * (4 or 16)` readable bytes; `out_buf` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_image_encode(
+    encoding: i32,
+    quality: i32,
+    pixels: *const u8,
+    width: i32,
+    height: i32,
+    float: i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    unsafe { *out_buf = NativeBuffer::empty() };
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return 0;
+    }
+    let bpp = if float != 0 { 16usize } else { 4usize };
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(bpp))
+    else {
+        return 0;
+    };
+    let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    let Some(encoded) = unbound_mobile_runtime::rpc::image_encode(
+        encoding,
+        quality,
+        slice,
+        width as u32,
+        height as u32,
+        float != 0,
+    ) else {
+        return 0;
+    };
+    unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+    1
+}
+
 /// Loads `YBinary` encoded documents for `NativeApi.LoadDocuments` (`bundle:*`, `umesh:*`,
 /// `raw:*`, asset GUIDs, scene paths, or `.udoc` files).
 /// Returns `0` on success, or `1` with UTF-8 error text in `out_buf`.
@@ -1150,5 +1361,71 @@ mod tests {
         assert!(messages::drain_unity_messages().is_empty());
 
         managed::shutdown_managed();
+    }
+
+    #[test]
+    fn ios_binary_ffi_decodes_blocks_texel_and_encodes_png_and_rejects_unknown_binary_method() {
+        let mut out_json = NativeBuffer::empty();
+        let mut out_blob = NativeBuffer::empty();
+        let method = "unknown-binary-rpc";
+        let rc = unsafe {
+            unbound_ios_call_binary(
+                method.as_ptr(),
+                method.len() as i32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_json,
+                &mut out_blob,
+            )
+        };
+        assert_eq!(rc, 1);
+        let msg = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                out_json.data,
+                out_json.length as usize,
+            ))
+            .into_owned()
+        };
+        assert!(msg.contains("unsupported iOS binary call"));
+        unsafe {
+            unbound_ios_free_buffer(out_json);
+            unbound_ios_free_buffer(out_blob);
+        }
+
+        // ASTC 4x4 HDR void-extent block (RGBA = 3.0, 1.5, 0.5, 1.0)
+        let mut block = [0u8; 16];
+        block[0] = 0xFC;
+        block[1] = 0xFF;
+        block[2..8].fill(0xFF);
+        for (i, v) in [3.0f32, 1.5, 0.5, 1.0].iter().enumerate() {
+            block[8 + i * 2..10 + i * 2]
+                .copy_from_slice(&unbound_bundle::utex::f32_to_f16(*v).to_le_bytes());
+        }
+        let mut hdr_buf = NativeBuffer::empty();
+        let rc_hdr = unsafe {
+            unbound_ios_texture_decode_blocks(66, 4, 4, 1, block.as_ptr(), 16, &mut hdr_buf)
+        };
+        assert_eq!(rc_hdr, 0);
+        assert_eq!(hdr_buf.length, (4 * 4 * 16) as i64);
+        unsafe { unbound_ios_free_buffer(hdr_buf) };
+
+        let mut texel = [0.0f32; 4];
+        let rc_texel =
+            unsafe { unbound_ios_decode_block_texel(66, block.as_ptr(), 0, texel.as_mut_ptr()) };
+        assert_eq!(rc_texel, 1);
+        assert!((texel[0] - 3.0).abs() < 1e-3);
+
+        // PNG encode round-trip
+        let rgba = [255u8, 0, 0, 255];
+        let mut png_buf = NativeBuffer::empty();
+        let rc_png =
+            unsafe { unbound_ios_image_encode(0, 75, rgba.as_ptr(), 1, 1, 0, &mut png_buf) };
+        assert_eq!(rc_png, 1);
+        let png_bytes =
+            unsafe { std::slice::from_raw_parts(png_buf.data, png_buf.length as usize) };
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        unsafe { unbound_ios_free_buffer(png_buf) };
     }
 }

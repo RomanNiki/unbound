@@ -221,6 +221,12 @@ public static unsafe class AndroidEntry
         int format, uint width, uint height, uint flags,
         byte* blocks, long blocksLen, NativeBuffer* outBuf);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_decode_block_texel", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeDecodeBlockTexel(int format, byte* block, uint index, float* output);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_image_encode", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeImageEncode(int encoding, int quality, byte* pixels, int width, int height, int isFloat, NativeBuffer* outBuf);
+
     [DllImport(Lib, EntryPoint = "unbound_android_load_documents", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeLoadDocuments(byte* path, int length, NativeBuffer* outBuf);
 
@@ -366,6 +372,42 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_read_buffer", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeReadBuffer(ulong buffer, long offset, long size, NativeBuffer* outBuf);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_read_buffer_async", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeReadBufferAsync(ulong buffer, long offset, long size);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_read_texture_async", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeReadTextureAsync(ulong texture, int mip, int layer, int x, int y, int width, int height, int flags);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_poll_async_readbacks", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativePollAsyncReadbacks();
+
+    [DllImport(Lib, EntryPoint = "unbound_android_try_take_async_readback", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeTryTakeAsyncReadback(ulong id, NativeBuffer* outBuf);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_wait_async_readback", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeWaitAsyncReadback(ulong id, NativeBuffer* outBuf);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_cancel_async_readback", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeCancelAsyncReadback(ulong id);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_gpu_submitted_frame_id", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeGpuSubmittedFrameId();
+
+    [DllImport(Lib, EntryPoint = "unbound_android_gpu_frame_time_ns", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeGpuFrameTimeNs(ulong gpuFrameId);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_graphics_fence_completed", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeGraphicsFenceCompleted();
+
+    [DllImport(Lib, EntryPoint = "unbound_android_build_and_upload_particle_meshes_batch", CallingConvention = CallingConvention.Cdecl)]
+    static extern uint NativeBuildAndUploadParticleMeshesBatch(void* request);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_build_and_upload_sprite_batch", CallingConvention = CallingConvention.Cdecl)]
+    static extern uint NativeBuildAndUploadSpriteBatch(void* items, uint itemCount, void* outChunks, uint maxChunks);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_sprite_batch_end_frame", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSpriteBatchEndFrame(int releaseAll);
+
     // ---- UnmanagedCallersOnly trampolines for NativeApi ----
 
     [UnmanagedCallersOnly]
@@ -391,6 +433,14 @@ public static unsafe class AndroidEntry
         int format, uint width, uint height, uint flags,
         byte* blocks, long blocksLen, NativeBuffer* outBuf) =>
         NativeTextureDecodeBlocks(format, width, height, flags, blocks, blocksLen, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int DecodeBlockTexelTrampoline(int format, byte* block, uint index, float* output) =>
+        NativeDecodeBlockTexel(format, block, index, output);
+
+    [UnmanagedCallersOnly]
+    static int ImageEncodeTrampoline(int encoding, int quality, byte* pixels, int width, int height, int isFloat, NativeBuffer* outBuf) =>
+        NativeImageEncode(encoding, quality, pixels, width, height, isFloat, outBuf);
 
     [UnmanagedCallersOnly]
     static int LoadDocumentsTrampoline(byte* path, int length, NativeBuffer* outBuf) =>
@@ -443,6 +493,50 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     static int ReadBufferTrampoline(ulong buffer, long offset, long size, NativeBuffer* outBuf) =>
         NativeReadBuffer(buffer, offset, size, outBuf);
+
+    [UnmanagedCallersOnly]
+    static ulong ReadBufferAsyncTrampoline(ulong buffer, long offset, long size) =>
+        NativeReadBufferAsync(buffer, offset, size);
+
+    [UnmanagedCallersOnly]
+    static ulong ReadTextureAsyncTrampoline(ulong texture, int mip, int layer, int x, int y, int width, int height, int flags) =>
+        NativeReadTextureAsync(texture, mip, layer, x, y, width, height, flags);
+
+    [UnmanagedCallersOnly]
+    static void PollAsyncReadbacksTrampoline() => NativePollAsyncReadbacks();
+
+    [UnmanagedCallersOnly]
+    static int TryTakeAsyncReadbackTrampoline(ulong id, NativeBuffer* outBuf) =>
+        NativeTryTakeAsyncReadback(id, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int WaitAsyncReadbackTrampoline(ulong id, NativeBuffer* outBuf) =>
+        NativeWaitAsyncReadback(id, outBuf);
+
+    [UnmanagedCallersOnly]
+    static void CancelAsyncReadbackTrampoline(ulong id) =>
+        NativeCancelAsyncReadback(id);
+
+    [UnmanagedCallersOnly]
+    static ulong GpuSubmittedFrameIdTrampoline() => NativeGpuSubmittedFrameId();
+
+    [UnmanagedCallersOnly]
+    static ulong GpuFrameTimeNsTrampoline(ulong gpuFrameId) => NativeGpuFrameTimeNs(gpuFrameId);
+
+    [UnmanagedCallersOnly]
+    static ulong GraphicsFenceCompletedTrampoline() => NativeGraphicsFenceCompleted();
+
+    [UnmanagedCallersOnly]
+    static uint BuildAndUploadParticleMeshesBatchTrampoline(void* request) =>
+        NativeBuildAndUploadParticleMeshesBatch(request);
+
+    [UnmanagedCallersOnly]
+    static uint BuildAndUploadSpriteBatchTrampoline(void* items, uint itemCount, void* outChunks, uint maxChunks) =>
+        NativeBuildAndUploadSpriteBatch(items, itemCount, outChunks, maxChunks);
+
+    [UnmanagedCallersOnly]
+    static void SpriteBatchEndFrameTrampoline(int releaseAll) =>
+        NativeSpriteBatchEndFrame(releaseAll);
 
     [UnmanagedCallersOnly]
     static uint GpuShaderCapsTrampoline() => NativeGpuShaderCaps();
@@ -589,6 +683,7 @@ public static unsafe class AndroidEntry
                 Call = &CallTrampoline,
                 CallBinary = &CallBinaryTrampoline,
                 TextureDecodeBlocks = &TextureDecodeBlocksTrampoline,
+                DecodeBlockTexel = &DecodeBlockTexelTrampoline,
                 FreeBuffer = &FreeBufferTrampoline,
                 LoadDocuments = &LoadDocumentsTrampoline,
                 SubmitCommands = &SubmitCommandsTrampoline,
@@ -603,10 +698,23 @@ public static unsafe class AndroidEntry
                 ReadPixels = &ReadPixelsTrampoline,
                 ReadTexture = &ReadTextureTrampoline,
                 ReadBuffer = &ReadBufferTrampoline,
+                ReadBufferAsync = &ReadBufferAsyncTrampoline,
+                ReadTextureAsync = &ReadTextureAsyncTrampoline,
+                PollAsyncReadbacks = &PollAsyncReadbacksTrampoline,
+                TryTakeAsyncReadback = &TryTakeAsyncReadbackTrampoline,
+                WaitAsyncReadback = &WaitAsyncReadbackTrampoline,
+                CancelAsyncReadback = &CancelAsyncReadbackTrampoline,
+                GpuSubmittedFrameId = &GpuSubmittedFrameIdTrampoline,
+                GpuFrameTimeNs = &GpuFrameTimeNsTrampoline,
+                GraphicsFenceCompleted = &GraphicsFenceCompletedTrampoline,
+                BuildAndUploadParticleMeshesBatch = &BuildAndUploadParticleMeshesBatchTrampoline,
+                BuildAndUploadSpriteBatch = &BuildAndUploadSpriteBatchTrampoline,
+                SpriteBatchEndFrame = &SpriteBatchEndFrameTrampoline,
                 GpuShaderCaps = &GpuShaderCapsTrampoline,
                 NativeTexture = &NativeTextureTrampoline,
                 ExternalTexture = &ExternalTextureTrampoline,
                 ImageDecode = &ImageDecodeTrampoline,
+                ImageEncode = &ImageEncodeTrampoline,
                 FontGlyph = &FontGlyphTrampoline,
                 FontGlyphIndex = &FontGlyphIndexTrampoline,
                 FontRenderGlyph = &FontRenderGlyphTrampoline,

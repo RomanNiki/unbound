@@ -8,8 +8,10 @@ static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
 
 use crate::managed_host::AndroidGpuIdentity;
 use anyhow::Result;
-use unbound_render::protocol::{
-    ExternalTextureInfo, MaterialPacket, MeshPacket, TexturePacket, owned,
+use std::ffi::c_void;
+use unbound_render::{
+    ffi as render_ffi,
+    protocol::{ExternalTextureInfo, MaterialPacket, MeshPacket, TexturePacket, owned},
 };
 use unbound_shaders::bundle::{PrecompiledShaderBundle, PrecompiledShaderIndex};
 
@@ -22,7 +24,6 @@ use unbound_render::{
     backend::GpuBackend,
     device::RenderResources,
     executor::Presented,
-    ffi as render_ffi,
     protocol::RenderBackend,
     surface::{PresentMode, SurfacePresenter},
 };
@@ -209,7 +210,8 @@ pub fn upload_imported_mesh(handle: u64, mesh: owned::Mesh) {
     let _ = (handle, mesh);
 }
 
-/// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `gpu-info`, `shader-warmup`,
+/// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `shader-declarations`,
+/// `compute-declarations`, `compute-kernel-threads`, `gpu-info`, `shader-warmup`,
 /// `graphics-fence`, `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
 pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
     if method == "shader-list" {
@@ -235,16 +237,38 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
         };
         return Some(Ok(payload.to_string()));
     }
+    if matches!(method, "shader-declarations" | "compute-declarations") {
+        let precompiled = precompiled_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .precompiled
+            .clone();
+        return render_ffi::handle_precompiled_declarations_call(
+            precompiled.as_deref(),
+            method,
+            request,
+        );
+    }
     #[cfg(target_os = "android")]
     {
         let backend = backend_arc();
-        render_ffi::handle_render_call(&backend, method, request)
+        if let Some(res) = render_ffi::handle_render_call(&backend, method, request) {
+            return Some(res);
+        }
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = (method, request);
-        None
+    if method == "compute-kernel-threads" {
+        let precompiled = precompiled_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .precompiled
+            .clone();
+        return render_ffi::handle_precompiled_declarations_call(
+            precompiled.as_deref(),
+            method,
+            request,
+        );
     }
+    None
 }
 
 /// Unified Android surface + `unbound-render` host driven by `UnboundAndroidApp`.
@@ -782,4 +806,204 @@ pub unsafe extern "C" fn unbound_android_external_texture(
         }
         1
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_read_buffer_async(buffer: u64, offset: i64, size: i64) -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::read_buffer_async(&backend, buffer, offset, size)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (buffer, offset, size);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn unbound_android_read_texture_async(
+    texture: u64,
+    mip: i32,
+    layer: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: i32,
+) -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::read_texture_async(&backend, texture, mip, layer, x, y, width, height, flags)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (texture, mip, layer, x, y, width, height, flags);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_poll_async_readbacks() {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::poll_async_readbacks(&backend);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_try_take_async_readback(
+    id: u64,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if id == 0 || out.is_null() {
+        return -1;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        match render_ffi::try_take_async_readback(&backend, id) {
+            unbound_render::protocol::AsyncReadbackPoll::Pending => 0,
+            unbound_render::protocol::AsyncReadbackPoll::Ready(bytes) => {
+                unsafe { *out = crate::managed_host::NativeBuffer::from_vec(bytes) };
+                1
+            }
+            unbound_render::protocol::AsyncReadbackPoll::Error => -1,
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_wait_async_readback(
+    id: u64,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if id == 0 || out.is_null() {
+        return 0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        if let Some(bytes) = render_ffi::wait_async_readback(&backend, id) {
+            unsafe { *out = crate::managed_host::NativeBuffer::from_vec(bytes) };
+            return 1;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = id;
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_cancel_async_readback(id: u64) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::cancel_async_readback(&backend, id);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = id;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_gpu_submitted_frame_id() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::gpu_submitted_frame_id(&backend)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_gpu_frame_time_ns(gpu_frame_id: u64) -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::gpu_frame_time_ns(&backend, gpu_frame_id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = gpu_frame_id;
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_graphics_fence_completed() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::graphics_fence_completed(&backend)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_build_and_upload_particle_meshes_batch(
+    request: *const c_void,
+) -> u32 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::build_and_upload_particle_meshes_batch(&backend, request) }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = request;
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_build_and_upload_sprite_batch(
+    items_ptr: *const c_void,
+    item_count: u32,
+    out_chunks_ptr: *mut c_void,
+    max_chunks: u32,
+) -> u32 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe {
+            render_ffi::build_and_upload_sprite_batch(
+                &backend,
+                items_ptr,
+                item_count,
+                out_chunks_ptr,
+                max_chunks,
+            )
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (items_ptr, item_count, out_chunks_ptr, max_chunks);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::sprite_batch_end_frame(&backend, release_all != 0);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = release_all;
 }

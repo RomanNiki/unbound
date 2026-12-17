@@ -142,6 +142,7 @@ fn index() -> &'static Mutex<ResourceIndex> {
 
 /// Loads `Data/unbound/resources.json` and `Data/unbound/assets/index.json` for native queries.
 pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
+    set_bundle_data_dir(data_dir.to_path_buf());
     let mut next = ResourceIndex {
         data_dir: data_dir.to_path_buf(),
         unity_version: unity_version.to_string(),
@@ -493,19 +494,99 @@ pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>>
     match method {
         "display-info" => Some(crate::managed::handle_display_info(request)),
         "asset-info" => Some(handle_asset_info(request)),
+        "asset-list" => Some(Ok(handle_asset_list())),
+        "memory-stats" => Some(Ok(handle_memory_stats())),
         "resources-find" => Some(handle_resources_find(request)),
         "shader-find" => Some(handle_shader_find(request)),
         "texture-sprites" => Some(handle_texture_sprites(request)),
         "texture-pixels" => Some(handle_texture_pixels(request)),
+        "texture-raw" => Some(handle_texture_raw(request)),
+        "texture-decode-blocks" => Some(unbound_mobile_runtime::rpc::decode_blocks_json(
+            request,
+            measured_eac16(),
+        )),
         "builtin-resources" => Some(Ok(handle_builtin_resources())),
         "builtin-shader-source" => Some(Ok("null".to_string())),
-        "asset-list"
-        | "audio-mic-devices"
-        | "audio-spatializer-names"
-        | "audio-mixer-effect-names" => Some(Ok("[]".to_string())),
-        "audio-spatializer-name" => Some(Ok("\"\"".to_string())),
         _ => None,
     }
+}
+
+/// Returns whether the active packed Unity version uses the measured runtime EAC16 encoder.
+pub(crate) fn measured_eac16() -> bool {
+    let unity_ver = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unity_version
+        .clone();
+    let version = unity_ver
+        .parse::<unbound_compat::UnityVersion>()
+        .unwrap_or_else(|_| unbound_compat::UnityVersion::new(6000, 0, 71));
+    unbound_compat::TextureCompressionRules::for_version(version).measured_runtime_encoder
+}
+
+fn handle_asset_list() -> String {
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut entries: Vec<Value> = idx
+        .assets_by_guid
+        .values()
+        .map(|a| {
+            json!({
+                "guid": a.guid,
+                "path": a.path,
+                "kind": a.kind,
+            })
+        })
+        .collect();
+    for guid in &idx.packed_texture_guids {
+        if !idx.assets_by_guid.contains_key(guid) {
+            let name = idx
+                .packed_textures
+                .get(guid)
+                .map(|t| t.name.as_str())
+                .unwrap_or(guid.as_str());
+            entries.push(json!({
+                "guid": guid,
+                "path": name,
+                "kind": "texture",
+            }));
+        }
+    }
+    Value::Array(entries).to_string()
+}
+
+fn handle_memory_stats() -> String {
+    let sprite_textures = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .packed_textures
+        .len();
+    unbound_mobile_runtime::rpc::memory_stats_json(sprite_textures, 0, 0, 0, 0)
+}
+
+fn handle_texture_raw(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let guid = req
+        .get("guid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if guid.is_empty() {
+        bail!("texture-raw: missing guid");
+    }
+    let Some(meta) = lookup_packed_texture(&guid) else {
+        bail!("texture-raw: packed texture '{guid}' not found");
+    };
+    let bytes = std::fs::read(&meta.full_path)
+        .with_context(|| format!("reading packed texture {}", meta.full_path.display()))?;
+    let utex = unbound_bundle::utex::decode(&bytes)
+        .with_context(|| format!("decoding .utex for '{guid}'"))?;
+    Ok(json!({
+        "format": utex.format.unity_texture_format(),
+        "raw": unbound_mobile_runtime::bundles::base64_encode(utex.blocks()),
+    })
+    .to_string())
 }
 
 fn handle_texture_sprites(request: &str) -> Result<String> {
@@ -796,7 +877,41 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
     if path_or_guid.starts_with("bundle:") || path_or_guid.starts_with("umesh:") {
         return crate::bundles::load_documents(path_or_guid);
     }
-    if path_or_guid.starts_with("meta:") {
+    if let Some(meta_key) = path_or_guid.strip_prefix("meta:") {
+        let meta_guid = meta_key.trim().to_ascii_lowercase();
+        let meta_path: Option<PathBuf> = {
+            let idx = index()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut found = None;
+            if let Some(entry) = idx.assets_by_guid.get(&meta_guid) {
+                for rel in [&entry.raw_path, &entry.doc_path] {
+                    if !rel.is_empty()
+                        && let Ok(p) = idx.resolve_unbound_file(&format!("{rel}.meta"))
+                        && p.is_file()
+                    {
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+            if found.is_none()
+                && !meta_guid.is_empty()
+                && let Ok(p) = idx.resolve_unbound_file(&format!("meta/{meta_guid}.meta"))
+                && p.is_file()
+            {
+                found = Some(p);
+            }
+            found
+        };
+        if let Some(path) = meta_path {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading packed meta {}", path.display()))?;
+            let docs = unbound_yaml::parse_documents(&text)
+                .with_context(|| format!("parsing packed meta {}", path.display()))?;
+            return Ok(unbound_scene::encode_documents(&docs));
+        }
+        tracing::debug!("iOS packed meta '{meta_key}' not bundled; returning empty document list");
         return Ok(unbound_scene::encode_documents(&[]));
     }
     let key = path_or_guid.strip_prefix("raw:").unwrap_or(path_or_guid);

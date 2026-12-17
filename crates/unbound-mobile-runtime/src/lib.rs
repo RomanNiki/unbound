@@ -11,3 +11,4 @@ pub mod fonts;
 pub mod input;
 pub mod lifecycle;
 pub mod lighting;
+pub mod rpc;

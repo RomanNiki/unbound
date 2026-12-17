@@ -517,196 +517,11 @@ fn read_umesh_json_fast(
 }
 
 /// Converts a `.umesh` mesh JSON payload directly into an `unbound_render::protocol::owned::Mesh`
-/// matching `unbound_runtime::models::model_mesh_owned` (including UNorm8 vertex-color
-/// quantization and dropped mismatched channels).
+/// via the shared `unbound_render::ffi::parse_umesh_json_to_owned_mesh` helper.
 fn parse_umesh_json_to_owned_mesh(
     json_bytes: &[u8],
 ) -> anyhow::Result<unbound_render::protocol::owned::Mesh> {
-    use unbound_render::protocol::{SubMeshPacket, Vector3, Vector4, owned};
-
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UmeshMeshJson {
-        #[serde(default)]
-        positions: String,
-        #[serde(default)]
-        normals: String,
-        #[serde(default)]
-        tangents: String,
-        #[serde(default)]
-        colors: String,
-        #[serde(default)]
-        uvs: Vec<String>,
-        #[serde(default)]
-        submeshes: Vec<String>,
-    }
-
-    fn quantize_color_channel(v: f32) -> f32 {
-        let clamped = if v < 0.0 {
-            0.0
-        } else if v > 1.0 {
-            1.0
-        } else {
-            v
-        };
-        let byte = (f64::from(clamped * 255.0_f32).round_ties_even() as f32) as u8;
-        f32::from(byte) / 255.0_f32
-    }
-
-    fn decode_vec3(b64: &str) -> anyhow::Result<Vec<Vector3>> {
-        if b64.is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw = crate::bundles::decode_base64(b64)?;
-        if raw.len() % 12 != 0 {
-            anyhow::bail!(
-                "umesh vec3 channel byte length {} not divisible by 12",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 12;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(12) {
-            out.push(Vector3 {
-                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-            });
-        }
-        Ok(out)
-    }
-
-    fn decode_vec4(b64: &str, quantize: bool) -> anyhow::Result<Vec<Vector4>> {
-        if b64.is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw = crate::bundles::decode_base64(b64)?;
-        if raw.len() % 16 != 0 {
-            anyhow::bail!(
-                "umesh vec4 channel byte length {} not divisible by 16",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 16;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(16) {
-            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
-            let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
-            let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
-            out.push(if quantize {
-                Vector4 {
-                    x: quantize_color_channel(x),
-                    y: quantize_color_channel(y),
-                    z: quantize_color_channel(z),
-                    w: quantize_color_channel(w),
-                }
-            } else {
-                Vector4 { x, y, z, w }
-            });
-        }
-        Ok(out)
-    }
-
-    fn decode_uv(b64: &str) -> anyhow::Result<Vec<Vector4>> {
-        if b64.is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw = crate::bundles::decode_base64(b64)?;
-        if raw.len() % 8 != 0 {
-            anyhow::bail!(
-                "umesh uv channel byte length {} not divisible by 8",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 8;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(Vector4 {
-                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                z: 0.0,
-                w: 0.0,
-            });
-        }
-        Ok(out)
-    }
-
-    let parsed: UmeshMeshJson = serde_json::from_slice(json_bytes)?;
-    let positions = decode_vec3(&parsed.positions)?;
-    let n = positions.len();
-    let keep = |len: usize| n > 0 && len == n;
-
-    let normals = {
-        let v = decode_vec3(&parsed.normals)?;
-        if keep(v.len()) { v } else { Vec::new() }
-    };
-    let tangents = {
-        let v = decode_vec4(&parsed.tangents, false)?;
-        if keep(v.len()) { v } else { Vec::new() }
-    };
-    let colors = {
-        let v = decode_vec4(&parsed.colors, true)?;
-        if keep(v.len()) { v } else { Vec::new() }
-    };
-    let mut uv: [Vec<Vector4>; 8] = Default::default();
-    for (ch, slot) in uv.iter_mut().enumerate() {
-        if let Some(b64) = parsed.uvs.get(ch)
-            && !b64.is_empty()
-        {
-            let v = decode_uv(b64)?;
-            if keep(v.len()) {
-                *slot = v;
-            }
-        }
-    }
-
-    let mut indices = Vec::new();
-    let mut submeshes = Vec::with_capacity(parsed.submeshes.len().max(1));
-    if parsed.submeshes.is_empty() {
-        submeshes.push(SubMeshPacket {
-            index_start: 0,
-            index_count: 0,
-            topology: 0,
-            base_vertex: 0,
-        });
-    } else {
-        for b64 in &parsed.submeshes {
-            let start = indices.len() as i32;
-            let raw = if b64.is_empty() {
-                Vec::new()
-            } else {
-                crate::bundles::decode_base64(b64)?
-            };
-            if raw.len() % 4 != 0 {
-                anyhow::bail!(
-                    "umesh submesh index byte length {} not divisible by 4",
-                    raw.len()
-                );
-            }
-            let count = raw.len() / 4;
-            indices.reserve(count);
-            for chunk in raw.chunks_exact(4) {
-                indices.push(u32::from_le_bytes(chunk.try_into().unwrap()));
-            }
-            submeshes.push(SubMeshPacket {
-                index_start: start,
-                index_count: count as i32,
-                topology: 0,
-                base_vertex: 0,
-            });
-        }
-    }
-
-    Ok(owned::Mesh {
-        positions,
-        normals,
-        tangents,
-        colors,
-        uv,
-        indices,
-        submeshes,
-    })
+    unbound_render::ffi::parse_umesh_json_to_owned_mesh(json_bytes, crate::bundles::decode_base64)
 }
 
 /// Ensures `local_file` exists on disk, lazily extracting `"unbound/{pack_path}"` from the APK on
@@ -1905,69 +1720,9 @@ pub unsafe extern "C" fn unbound_android_call(
             }
         }
         "texture-decode-blocks" => {
-            #[derive(serde::Deserialize)]
-            struct DecodeBlocksReq {
-                format: i32,
-                width: u32,
-                height: u32,
-                data: String,
-                #[serde(default)]
-                floats: bool,
-                #[serde(default)]
-                eac16: bool,
-            }
-            let decoded: anyhow::Result<Vec<u8>> =
-                serde_json::from_str::<DecodeBlocksReq>(&req_str)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| {
-                        let blocks = crate::bundles::decode_base64(&r.data)?;
-                        if r.floats {
-                            unbound_bundle::bundle::decode_unity_blocks_to_rgba_f32(
-                                r.format,
-                                &blocks,
-                                r.width as usize,
-                                r.height as usize,
-                            )
-                        } else if r.eac16 {
-                            let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
-                            unbound_bundle::bundle::decode_eac_norm_rgba_f32(
-                                r.format,
-                                &blocks,
-                                r.width as usize,
-                                r.height as usize,
-                                measured,
-                            )
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "failed decoding eac16 block format {} ({}x{})",
-                                    r.format,
-                                    r.width,
-                                    r.height
-                                )
-                            })
-                        } else {
-                            unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
-                                r.format,
-                                &blocks,
-                                r.width as usize,
-                                r.height as usize,
-                            )
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "failed decoding block format {} ({}x{})",
-                                    r.format,
-                                    r.width,
-                                    r.height
-                                )
-                            })
-                        }
-                    });
-            match decoded {
-                Ok(rgba) => {
-                    let reply = serde_json::json!({
-                        "rgba": base64_encode(&rgba),
-                    })
-                    .to_string();
+            let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
+            match unbound_mobile_runtime::rpc::decode_blocks_json(&req_str, measured) {
+                Ok(reply) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
                     0
                 }
@@ -2111,15 +1866,55 @@ pub unsafe extern "C" fn unbound_android_call(
                 0
             }
         },
-        "asset-list"
-        | "audio-mic-devices"
-        | "audio-spatializer-names"
-        | "audio-mixer-effect-names" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"[]".to_vec()) };
+        "asset-list" => {
+            let entries: Vec<serde_json::Value> = extracted_assets()
+                .lock()
+                .ok()
+                .map(|t| {
+                    t.by_guid
+                        .values()
+                        .map(|a| {
+                            serde_json::json!({
+                                "guid": a.guid,
+                                "path": a.unity_path,
+                                "kind": a.kind,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let reply = serde_json::Value::Array(entries).to_string();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
             0
         }
-        "audio-spatializer-name" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"\"\"".to_vec()) };
+        "memory-stats" => {
+            let sprite_textures = extracted_assets()
+                .lock()
+                .ok()
+                .map(|t| {
+                    t.by_guid
+                        .values()
+                        .filter(|a| a.kind.eq_ignore_ascii_case("texture"))
+                        .count()
+                })
+                .unwrap_or(0);
+            let (cached_models, cached_model_bytes) = LAST_UMESH_BYTES
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.as_ref().map(|(_, bytes)| (1usize, bytes.len())))
+                .unwrap_or((0, 0));
+            let reply = unbound_mobile_runtime::rpc::memory_stats_json(
+                sprite_textures,
+                0,
+                0,
+                cached_models,
+                cached_model_bytes,
+            );
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
+        "builtin-shader-source" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"null".to_vec()) };
             0
         }
         "lighting-data" => {
@@ -2144,13 +1939,27 @@ pub unsafe extern "C" fn unbound_android_call(
                 }
             }
         }
-        "realtime-gi-load" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"null".to_vec()) };
-            0
-        }
-        _ => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
-            0
+        other => {
+            if let Some(res) =
+                unbound_mobile_runtime::rpc::handle_common_mobile_call(other, &req_str)
+            {
+                match res {
+                    Ok(json) => {
+                        unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                        0
+                    }
+                    Err(err) => {
+                        let msg = format!("{other}: {err:#}");
+                        unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                        1
+                    }
+                }
+            } else {
+                let msg = format!("unsupported Android native RPC method: {other}");
+                crate::android_log_warn(&msg);
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
         }
     }
 }
@@ -2314,49 +2123,85 @@ pub unsafe extern "C" fn unbound_android_texture_decode_blocks(
         return 1;
     }
     let slice = unsafe { std::slice::from_raw_parts(blocks, blocks_len as usize) };
-    let decoded = match flags {
-        0 => unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
-            format,
-            slice,
-            width as usize,
-            height as usize,
-        ),
-        1 => unbound_bundle::bundle::decode_unity_blocks_to_rgba_f32(
-            format,
-            slice,
-            width as usize,
-            height as usize,
-        )
-        .ok(),
-        2 => {
-            let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
-            unbound_bundle::bundle::decode_eac_norm_rgba_f32(
-                format,
-                slice,
-                width as usize,
-                height as usize,
-                measured,
-            )
-        }
-        _ => {
-            let msg = format!(
-                "unsupported Android block texture decode flags 0x{flags:x} for format {format} ({width}x{height})"
-            );
-            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
-            return 1;
-        }
-    };
-    match decoded {
-        Some(rgba) => {
+    let measured = MEASURED_RUNTIME_ENCODER.load(Ordering::Relaxed);
+    match unbound_mobile_runtime::rpc::decode_blocks_binary(
+        format, width, height, flags, slice, measured,
+    ) {
+        Ok(rgba) => {
             unsafe { *out_buf = NativeBuffer::from_vec(rgba) };
             0
         }
-        None => {
-            let msg = format!("failed decoding block format {format} ({width}x{height})");
+        Err(err) => {
+            let msg = format!("{err:#}");
             unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
             1
         }
     }
+}
+
+/// Decodes one texel from a single compressed texture block (`NativeApi.DecodeBlockTexel`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_decode_block_texel(
+    format: i32,
+    block: *const u8,
+    index: u32,
+    output: *mut f32,
+) -> i32 {
+    if block.is_null() || output.is_null() {
+        return 0;
+    }
+    let Some((_, _, block_bytes)) = unbound_mobile_runtime::rpc::unity_block_geometry(format)
+    else {
+        return 0;
+    };
+    let slice = unsafe { std::slice::from_raw_parts(block, block_bytes) };
+    let Some(pixel) =
+        unbound_mobile_runtime::rpc::decode_block_texel(format, slice, index as usize)
+    else {
+        return 0;
+    };
+    unsafe { std::slice::from_raw_parts_mut(output, 4) }.copy_from_slice(&pixel);
+    1
+}
+
+/// Encodes Unity bottom-up RGBA8 or RGBA32F pixels (`0` PNG, `2` TGA) for `NativeApi.ImageEncode`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_image_encode(
+    encoding: i32,
+    quality: i32,
+    pixels: *const u8,
+    width: i32,
+    height: i32,
+    float: i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    unsafe { *out_buf = NativeBuffer::empty() };
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return 0;
+    }
+    let bpp = if float != 0 { 16usize } else { 4usize };
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(bpp))
+    else {
+        return 0;
+    };
+    let slice = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
+    let Some(encoded) = unbound_mobile_runtime::rpc::image_encode(
+        encoding,
+        quality,
+        slice,
+        width as u32,
+        height as u32,
+        float != 0,
+    ) else {
+        return 0;
+    };
+    unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+    1
 }
 
 /// Loads a Unity YAML or host-baked `.udoc` binary document (`.unity`, `.prefab`, `.mat`, `.asset`,
@@ -4578,14 +4423,71 @@ mod tests {
         assert!((first_r - 33200.0 / 65535.0).abs() < 1e-6);
         unsafe { unbound_android_free_buffer(eac_out) };
 
-        // Unsupported float flag (flags = 1) must still fail loudly.
+        // Float flag (flags = 1) succeeds on HDR formats (e.g. ASTC_HDR_4x4 = 66) and fails
+        // loudly on non-HDR LDR formats (e.g. ETC2_RGB = 45).
+        let mut astc_hdr = [0u8; 16];
+        astc_hdr[0] = 0xFC;
+        astc_hdr[1] = 0xFF;
+        astc_hdr[2..8].fill(0xFF);
+        for (i, v) in [3.5f32, 1.25, 0.5, 1.0].iter().enumerate() {
+            astc_hdr[8 + i * 2..10 + i * 2]
+                .copy_from_slice(&unbound_bundle::utex::f32_to_f16(*v).to_le_bytes());
+        }
+        let mut hdr_out = NativeBuffer::empty();
+        let rc_hdr = unsafe {
+            unbound_android_texture_decode_blocks(
+                66,
+                4,
+                4,
+                1,
+                astc_hdr.as_ptr(),
+                astc_hdr.len() as i64,
+                &mut hdr_out,
+            )
+        };
+        assert_eq!(rc_hdr, 0, "expected ASTC_HDR_4x4 float decode to succeed");
+        assert_eq!(hdr_out.length, 4 * 4 * 16);
+        let hdr_r = unsafe {
+            let bytes = std::slice::from_raw_parts(hdr_out.data, 4);
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        };
+        assert!((hdr_r - 3.5).abs() < 1e-3);
+        unsafe { unbound_android_free_buffer(hdr_out) };
+
+        let mut err_ldr = NativeBuffer::empty();
+        let rc_ldr = unsafe {
+            unbound_android_texture_decode_blocks(
+                45,
+                4,
+                4,
+                1,
+                blocks.as_ptr(),
+                blocks.len() as i64,
+                &mut err_ldr,
+            )
+        };
+        assert_ne!(rc_ldr, 0);
+        let ldr_msg = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                err_ldr.data,
+                err_ldr.length as usize,
+            ))
+            .into_owned()
+        };
+        assert!(
+            ldr_msg.contains("unsupported HDR block format"),
+            "msg={ldr_msg}"
+        );
+        unsafe { unbound_android_free_buffer(err_ldr) };
+
+        // Unknown flags (flags = 4) must still fail loudly.
         let mut err_out = NativeBuffer::empty();
         let rc_flags = unsafe {
             unbound_android_texture_decode_blocks(
                 45,
                 4,
                 4,
-                1,
+                4,
                 blocks.as_ptr(),
                 blocks.len() as i64,
                 &mut err_out,
@@ -4599,7 +4501,10 @@ mod tests {
             ))
             .into_owned()
         };
-        assert!(err_msg.contains("unsupported Android block texture decode flags"));
+        assert!(
+            err_msg.contains("block texture decode flags"),
+            "msg={err_msg}"
+        );
         unsafe { unbound_android_free_buffer(err_out) };
     }
 
@@ -4876,5 +4781,56 @@ InputManager:
         );
         assert_eq!(declared_shader_name("ShaderGraph \"Not/AShader\" {}"), None);
         assert_eq!(declared_shader_name("shader \"\" {}"), None);
+    }
+
+    #[test]
+    fn unknown_android_rpc_fails_explicitly_and_common_mobile_rpcs_work() {
+        let call = |method: &str, req: &str| -> (i32, String) {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            let text = if buf.data.is_null() || buf.length <= 0 {
+                String::new()
+            } else {
+                unsafe {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        buf.data,
+                        buf.length as usize,
+                    ))
+                    .into_owned()
+                }
+            };
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, text)
+        };
+
+        let (rc, err) = call("nonexistent-android-rpc", "{}");
+        assert_eq!(rc, 1, "unknown RPC must return error status 1, got: {err}");
+        assert!(err.contains("unsupported Android native RPC"), "err={err}");
+
+        let (rc_set, _) = call("clipboard-set", r#"{"text":"android-clip"}"#);
+        assert_eq!(rc_set, 0);
+        let (rc_get, clip) = call("clipboard-get", "{}");
+        assert_eq!(rc_get, 0);
+        let clip_val: serde_json::Value = serde_json::from_str(&clip).unwrap();
+        assert_eq!(clip_val["text"], "android-clip");
+
+        let (rc_stats, stats_str) = call("memory-stats", "{}");
+        assert_eq!(rc_stats, 0);
+        let stats: serde_json::Value = serde_json::from_str(&stats_str).unwrap();
+        assert!(stats["audioClips"].is_u64());
+        assert!(stats["spriteTextures"].is_u64());
+
+        let (rc_decl, decl_str) = call("compute-declarations", r#"{"file":"Assets/Test.compute"}"#);
+        assert_eq!(rc_decl, 0);
+        let decl: serde_json::Value = serde_json::from_str(&decl_str).unwrap();
+        assert!(decl.get("found").is_some());
     }
 }

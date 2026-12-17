@@ -697,7 +697,18 @@ pub mod vulkan {
         }
     }
 
+    fn log_unsupported_once(flag: &std::sync::atomic::AtomicBool, message: &str) {
+        if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::android_log_warn(message);
+        }
+    }
+
     unsafe extern "C" fn intercept_initialization(_: InitCallback, _: *mut c_void) -> bool {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        log_unsupported_once(
+            &WARNED,
+            "Unbound: IUnityGraphicsVulkan::InterceptInitialization is not supported on Android Vulkan",
+        );
         false
     }
     unsafe extern "C" fn add_intercept_initialization(
@@ -705,6 +716,11 @@ pub mod vulkan {
         _: *mut c_void,
         _: i32,
     ) -> bool {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        log_unsupported_once(
+            &WARNED,
+            "Unbound: IUnityGraphicsVulkanV2::AddInterceptInitialization is not supported on Android Vulkan",
+        );
         false
     }
     unsafe extern "C" fn remove_intercept_initialization(_: InitCallback) -> bool {
@@ -714,6 +730,11 @@ pub mod vulkan {
         _: *const c_char,
         _: vk::PFN_vkVoidFunction,
     ) -> vk::PFN_vkVoidFunction {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        log_unsupported_once(
+            &WARNED,
+            "Unbound: IUnityGraphicsVulkan::InterceptVulkanAPI is not supported on Android Vulkan",
+        );
         None
     }
 
@@ -940,8 +961,19 @@ pub mod vulkan {
         });
     }
 
-    unsafe extern "C" fn access_queue(_: QueueCallback, _: i32, _: *mut c_void, _: bool) {}
+    unsafe extern "C" fn access_queue(_: QueueCallback, _: i32, _: *mut c_void, _: bool) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        log_unsupported_once(
+            &WARNED,
+            "Unbound: IUnityGraphicsVulkan::AccessQueue is not supported on Android Vulkan",
+        );
+    }
     unsafe extern "C" fn configure_swapchain(_: *const c_void) -> bool {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        log_unsupported_once(
+            &WARNED,
+            "Unbound: IUnityGraphicsVulkan::ConfigureSwapchain is not supported on Android Vulkan",
+        );
         false
     }
 

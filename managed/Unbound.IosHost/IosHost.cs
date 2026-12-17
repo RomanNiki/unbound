@@ -187,6 +187,24 @@ namespace Unbound.IosHost
         static extern int unbound_ios_call(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf);
 
         [DllImport("__Internal")]
+        static extern int unbound_ios_call_binary(
+            byte* method, int methodLen,
+            byte* req, int reqLen,
+            byte* blob, long blobLen,
+            NativeBuffer* outJson, NativeBuffer* outBlob);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_texture_decode_blocks(
+            int format, uint width, uint height, uint flags,
+            byte* blocks, long blocksLen, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_decode_block_texel(int format, byte* block, uint index, float* output);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_image_encode(int encoding, int quality, byte* pixels, int width, int height, int isFloat, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
         static extern int unbound_ios_load_documents(byte* key, int keyLen, NativeBuffer* outBuf);
 
         [DllImport("__Internal")]
@@ -252,6 +270,28 @@ namespace Unbound.IosHost
         [UnmanagedCallersOnly]
         static int CallTrampoline(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf) =>
             unbound_ios_call(method, methodLen, req, reqLen, outBuf);
+
+        [UnmanagedCallersOnly]
+        static int CallBinaryTrampoline(
+            byte* method, int methodLen,
+            byte* req, int reqLen,
+            byte* blob, long blobLen,
+            NativeBuffer* outJson, NativeBuffer* outBlob) =>
+            unbound_ios_call_binary(method, methodLen, req, reqLen, blob, blobLen, outJson, outBlob);
+
+        [UnmanagedCallersOnly]
+        static int TextureDecodeBlocksTrampoline(
+            int format, uint width, uint height, uint flags,
+            byte* blocks, long blocksLen, NativeBuffer* outBuf) =>
+            unbound_ios_texture_decode_blocks(format, width, height, flags, blocks, blocksLen, outBuf);
+
+        [UnmanagedCallersOnly]
+        static int DecodeBlockTexelTrampoline(int format, byte* block, uint index, float* output) =>
+            unbound_ios_decode_block_texel(format, block, index, output);
+
+        [UnmanagedCallersOnly]
+        static int ImageEncodeTrampoline(int encoding, int quality, byte* pixels, int width, int height, int isFloat, NativeBuffer* outBuf) =>
+            unbound_ios_image_encode(encoding, quality, pixels, width, height, isFloat, outBuf);
 
         [UnmanagedCallersOnly]
         static int LoadDocumentsTrampoline(byte* key, int keyLen, NativeBuffer* outBuf) =>
@@ -333,9 +373,13 @@ namespace Unbound.IosHost
                     Version = NativeApi.CurrentVersion,
                     Log = &ForwardLog,
                     Call = &CallTrampoline,
+                    CallBinary = &CallBinaryTrampoline,
+                    TextureDecodeBlocks = &TextureDecodeBlocksTrampoline,
+                    DecodeBlockTexel = &DecodeBlockTexelTrampoline,
                     FreeBuffer = &FreeBufferTrampoline,
                     LoadDocuments = &LoadDocumentsTrampoline,
                     ImageDecode = &ImageDecodeTrampoline,
+                    ImageEncode = &ImageEncodeTrampoline,
                     FontGlyph = &FontGlyphTrampoline,
                     FontGlyphIndex = &FontGlyphIndexTrampoline,
                     FontRenderGlyph = &FontRenderGlyphTrampoline,

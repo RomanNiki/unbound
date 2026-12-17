@@ -253,6 +253,7 @@ pub struct PrecompiledShaderIndex {
     compute_files: HashMap<String, Vec<String>>,
     shader_guid_by_name: HashMap<String, String>,
     shader_name_by_guid: HashMap<String, String>,
+    shader_sources_by_name: HashMap<String, String>,
     warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
 }
 
@@ -337,7 +338,9 @@ impl PrecompiledShaderIndex {
 
         let mut shader_guid_by_name = HashMap::new();
         let mut shader_name_by_guid = HashMap::new();
+        let mut shader_sources_by_name = HashMap::with_capacity(bundle.shaders.len());
         for s in &bundle.shaders {
+            shader_sources_by_name.insert(s.name.clone(), s.stripped_shaderlab.clone());
             if let Some(guid) = &s.guid {
                 let g = guid.to_ascii_lowercase();
                 shader_guid_by_name.insert(s.name.clone(), g.clone());
@@ -345,12 +348,15 @@ impl PrecompiledShaderIndex {
             }
         }
         for s in &bundle.shaders {
-            if let Some(guid) = &s.guid
-                && let Some(base) = strip_content_key_suffix(&s.name)
-            {
-                shader_guid_by_name
+            if let Some(base) = strip_content_key_suffix(&s.name) {
+                shader_sources_by_name
                     .entry(base.to_string())
-                    .or_insert_with(|| guid.to_ascii_lowercase());
+                    .or_insert_with(|| s.stripped_shaderlab.clone());
+                if let Some(guid) = &s.guid {
+                    shader_guid_by_name
+                        .entry(base.to_string())
+                        .or_insert_with(|| guid.to_ascii_lowercase());
+                }
             }
         }
 
@@ -363,6 +369,7 @@ impl PrecompiledShaderIndex {
             compute_files,
             shader_guid_by_name,
             shader_name_by_guid,
+            shader_sources_by_name,
             warned_fallbacks: Mutex::new(HashSet::new()),
         }
     }
@@ -491,6 +498,129 @@ impl PrecompiledShaderIndex {
     pub fn compute_keywords_for_file(&self, file: &str) -> Option<&[String]> {
         let norm = normalize_compute_file_key(file);
         self.compute_files.get(&norm).map(Vec::as_slice)
+    }
+
+    /// Returns a `ShaderDeclarations`-compatible JSON object for a precompiled compute shader file.
+    pub fn compute_declarations_json(&self, file: &str) -> String {
+        let Some(keywords) = self.compute_keywords_for_file(file) else {
+            return serde_json::json!({
+                "found": false,
+                "keywords_known": false,
+            })
+            .to_string();
+        };
+        let kw_json: Vec<serde_json::Value> = keywords
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name,
+                    "local": false,
+                    "dynamic": false,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "found": true,
+            "supported": true,
+            "keywords_known": true,
+            "keywords": kw_json,
+        })
+        .to_string()
+    }
+
+    /// Returns a `ShaderDeclarations`-compatible JSON object for a precompiled graphics shader by
+    /// parsing its packed stripped ShaderLab (SubShader/Pass tags, names, GrabPass, LOD) and
+    /// collecting all keywords present in its precompiled variants.
+    pub fn shader_declarations_json(&self, name: &str) -> String {
+        let Some(source) = self.shader_sources_by_name.get(name) else {
+            return serde_json::json!({
+                "found": false,
+                "subshaders_known": false,
+                "keywords_known": false,
+            })
+            .to_string();
+        };
+        let mut keywords: Vec<String> = Vec::new();
+        if let Some(variants) = self.by_shader_name.get(name) {
+            for v in variants {
+                for kw in &v.keywords {
+                    if !keywords.contains(kw) {
+                        keywords.push(kw.clone());
+                    }
+                }
+            }
+            keywords.sort();
+        }
+        let kw_json: Vec<serde_json::Value> = keywords
+            .iter()
+            .map(|kw| {
+                serde_json::json!({
+                    "name": kw,
+                    "local": false,
+                    "dynamic": false,
+                })
+            })
+            .collect();
+
+        if let Some(parsed) = shaderlab::ShaderLab::parse(source) {
+            let subshaders: Vec<serde_json::Value> = parsed
+                .subshaders
+                .iter()
+                .map(|sub| {
+                    let mut sub_tags: Vec<serde_json::Value> = sub
+                        .tags
+                        .iter()
+                        .map(|(k, v)| serde_json::json!([k, v]))
+                        .collect();
+                    sub_tags.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+                    let passes: Vec<serde_json::Value> = sub
+                        .passes
+                        .iter()
+                        .map(|p| {
+                            let mut ptags: Vec<serde_json::Value> = p
+                                .own_tags
+                                .iter()
+                                .map(|(k, v)| serde_json::json!([k, v]))
+                                .collect();
+                            ptags.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+                            let pass_name = (!p.name.is_empty()).then_some(p.name.as_str());
+                            serde_json::json!({
+                                "name": pass_name,
+                                "tags": ptags,
+                                "is_grab_pass": p.grab.is_some(),
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "tags": sub_tags,
+                        "lod": sub.lod,
+                        "runs": !sub.unsupported,
+                        "passes": passes,
+                    })
+                })
+                .collect();
+            let sub_count = subshaders.len();
+            return serde_json::json!({
+                "found": true,
+                "supported": sub_count > 0 && parsed.subshaders.iter().any(|s| !s.unsupported),
+                "subshaders_known": true,
+                "serialized_subshaders_known": true,
+                "serialized_subshader_count": sub_count,
+                "subshaders": subshaders,
+                "keywords_known": !kw_json.is_empty(),
+                "keywords": kw_json,
+            })
+            .to_string();
+        }
+
+        serde_json::json!({
+            "found": true,
+            "supported": true,
+            "subshaders_known": false,
+            "keywords_known": !kw_json.is_empty(),
+            "keywords": kw_json,
+        })
+        .to_string()
     }
 }
 
