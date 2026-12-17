@@ -764,6 +764,10 @@ fn texture_and_buffer_group_lookups_match_owned_keys_and_disambiguate_defaults()
         assert!(tags.insert(tag), "duplicate tag for {name}");
     }
     assert_eq!(default_texture_tag("gray"), default_texture_tag("grey"));
+    assert_eq!(
+        default_texture_tag("linearGray"),
+        default_texture_tag("linearGrey")
+    );
 }
 
 #[test]

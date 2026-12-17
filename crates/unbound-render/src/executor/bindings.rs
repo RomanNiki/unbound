@@ -86,7 +86,7 @@ pub(super) fn default_texture_tag(default: &str) -> u8 {
         "black" => 2,
         "unbound-unassigned" => 3,
         "gray" | "grey" => 4,
-        "linearGray" => 5,
+        "linearGray" | "linearGrey" => 5,
         "bump" => 6,
         "red" => 7,
         "unity_NHxRoughness" => 8,

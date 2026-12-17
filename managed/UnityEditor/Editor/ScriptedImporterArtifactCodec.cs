@@ -203,6 +203,7 @@ namespace Unbound.Runtime
             "black" => Texture2D.blackTexture,
             "gray" => Texture2D.grayTexture,
             "linearGray" => Texture2D.linearGrayTexture,
+            "linearGrey" => Texture2D.linearGrayTexture,
             "red" => Texture2D.redTexture,
             "normal" => Texture2D.normalTexture,
             _ => null,

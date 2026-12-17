@@ -2927,6 +2927,7 @@ pub fn default_textures(
         ("gray", [127, 127, 127, 127], SRGB_RGBA8),
         ("grey", [127, 127, 127, 127], SRGB_RGBA8),
         ("linearGray", [127, 127, 127, 127], LINEAR_RGBA8),
+        ("linearGrey", [127, 127, 127, 127], LINEAR_RGBA8),
         ("bump", [127, 127, 255, 255], LINEAR_RGBA8),
         ("red", [255, 0, 0, 0], SRGB_RGBA8),
     ] {
