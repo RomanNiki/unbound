@@ -207,6 +207,7 @@ namespace UnityEditor.Build.Player
                     sig.Append('|').Append(d);
             }
 
+            bool ranHostCompiler = false;
             bool prevCompiling = CompilationPipeline.s_IsCompiling;
             CompilationPipeline.s_IsCompiling = true;
             try
@@ -215,6 +216,7 @@ namespace UnityEditor.Build.Player
                 if (s_CompilePlayerScripts != null)
                 {
                     compiledDlls = s_CompilePlayerScripts(input, editorScripts);
+                    ranHostCompiler = compiledDlls != null;
                 }
 
                 if (compiledDlls != null)
@@ -269,9 +271,9 @@ namespace UnityEditor.Build.Player
 
             var typeSignatures = ExtractSerializedTypeSignatures(outputDllPaths);
 
-            if (assemblyNames.Count == 0)
+            if (assemblyNames.Count == 0 && !ranHostCompiler)
                 assemblyNames.Add("Assembly-CSharp.dll");
-            if (outputDllPaths.Count == 0)
+            if (outputDllPaths.Count == 0 && !ranHostCompiler)
                 sig.Append('|').Append(GameDomain.AllAssembliesContentHash ?? "");
 
             var typeDb = new TypeDB(sig.ToString(), typeSignatures);
@@ -451,7 +453,7 @@ namespace UnityEditor.Build.Player
             public string GetPrimitiveType(PrimitiveTypeCode typeCode) => typeCode.ToString();
             public string GetSZArrayType(string elementType) => elementType + "[]";
             public string GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) =>
-                GetEntityFullName(reader, handle);
+                BuildTypeFullName(reader, handle);
             public string GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) =>
                 GetEntityFullName(reader, handle);
             public string GetTypeFromSpecification(MetadataReader reader, object genericContext, TypeSpecificationHandle handle, byte rawTypeKind) =>

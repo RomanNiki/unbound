@@ -47,6 +47,7 @@ namespace UnityEngine.Tests
             Screen.fullScreenMode = m_PrevFullScreenMode;
             CompilationPipeline.s_IsCompiling = false;
             CompilationPipeline.s_CompilationPending = false;
+            TouchScreenKeyboard.s_Active = null;
         }
 
         [Fact]
@@ -250,7 +251,12 @@ namespace UnityEngine.Tests
             Assert.True(TouchScreenKeyboard.isInPlaceEditingAllowed);
             var mobileKb = TouchScreenKeyboard.Open("hello");
             Assert.True(TouchScreenKeyboard.visible);
-            mobileKb.active = false;
+            var secondKb = TouchScreenKeyboard.Open("world");
+            Assert.False(mobileKb.active);
+            Assert.Equal(TouchScreenKeyboard.Status.LostFocus, mobileKb.status);
+            Assert.True(secondKb.active);
+            Assert.True(TouchScreenKeyboard.visible);
+            secondKb.active = false;
             Assert.False(TouchScreenKeyboard.visible);
 
             ProjectInfo.IsAndroidPlayer = false;

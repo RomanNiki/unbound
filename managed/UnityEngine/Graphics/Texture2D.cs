@@ -1655,6 +1655,19 @@ namespace UnityEngine
             // A generated texture's texels exist nowhere else.
             if (IsGenerated) EditorHooks.Current.ReleaseGeneratedTexture(m_ImportedFrom);
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_NativeHandle;
+            bool isGenerated = IsGenerated;
+            string importedFrom = m_ImportedFrom;
+            if (handle == 0 && !isGenerated) return null;
+            return () =>
+            {
+                if (handle != 0) Native.ReleaseTexture(handle);
+                if (isGenerated) EditorHooks.Current.ReleaseGeneratedTexture(importedFrom);
+            };
+        }
     }
 }
 

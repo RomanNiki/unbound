@@ -884,5 +884,11 @@ namespace UnityEngine
             Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_NativeHandle;
+            return handle != 0 ? () => Native.ReleaseTexture(handle) : null;
+        }
     }
 }

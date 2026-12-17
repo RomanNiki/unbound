@@ -6994,6 +6994,11 @@ fn build_player_compile_request(s: &RuntimeState, request: &str) -> Result<Strin
     let mut compile_req = project.compile_request(&graph, mode, req.editor_scripts, opt);
     compile_req.path_map = crate::view::compile_path_map(&project);
     for asm in &mut compile_req.assemblies {
+        // Editor-only IL post-processor assemblies compiled alongside player scripts require
+        // their Editor defines intact and must not be stripped or receive player-only defines.
+        if !req.editor_scripts && asm.editor_only {
+            continue;
+        }
         if !req.editor_scripts {
             asm.defines.retain(|d| !d.starts_with("UNITY_EDITOR"));
         }

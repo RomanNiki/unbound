@@ -647,16 +647,46 @@ namespace UnityEditor
             get => UnityEditor.PrefabUtility.IsOverride(m_SerializedObject.targetObject, N.Path);
             set
             {
-                var target = m_SerializedObject.targetObject;
-                if (target == null || Unbound.Runtime.PrefabLinks.Of(target) == null) return;
+                var path = N.Path;
+                var targets = m_SerializedObject.targetObjects;
+                if (targets == null || targets.Length == 0) return;
+                bool revertedAny = false;
                 if (!value)
                 {
-                    UnityEditor.PrefabUtility.RevertPropertyOverride(this, UnityEditor.InteractionMode.AutomatedAction);
-                    m_SerializedObject.Update();
+                    if (targets.Length == 1)
+                    {
+                        var single = targets[0];
+                        if (single != null && Unbound.Runtime.PrefabLinks.Of(single) != null)
+                        {
+                            UnityEditor.PrefabUtility.RevertPropertyOverride(this, UnityEditor.InteractionMode.AutomatedAction);
+                            revertedAny = true;
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < targets.Length; i++)
+                        {
+                            var t = targets[i];
+                            if (t == null || Unbound.Runtime.PrefabLinks.Of(t) == null) continue;
+                            using var singleSo = new SerializedObject(t);
+                            var singleProp = singleSo.FindProperty(path);
+                            if (singleProp != null)
+                            {
+                                UnityEditor.PrefabUtility.RevertPropertyOverride(singleProp, UnityEditor.InteractionMode.AutomatedAction);
+                                revertedAny = true;
+                            }
+                        }
+                    }
+                    if (revertedAny) m_SerializedObject.Update();
                 }
                 else
                 {
-                    UnityEditor.PrefabUtility.RecordPrefabInstancePropertyModifications(target);
+                    for (int i = 0; i < targets.Length; i++)
+                    {
+                        var t = targets[i];
+                        if (t != null && Unbound.Runtime.PrefabLinks.Of(t) != null)
+                            UnityEditor.PrefabUtility.RecordPrefabInstancePropertyModifications(t);
+                    }
                 }
             }
         }

@@ -2926,16 +2926,104 @@ namespace Unbound.Runtime
         /// <summary>
         /// Resources.UnloadUnusedAssets (Scripting API 6000.0): walks the live Unity object graph
         /// (active scenes, DontDestroyOnLoad objects, runtime objects, DontUnloadUnusedAsset objects,
-        /// readable static fields, and <see cref="Reachability.EngineRoots"/>) and unloads every
-        /// unreachable clean persistent asset across all asset types (textures, meshes, materials,
-        /// sprites, fonts, audio clips, animation clips, compute shaders, ScriptableObjects, and
-        /// text assets), releasing native GPU/audio handles and removing them from
-        /// <see cref="Resources.FindObjectsOfTypeAll"/> until loaded again. Keeps built-in/system
-        /// assets, shaders, dirty Editor assets, and objects flagged
-        /// <see cref="HideFlags.DontUnloadUnusedAsset"/>. Returns how many assets were unloaded.
+        /// readable static fields, and <see cref="Reachability.EngineRoots"/>). Lazy text assets
+        /// free their bytes in place so they reload on next access. All other unreached clean
+        /// persistent assets (textures, meshes, materials, sprites, fonts, audio clips, animation
+        /// clips, compute shaders, ScriptableObjects, etc.) are verified unreachable across the
+        /// entire managed heap via a weak-reference GC probe before eviction, so assets held by
+        /// initialized static caches, generic singletons, or live script frames are never broken
+        /// while genuinely unreferenced assets have their native GPU/audio handles released and are
+        /// removed from <see cref="Resources.FindObjectsOfTypeAll"/> until loaded again.
+        /// Keeps built-in/system assets, shaders, in-flight imports, dirty Editor assets, and
+        /// objects flagged <see cref="HideFlags.DontUnloadUnusedAsset"/>.
         /// </summary>
         internal static int UnloadUnused()
         {
+            var detached = DetachUnreachedCandidates(out int unloaded);
+            if (detached == null || detached.Count == 0)
+                return unloaded;
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+
+            Dictionary<string, (LoadedFile File, List<(long FileId, Type Type, bool WasMain)> Dead)> affected = null;
+            for (int i = 0; i < detached.Count; i++)
+            {
+                var entry = detached[i];
+                if (entry.Weak.TryGetTarget(out var stillHeld))
+                {
+                    // Still referenced somewhere on the managed heap (for example a static
+                    // field initializer, generic singleton, closure, or active stack frame):
+                    // restore into the asset tables untouched so live references never break.
+                    SetCachedObject((entry.Guid, entry.FileId), stillHeld);
+                    entry.File.Objects[entry.FileId] = stillHeld;
+                    if (entry.WasMain) entry.File.MainObject = stillHeld;
+                    if (entry.WasInSourceObjects)
+                        (entry.File.SourceObjects ??= new HashSet<Object>(ReferenceEqualityComparer.Instance)).Add(stillHeld);
+                    continue;
+                }
+
+                try
+                {
+                    entry.ReleaseNative?.Invoke();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets releasing native resources for '{entry.Name}' ({entry.Type.Name}): {e.Message}");
+                }
+
+                unloaded++;
+                affected ??= new Dictionary<string, (LoadedFile, List<(long, Type, bool)>)>(StringComparer.OrdinalIgnoreCase);
+                if (!affected.TryGetValue(entry.Guid, out var info))
+                    affected[entry.Guid] = info = (entry.File, new List<(long, Type, bool)>());
+                info.Dead.Add((entry.FileId, entry.Type, entry.WasMain));
+            }
+
+            if (affected != null)
+            {
+                foreach (var (guid, (file, dead)) in affected)
+                {
+                    if (file.Objects.Count == 0)
+                    {
+                        UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
+                        s_Files.Remove(guid);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < dead.Count; i++)
+                        {
+                            var (fileId, type, wasMain) = dead[i];
+                            if (wasMain)
+                            {
+                                file.MainFileId = fileId;
+                                file.MainObject = null;
+                            }
+                            (file.UnloadedObjects ??= new Dictionary<long, Type>())[fileId] = type;
+                        }
+                    }
+                }
+                ObjectRegistry.Compact();
+            }
+
+            return unloaded;
+        }
+
+        sealed class DetachedUnusedEntry
+        {
+            internal string Guid;
+            internal long FileId;
+            internal LoadedFile File;
+            internal Type Type;
+            internal string Name;
+            internal bool WasMain;
+            internal bool WasInSourceObjects;
+            internal WeakReference<Object> Weak;
+            internal Action ReleaseNative;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static List<DetachedUnusedEntry> DetachUnreachedCandidates(out int lazyUnloaded)
+        {
+            lazyUnloaded = 0;
             List<(string Guid, long FileId, Object Asset)> candidates = null;
             HashSet<Object> candidateSet = null;
             foreach (var pair in s_Objects)
@@ -2946,7 +3034,7 @@ namespace Unbound.Runtime
                 if (candidateSet.Add(obj))
                     (candidates ??= new List<(string, long, Object)>()).Add((pair.Key.Item1, pair.Key.Item2, obj));
             }
-            if (candidates == null) return 0;
+            if (candidates == null) return null;
 
             var reached = Reachability.Walk();
             Dictionary<string, List<(long FileId, Object Asset)>> byGuid = null;
@@ -2959,16 +3047,16 @@ namespace Unbound.Runtime
                     byGuid[c.Guid] = list = new List<(long, Object)>();
                 list.Add((c.FileId, c.Asset));
             }
-            if (byGuid == null) return 0;
+            if (byGuid == null) return null;
 
-            int unloaded = 0;
+            List<DetachedUnusedEntry> detached = null;
             foreach (var (guid, list) in byGuid)
             {
                 if (list.Count == 1 && list[0].Asset is TextAsset singleText && UnloadsLazily(singleText))
                 {
                     try
                     {
-                        if (singleText.UnloadUnused()) unloaded++;
+                        if (singleText.UnloadUnused()) lazyUnloaded++;
                     }
                     catch (Exception e)
                     {
@@ -2979,44 +3067,17 @@ namespace Unbound.Runtime
 
                 if (!s_Files.TryGetValue(guid, out var file) || file == null) continue;
 
+                // O(1) per sibling check using candidateSet and reached.
                 bool wholeFile = true;
                 foreach (var entry in file.Objects)
                 {
                     var sibling = entry.Value;
                     if (sibling is null || sibling.m_Destroyed) continue;
-                    bool inList = false;
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        if (ReferenceEquals(list[i].Asset, sibling))
-                        {
-                            inList = true;
-                            break;
-                        }
-                    }
-                    if (!inList)
+                    if (!candidateSet.Contains(sibling) || reached.Contains(sibling))
                     {
                         wholeFile = false;
                         break;
                     }
-                }
-
-                if (wholeFile)
-                {
-                    EvictUnusedFile(guid, file);
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        var asset = list[i].Asset;
-                        if (asset.m_Destroyed) continue;
-                        try
-                        {
-                            if (UnloadUnusedEvictedAsset(asset)) unloaded++;
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{asset.m_Name}' ({asset.GetType().Name}): {e.Message}");
-                        }
-                    }
-                    continue;
                 }
 
                 for (int i = 0; i < list.Count; i++)
@@ -3027,34 +3088,40 @@ namespace Unbound.Runtime
                     {
                         try
                         {
-                            if (lazyText.UnloadUnused()) unloaded++;
+                            if (lazyText.UnloadUnused()) lazyUnloaded++;
                         }
                         catch (Exception e)
                         {
-                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{lazyText.m_Name}' ({lazyText.GetType().Name}): {e.Message}");
+                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{lazyText.m_Name}' (TextAsset): {e.Message}");
                         }
                         continue;
                     }
-                    if (!asset.m_InNativeFile || file.UnknownFileIds) continue;
-                    try
+                    if (!wholeFile && (!asset.m_InNativeFile || file.UnknownFileIds)) continue;
+
+                    bool wasMain = ReferenceEquals(file.MainObject, asset);
+                    bool wasInSource = file.SourceObjects != null && file.SourceObjects.Remove(asset);
+                    if (wasMain)
                     {
-                        if (ReferenceEquals(file.MainObject, asset))
-                        {
-                            file.MainFileId = fileId;
-                            file.MainObject = null;
-                        }
-                        file.Objects.Remove(fileId);
-                        RemoveCachedObject((guid, fileId));
-                        (file.UnloadedObjects ??= new Dictionary<long, Type>())[fileId] = asset.GetType();
-                        if (UnloadUnusedEvictedAsset(asset)) unloaded++;
+                        file.MainFileId = fileId;
+                        file.MainObject = null;
                     }
-                    catch (Exception e)
+                    file.Objects.Remove(fileId);
+                    RemoveCachedObject((guid, fileId));
+                    (detached ??= new List<DetachedUnusedEntry>()).Add(new DetachedUnusedEntry
                     {
-                        Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{asset.m_Name}' ({asset.GetType().Name}): {e.Message}");
-                    }
+                        Guid = guid,
+                        FileId = fileId,
+                        File = file,
+                        Type = asset.GetType(),
+                        Name = asset.m_Name ?? "",
+                        WasMain = wasMain,
+                        WasInSourceObjects = wasInSource,
+                        Weak = new WeakReference<Object>(asset),
+                        ReleaseNative = asset.CreateDetachedNativeReleaser(),
+                    });
                 }
             }
-            return unloaded;
+            return detached;
         }
 
         static bool IsUnloadUnusedCandidate(string guid, Object obj)
@@ -3063,31 +3130,12 @@ namespace Unbound.Runtime
             if (obj.IsAssetUnloaded || (obj is TextAsset ta && ta.Unloaded)) return false;
             if ((obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) return false;
             if (string.IsNullOrEmpty(guid) || guid.StartsWith("0000000000000000", StringComparison.Ordinal)) return false;
+            if (Importing(guid)) return false;
             if (obj is GameObject || obj is Component || obj is AssetBundle || obj is Shader) return false;
             if (obj is UnityEngine.Rendering.GraphicsSettings || obj is UnityEngine.QualitySettings) return false;
             if (EditorHooks.Current.IsEditorSettingsOrPersistentSystemAsset(obj)) return false;
             if (obj is TextAsset text && !UnloadsLazily(text)) return false;
             if (EditorHooks.Current.IsDirty(obj)) return false;
-            return true;
-        }
-
-        static void EvictUnusedFile(string guid, LoadedFile file)
-        {
-            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
-            s_Files.Remove(guid);
-            foreach (var fileId in file.Objects.Keys)
-                RemoveCachedObject((guid, fileId));
-            if (file.MainFileId != 0)
-                RemoveCachedObject((guid, file.MainFileId));
-        }
-
-        static bool UnloadUnusedEvictedAsset(Object asset)
-        {
-            if (asset is TextAsset text && UnloadsLazily(text))
-                return text.UnloadUnused();
-            if (asset is CustomRenderTexture crt)
-                crt.UnloadAsset();
-            DestroyWhileUnloading(asset);
             return true;
         }
 
@@ -3154,6 +3202,7 @@ namespace Unbound.Runtime
                 typeof(LightmapSettings),
                 typeof(Shader),
                 typeof(UnityEngine.Rendering.GraphicsSettings),
+                typeof(UnityEngine.Rendering.RenderPipelineManager),
                 typeof(QualitySettings),
                 typeof(Cursor),
                 typeof(GUIStyle),

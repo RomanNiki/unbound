@@ -4007,6 +4007,12 @@ namespace UnityEngine
             Native.ReleaseMaterial(m_Handle);
             m_Handle = 0;
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_Handle;
+            return handle != 0 ? () => Native.ReleaseMaterial(handle) : null;
+        }
     }
 
 

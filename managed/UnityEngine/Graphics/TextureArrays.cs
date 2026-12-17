@@ -1027,6 +1027,12 @@ namespace UnityEngine
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_NativeHandle;
+            return handle != 0 ? () => Native.ReleaseTexture(handle) : null;
+        }
     }
 
     /// <summary>An array of cube maps of one size and format: six faces each (layer element × 6 +
@@ -1207,6 +1213,12 @@ namespace UnityEngine
             m_Pixels = null;
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
+        }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_NativeHandle;
+            return handle != 0 ? () => Native.ReleaseTexture(handle) : null;
         }
     }
 
@@ -1512,6 +1524,12 @@ namespace UnityEngine
             m_Pixels = null;
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
+        }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_NativeHandle;
+            return handle != 0 ? () => Native.ReleaseTexture(handle) : null;
         }
     }
 }

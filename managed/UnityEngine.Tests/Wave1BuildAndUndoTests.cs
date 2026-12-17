@@ -68,15 +68,29 @@ namespace UnityEngine.Tests
                 LightmapSettings.lightmaps = new[] { new LightmapData { shadowMask = shadowMaskTex } };
                 QualitySettings.enableLODCrossFade = true;
 
-                var activeTag = ContentBuildInterface.GetGlobalUsageFromActiveScene(BuildTarget.Android);
-                Assert.Equal(1u << (int)FogMode.ExponentialSquared, activeTag.m_FogModesUsed);
-                Assert.Equal(2u, activeTag.m_LightmapModesUsed);
-                Assert.True(activeTag.m_ShadowMasksUsed);
-                Assert.True(activeTag.m_LODFadeCrossfade);
+                // Control: GraphicsSettings reflects QualitySettings.enableLODCrossFade, while
+                // GetGlobalUsageFromActiveScene reflects scene LODGroups (false with none).
+                var activeNoLod = ContentBuildInterface.GetGlobalUsageFromActiveScene(BuildTarget.Android);
+                Assert.Equal(1u << (int)FogMode.ExponentialSquared, activeNoLod.m_FogModesUsed);
+                Assert.Equal(2u, activeNoLod.m_LightmapModesUsed);
+                Assert.True(activeNoLod.m_ShadowMasksUsed);
+                Assert.False(activeNoLod.m_LODFadeCrossfade);
 
                 var gfxTag = ContentBuildInterface.GetGlobalUsageFromGraphicsSettings();
                 Assert.True(gfxTag.m_BrgShaderStripModeMask != 0u);
                 Assert.True(gfxTag.m_LODFadeCrossfade);
+
+                var lodGo = new GameObject("CrossFadeLod");
+                try
+                {
+                    lodGo.AddComponent<LODGroup>().fadeMode = LODFadeMode.CrossFade;
+                    var activeWithLod = ContentBuildInterface.GetGlobalUsageFromActiveScene(BuildTarget.Android);
+                    Assert.True(activeWithLod.m_LODFadeCrossfade);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(lodGo);
+                }
             }
             finally
             {
@@ -189,6 +203,11 @@ namespace UnityEngine.Tests
                 var hashA = ContentBuildInterface.CalculatePlayerSerializationHashForType(typeof(Wave1UndoComponent), resA.typeDB);
                 var hashRt = ContentBuildInterface.CalculatePlayerSerializationHashForType(typeof(Wave1UndoComponent), roundTrip);
                 Assert.Equal(hashA, hashRt);
+
+                // Failed host compilation returns empty assemblies (never fabricates Assembly-CSharp.dll).
+                PlayerBuildInterface.s_CompilePlayerScripts = (_, _) => Array.Empty<string>();
+                var failedRes = PlayerBuildInterface.CompilePlayerScripts(reqA, outDir);
+                Assert.Empty(failedRes.assemblies);
             }
             finally
             {
@@ -355,6 +374,93 @@ namespace UnityEngine.Tests
                 Application.logMessageReceived -= onLog;
                 if (host != null) Object.DestroyImmediate(host);
             }
+        }
+
+        [Fact]
+        public void Undo_DestroyObjectImmediate_PreservesInactiveStateRequireComponentAndRefusesTransform()
+        {
+            Wave1LifecycleProbe.AwakeCalls = 0;
+            Wave1LifecycleProbe.EnableCalls = 0;
+            Wave1LifecycleProbe.ObservedScoreInAwake = -1;
+
+            var inactiveGo = new GameObject("InactiveProbe");
+            inactiveGo.SetActive(false);
+            var inactiveProbe = inactiveGo.AddComponent<Wave1LifecycleProbe>();
+            inactiveProbe.score = 77;
+            int inactiveId = inactiveGo.GetInstanceID();
+
+            var reqGo = new GameObject("RequirePair");
+            reqGo.SetActive(false);
+            var reqMain = reqGo.AddComponent<Wave1RequiresUnique>();
+            reqMain.tagValue = 11;
+            var reqDep = reqGo.GetComponent<Wave1UniqueDependency>();
+            reqDep.weight = 55;
+            int reqDepId = reqDep.GetInstanceID();
+            reqGo.SetActive(true);
+            int reqGoId = reqGo.GetInstanceID();
+
+            try
+            {
+                // 1. Inactive GameObject undo restore does NOT invoke Awake or OnEnable.
+                Undo.IncrementCurrentGroup();
+                Undo.DestroyObjectImmediate(inactiveGo);
+                Undo.PerformUndo();
+                var restoredInactive = ObjectRegistry.FindById(inactiveId) as GameObject;
+                Assert.NotNull(restoredInactive);
+                Assert.False(restoredInactive.activeSelf);
+                Assert.Equal(0, Wave1LifecycleProbe.AwakeCalls);
+                Assert.Equal(0, Wave1LifecycleProbe.EnableCalls);
+                Assert.Equal(77, restoredInactive.GetComponent<Wave1LifecycleProbe>().score);
+
+                // 2. [RequireComponent] + [DisallowMultipleComponent] pair restores without duplicates or lost state.
+                Undo.IncrementCurrentGroup();
+                Undo.DestroyObjectImmediate(reqGo);
+                Undo.PerformUndo();
+                var restoredReq = ObjectRegistry.FindById(reqGoId) as GameObject;
+                Assert.NotNull(restoredReq);
+                Assert.Single(restoredReq.GetComponents<Wave1RequiresUnique>());
+                Assert.Single(restoredReq.GetComponents<Wave1UniqueDependency>());
+                Assert.Equal(11, restoredReq.GetComponent<Wave1RequiresUnique>().tagValue);
+                Assert.Equal(55, restoredReq.GetComponent<Wave1UniqueDependency>().weight);
+                Assert.Equal(reqDepId, restoredReq.GetComponent<Wave1UniqueDependency>().GetInstanceID());
+
+                // 3. Refused Transform destruction does NOT push a broken DestroyedOperation.
+                Undo.ClearAll();
+                Undo.DestroyObjectImmediate(restoredReq.transform);
+                var undoList = new List<string>();
+                var redoList = new List<string>();
+                Undo.GetRecords(undoList, redoList);
+                Assert.Empty(undoList);
+            }
+            finally
+            {
+                var r1 = ObjectRegistry.FindById(inactiveId) as GameObject;
+                if (r1 != null) Object.DestroyImmediate(r1);
+                var r2 = ObjectRegistry.FindById(reqGoId) as GameObject;
+                if (r2 != null) Object.DestroyImmediate(r2);
+            }
+        }
+
+        public sealed class Wave1LifecycleProbe : MonoBehaviour
+        {
+            public static int AwakeCalls;
+            public static int EnableCalls;
+            public static int ObservedScoreInAwake;
+            public int score;
+            void Awake() { AwakeCalls++; ObservedScoreInAwake = score; }
+            void OnEnable() { EnableCalls++; }
+        }
+
+        [DisallowMultipleComponent]
+        public sealed class Wave1UniqueDependency : MonoBehaviour
+        {
+            public int weight;
+        }
+
+        [RequireComponent(typeof(Wave1UniqueDependency))]
+        public sealed class Wave1RequiresUnique : MonoBehaviour
+        {
+            public int tagValue;
         }
 
         public sealed class Wave1UndoComponent : MonoBehaviour

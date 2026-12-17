@@ -2681,6 +2681,20 @@ namespace UnityEngine
             m_FullUploadedVertexCount = -1;
             m_DeformedOnlyDirty = false;
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_Handle;
+            ulong skinId = m_NativeSkinSourceId;
+            long skinEpoch = m_NativeSkinSourceResetEpoch;
+            if (handle == 0 && skinId == 0) return null;
+            return () =>
+            {
+                if (handle != 0) Native.ReleaseMesh(handle);
+                if (skinId != 0 && skinEpoch == SkinningNative.RetainedResetEpoch)
+                    SkinningNative.DestroySource(skinId);
+            };
+        }
     }
 
     public partial struct CombineInstance

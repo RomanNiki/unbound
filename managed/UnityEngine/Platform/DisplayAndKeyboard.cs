@@ -144,12 +144,17 @@ namespace UnityEngine
             m_Selection = new RangeInt(m_Text.Length, 0);
         }
 
-        static TouchScreenKeyboard s_Active;
+        internal static TouchScreenKeyboard s_Active;
 
         public static TouchScreenKeyboard Open(string text, [Internal.DefaultValue("TouchScreenKeyboardType.Default")] TouchScreenKeyboardType keyboardType, [Internal.DefaultValue("true")] bool autocorrection, [Internal.DefaultValue("false")] bool multiline, [Internal.DefaultValue("false")] bool secure, [Internal.DefaultValue("false")] bool alert, [Internal.DefaultValue("\"\"")] string textPlaceholder, [Internal.DefaultValue("0")] int characterLimit)
         {
             var kb = new TouchScreenKeyboard(text, keyboardType, autocorrection, multiline, secure, alert, textPlaceholder, characterLimit);
-            if (isSupported) s_Active = kb;
+            if (isSupported)
+            {
+                if (s_Active != null && !ReferenceEquals(s_Active, kb))
+                    s_Active.m_Status = Status.LostFocus;
+                s_Active = kb;
+            }
             return kb;
         }
 

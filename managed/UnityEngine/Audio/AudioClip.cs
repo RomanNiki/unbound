@@ -758,6 +758,24 @@ namespace UnityEngine
             m_Handle = 0;
             m_SharedData = null;
         }
+
+        internal override Action CreateDetachedNativeReleaser()
+        {
+            ulong handle = m_Handle;
+            var shared = m_SharedData;
+            bool isPersistent = IsPersistentAsset;
+            if (handle == 0 && shared == null) return null;
+            return () =>
+            {
+                if (handle != 0) s_WithCallbacks.TryRemove(handle, out _);
+                if (shared != null)
+                {
+                    if (isPersistent) shared.NeedsReload = true;
+                    if (System.Threading.Interlocked.Decrement(ref shared.References) == 0)
+                        shared.Backend.ReleaseClip(shared.Handle);
+                }
+            };
+        }
     }
 }
 

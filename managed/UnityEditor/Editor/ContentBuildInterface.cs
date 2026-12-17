@@ -984,7 +984,7 @@ namespace UnityEditor.Build.Content
             tag.m_HybridRendererPackageUsed =
                 PackageManager.PackageInfo.IsPackageRegistered("com.unity.rendering.hybrid")
                 || PackageManager.PackageInfo.IsPackageRegistered("com.unity.entities.graphics");
-            tag.m_LODFadeCrossfade = HasLodCrossFadeUsage();
+            tag.m_LODFadeCrossfade = QualitySettings.enableLODCrossFade;
             return tag;
         }
 
@@ -1012,13 +1012,12 @@ namespace UnityEditor.Build.Content
             if (RenderSettings.fog)
                 tag.m_FogModesUsed |= 1u << (int)RenderSettings.fogMode;
 
-            tag.m_LODFadeCrossfade = HasLodCrossFadeUsage();
+            tag.m_LODFadeCrossfade = HasActiveSceneLodCrossFadeUsage();
             return tag;
         }
 
-        static bool HasLodCrossFadeUsage()
+        static bool HasActiveSceneLodCrossFadeUsage()
         {
-            if (QualitySettings.enableLODCrossFade) return true;
             var groups = Object.FindObjectsByType<LODGroup>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             for (int i = 0; i < groups.Length; i++)
             {

@@ -357,17 +357,24 @@ namespace UnityEditor
         {
             if (objectToUndo == null) return;
             var go = objectToUndo as GameObject;
+            var description = $"{objectToUndo.GetType().Name} '{objectToUndo.name}'";
+            var id = ObjectChangeEvents.Id(objectToUndo);
+            var parentId = go != null ? ObjectChangeEvents.ParentId(go.transform.parent) : 0;
+            var ownerId = objectToUndo is Component component ? ObjectChangeEvents.Id(component.gameObject) : 0;
+            var scene = ObjectChangeEvents.SceneOf(objectToUndo);
+            var assetGuid = go == null && !(objectToUndo is Component) ? ObjectChangeEvents.AssetGuid(objectToUndo) : default;
             var snapshot = ObjectSnapshot.Capture(objectToUndo);
+            Object.DestroyImmediate(objectToUndo);
+            if (!objectToUndo.m_Destroyed) return;
             Add(new DestroyedOperation
             {
-                Description = $"{objectToUndo.GetType().Name} '{objectToUndo.name}'", Name = "Destroy Object", Target = objectToUndo,
+                Description = description, Name = "Destroy Object", Target = objectToUndo,
                 Snapshot = snapshot,
-                Id = ObjectChangeEvents.Id(objectToUndo), ParentId = go != null ? ObjectChangeEvents.ParentId(go.transform.parent) : 0,
-                OwnerId = objectToUndo is Component component ? ObjectChangeEvents.Id(component.gameObject) : 0,
-                Scene = ObjectChangeEvents.SceneOf(objectToUndo),
-                AssetGuid = go == null && !(objectToUndo is Component) ? ObjectChangeEvents.AssetGuid(objectToUndo) : default,
+                Id = id, ParentId = parentId,
+                OwnerId = ownerId,
+                Scene = scene,
+                AssetGuid = assetGuid,
             });
-            Object.DestroyImmediate(objectToUndo);
         }
 
         public static void SetTransformParent(Transform transform, Transform newParent, string name) =>
@@ -976,6 +983,9 @@ namespace UnityEditor
                     GameObject go = IsRectTransform
                         ? new GameObject(Name, typeof(RectTransform))
                         : new GameObject(Name);
+                    // Deactivate before adding components or restoring state so Awake/OnEnable
+                    // never fire on inactive objects or with default unrestored field values.
+                    go.SetActive(false);
                     TryRestoreInstanceId(go, OriginalId);
                     TryRestoreInstanceId(go.transform, TransformOriginalId);
 
@@ -1000,13 +1010,27 @@ namespace UnityEditor
                     go.isStatic = IsStatic;
                     TransformState?.Restore(go.transform);
 
+                    var matched = new HashSet<Component>(ReferenceEqualityComparer.Instance) { go.transform };
                     foreach (var (type, compId, state) in Components)
                     {
                         try
                         {
-                            var comp = go.AddComponent(type);
+                            // Reuse an unmatched component auto-added by an earlier component's
+                            // [RequireComponent] attribute instead of duplicating or failing on
+                            // [DisallowMultipleComponent].
+                            Component comp = null;
+                            foreach (var existing in go.GetComponents(type))
+                            {
+                                if (existing != null && existing.GetType() == type && !matched.Contains(existing))
+                                {
+                                    comp = existing;
+                                    break;
+                                }
+                            }
+                            comp ??= go.AddComponent(type);
                             if (comp != null)
                             {
+                                matched.Add(comp);
                                 TryRestoreInstanceId(comp, compId);
                                 state?.Restore(comp);
                             }

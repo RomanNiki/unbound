@@ -52,12 +52,25 @@ public static unsafe class Entry
             }
             var compileReq = JsonSerializer.Deserialize<CompileRequest>(raw, Json);
             if (compileReq == null || compileReq.Assemblies.Count == 0) return Array.Empty<string>();
+            var editorOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!editorScripts)
+            {
+                foreach (var spec in compileReq.Assemblies)
+                    if (spec.EditorOnly && !string.IsNullOrEmpty(spec.Name))
+                        editorOnly.Add(spec.Name);
+            }
             var result = Compiler.Compile(compileReq);
+            if (result.Failed > 0)
+            {
+                foreach (var asm in result.Assemblies)
+                    foreach (var err in asm.Errors)
+                        UnityEngine.Debug.LogError($"{err.File}({err.Line},{err.Column}): error {err.Id}: {err.Message}");
+                return Array.Empty<string>();
+            }
             var dlls = new List<string>(result.Assemblies.Count);
             foreach (var asm in result.Assemblies)
             {
-                foreach (var err in asm.Errors)
-                    UnityEngine.Debug.LogError($"{err.File}({err.Line},{err.Column}): error {err.Id}: {err.Message}");
+                if (!editorScripts && editorOnly.Contains(asm.Name)) continue;
                 if (!string.IsNullOrEmpty(asm.Dll) && System.IO.File.Exists(asm.Dll))
                     dlls.Add(asm.Dll);
             }

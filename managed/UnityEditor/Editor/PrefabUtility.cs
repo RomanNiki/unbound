@@ -508,13 +508,12 @@ namespace UnityEditor
             var link = PrefabLinks.Of(target);
             if (link == null) return false;
             if (link.Instance.Modifies(link.SourceGuid, link.SourceFileId, path)) return true;
-            if (!PrefabRecords.IsRecorded(target)) return false;
-            foreach (var m in PrefabInstances.Modifications(link.Instance))
+            var recorded = PrefabRecords.Values(target);
+            if (recorded?.Values == null) return false;
+            for (int i = 0; i < recorded.Values.Count; i++)
             {
-                if (m.Target.IsNull) continue;
-                var guid = m.Target.Guid ?? link.Instance.SourceGuid;
-                if (m.Target.FileId != link.SourceFileId || !string.Equals(guid, link.SourceGuid, StringComparison.OrdinalIgnoreCase)) continue;
-                if (m.Path.Length == path.Length ? m.Path == path : m.Path.Length > path.Length && m.Path[path.Length] == '.' && m.Path.StartsWith(path, StringComparison.Ordinal))
+                var mPath = recorded.Values[i].Path;
+                if (mPath.Length == path.Length ? mPath == path : mPath.Length > path.Length && mPath[path.Length] == '.' && mPath.StartsWith(path, StringComparison.Ordinal))
                     return true;
             }
             return false;

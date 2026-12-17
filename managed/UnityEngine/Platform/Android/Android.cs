@@ -8,11 +8,13 @@ namespace UnityEngine.Android
     public partial struct Permission
     {
         const int PermissionGrantedResult = 0;
+        static int s_NextRequestCode = 0x554E00;
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<int, (PermissionCallbacks Callbacks, string[] Permissions)> s_PendingRequests = new();
 
         public static bool ShouldShowRequestPermissionRationale(string permission)
         {
-            if (string.IsNullOrEmpty(permission)) return false;
             if (!AndroidBridge.IsActive) return true;
+            if (string.IsNullOrEmpty(permission)) return false;
             try
             {
                 using var activity = AndroidApplication.currentActivity;
@@ -26,8 +28,8 @@ namespace UnityEngine.Android
 
         public static bool HasUserAuthorizedPermission(string permission)
         {
-            if (string.IsNullOrEmpty(permission)) return false;
             if (!AndroidBridge.IsActive) return true;
+            if (string.IsNullOrEmpty(permission)) return false;
             try
             {
                 using var activity = AndroidApplication.currentActivity;
@@ -64,16 +66,23 @@ namespace UnityEngine.Android
             }
             if (pending.Count == 0) return;
             var toRequest = pending.ToArray();
+            int requestCode = System.Threading.Interlocked.Increment(ref s_NextRequestCode) & 0xFFFF;
+            if (requestCode == 0) requestCode = 1;
+            if (callbacks != null)
+                s_PendingRequests[requestCode] = (callbacks, toRequest);
             AndroidApplication.InvokeOnUIThread(() =>
             {
                 try
                 {
                     using var activity = AndroidApplication.currentActivity;
-                    activity?.Call("requestPermissions", toRequest, 0x554E42);
+                    if (activity == null)
+                        throw new InvalidOperationException("currentActivity is null");
+                    activity.Call("requestPermissions", toRequest, requestCode);
                 }
                 catch (Exception e)
                 {
                     Debug.LogWarning($"Unbound: Android permission request failed: {e.Message}");
+                    s_PendingRequests.TryRemove(requestCode, out _);
                     if (callbacks != null)
                         AndroidApplication.InvokeOnUnityMainThread(() =>
                         {
@@ -82,6 +91,28 @@ namespace UnityEngine.Android
                         });
                 }
             });
+        }
+
+        /// <summary>Dispatches Android <c>Activity.onRequestPermissionsResult</c> back to the
+        /// registered <see cref="PermissionCallbacks"/> on the Unity main thread.</summary>
+        internal static void OnRequestPermissionsResult(int requestCode, string[] permissions, int[] grantResults)
+        {
+            if (!s_PendingRequests.TryRemove(requestCode, out var entry) || entry.Callbacks == null)
+                return;
+            var callbacks = entry.Callbacks;
+            var names = permissions ?? entry.Permissions ?? Array.Empty<string>();
+            var results = grantResults ?? Array.Empty<int>();
+            Action dispatch = () =>
+            {
+                for (int i = 0; i < names.Length; i++)
+                {
+                    bool granted = i < results.Length && results[i] == PermissionGrantedResult;
+                    if (granted) callbacks.RaiseGranted(names[i]);
+                    else callbacks.RaiseDenied(names[i]);
+                }
+            };
+            if (AndroidBridge.IsActive) AndroidApplication.InvokeOnUnityMainThread(dispatch);
+            else dispatch();
         }
     }
 
@@ -146,7 +177,8 @@ namespace UnityEngine.Android
                 return raw == IntPtr.Zero ? null : new AndroidJavaObject(raw);
             }
         }
-        public static AndroidJavaObject unityPlayer => currentActivity;
+        // Unbound runs natively without a Java com.unity3d.player.UnityPlayer instance.
+        public static AndroidJavaObject unityPlayer => null;
 
         public static AndroidConfiguration currentConfiguration
         {
@@ -210,6 +242,15 @@ namespace UnityEngine.Android
             int uiMode = javaConfig.Get<int>("uiMode");
             c.m_Value_uiModeType = (AndroidUIModeType)(uiMode & 0x0F);
             c.m_Value_uiModeNight = (AndroidUIModeNight)(uiMode & 0x30);
+            try
+            {
+                int colorMode = javaConfig.Get<int>("colorMode");
+                c.m_Value_colorModeWideColorGamut = (AndroidColorModeWideColorGamut)(colorMode & 0x03);
+                c.m_Value_colorModeHdr = (AndroidColorModeHdr)(colorMode & 0x0C);
+            }
+            catch (Exception) { }
+            try { c.fontWeightAdjustment = javaConfig.Get<int>("fontWeightAdjustment"); }
+            catch (Exception) { }
             return c;
         }
 

@@ -652,6 +652,11 @@ namespace UnityEngine
         // Called when the engine object is gone; subclasses release what they hold.
         internal virtual void OnEngineDestroy() { }
 
+        /// <summary>Returns a callback that releases native GPU/audio handles owned by this asset
+        /// without capturing a reference to the managed <see cref="Object"/> itself, for GC-verified
+        /// unloading in <c>Resources.UnloadUnusedAssets</c>.</summary>
+        internal virtual Action CreateDetachedNativeReleaser() => null;
+
         internal static event Action<int, bool> EngineObjectUnloadedOrDestroyed;
 
         internal void NotifyEngineObjectUnloadedOrDestroyed(bool destroyed) =>

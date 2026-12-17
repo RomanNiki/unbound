@@ -50,6 +50,14 @@ namespace Unbound.Tests
     {
         internal static readonly int s_TintId = Shader.PropertyToID("_Tint");
         internal static Material s_Held;
+        internal static Texture2D s_CleanTex;
+        internal static ScriptableObject s_CleanSo;
+    }
+
+    /// <summary>Generic static holder (e.g. Singleton&lt;T&gt;) — not enumerated by Assembly.GetTypes().</summary>
+    static class UnloadGenericSingleton<T> where T : Object
+    {
+        internal static T Instance;
     }
 
     /// <summary>Records whether <see cref="UnloadExplicitCctorHolder"/>'s static constructor ran
@@ -408,18 +416,14 @@ Mesh:
             }
         }
 
-        [Fact]
-        public void UnloadUnusedAssetsUnloadsUnreferencedCleanAssetsAcrossKindsAndKeepsReferencedOnes()
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (string Guid, int InstanceId)[] CreateUnreferencedCleanAssets()
         {
             const string unusedSoGuid = "c0de0000000000000000000000000009";
             const string unusedTexGuid = "c0de0000000000000000000000000019";
             const string unusedMeshGuid = "c0de0000000000000000000000000029";
             const string unusedMatGuid = "c0de0000000000000000000000000039";
             const string unusedAudioGuid = "c0de0000000000000000000000000049";
-            const string heldTexGuid = "c0de0000000000000000000000000059";
-            const string heldMatGuid = "c0de0000000000000000000000000069";
-            const string flaggedMeshGuid = "c0de0000000000000000000000000079";
-            const string dirtyMatGuid = "c0de0000000000000000000000000089";
 
             var unusedSo = ScriptableObject.CreateInstance<ScriptableObject>();
             unusedSo.IsPersistentAsset = true;
@@ -431,6 +435,42 @@ Mesh:
             var unusedAudio = AudioClip.Create("UnusedAudio", 64, 1, 44100, false);
             unusedAudio.IsPersistentAsset = true;
 
+            UnityEditor.EditorUtility.ClearDirty(unusedSo);
+            UnityEditor.EditorUtility.ClearDirty(unusedTex);
+            UnityEditor.EditorUtility.ClearDirty(unusedMesh);
+            UnityEditor.EditorUtility.ClearDirty(unusedMat);
+            UnityEditor.EditorUtility.ClearDirty(unusedAudio);
+
+            Loaded(unusedSoGuid, "Assets/Resources/UnusedSO.asset", 11400000, unusedSo);
+            Loaded(unusedTexGuid, "Assets/Resources/UnusedTex.asset", 2800000, unusedTex);
+            Loaded(unusedMeshGuid, "Assets/Resources/UnusedMesh.asset", 4300000, unusedMesh);
+            Loaded(unusedMatGuid, "Assets/Resources/UnusedMat.mat", 2100000, unusedMat);
+            Loaded(unusedAudioGuid, "Assets/Resources/UnusedAudio.wav", 8300000, unusedAudio);
+
+            return new[]
+            {
+                (unusedSoGuid, unusedSo.GetInstanceID()),
+                (unusedTexGuid, unusedTex.GetInstanceID()),
+                (unusedMeshGuid, unusedMesh.GetInstanceID()),
+                (unusedMatGuid, unusedMat.GetInstanceID()),
+                (unusedAudioGuid, unusedAudio.GetInstanceID()),
+            };
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsUnloadsUnreferencedCleanAssetsAcrossKindsAndKeepsReferencedOnes()
+        {
+            const string heldTexGuid = "c0de0000000000000000000000000059";
+            const string heldMatGuid = "c0de0000000000000000000000000069";
+            const string flaggedMeshGuid = "c0de0000000000000000000000000079";
+            const string dirtyMatGuid = "c0de0000000000000000000000000089";
+            const string cctorCleanMatGuid = "c0de0000000000000000000000000099";
+            const string cctorCleanTexGuid = "c0de00000000000000000000000000a9";
+            const string cctorCleanSoGuid = "c0de00000000000000000000000000b9";
+            const string genericCleanSoGuid = "c0de00000000000000000000000000c9";
+
+            var unreferenced = CreateUnreferencedCleanAssets();
+
             var heldTex = new Texture2D(2, 2) { name = "HeldTex", IsPersistentAsset = true };
             var heldMat = new Material { name = "HeldMat", IsPersistentAsset = true };
             heldMat.mainTexture = heldTex;
@@ -440,72 +480,90 @@ Mesh:
 
             var dirtyMat = new Material { name = "DirtyMat", IsPersistentAsset = true };
 
-            // Clear any creation dirty flags so clean assets are genuinely clean.
-            UnityEditor.EditorUtility.ClearDirty(unusedSo);
-            UnityEditor.EditorUtility.ClearDirty(unusedTex);
-            UnityEditor.EditorUtility.ClearDirty(unusedMesh);
-            UnityEditor.EditorUtility.ClearDirty(unusedMat);
-            UnityEditor.EditorUtility.ClearDirty(unusedAudio);
-            UnityEditor.EditorUtility.ClearDirty(heldTex);
-            UnityEditor.EditorUtility.ClearDirty(heldMat);
-            UnityEditor.EditorUtility.ClearDirty(flaggedMesh);
-            UnityEditor.EditorUtility.ClearDirty(dirtyMat);
+            // Clean assets held ONLY in a class with a static field initializer and a generic Singleton<T>.
+            var cctorCleanMat = new Material { name = "CctorCleanMat", IsPersistentAsset = true };
+            var cctorCleanTex = new Texture2D(2, 2) { name = "CctorCleanTex", IsPersistentAsset = true };
+            var cctorCleanSo = ScriptableObject.CreateInstance<ScriptableObject>();
+            cctorCleanSo.IsPersistentAsset = true;
+            cctorCleanSo.name = "CctorCleanSo";
+            var genericCleanSo = ScriptableObject.CreateInstance<ScriptableObject>();
+            genericCleanSo.IsPersistentAsset = true;
+            genericCleanSo.name = "GenericCleanSo";
+
+            foreach (var o in new Object[] { heldTex, heldMat, flaggedMesh, dirtyMat, cctorCleanMat, cctorCleanTex, cctorCleanSo, genericCleanSo })
+                UnityEditor.EditorUtility.ClearDirty(o);
             // Mutate dirtyMat to mark it dirty in Editor mode.
             dirtyMat.color = Color.magenta;
 
-            Loaded(unusedSoGuid, "Assets/Resources/UnusedSO.asset", 11400000, unusedSo);
-            Loaded(unusedTexGuid, "Assets/Resources/UnusedTex.asset", 2800000, unusedTex);
-            Loaded(unusedMeshGuid, "Assets/Resources/UnusedMesh.asset", 4300000, unusedMesh);
-            Loaded(unusedMatGuid, "Assets/Resources/UnusedMat.mat", 2100000, unusedMat);
-            Loaded(unusedAudioGuid, "Assets/Resources/UnusedAudio.wav", 8300000, unusedAudio);
             Loaded(heldTexGuid, "Assets/Resources/HeldTex.asset", 2800000, heldTex);
             Loaded(heldMatGuid, "Assets/Resources/HeldMat.mat", 2100000, heldMat);
             Loaded(flaggedMeshGuid, "Assets/Resources/FlaggedMesh.asset", 4300000, flaggedMesh);
             Loaded(dirtyMatGuid, "Assets/Resources/DirtyMat.mat", 2100000, dirtyMat);
+            Loaded(cctorCleanMatGuid, "Assets/Resources/CctorCleanMat.mat", 2100000, cctorCleanMat);
+            Loaded(cctorCleanTexGuid, "Assets/Resources/CctorCleanTex.asset", 2800000, cctorCleanTex);
+            Loaded(cctorCleanSoGuid, "Assets/Resources/CctorCleanSo.asset", 11400000, cctorCleanSo);
+            Loaded(genericCleanSoGuid, "Assets/Resources/GenericCleanSo.asset", 11400000, genericCleanSo);
+
+            UnloadInitializedHolder.s_Held = cctorCleanMat;
+            UnloadInitializedHolder.s_CleanTex = cctorCleanTex;
+            UnloadInitializedHolder.s_CleanSo = cctorCleanSo;
+            UnloadGenericSingleton<ScriptableObject>.Instance = genericCleanSo;
 
             var go = new GameObject("SceneHolder");
             go.AddComponent<MeshRenderer>().sharedMaterial = heldMat;
 
             try
             {
-                Assert.True(AssetDatabaseRuntime.UnloadUnused() >= 5);
+                int first = AssetDatabaseRuntime.UnloadUnused();
+                Assert.True(first >= unreferenced.Length);
                 // Second pass finds nothing left to unload.
                 Assert.Equal(0, AssetDatabaseRuntime.UnloadUnused());
 
-                // Unreferenced clean assets are destroyed/evicted and absent from FindObjectsOfTypeAll.
-                Assert.True(unusedSo.m_Destroyed);
-                Assert.True(unusedTex.m_Destroyed);
-                Assert.True(unusedMesh.m_Destroyed);
-                Assert.True(unusedMat.m_Destroyed);
-                Assert.True(unusedAudio.m_Destroyed);
-                Assert.DoesNotContain(unusedSo, Resources.FindObjectsOfTypeAll<ScriptableObject>());
-                Assert.DoesNotContain(unusedTex, Resources.FindObjectsOfTypeAll<Texture2D>());
-                Assert.DoesNotContain(unusedMesh, Resources.FindObjectsOfTypeAll<Mesh>());
-                Assert.DoesNotContain(unusedMat, Resources.FindObjectsOfTypeAll<Material>());
-                Assert.DoesNotContain(unusedAudio, Resources.FindObjectsOfTypeAll<AudioClip>());
+                // Genuinely unreferenced clean assets are evicted from AssetDatabaseRuntime and ObjectRegistry.
+                foreach (var (guid, id) in unreferenced)
+                {
+                    Assert.False(AssetDatabaseRuntime.IsLoaded(guid));
+                    Assert.Null(ObjectRegistry.FindById(id));
+                }
 
                 // Referenced assets (direct via MeshRenderer AND transitive Material -> Texture2D) stay alive.
                 Assert.False(heldMat.m_Destroyed);
                 Assert.False(heldTex.m_Destroyed);
+                Assert.True(AssetDatabaseRuntime.IsLoaded(heldMatGuid));
+                Assert.True(AssetDatabaseRuntime.IsLoaded(heldTexGuid));
                 // DontUnloadUnusedAsset stays alive.
                 Assert.False(flaggedMesh.m_Destroyed);
                 // Dirty Editor asset stays alive with its edit intact.
                 Assert.False(dirtyMat.m_Destroyed);
                 Assert.Equal(Color.magenta, dirtyMat.color);
+                // Clean assets held in beforefieldinit static class and generic Singleton<T> survive untouched.
+                Assert.False(cctorCleanMat.m_Destroyed);
+                Assert.False(cctorCleanTex.m_Destroyed);
+                Assert.False(cctorCleanSo.m_Destroyed);
+                Assert.False(genericCleanSo.m_Destroyed);
+                Assert.True(AssetDatabaseRuntime.IsLoaded(cctorCleanMatGuid));
+                Assert.True(AssetDatabaseRuntime.IsLoaded(cctorCleanTexGuid));
+                Assert.True(AssetDatabaseRuntime.IsLoaded(cctorCleanSoGuid));
+                Assert.True(AssetDatabaseRuntime.IsLoaded(genericCleanSoGuid));
             }
             finally
             {
+                UnloadInitializedHolder.s_Held = null;
+                UnloadInitializedHolder.s_CleanTex = null;
+                UnloadInitializedHolder.s_CleanSo = null;
+                UnloadGenericSingleton<ScriptableObject>.Instance = null;
                 Object.DestroyImmediate(go);
+                foreach (var (guid, _) in unreferenced) AssetDatabaseRuntime.Invalidate(guid);
                 foreach (var g in new[]
                 {
-                    unusedSoGuid, unusedTexGuid, unusedMeshGuid, unusedMatGuid, unusedAudioGuid,
                     heldTexGuid, heldMatGuid, flaggedMeshGuid, dirtyMatGuid,
+                    cctorCleanMatGuid, cctorCleanTexGuid, cctorCleanSoGuid, genericCleanSoGuid,
                 })
                     AssetDatabaseRuntime.Invalidate(g);
                 foreach (var o in new Object[]
                 {
-                    unusedSo, unusedTex, unusedMesh, unusedMat, unusedAudio,
                     heldTex, heldMat, flaggedMesh, dirtyMat,
+                    cctorCleanMat, cctorCleanTex, cctorCleanSo, genericCleanSo,
                 })
                     if (!o.m_Destroyed) Object.DestroyImmediate(o, true);
             }

@@ -580,7 +580,12 @@ namespace UnityEngine
         public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, RefreshRate preferredRefreshRate)
         {
             s_FullScreenMode = fullscreenMode;
-            if (width > 0 && height > 0)
+            // When running without a native window host (unit tests / headless fallback), apply
+            // the requested size locally. Under a live desktop host, forward the request and let
+            // the window's resize event synchronize Screen.width/height on BeginFrame so Editor
+            // overlays and mobile viewports never glitch for a frame.
+            if (!Native.IsReady && !ProjectInfo.IsAndroidPlayer && !ProjectInfo.IsIosPlayer
+                && width > 0 && height > 0)
             {
                 s_WindowWidth = width;
                 s_WindowHeight = height;
