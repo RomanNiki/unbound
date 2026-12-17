@@ -139,14 +139,17 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>How shaders decode the texture, scaled by the intensity (measured: 0.9 for an
-        /// RGBA32 or half float cubemap at intensity 0.9).</summary>
+        /// <summary>How shaders decode the texture, scaled by the intensity in the project's
+        /// color space (linear projects take the intensity through the sRGB curve, matching the
+        /// Unity 6000.0.71f1 Editor).</summary>
         public Vector4 textureHDRDecodeValues
         {
             get
             {
                 var decode = DecodeValues(texture);
-                decode.x *= m_Intensity;
+                decode.x *= QualitySettings.activeColorSpace == ColorSpace.Linear
+                    ? Mathf.GammaToLinearSpace(m_Intensity)
+                    : m_Intensity;
                 return decode;
             }
         }

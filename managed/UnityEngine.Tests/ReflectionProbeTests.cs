@@ -71,6 +71,27 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void TextureHDRDecodeValuesConvertsIntensityToLinearInLinearColorSpace()
+        {
+            var prev = QualitySettings.s_ColorSpace;
+            var probe = Probe("LinearIntensity", Vector3.zero, new Vector3(4, 4, 4), 1);
+            try
+            {
+                probe.intensity = 0.61f;
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                Assert.Equal(0.61f, probe.textureHDRDecodeValues.x, 5);
+
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                Assert.Equal(Mathf.GammaToLinearSpace(0.61f), probe.textureHDRDecodeValues.x, 5);
+            }
+            finally
+            {
+                QualitySettings.s_ColorSpace = prev;
+                Object.DestroyImmediate(probe.gameObject);
+            }
+        }
+
+        [Fact]
         public void TiedProbesGoByDistanceAndFurtherOnesWeighNothing()
         {
             // tests/projects/reflectionprobes weights.equal.*, weights.three.* (6000.0.71f1).
