@@ -41,18 +41,140 @@ namespace UnityEngine
 
         static Vector3 Vec3(YNode n) => n == null ? Vector3.zero : new Vector3(n.Float("x"), n.Float("y"), n.Float("z"));
 
+        static byte[] PackedBytes(YNode node, string key)
+        {
+            var n = node?.Get(key);
+            if (n == null) return Array.Empty<byte>();
+            if (n.Kind == YKind.Scalar) return n.AsHexBytes();
+            if (n.Kind == YKind.Seq)
+            {
+                var bytes = new List<byte>();
+                foreach (var e in n.Seq()) bytes.Add((byte)e.AsInt());
+                return bytes.ToArray();
+            }
+            return Array.Empty<byte>();
+        }
+
+        static uint[] UnpackIntVector(YNode vector)
+        {
+            if (vector == null) return Array.Empty<uint>();
+            int numItems = vector.Int("m_NumItems");
+            if (numItems <= 0) return Array.Empty<uint>();
+            int bitSize = vector.Int("m_BitSize");
+            var result = new uint[numItems];
+            if (bitSize <= 0) return result;
+            if (bitSize > 32) bitSize = 32;
+            var data = PackedBytes(vector, "m_Data");
+            uint mask = bitSize == 32 ? uint.MaxValue : ((1u << bitSize) - 1u);
+            int bytePos = 0, bitPos = 0;
+            for (int i = 0; i < numItems; i++)
+            {
+                uint value = 0;
+                int bitsRead = 0;
+                while (bitsRead < bitSize)
+                {
+                    int b = bytePos < data.Length ? data[bytePos] : 0;
+                    value |= (uint)(b >> bitPos) << bitsRead;
+                    int take = Math.Min(bitSize - bitsRead, 8 - bitPos);
+                    bitPos += take;
+                    bitsRead += take;
+                    if (bitPos == 8)
+                    {
+                        bitPos = 0;
+                        bytePos++;
+                    }
+                }
+                result[i] = value & mask;
+            }
+            return result;
+        }
+
+        static float[] UnpackFloatVector(YNode vector)
+        {
+            if (vector == null) return Array.Empty<float>();
+            int numItems = vector.Int("m_NumItems");
+            if (numItems <= 0) return Array.Empty<float>();
+            int bitSize = vector.Int("m_BitSize");
+            double start = vector.Float("m_Start");
+            double range = vector.Float("m_Range");
+            var result = new float[numItems];
+            if (bitSize <= 0)
+            {
+                float s = (float)start;
+                Array.Fill(result, s);
+                return result;
+            }
+            if (bitSize > 32) bitSize = 32;
+            var data = PackedBytes(vector, "m_Data");
+            uint mask = bitSize == 32 ? uint.MaxValue : ((1u << bitSize) - 1u);
+            double scale = range / mask;
+            int bytePos = 0, bitPos = 0;
+            for (int i = 0; i < numItems; i++)
+            {
+                uint value = 0;
+                int bitsRead = 0;
+                while (bitsRead < bitSize)
+                {
+                    int b = bytePos < data.Length ? data[bytePos] : 0;
+                    value |= (uint)(b >> bitPos) << bitsRead;
+                    int take = Math.Min(bitSize - bitsRead, 8 - bitPos);
+                    bitPos += take;
+                    bitsRead += take;
+                    if (bitPos == 8)
+                    {
+                        bitPos = 0;
+                        bytePos++;
+                    }
+                }
+                result[i] = (float)(start + (value & mask) * scale);
+            }
+            return result;
+        }
+
+        static Vector3 ReconstructUnitVector(float x, float y, uint sign)
+        {
+            float zSq = 1f - x * x - y * y;
+            float z;
+            if (zSq >= 0f)
+            {
+                z = MathF.Sqrt(zSq);
+            }
+            else
+            {
+                z = 0f;
+                float len = MathF.Sqrt(x * x + y * y);
+                if (len > 0f)
+                {
+                    x /= len;
+                    y /= len;
+                }
+            }
+            if (sign == 0) z = -z;
+            return new Vector3(x, y, z);
+        }
+
+        static void SetBoneSlot(ref BoneWeight bw, int slot, float weight, int boneIndex)
+        {
+            switch (slot)
+            {
+                case 0: bw.weight0 = weight; bw.boneIndex0 = boneIndex; break;
+                case 1: bw.weight1 = weight; bw.boneIndex1 = boneIndex; break;
+                case 2: bw.weight2 = weight; bw.boneIndex2 = boneIndex; break;
+                case 3: bw.weight3 = weight; bw.boneIndex3 = boneIndex; break;
+            }
+        }
+
         /// <summary>Reads Unity's serialized mesh; false when the body is not one.</summary>
         internal bool ReadUnitySerialized(YNode body)
         {
             var vertexData = body.Get("m_VertexData");
-            if (vertexData == null) return false;
+            var compressed = body.Get("m_CompressedMesh");
+            if (vertexData == null && compressed == null) return false;
             m_MeshCompression = body.Int("m_MeshCompression");
-            if (m_MeshCompression != 0)
-                Debug.LogWarning($"Unbound: mesh '{m_Name}' is stored compressed (Mesh Compression), which is not supported yet; it stays empty.");
-            int count = vertexData.Int("m_VertexCount");
-            var data = vertexData.HexBytes("_typelessdata");
+            int count = vertexData?.Int("m_VertexCount") ?? 0;
+            var data = vertexData != null ? vertexData.HexBytes("_typelessdata") : Array.Empty<byte>();
             var channels = new List<(int Stream, int Offset, int Format, int Dimension)>();
-            foreach (var c in vertexData.Get("m_Channels")?.Seq() ?? Array.Empty<YNode>())
+            foreach (var c in vertexData?.Get("m_Channels")?.Seq() ?? Array.Empty<YNode>())
                 channels.Add((c.Int("stream"), c.Int("offset"), c.Int("format"), c.Int("dimension") & 0xF));
             // The streams: each channel's stream's stride, the streams one after the other, each at a
             // multiple of 16 bytes.
@@ -309,6 +431,154 @@ namespace UnityEngine
                 }
             }
 
+            uint[] compressedTriangles = null;
+            if (compressed != null)
+            {
+                bool compressedApplied = false;
+                var cVerts = UnpackFloatVector(compressed.Get("m_Vertices"));
+                if (cVerts.Length >= 3)
+                {
+                    int vCount = cVerts.Length / 3;
+                    count = vCount;
+                    var vertsArr = new Vector3[vCount];
+                    for (int v = 0; v < vCount; v++)
+                        vertsArr[v] = new Vector3(cVerts[v * 3], cVerts[v * 3 + 1], cVerts[v * 3 + 2]);
+                    AdoptVertices(vertsArr);
+                    compressedApplied = true;
+                }
+
+                var cUvs = UnpackFloatVector(compressed.Get("m_UV"));
+                if (cUvs.Length > 0 && count > 0)
+                {
+                    uint uvInfo = (uint)compressed.Long("m_UVInfo");
+                    if (uvInfo != 0)
+                    {
+                        int uvOffset = 0;
+                        for (int ch = 0; ch < 8; ch++)
+                        {
+                            uint bits = (uvInfo >> (ch * 4)) & 0xFu;
+                            if ((bits & 4u) == 0) continue;
+                            int dim = (int)(bits & 3u) + 1;
+                            int needed = count * dim;
+                            if (uvOffset + needed > cUvs.Length) break;
+                            var arr = new Vector4[count];
+                            for (int v = 0; v < count; v++)
+                            {
+                                int p = uvOffset + v * dim;
+                                arr[v] = new Vector4(
+                                    cUvs[p],
+                                    dim > 1 ? cUvs[p + 1] : 0f,
+                                    dim > 2 ? cUvs[p + 2] : 0f,
+                                    dim > 3 ? cUvs[p + 3] : 0f);
+                            }
+                            SetUVsInternal(ch, arr, dim <= 2 ? 2 : (dim == 3 ? 3 : 4));
+                            uvOffset += needed;
+                            compressedApplied = true;
+                        }
+                    }
+                    else
+                    {
+                        // Legacy UV encoding without m_UVInfo: UV0 (2D), optionally followed by UV1 (2D).
+                        if (cUvs.Length >= count * 2)
+                        {
+                            var uv0 = new Vector4[count];
+                            for (int v = 0; v < count; v++)
+                                uv0[v] = new Vector4(cUvs[v * 2], cUvs[v * 2 + 1], 0f, 0f);
+                            SetUVsInternal(0, uv0, 2);
+                            compressedApplied = true;
+                        }
+                        if (cUvs.Length >= count * 4)
+                        {
+                            int baseIdx = count * 2;
+                            var uv1 = new Vector4[count];
+                            for (int v = 0; v < count; v++)
+                                uv1[v] = new Vector4(cUvs[baseIdx + v * 2], cUvs[baseIdx + v * 2 + 1], 0f, 0f);
+                            SetUVsInternal(1, uv1, 2);
+                        }
+                    }
+                }
+
+                var cNormals = UnpackFloatVector(compressed.Get("m_Normals"));
+                if (cNormals.Length >= 2)
+                {
+                    int nCount = cNormals.Length / 2;
+                    var nSigns = UnpackIntVector(compressed.Get("m_NormalSigns"));
+                    var normals = new Vector3[nCount];
+                    for (int i = 0; i < nCount; i++)
+                    {
+                        uint sign = i < nSigns.Length ? nSigns[i] : 1u;
+                        normals[i] = ReconstructUnitVector(cNormals[i * 2], cNormals[i * 2 + 1], sign);
+                    }
+                    m_Normals = normals;
+                    InvalidatePackedChannel(VertexAttribute.Normal);
+                    compressedApplied = true;
+                }
+
+                var cTangents = UnpackFloatVector(compressed.Get("m_Tangents"));
+                if (cTangents.Length >= 2)
+                {
+                    int tCount = cTangents.Length / 2;
+                    var tSigns = UnpackIntVector(compressed.Get("m_TangentSigns"));
+                    var tangents = new Vector4[tCount];
+                    for (int i = 0; i < tCount; i++)
+                    {
+                        uint zSign = i * 2 < tSigns.Length ? tSigns[i * 2] : 1u;
+                        uint wSign = i * 2 + 1 < tSigns.Length ? tSigns[i * 2 + 1] : 1u;
+                        var xyz = ReconstructUnitVector(cTangents[i * 2], cTangents[i * 2 + 1], zSign);
+                        tangents[i] = new Vector4(xyz.x, xyz.y, xyz.z, wSign == 0 ? -1f : 1f);
+                    }
+                    m_Tangents = tangents;
+                    InvalidatePackedChannel(VertexAttribute.Tangent);
+                    compressedApplied = true;
+                }
+
+                var cFloatColors = UnpackFloatVector(compressed.Get("m_FloatColors"));
+                if (cFloatColors.Length >= 4)
+                {
+                    int cCount = cFloatColors.Length / 4;
+                    var cols = new Color[cCount];
+                    for (int i = 0; i < cCount; i++)
+                        cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
+                    SetColorsFloatSpan(cols);
+                    compressedApplied = true;
+                }
+
+                var cWeights = UnpackIntVector(compressed.Get("m_Weights"));
+                var cBoneIndices = UnpackIntVector(compressed.Get("m_BoneIndices"));
+                if (cWeights.Length > 0 && cBoneIndices.Length > 0 && count > 0)
+                {
+                    var bw = new BoneWeight[count];
+                    int wPos = 0, bPos = 0;
+                    for (int v = 0; v < count; v++)
+                    {
+                        int sum = 0;
+                        BoneWeight entry = default;
+                        for (int j = 0; j < 4; j++)
+                        {
+                            if (j == 3)
+                            {
+                                int bi = bPos < cBoneIndices.Length ? (int)cBoneIndices[bPos++] : 0;
+                                SetBoneSlot(ref entry, 3, (float)((31 - sum) / 31.0), bi);
+                                break;
+                            }
+                            int w = wPos < cWeights.Length ? (int)cWeights[wPos++] : 0;
+                            int b = bPos < cBoneIndices.Length ? (int)cBoneIndices[bPos++] : 0;
+                            SetBoneSlot(ref entry, j, (float)(w / 31.0), b);
+                            sum += w;
+                            if (sum >= 31) break;
+                        }
+                        bw[v] = entry;
+                    }
+                    SetLegacyBoneWeights(bw);
+                    compressedApplied = true;
+                }
+
+                var cTris = UnpackIntVector(compressed.Get("m_Triangles"));
+                if (cTris.Length > 0) compressedTriangles = cTris;
+
+                if (compressedApplied) m_Layout = null;
+            }
+
             // Indices and submeshes.
             var indexBytes = body.HexBytes("m_IndexBuffer");
             bool wide = body.Int("m_IndexFormat") == 1;
@@ -318,11 +588,18 @@ namespace UnityEngine
             // format goes first.
             if (wide) indexFormat = IndexFormat.UInt32;
             subMeshCount = Math.Max(1, submeshes.Count);
+            if (submeshes.Count == 0 && compressedTriangles != null)
+            {
+                var tris = new int[compressedTriangles.Length];
+                for (int i = 0; i < tris.Length; i++) tris[i] = (int)compressedTriangles[i];
+                SetIndicesSpan(0, tris, MeshTopology.Triangles, true, 0);
+            }
             for (int s = 0; s < submeshes.Count; s++)
             {
                 var sm = submeshes[s];
                 int first = Math.Max(0, sm.Int("firstByte") / indexSize);
-                int available = Math.Max(0, indexBytes.Length / indexSize - first);
+                int totalIndices = compressedTriangles != null ? compressedTriangles.Length : indexBytes.Length / indexSize;
+                int available = Math.Max(0, totalIndices - first);
                 int indexCount = Math.Max(0, Math.Min(sm.Int("indexCount"), available));
                 var topology = sm.Int("topology") switch
                 {
@@ -339,6 +616,11 @@ namespace UnityEngine
                 if (indexCount == 0)
                 {
                     SetIndicesSpan(s, ReadOnlySpan<int>.Empty, topology, box == null, baseVertex);
+                }
+                else if (compressedTriangles != null)
+                {
+                    var slice = MemoryMarshal.Cast<uint, int>(compressedTriangles.AsSpan(first, indexCount));
+                    SetIndicesSpan(s, slice, topology, box == null, baseVertex);
                 }
                 else if (BitConverter.IsLittleEndian)
                 {
