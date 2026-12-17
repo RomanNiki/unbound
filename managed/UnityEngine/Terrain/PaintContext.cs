@@ -658,10 +658,29 @@ whereas the maximum supported resolution is {k_MaximumResolution}. The size has 
                 ScatterInternal(terrainDest, "PaintContext.Scatter", blitMaterial, blitPass, beforeBlit, afterBlit);
         }
 
-        [Unbound.Stub]
+        [Unbound.ImplementedIn(Compat.EditorTerrainPaintContextFamily)]
         public void GatherHeightmap()
         {
-            Stubs.NotImplemented("UnityEngine.TerrainTools.PaintContext.GatherHeightmap");
+            if (!Compat.EditorTerrainPaintContextMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.TerrainTools.PaintContext.GatherHeightmap");
+                return;
+            }
+            var blitMaterial = TerrainPaintUtility.GetHeightBlitMaterial();
+            blitMaterial.SetFloat("_Height_Offset", 0.0f);
+            blitMaterial.SetFloat("_Height_Scale", 1.0f);
+
+            GatherInternal(
+                t => t.terrain.terrainData.heightmapTexture,
+                new Color(0.0f, 0.0f, 0.0f, 0.0f),
+                "PaintContext.GatherHeightmap",
+                blitMaterial: blitMaterial,
+                beforeBlit: t =>
+                {
+                    float invSize = heightWorldSpaceSize > 0f ? 1f / heightWorldSpaceSize : 0f;
+                    blitMaterial.SetFloat("_Height_Offset", (t.terrain.GetPosition().y - heightWorldSpaceMin) * invSize * kNormalizedHeightScale);
+                    blitMaterial.SetFloat("_Height_Scale", t.terrain.terrainData.size.y * invSize);
+                });
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainPaintContextFamily)]
@@ -696,10 +715,18 @@ whereas the maximum supported resolution is {k_MaximumResolution}. The size has 
                 });
         }
 
-        [Unbound.Stub]
+        [Unbound.ImplementedIn(Compat.EditorTerrainPaintContextFamily)]
         public void GatherHoles()
         {
-            Stubs.NotImplemented("UnityEngine.TerrainTools.PaintContext.GatherHoles");
+            if (!Compat.EditorTerrainPaintContextMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.TerrainTools.PaintContext.GatherHoles");
+                return;
+            }
+            GatherInternal(
+                t => t.terrain.terrainData.holesTexture,
+                new Color(0.0f, 0.0f, 0.0f, 0.0f),
+                "PaintContext.GatherHoles");
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainPaintContextFamily)]

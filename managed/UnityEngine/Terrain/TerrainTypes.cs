@@ -130,6 +130,8 @@ namespace UnityEngine
         internal int m_UseDensityScaling;
         internal float m_AlignToGround;
         internal float m_PositionJitter;
+        // Paint-brush target coverage stored per prototype for Terrain Inspector tools;
+        // runtime placement/coverage on Unity 6000.0.71f1 uses m_Density and the painted map (tests/projects/grass).
         internal float m_TargetCoverage = 1f;
 
         public DetailPrototype() { }

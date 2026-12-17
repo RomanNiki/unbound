@@ -471,9 +471,8 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void GatherHeightmapAndGatherHolesRemainLoudlyStubbedUntilMeasured()
+        public void GatherHeightmapAndGatherHolesExecuteOnMeasuredReleaseAndStubOnUnmeasured()
         {
-            using var pin = TestRelease.Pin("6000.0.71f1");
             var cleanup = new List<Object>();
             static int HitsOf(string key)
             {
@@ -487,16 +486,32 @@ namespace UnityEngine.Tests
             Stubs.Forget(holesKey);
             try
             {
-                var t = MakeTerrain("GatherStubT", Vector3.zero, new Vector3(100, 50, 100), cleanup);
-                var pcH = TerrainPaintUtility.BeginPaintHeightmap(t, new Rect(0, 0, 20, 20));
-                Assert.NotNull(pcH);
-                Assert.True(HitsOf(heightKey) > 0, "BeginPaintHeightmap must report GatherHeightmap as stubbed until measured");
-                TerrainPaintUtility.ReleaseContextResources(pcH);
+                using (TestRelease.Pin("6000.0.71f1"))
+                {
+                    var t = MakeTerrain("GatherImplT", Vector3.zero, new Vector3(100, 50, 100), cleanup);
+                    var pcH = TerrainPaintUtility.BeginPaintHeightmap(t, new Rect(0, 0, 20, 20));
+                    Assert.NotNull(pcH);
+                    Assert.Equal(0, HitsOf(heightKey));
+                    Assert.NotNull(pcH.sourceRenderTexture);
+                    TerrainPaintUtility.EndPaintHeightmap(pcH, "TestHeight");
 
-                var pcHoles = TerrainPaintUtility.BeginPaintHoles(t, new Rect(0, 0, 20, 20));
-                Assert.NotNull(pcHoles);
-                Assert.True(HitsOf(holesKey) > 0, "BeginPaintHoles must report GatherHoles as stubbed until measured");
-                TerrainPaintUtility.ReleaseContextResources(pcHoles);
+                    var pcHoles = TerrainPaintUtility.BeginPaintHoles(t, new Rect(0, 0, 20, 20));
+                    Assert.NotNull(pcHoles);
+                    Assert.Equal(0, HitsOf(holesKey));
+                    Assert.NotNull(pcHoles.sourceRenderTexture);
+                    TerrainPaintUtility.EndPaintHoles(pcHoles, "TestHoles");
+                }
+
+                // Control: unmeasured release family retains the Stubs.NotImplemented diagnostic.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var t = MakeTerrain("GatherStubUnmeasT", Vector3.zero, new Vector3(100, 50, 100), cleanup);
+                    var ctx = new PaintContext(t, new RectInt(0, 0, 4, 4), 33, 33);
+                    ctx.GatherHeightmap();
+                    ctx.GatherHoles();
+                    Assert.True(HitsOf(heightKey) > 0);
+                    Assert.True(HitsOf(holesKey) > 0);
+                }
             }
             finally
             {

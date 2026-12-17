@@ -96,6 +96,10 @@ namespace UnityEngine
         DirtyRect m_DirtyHeightmap;
         DirtyRect m_DirtyHoles;
         DirtyRect m_DirtyAlphamap;
+        bool m_PendingHeightmapReadback;
+        bool m_PendingHolesReadback;
+        /// <summary>Optional test hook to supply synthetic RenderTexture pixels when running headless without a GPU.</summary>
+        internal static Func<RenderTexture, RectInt, bool, byte[]> s_TestReadbackOverride;
         /// <summary>Bumped when the splat maps or layers change.</summary>
         internal int m_SplatVersion;
         /// <summary>Bumped when the trees or their prototypes change.</summary>
@@ -292,6 +296,12 @@ namespace UnityEngine
 
         public void SyncHeightmap()
         {
+            if (m_PendingHeightmapReadback && m_HeightmapTexture != null)
+            {
+                m_PendingHeightmapReadback = false;
+                var syncRect = m_DirtyHeightmap.Has ? m_DirtyHeightmap.Exact() : new RectInt(0, 0, m_Resolution, m_Resolution);
+                SyncHeightmapFromRenderTexture(m_HeightmapTexture, syncRect, syncRect.min);
+            }
             HeightsChanged();
             if (!Compat.TerrainCallbacksMeasured || !m_DirtyHeightmap.Has) return;
             var region = m_DirtyHeightmap.HeightmapPatchAligned(m_Resolution);
@@ -304,14 +314,22 @@ namespace UnityEngine
             if (!Compat.TerrainCallbacksMeasured)
             {
                 if (m_HeightmapTexture != null)
-                    ReportUnsupported("DirtyHeightmapRegion (GPU-to-CPU sync from heightmapTexture)");
+                    SyncHeightmapFromRenderTexture(m_HeightmapTexture, region, region.min);
                 HeightsChanged();
                 return;
             }
             ValidateRegion(region, m_Resolution);
-            if (m_HeightmapTexture != null)
-                ReportUnsupported("DirtyHeightmapRegion (GPU-to-CPU sync from heightmapTexture)");
             bool synched = syncControl == TerrainHeightmapSyncControl.HeightAndLod;
+            if (m_HeightmapTexture != null)
+            {
+                if (syncControl == TerrainHeightmapSyncControl.None)
+                    m_PendingHeightmapReadback = true;
+                else
+                {
+                    SyncHeightmapFromRenderTexture(m_HeightmapTexture, region, region.min);
+                    if (synched) m_PendingHeightmapReadback = false;
+                }
+            }
             if (!synched) m_DirtyHeightmap.Add(region, m_Resolution);
             HeightsChanged(synched);
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
@@ -538,7 +556,144 @@ namespace UnityEngine
 
         internal bool HasHolesAllocation => m_HolesBits != null;
 
-        public void CopyActiveRenderTextureToHeightmap(RectInt sourceRect, Vector2Int dest, TerrainHeightmapSyncControl syncControl) => ReportUnsupported("CopyActiveRenderTextureToHeightmap");
+        static byte[] ReadRenderTexturePixels(RenderTexture source, RectInt sourceRect, bool asFloat)
+        {
+            if (source == null || sourceRect.width <= 0 || sourceRect.height <= 0) return null;
+            if (s_TestReadbackOverride != null)
+                return s_TestReadbackOverride(source, sourceRect, asFloat);
+            return Native.ReadPixels(source.EnsureCreated(), sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height, asFloat);
+        }
+
+        static void ValidateSourceRect(RectInt sourceRect, int width, int height)
+        {
+            if (sourceRect.x < 0 || sourceRect.x >= width)
+                throw new ArgumentOutOfRangeException("sourceRect.x");
+            if (sourceRect.width <= 0 || sourceRect.xMax > width)
+                throw new ArgumentOutOfRangeException("sourceRect.width");
+            if (sourceRect.y < 0 || sourceRect.y >= height)
+                throw new ArgumentOutOfRangeException("sourceRect.y");
+            if (sourceRect.height <= 0 || sourceRect.yMax > height)
+                throw new ArgumentOutOfRangeException("sourceRect.height");
+        }
+
+        unsafe bool SyncHeightmapFromRenderTexture(RenderTexture source, RectInt sourceRect, Vector2Int dest)
+        {
+            var bytes = ReadRenderTexturePixels(source, sourceRect, asFloat: true);
+            int w = sourceRect.width, h = sourceRect.height;
+            if (bytes == null || bytes.Length < w * h * 16) return false;
+            bool splitR8G8 = source.graphicsFormat == GraphicsFormat.R8G8_UNorm;
+            fixed (byte* raw = bytes)
+            {
+                var f = (float*)raw;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = (dest.y + y) * m_Resolution + dest.x;
+                    for (int x = 0; x < w; x++)
+                    {
+                        float r = f[0];
+                        float g = f[1];
+                        f += 4;
+                        ushort sample;
+                        if (splitR8G8)
+                        {
+                            int lo = Math.Clamp((int)(Mathf.Clamp01(r) * 255f + 0.5f), 0, 255);
+                            int hi = Math.Clamp((int)(Mathf.Clamp01(g) * 255f + 0.5f), 0, 255);
+                            sample = (ushort)Math.Clamp(lo | (hi << 8), 0, MaxHeight);
+                        }
+                        else
+                        {
+                            sample = float.IsNaN(r)
+                                ? (ushort)0
+                                : (ushort)Math.Clamp((int)(Mathf.Clamp01(r) * 65535f + 0.5f), 0, MaxHeight);
+                        }
+                        m_Heights[row + x] = sample;
+                    }
+                }
+            }
+            return true;
+        }
+
+        unsafe bool SyncHolesFromRenderTexture(RenderTexture source, RectInt sourceRect, Vector2Int dest)
+        {
+            var bytes = ReadRenderTexturePixels(source, sourceRect, asFloat: true);
+            int w = sourceRect.width, h = sourceRect.height;
+            if (bytes == null || bytes.Length < w * h * 16) return false;
+            int n = holesResolution;
+            fixed (byte* raw = bytes)
+            {
+                var f = (float*)raw;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = (dest.y + y) * n + dest.x;
+                    for (int x = 0; x < w; x++)
+                    {
+                        float r = f[0];
+                        f += 4;
+                        SetSolidCell(row + x, !float.IsNaN(r) && r >= 0.5f);
+                    }
+                }
+            }
+            if (m_HoleCount == 0) m_HolesBits = null;
+            return true;
+        }
+
+        unsafe bool SyncAlphamapFromRenderTexture(int textureIndex, RenderTexture source, RectInt sourceRect, Vector2Int dest)
+        {
+            var bytes = ReadRenderTexturePixels(source, sourceRect, asFloat: false);
+            int w = sourceRect.width, h = sourceRect.height;
+            if (bytes == null || bytes.Length < w * h * 4) return false;
+            var texture = m_AlphaTextures[textureIndex];
+            if (texture == null) return false;
+            var pixels = texture.GetPixels32();
+            int tw = texture.width;
+            for (int y = 0; y < h; y++)
+            {
+                int dstRow = (dest.y + y) * tw + dest.x;
+                int srcRow = y * w * 4;
+                for (int x = 0; x < w; x++)
+                {
+                    int off = srcRow + x * 4;
+                    pixels[dstRow + x] = new Color32(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+                }
+            }
+            texture.SetPixels32(pixels);
+            texture.ApplyQuietly();
+            return true;
+        }
+
+        public void CopyActiveRenderTextureToHeightmap(RectInt sourceRect, Vector2Int dest, TerrainHeightmapSyncControl syncControl)
+        {
+            ThrowIfDestroyed();
+            var active = RenderTexture.active;
+            if (active == null)
+            {
+                Debug.LogError("CopyActiveRenderTextureToHeightmap requires an active RenderTexture.");
+                return;
+            }
+            ValidateSourceRect(sourceRect, active.width, active.height);
+            var destRegion = new RectInt(dest.x, dest.y, sourceRect.width, sourceRect.height);
+            ValidateRegion(destRegion, m_Resolution);
+            if (m_HeightmapTexture != null && !ReferenceEquals(active, m_HeightmapTexture) && active.graphicsFormat == m_HeightmapTexture.graphicsFormat)
+                Graphics.CopyTexture(active, 0, 0, sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height, m_HeightmapTexture, 0, 0, dest.x, dest.y);
+            if (syncControl == TerrainHeightmapSyncControl.None && m_HeightmapTexture != null)
+            {
+                // If active is a temporary target rather than m_HeightmapTexture and formats differ,
+                // read back before the caller releases it; otherwise SyncHeightmap reads from m_HeightmapTexture.
+                if (!ReferenceEquals(active, m_HeightmapTexture) && active.graphicsFormat != m_HeightmapTexture.graphicsFormat)
+                    SyncHeightmapFromRenderTexture(active, sourceRect, dest);
+                else
+                    m_PendingHeightmapReadback = true;
+            }
+            else
+            {
+                SyncHeightmapFromRenderTexture(active, sourceRect, dest);
+            }
+            bool synched = syncControl == TerrainHeightmapSyncControl.HeightAndLod;
+            if (Compat.TerrainCallbacksMeasured && !synched)
+                m_DirtyHeightmap.Add(destRegion, m_Resolution);
+            HeightsChanged(synched);
+            TerrainCallbacks.InvokeHeightmapChangedCallback(this, destRegion, synched);
+        }
 
         // ------------------------------------------------------------ level-of-detail overrides
 
@@ -1037,6 +1192,12 @@ namespace UnityEngine
             }
             if (textureName == HolesTextureName)
             {
+                if (m_PendingHolesReadback && m_HolesTexture != null)
+                {
+                    m_PendingHolesReadback = false;
+                    var syncRect = m_DirtyHoles.Has ? m_DirtyHoles.Exact() : new RectInt(0, 0, holesResolution, holesResolution);
+                    SyncHolesFromRenderTexture(m_HolesTexture, syncRect, syncRect.min);
+                }
                 HeightsChanged();
                 if (!m_DirtyHoles.Has) return;
                 var region = m_DirtyHoles.HolesPatchAligned(holesResolution);
@@ -1052,7 +1213,7 @@ namespace UnityEngine
             if (!Compat.TerrainCallbacksMeasured)
             {
                 if (textureName == HolesTextureName && m_HolesTexture != null)
-                    ReportUnsupported("DirtyTextureRegion (GPU-to-CPU sync from holesTexture)");
+                    SyncHolesFromRenderTexture(m_HolesTexture, region, region.min);
                 m_SplatVersion++;
                 return;
             }
@@ -1068,9 +1229,17 @@ namespace UnityEngine
             ValidateRegion(region, resolution);
             if (textureName == HolesTextureName)
             {
-                if (m_HolesTexture != null)
-                    ReportUnsupported("DirtyTextureRegion (GPU-to-CPU sync from holesTexture)");
                 m_DirtyHoles.Add(region, holesResolution);
+                if (m_HolesTexture != null)
+                {
+                    if (allowDelayedCPUSync)
+                        m_PendingHolesReadback = true;
+                    else
+                    {
+                        m_PendingHolesReadback = false;
+                        SyncHolesFromRenderTexture(m_HolesTexture, region, region.min);
+                    }
+                }
                 if (!allowDelayedCPUSync)
                     SyncTexture(textureName);
                 else
@@ -1090,8 +1259,71 @@ namespace UnityEngine
             }
         }
 
-        public void CopyActiveRenderTextureToTexture(string textureName, int textureIndex, RectInt sourceRect, Vector2Int dest, bool allowDelayedCPUSync) =>
-            ReportUnsupported("CopyActiveRenderTextureToTexture");
+        public void CopyActiveRenderTextureToTexture(string textureName, int textureIndex, RectInt sourceRect, Vector2Int dest, bool allowDelayedCPUSync)
+        {
+            ThrowIfDestroyed();
+            if (string.IsNullOrEmpty(textureName))
+                throw new ArgumentNullException("textureName");
+            var active = RenderTexture.active;
+            if (active == null)
+            {
+                Debug.LogError("CopyActiveRenderTextureToTexture requires an active RenderTexture.");
+                return;
+            }
+            ValidateSourceRect(sourceRect, active.width, active.height);
+            if (textureName == HolesTextureName)
+            {
+                if (textureIndex != 0)
+                    throw new ArgumentOutOfRangeException(nameof(textureIndex));
+                var destRegion = new RectInt(dest.x, dest.y, sourceRect.width, sourceRect.height);
+                ValidateRegion(destRegion, holesResolution);
+                if (m_HolesTexture != null && !ReferenceEquals(active, m_HolesTexture) && active.graphicsFormat == m_HolesTexture.graphicsFormat)
+                    Graphics.CopyTexture(active, 0, 0, sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height, m_HolesTexture, 0, 0, dest.x, dest.y);
+                SyncHolesFromRenderTexture(active, sourceRect, dest);
+                if (Compat.TerrainCallbacksMeasured)
+                {
+                    m_DirtyHoles.Add(destRegion, holesResolution);
+                    if (!allowDelayedCPUSync)
+                        SyncTexture(HolesTextureName);
+                    else
+                    {
+                        HeightsChanged(false);
+                        TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, destRegion, false);
+                    }
+                }
+                else
+                {
+                    HeightsChanged();
+                }
+                return;
+            }
+            if (textureName == AlphamapTextureName)
+            {
+                EnsureAlphaTextures();
+                if (textureIndex < 0 || textureIndex >= m_AlphaTextures.Length)
+                    throw new ArgumentOutOfRangeException(nameof(textureIndex));
+                var destRegion = new RectInt(dest.x, dest.y, sourceRect.width, sourceRect.height);
+                ValidateRegion(destRegion, m_AlphamapResolution);
+                SyncAlphamapFromRenderTexture(textureIndex, active, sourceRect, dest);
+                if (Compat.TerrainCallbacksMeasured)
+                {
+                    m_DirtyAlphamap.Add(destRegion, m_AlphamapResolution);
+                    if (!allowDelayedCPUSync)
+                        SyncTexture(AlphamapTextureName);
+                    else
+                    {
+                        m_SplatVersion++;
+                        TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, destRegion, false);
+                    }
+                }
+                else
+                {
+                    m_SplatVersion++;
+                }
+                return;
+            }
+            throw new ArgumentException($"Unrecognized terrain texture name: \"{textureName}\"");
+        }
 
         // ------------------------------------------------------------ trees and details
 

@@ -244,7 +244,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void DirtyRegionWarnsOnlyWhenGpuTextureIsMaterialized()
+        public void DirtyRegionSyncsFromMaterializedGpuTexturesWithoutWarning()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             var prevHandler = Debug.unityLogger.logHandler;
@@ -255,22 +255,135 @@ namespace UnityEngine.Tests
                 TerrainData.ResetReportedUnsupported();
                 Debug.unityLogger.logHandler = capture;
 
-                td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
-                td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(0, 0, 2, 2), false);
+                var hmTex = td.heightmapTexture;
+                var holesTex = td.holesTexture;
+                Assert.NotNull(hmTex);
+                Assert.NotNull(holesTex);
+
+                // Inject synthetic GPU readback for heightmap (raw 16383 -> ~0.5 height) and holes (0 = hole at (0,0), 1 = solid elsewhere).
+                TerrainData.s_TestReadbackOverride = (rt, rect, asFloat) =>
+                {
+                    int pixels = rect.width * rect.height;
+                    var buf = new byte[pixels * 16];
+                    if (ReferenceEquals(rt, hmTex))
+                    {
+                        bool split = rt.graphicsFormat == GraphicsFormat.R8G8_UNorm;
+                        for (int i = 0; i < pixels; i++)
+                        {
+                            float r = split ? (16383 & 0xFF) / 255f : 16383f / 65535f;
+                            float g = split ? ((16383 >> 8) & 0xFF) / 255f : 0f;
+                            Buffer.BlockCopy(BitConverter.GetBytes(r), 0, buf, i * 16, 4);
+                            Buffer.BlockCopy(BitConverter.GetBytes(g), 0, buf, i * 16 + 4, 4);
+                        }
+                    }
+                    else if (ReferenceEquals(rt, holesTex))
+                    {
+                        for (int i = 0; i < pixels; i++)
+                        {
+                            float val = i == 0 ? 0f : 1f;
+                            Buffer.BlockCopy(BitConverter.GetBytes(val), 0, buf, i * 16, 4);
+                        }
+                    }
+                    return buf;
+                };
+
+                td.DirtyHeightmapRegion(new RectInt(1, 2, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
+                td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(1, 2, 2, 2), false);
+
                 Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("DirtyHeightmapRegion"));
                 Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("DirtyTextureRegion"));
-
-                _ = td.heightmapTexture;
-                _ = td.holesTexture;
-                td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
-                td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(0, 0, 2, 2), false);
-
-                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("DirtyHeightmapRegion"));
-                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("DirtyTextureRegion"));
+                var heights = td.GetHeights(1, 2, 2, 2);
+                Assert.InRange(heights[0, 0], 0.499f, 0.501f);
+                Assert.InRange(heights[1, 1], 0.499f, 0.501f);
+                Assert.True(td.IsHole(1, 2));
+                Assert.False(td.IsHole(2, 2));
             }
             finally
             {
+                TerrainData.s_TestReadbackOverride = null;
                 Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void CopyActiveRenderTextureUpdatesHeightmapHolesAndAlphamap()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var td = new TerrainData
+            {
+                heightmapResolution = 33,
+                alphamapResolution = 16,
+                terrainLayers = new[] { new TerrainLayer(), new TerrainLayer() },
+            };
+            var rtHeight = new RenderTexture(8, 8, 0, GraphicsFormat.R16_UNorm);
+            var rtHoles = new RenderTexture(8, 8, 0, GraphicsFormat.R8_UNorm);
+            var rtAlpha = new RenderTexture(8, 8, 0, GraphicsFormat.R8G8B8A8_UNorm);
+            var prevActive = RenderTexture.active;
+            try
+            {
+                TerrainData.s_TestReadbackOverride = (rt, rect, asFloat) =>
+                {
+                    int pixels = rect.width * rect.height;
+                    if (ReferenceEquals(rt, rtHeight))
+                    {
+                        var buf = new byte[pixels * 16];
+                        float r = 24575f / 65535f; // 0.75 normalized terrain height
+                        for (int i = 0; i < pixels; i++)
+                            Buffer.BlockCopy(BitConverter.GetBytes(r), 0, buf, i * 16, 4);
+                        return buf;
+                    }
+                    if (ReferenceEquals(rt, rtHoles))
+                    {
+                        var buf = new byte[pixels * 16];
+                        for (int i = 0; i < pixels; i++)
+                        {
+                            float val = (i % 2 == 0) ? 0f : 1f;
+                            Buffer.BlockCopy(BitConverter.GetBytes(val), 0, buf, i * 16, 4);
+                        }
+                        return buf;
+                    }
+                    if (ReferenceEquals(rt, rtAlpha))
+                    {
+                        var buf = new byte[pixels * 4];
+                        for (int i = 0; i < pixels; i++)
+                        {
+                            buf[i * 4 + 0] = 64;
+                            buf[i * 4 + 1] = 191;
+                            buf[i * 4 + 2] = 0;
+                            buf[i * 4 + 3] = 0;
+                        }
+                        return buf;
+                    }
+                    return null;
+                };
+
+                RenderTexture.active = rtHeight;
+                td.CopyActiveRenderTextureToHeightmap(new RectInt(1, 1, 3, 2), new Vector2Int(4, 5), TerrainHeightmapSyncControl.HeightAndLod);
+                var h = td.GetHeights(4, 5, 3, 2);
+                Assert.InRange(h[0, 0], 0.749f, 0.751f);
+                Assert.InRange(h[1, 2], 0.749f, 0.751f);
+                // Control: untouched neighbor remains 0.
+                Assert.Equal(0f, td.GetHeights(3, 5, 1, 1)[0, 0]);
+
+                RenderTexture.active = rtHoles;
+                td.CopyActiveRenderTextureToTexture(TerrainData.HolesTextureName, 0, new RectInt(0, 0, 2, 2), new Vector2Int(2, 3), false);
+                Assert.True(td.IsHole(2, 3));
+                Assert.False(td.IsHole(3, 3));
+
+                RenderTexture.active = rtAlpha;
+                td.CopyActiveRenderTextureToTexture(TerrainData.AlphamapTextureName, 0, new RectInt(0, 0, 2, 2), new Vector2Int(1, 1), false);
+                var alpha = td.GetAlphamaps(1, 1, 2, 2);
+                Assert.InRange(alpha[0, 0, 0], 64f / 255f - 1e-3f, 64f / 255f + 1e-3f);
+                Assert.InRange(alpha[0, 0, 1], 191f / 255f - 1e-3f, 191f / 255f + 1e-3f);
+            }
+            finally
+            {
+                TerrainData.s_TestReadbackOverride = null;
+                RenderTexture.active = prevActive;
+                Object.DestroyImmediate(rtHeight);
+                Object.DestroyImmediate(rtHoles);
+                Object.DestroyImmediate(rtAlpha);
                 Object.DestroyImmediate(td);
             }
         }
