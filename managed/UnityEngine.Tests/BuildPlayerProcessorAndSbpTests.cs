@@ -881,5 +881,109 @@ public static class BuildCallbackCatalogMagicProbe
                 Unbound.Runtime.Native.CallOverride = prevOverride;
             }
         }
+
+        [Fact]
+        public void ContentBuildInterface_InspectsAndSerializesScriptedImporterMeshAsset()
+        {
+            var prevOverride = Unbound.Runtime.Native.CallOverride;
+            const string meshGuid = "cccccccccccccccccccccccccccccccc";
+            const string plainGuid = "dddddddddddddddddddddddddddddddd";
+            const long meshFileId = -8670151273213183110L;
+            string capturedWriteReq = null;
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-sbp-scripted-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+
+            var mesh = new Mesh { name = "ProceduralPlane" };
+            mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.forward };
+            mesh.triangles = new[] { 0, 1, 2 };
+            mesh.RecalculateBounds();
+
+            var loadedFile = new Unbound.Runtime.LoadedFile
+            {
+                Guid = meshGuid,
+                Path = "Assets/Surface.custommesh",
+                MainObject = mesh,
+            };
+            loadedFile.Objects[meshFileId] = mesh;
+
+            try
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(loadedFile);
+                Unbound.Runtime.Native.CallOverride = (method, req) =>
+                {
+                    if (method == "content-build-inspect-asset")
+                    {
+                        if (req.Contains(meshGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "{\"guid\":\"" + meshGuid + "\",\"fileType\":3,\"isScripted\":true,\"objects\":[" +
+                                   "{\"localId\":102900000,\"classId\":1029,\"isMain\":true,\"isRepresentation\":true}" +
+                                   "],\"references\":[]}";
+                        }
+                        if (req.Contains(plainGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "{\"guid\":\"" + plainGuid + "\",\"fileType\":3,\"objects\":[" +
+                                   "{\"localId\":102900000,\"classId\":1029,\"isMain\":true,\"isRepresentation\":true}" +
+                                   "],\"references\":[]}";
+                        }
+                    }
+                    if (method == "content-build-write-serialized")
+                    {
+                        capturedWriteReq = req;
+                        return "{\"resourceFiles\":[{\"fileName\":\"CAB-test\",\"fileAlias\":\"CAB-test\",\"serializedFile\":true}],\"serializedObjects\":[],\"externalFileReferences\":[]}";
+                    }
+                    return null;
+                };
+
+                var ids = ContentBuildInterface.GetPlayerObjectIdentifiersInAsset(new GUID(meshGuid), BuildTarget.iOS);
+                Assert.Single(ids);
+                Assert.Equal(meshFileId, ids[0].localIdentifierInFile);
+                Assert.Equal(typeof(Mesh), ContentBuildInterface.GetTypeForObject(ids[0]));
+
+                // Control: non-scripted DefaultAsset keeps DefaultAsset type.
+                var plainIds = ContentBuildInterface.GetPlayerObjectIdentifiersInAsset(new GUID(plainGuid), BuildTarget.iOS);
+                Assert.Single(plainIds);
+                Assert.Equal(typeof(DefaultAsset), ContentBuildInterface.GetTypeForObject(plainIds[0]));
+
+                var cmd = new WriteCommand
+                {
+                    fileName = "CAB-test",
+                    internalName = "archive:/CAB-test/CAB-test",
+                    serializeObjects = new List<SerializationInfo>
+                    {
+                        new SerializationInfo
+                        {
+                            serializationObject = ids[0],
+                            serializationIndex = 10,
+                        },
+                    },
+                };
+                ContentBuildInterface.WriteSerializedFile(
+                    tempDir,
+                    new WriteParameters
+                    {
+                        writeCommand = cmd,
+                        settings = new BuildSettings { target = BuildTarget.iOS, group = BuildTargetGroup.iOS },
+                        referenceMap = new BuildReferenceMap(),
+                    });
+
+                Assert.NotNull(capturedWriteReq);
+                using var doc = System.Text.Json.JsonDocument.Parse(capturedWriteReq);
+                Assert.True(doc.RootElement.TryGetProperty("scriptedAssets", out var sa));
+                Assert.True(sa.TryGetProperty(meshGuid, out var yamlEl));
+                string yaml = yamlEl.GetString() ?? "";
+                Assert.Contains("--- !u!43 &" + meshFileId, yaml);
+                Assert.Contains("ProceduralPlane", yaml);
+                Assert.Contains("_typelessdata:", yaml);
+            }
+            finally
+            {
+                ContentBuildInterface.ClearInspectCache();
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(meshGuid);
+                Unbound.Runtime.Native.CallOverride = prevOverride;
+                UnityEngine.Object.DestroyImmediate(mesh);
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

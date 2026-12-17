@@ -252,6 +252,15 @@ namespace Unbound.Runtime
                     writer.PhysicsMaterialBody(physics);
                     continue;
                 }
+                if (o is TextAsset textAsset)
+                {
+                    sb.Append("--- !u!").Append(EngineTypes.EngineClassIdOf(typeof(TextAsset))).Append(" &").Append(ids[o]).Append('\n');
+                    sb.Append("TextAsset:\n");
+                    writer.ObjectHeader(textAsset);
+                    writer.String("m_Name", textAsset.name);
+                    writer.String("m_Script", textAsset.text);
+                    continue;
+                }
                 if (!SerializedTree.IsScript(o))
                     throw new NotSupportedException($"Unbound writes script objects, materials and physics materials only; {o.GetType().Name} '{o.name}' cannot be saved.");
                 sb.Append("--- !u!114 &").Append(ids[o]).Append('\n');
@@ -259,6 +268,64 @@ namespace Unbound.Runtime
                 writer.ScriptBody(o);
             }
             return sb.ToString();
+        }
+
+        /// <summary>Whether <see cref="TryWriteScriptedObjects"/> can serialize <paramref name="o"/>
+        /// for build outputs (SBP bundles and mobile asset packs).</summary>
+        internal static bool CanWriteScriptedObject(Object o) => o != null && (WritesNew(o) || o is TextAsset);
+
+        /// <summary>Serializes build-supported objects produced by a <c>ScriptedImporter</c> in
+        /// deterministic order (main object first, then ascending local fileID) into Unity YAML.</summary>
+        internal static bool TryWriteScriptedObjects(
+            IReadOnlyDictionary<long, Object> objectsById,
+            Object mainObject,
+            Func<Object, bool> filter,
+            out long mainFileId,
+            out string yaml)
+        {
+            mainFileId = 0;
+            yaml = null;
+            if (objectsById == null || objectsById.Count == 0)
+                return false;
+
+            var sortedEntries = new List<KeyValuePair<long, Object>>(objectsById);
+            sortedEntries.Sort((a, b) => a.Key.CompareTo(b.Key));
+
+            var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+            var ordered = new List<Object>(sortedEntries.Count);
+
+            if (mainObject != null && CanWriteScriptedObject(mainObject) && (filter == null || filter(mainObject)))
+            {
+                for (int i = 0; i < sortedEntries.Count; i++)
+                {
+                    var kv = sortedEntries[i];
+                    if (ReferenceEquals(kv.Value, mainObject) && ids.TryAdd(kv.Value, kv.Key))
+                    {
+                        ordered.Add(kv.Value);
+                        mainFileId = kv.Key;
+                        break;
+                    }
+                }
+            }
+
+            for (int i = 0; i < sortedEntries.Count; i++)
+            {
+                var kv = sortedEntries[i];
+                if (kv.Value == null || !CanWriteScriptedObject(kv.Value) || (filter != null && !filter(kv.Value)))
+                    continue;
+                if (ids.TryAdd(kv.Value, kv.Key))
+                {
+                    ordered.Add(kv.Value);
+                    if (mainFileId == 0)
+                        mainFileId = kv.Key;
+                }
+            }
+
+            if (ordered.Count == 0)
+                return false;
+
+            yaml = Write(ordered.ToArray(), ids);
+            return !string.IsNullOrWhiteSpace(yaml);
         }
 
         /// <summary>Whether <see cref="Write(Object[], Dictionary{Object, long})"/> writes the

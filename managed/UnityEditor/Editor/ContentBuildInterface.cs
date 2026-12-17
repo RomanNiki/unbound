@@ -784,6 +784,8 @@ namespace UnityEditor.Build.Content
         {
             public string Guid = "";
             public FileType FileType;
+            public bool IsScripted;
+            public string ScriptedYaml;
             public List<(long LocalId, int ClassId, bool IsMain, bool IsRepresentation, string ScriptGuid, long ScriptLocalId)> Objects = new();
             public Dictionary<long, List<(string TargetGuid, long TargetLocalId)>> RefsBySource = new();
             public List<(string TargetGuid, long TargetLocalId)> AllRefs = new();
@@ -812,11 +814,133 @@ namespace UnityEditor.Build.Content
             if (!Native.IsReady && Native.CallOverride == null) return null;
             var entry = CallInspectNative($"{{\"guid\":\"{JsonEncodedText.Encode(key)}\"}}");
             if (entry == null) return null;
+            if (ShouldInspectViaScriptedImporter(key, entry))
+                PopulateScriptedAssetInspectEntry(key, entry);
             lock (s_CacheLock)
             {
                 s_InspectCache[key] = entry;
             }
             return entry;
+        }
+
+        static bool ShouldInspectViaScriptedImporter(string guid, InspectedAssetCacheEntry entry)
+        {
+            if (entry.IsScripted) return true;
+            if (entry.Objects.Count == 1 && entry.Objects[0].ClassId == 1029)
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                if (!string.IsNullOrEmpty(path) && ScriptedImports.ForExtension(path) != null)
+                    return true;
+            }
+            return false;
+        }
+
+        static void PopulateScriptedAssetInspectEntry(string guid, InspectedAssetCacheEntry entry)
+        {
+            try
+            {
+                var loaded = AssetDatabaseRuntime.LoadFile(guid);
+                if (loaded == null || loaded.Objects.Count == 0)
+                    return;
+
+                var sorted = new List<KeyValuePair<long, Object>>(loaded.Objects);
+                sorted.Sort((a, b) => a.Key.CompareTo(b.Key));
+
+                var objects = new List<(long LocalId, int ClassId, bool IsMain, bool IsRepresentation, string ScriptGuid, long ScriptLocalId)>(sorted.Count);
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    var obj = sorted[i].Value;
+                    if (obj == null || !ObjectIsSupportedInBuild(obj))
+                        continue;
+                    long localId = sorted[i].Key;
+                    var type = obj.GetType();
+                    bool isScript = SerializedTree.IsScript(obj);
+                    int classId = isScript ? 114 : EngineTypes.EngineClassIdOf(type);
+                    if (classId <= 0) classId = 114;
+                    bool isMain = ReferenceEquals(obj, loaded.MainObject);
+                    bool isRep = isMain || (classId != 1 && classId != 4 && classId != 224);
+                    string scriptGuid = null;
+                    long scriptLocalId = 11500000L;
+                    if (isScript && GameDomain.ScriptOf(type) is { } own)
+                    {
+                        scriptGuid = own.Guid;
+                        scriptLocalId = own.FileId;
+                    }
+                    objects.Add((localId, classId, isMain, isRep, scriptGuid, scriptLocalId));
+                }
+
+                if (objects.Count == 0)
+                    return;
+
+                entry.Objects = objects;
+                entry.IsScripted = true;
+                if (EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, ObjectIsSupportedInBuild, out _, out string yaml))
+                {
+                    entry.ScriptedYaml = yaml;
+                    ExtractScriptedYamlReferences(guid, yaml, entry);
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: ScriptedImporter inspection for {guid} failed: {e.Message}");
+            }
+        }
+
+        static void ExtractScriptedYamlReferences(string ownerGuid, string yaml, InspectedAssetCacheEntry entry)
+        {
+            if (string.IsNullOrEmpty(yaml)) return;
+            long currentLocalId = 0;
+            int pos = 0;
+            while (pos < yaml.Length)
+            {
+                int nl = yaml.IndexOf('\n', pos);
+                int lineEnd = nl >= 0 ? nl : yaml.Length;
+                var line = yaml.AsSpan(pos, lineEnd - pos);
+                if (line.StartsWith("--- !u!"))
+                {
+                    int amp = line.IndexOf('&');
+                    if (amp >= 0 && long.TryParse(line.Slice(amp + 1).Trim(), out long docId))
+                        currentLocalId = docId;
+                }
+                else if (currentLocalId != 0)
+                {
+                    int search = pos;
+                    while (search < lineEnd)
+                    {
+                        int fidIdx = yaml.IndexOf("fileID:", search, lineEnd - search, StringComparison.Ordinal);
+                        if (fidIdx < 0) break;
+                        int close = yaml.IndexOf('}', fidIdx, lineEnd - fidIdx);
+                        if (close < 0) break;
+                        int guidIdx = yaml.IndexOf("guid:", fidIdx, close - fidIdx, StringComparison.Ordinal);
+                        if (guidIdx > 0)
+                        {
+                            int idStart = fidIdx + 7;
+                            int idEnd = yaml.IndexOf(',', idStart, close - idStart);
+                            if (idEnd > idStart
+                                && long.TryParse(yaml.AsSpan(idStart, idEnd - idStart).Trim(), out long targetFid)
+                                && targetFid != 0)
+                            {
+                                int gStart = guidIdx + 5;
+                                int gEnd = yaml.IndexOf(',', gStart, close - gStart);
+                                if (gEnd < 0) gEnd = close;
+                                string targetGuid = yaml.Substring(gStart, gEnd - gStart).Trim().ToLowerInvariant();
+                                if (targetGuid.Length == 32 && !string.Equals(targetGuid, ownerGuid, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (!entry.RefsBySource.TryGetValue(currentLocalId, out var list))
+                                    {
+                                        list = new List<(string, long)>();
+                                        entry.RefsBySource[currentLocalId] = list;
+                                    }
+                                    list.Add((targetGuid, targetFid));
+                                    entry.AllRefs.Add((targetGuid, targetFid));
+                                }
+                            }
+                        }
+                        search = close + 1;
+                    }
+                }
+                pos = nl >= 0 ? nl + 1 : yaml.Length;
+            }
         }
 
         static InspectedAssetCacheEntry InspectAssetByPath(string sceneOrFilePath, bool isScene)
@@ -875,6 +999,7 @@ namespace UnityEditor.Build.Content
                 var root = doc.RootElement;
                 entry.Guid = root.TryGetProperty("guid", out var gEl) ? (gEl.GetString() ?? "") : "";
                 entry.FileType = root.TryGetProperty("fileType", out var ftEl) ? (FileType)ftEl.GetInt32() : FileType.NonAssetType;
+                entry.IsScripted = root.TryGetProperty("isScripted", out var scEl) && scEl.ValueKind == JsonValueKind.True;
                 if (root.TryGetProperty("objects", out var objsEl))
                 {
                     foreach (var o in objsEl.EnumerateArray())
@@ -1745,6 +1870,21 @@ namespace UnityEditor.Build.Content
                 };
             }
 
+            var scriptedAssetsPayload = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (writeCommand.serializeObjects != null)
+            {
+                var checkedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var s in writeCommand.serializeObjects)
+                {
+                    if (s == null) continue;
+                    string g = s.m_SerializationObject.m_GUID.ToString().ToLowerInvariant();
+                    if (string.IsNullOrEmpty(g) || !checkedGuids.Add(g)) continue;
+                    var inspected = InspectAssetByGuid(g);
+                    if (inspected != null && !string.IsNullOrEmpty(inspected.ScriptedYaml))
+                        scriptedAssetsPayload[g] = inspected.ScriptedYaml;
+                }
+            }
+
             string unityVersion = string.IsNullOrEmpty(ProjectInfo.UnityVersion)
                 ? Application.unityVersion
                 : ProjectInfo.UnityVersion;
@@ -1763,6 +1903,7 @@ namespace UnityEditor.Build.Content
                 referenceMap = refMapPayload,
                 bundleInfo = bundleInfoPayload,
                 scripts = scriptsPayload,
+                scriptedAssets = scriptedAssetsPayload,
             });
 
             var rawResp = Native.Call("content-build-write-serialized", reqJson);
