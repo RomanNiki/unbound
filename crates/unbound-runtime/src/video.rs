@@ -11,18 +11,14 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value as Json};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value as Json, json};
 
 fn rate(text: &str) -> f64 {
     match text.split_once('/') {
         Some((n, d)) => {
             let (n, d): (f64, f64) = (n.parse().unwrap_or(0.0), d.parse().unwrap_or(1.0));
-            if d == 0.0 {
-                0.0
-            } else {
-                n / d
-            }
+            if d == 0.0 { 0.0 } else { n / d }
         }
         None => text.parse().unwrap_or(0.0),
     }
