@@ -12,7 +12,7 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 3;
+const IOS_UTEX_CACHE_VERSION: u32 = 4;
 const IOS_UMESH_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -55,6 +55,8 @@ pub struct PackedIosTextureMeta {
     pub srgb: bool,
     #[serde(default)]
     pub is_cubemap: bool,
+    #[serde(default)]
+    pub readable: bool,
     pub wrap_mode: u32,
     pub filter_mode: u32,
     pub raw_bytes: u64,
@@ -1448,9 +1450,11 @@ fn pack_single_texture(
         unbound_assets::texture::FilterMode::Trilinear => 2u32,
     };
 
-    // Compress 2D RGBA8 textures >= 8x8 to ASTC for iOS Metal unless marked uncompressed.
+    // Compress 2D RGBA8 textures >= 8x8 to ASTC for iOS Metal unless marked uncompressed or
+    // CPU-readable (`isReadable: 1`, which needs uncompressed RGBA8 mips for script pixel APIs).
     let use_astc = imported.format == unbound_assets::texture::TextureFormat::Rgba8
         && !imported.settings.uncompressed
+        && !imported.settings.is_readable
         && width >= 8
         && height >= 8;
     let astc_block_side = if width >= 512 || height >= 512 {
@@ -1563,6 +1567,7 @@ fn pack_single_texture(
         format: fmt_label.to_string(),
         srgb,
         is_cubemap,
+        readable: imported.settings.is_readable,
         wrap_mode,
         filter_mode,
         raw_bytes,
@@ -3277,6 +3282,77 @@ InputManager:
                 "pass {pass}: unreferenced control texture must stay excluded"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_single_texture_preserves_is_readable_uncompressed_rgba8() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-readable-tex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tex_out = dir.join("out");
+        fs::create_dir_all(&tex_out).unwrap();
+
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 80, 200, 255]));
+        let rw_path = dir.join("Canvas.png");
+        let ro_path = dir.join("Opaque.png");
+        img.save(&rw_path).unwrap();
+        img.save(&ro_path).unwrap();
+
+        let rw_meta = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nTextureImporter:\n  serializedVersion: 11\n  isReadable: 1\n",
+        )
+        .unwrap();
+        let ro_meta = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nTextureImporter:\n  serializedVersion: 11\n  isReadable: 0\n",
+        )
+        .unwrap();
+
+        let mut index = PackedIosAssetIndex::default();
+        let mut summary = IosAssetPackSummary::default();
+        pack_single_texture(
+            &rw_path,
+            "11111111111111111111111111111111",
+            &rw_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        pack_single_texture(
+            &ro_path,
+            "22222222222222222222222222222222",
+            &ro_meta,
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+
+        let rw = &index.textures["11111111111111111111111111111111"];
+        assert!(rw.readable);
+        assert!(
+            rw.format.starts_with("RGBA8"),
+            "readable texture must stay RGBA8, got {}",
+            rw.format
+        );
+        let decoded = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("11111111111111111111111111111111.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.format, UtexFormat::Rgba8);
+
+        let ro = &index.textures["22222222222222222222222222222222"];
+        assert!(!ro.readable);
+        assert!(
+            ro.format.starts_with("ASTC"),
+            "non-readable 16x16 texture should compress to ASTC, got {}",
+            ro.format
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

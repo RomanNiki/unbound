@@ -39,6 +39,7 @@ pub struct PackedTextureMeta {
     pub height: u32,
     pub srgb: bool,
     pub is_cubemap: bool,
+    pub readable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +268,7 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                                 .get("is_cubemap")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            readable: v.get("readable").and_then(Value::as_bool).unwrap_or(false),
                         },
                     );
                 }
@@ -431,6 +433,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>>
         "resources-find" => Some(handle_resources_find(request)),
         "shader-find" => Some(handle_shader_find(request)),
         "texture-sprites" => Some(handle_texture_sprites(request)),
+        "texture-pixels" => Some(handle_texture_pixels(request)),
         "builtin-resources" => Some(Ok(handle_builtin_resources())),
         "builtin-shader-source" => Some(Ok("null".to_string())),
         "asset-list"
@@ -631,6 +634,48 @@ fn handle_resources_find(request: &str) -> Result<String> {
     Ok(Value::Array(out).to_string())
 }
 
+fn handle_texture_pixels(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let guid = req
+        .get("guid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mip_index = req.get("mip").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if guid.is_empty() {
+        bail!("texture-pixels: missing guid");
+    }
+    let Some(meta) = lookup_packed_texture(&guid) else {
+        bail!("texture-pixels: packed texture '{guid}' not found");
+    };
+    let bytes = std::fs::read(&meta.full_path)
+        .with_context(|| format!("reading packed texture {}", meta.full_path.display()))?;
+    if !unbound_bundle::utex::is_utex(&bytes) {
+        bail!("texture-pixels: '{guid}' is not a valid .utex container");
+    }
+    let utex = unbound_bundle::utex::decode(&bytes)
+        .with_context(|| format!("decoding .utex for '{guid}'"))?;
+    if utex.format != unbound_bundle::utex::UtexFormat::Rgba8 {
+        bail!(
+            "texture-pixels: '{guid}' format {:?} is not uncompressed RGBA8",
+            utex.format
+        );
+    }
+    let Some(mip) = utex.mips.get(mip_index) else {
+        bail!(
+            "texture-pixels: mip {mip_index} out of range for '{guid}' (mips={})",
+            utex.mips.len()
+        );
+    };
+    Ok(json!({
+        "width": mip.width.max(1),
+        "height": mip.height.max(1),
+        "format": 0,
+        "rgba": unbound_mobile_runtime::bundles::base64_encode(&mip.data),
+    })
+    .to_string())
+}
+
 fn handle_shader_find(request: &str) -> Result<String> {
     let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
     let name = req.get("name").and_then(Value::as_str).unwrap_or("");
@@ -753,4 +798,80 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
             .with_context(|| format!("decompressing packed document {}", full_path.display()));
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_pixels_decodes_readable_rgba8_utex_mip() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-tex-pixels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tex_dir = dir.join("unbound/assets/textures");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        let guid = "abcdef0123456789abcdef0123456789";
+        let pixels = vec![
+            10u8, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 255, 1, 2, 3, 255,
+        ];
+        let utex_bytes = unbound_bundle::utex::encode_mips(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            2,
+            2,
+            0,
+            1,
+            &[(2, 2, pixels.clone())],
+        )
+        .unwrap();
+        let utex_path = tex_dir.join(format!("{guid}.utex"));
+        std::fs::write(&utex_path, utex_bytes).unwrap();
+        std::fs::write(
+            dir.join("unbound/assets/index.json"),
+            json!({
+                "textures": {
+                    guid: {
+                        "name": "Canvas",
+                        "pack_path": format!("assets/textures/{guid}.utex"),
+                        "width": 2,
+                        "height": 2,
+                        "format": "RGBA8_sRGB",
+                        "srgb": true,
+                        "readable": true,
+                        "wrap_mode": 0,
+                        "filter_mode": 1,
+                        "raw_bytes": 16,
+                        "packed_bytes": 32,
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("unbound/resources.json"), "{}").unwrap();
+
+        load_from_data_dir(&dir, "6000.0.71f1");
+        let meta = lookup_packed_texture(guid).expect("packed texture registered");
+        assert!(meta.readable);
+
+        let reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "texture-pixels",
+                &json!({"guid": guid, "mip": 0}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(reply["width"], 2);
+        assert_eq!(reply["height"], 2);
+        assert_eq!(reply["format"], 0);
+        let decoded =
+            unbound_mobile_runtime::bundles::decode_base64(reply["rgba"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(decoded, pixels);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

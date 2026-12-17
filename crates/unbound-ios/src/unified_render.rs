@@ -445,7 +445,7 @@ pub fn import_packed_texture(
             wrap_u: wrap,
             wrap_v: wrap,
             aniso_level: 1,
-            readable: 0,
+            readable: i32::from(meta.readable),
             sprite_count,
             format: proto_fmt,
             dimension,
