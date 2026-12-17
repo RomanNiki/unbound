@@ -6572,6 +6572,19 @@ fn extract_first_namespace(source: &str) -> Option<String> {
 /// nested types such as `Outer+Inner`, and helper data types declared alongside a primary
 /// `MonoBehaviour`/`ScriptableObject`).
 fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String> {
+    extract_declared_type_names(source, namespace, true)
+}
+
+/// Shared C# type declaration scanner used for `[Serializable]` types and JSON/DataContract
+/// DTO files. When `require_serializable_attr` is `true`, only types annotated with
+/// `[Serializable]` / `[System.Serializable]` are returned; when `false`, every non-static
+/// `class` / `struct` declared in the file (including multi-DTO siblings and nested types) is
+/// returned.
+fn extract_declared_type_names(
+    source: &str,
+    namespace: &str,
+    require_serializable_attr: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending_serializable = false;
     let mut brace_depth: usize = 0;
@@ -6585,7 +6598,8 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('[')
+        if require_serializable_attr
+            && trimmed.starts_with('[')
             && (trimmed.contains("[Serializable")
                 || trimmed.contains("[System.Serializable")
                 || trimmed.contains("Serializable]")
@@ -6614,6 +6628,7 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
 
         if let Some(kw) = kw
             && let Some((prefix, after)) = trimmed.split_once(kw)
+            && (prefix.is_empty() || prefix.ends_with(|c: char| c.is_whitespace() || c == ']'))
             && !prefix.contains('"')
             && !prefix.contains("where ")
         {
@@ -6653,7 +6668,7 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
                 } else {
                     format!("{namespace}.{il_name}")
                 };
-                if pending_serializable && !is_static {
+                if (!require_serializable_attr || pending_serializable) && !is_static {
                     out.push(qual_type.clone());
                 }
                 pending_serializable = false;
@@ -6685,6 +6700,85 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
         }
     }
     out
+}
+
+/// Classifies serialization/DTO types in a C# source file into either `preserved_types`
+/// (`preserve="all"`, for JSON/DataContract DTOs whose properties/getters/setters are bound via
+/// reflection) or `serializable_types` (`preserve="fields"` + `.ctor`, for plain `[Serializable]`
+/// types).
+fn classify_source_serialization_trim_roots(
+    asm_name: &str,
+    full_name: &str,
+    namespace: &str,
+    text: &str,
+    preserved_types: &mut BTreeMap<String, BTreeSet<String>>,
+    serializable_types: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if text.contains("JsonProperty")
+        || text.contains("JsonConstructor")
+        || text.contains("JsonObject")
+        || text.contains("DataContract")
+        || text.contains("DataMember")
+    {
+        // JSON/DataContract DTOs frequently bind properties (getters/setters) via reflection,
+        // and multi-DTO files often omit `[Serializable]`, so preserve all non-static types
+        // declared in the file with `preserve="all"`.
+        let entry = preserved_types.entry(asm_name.to_string()).or_default();
+        entry.insert(full_name.to_string());
+        for dto_ty in extract_declared_type_names(text, namespace, false) {
+            entry.insert(dto_ty.replace('+', "/"));
+        }
+    } else if text.contains("Serializable") {
+        // Include the primary class so nested `[Serializable]` structs/classes
+        // declared inside it (e.g. `Outer/Settings`) are preserved.
+        let entry = serializable_types.entry(asm_name.to_string()).or_default();
+        entry.insert(full_name.to_string());
+        for ser_ty in extract_serializable_type_names(text, namespace) {
+            entry.insert(ser_ty.replace('+', "/"));
+        }
+    }
+}
+
+/// Resolves DI container bindings and JSON deserialization type references (e.g.
+/// `Container.Bind<T>()`, `.To<T>()`, `Register<T>()`, `DeserializeObject<T>()`) into
+/// `preserved_types` (`preserve="all"`) so reflection-based instantiation and property-binding
+/// attributes (`[Inject]`, `[JsonProperty]`, config binders) work under NativeAOT trimming.
+fn resolve_di_bound_trim_roots(
+    di_bound_type_refs: &BTreeSet<String>,
+    all_player_types_by_simple: &BTreeMap<String, Vec<(String, String)>>,
+    preserved_types: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for di_ref in di_bound_type_refs {
+        let simple = di_ref.rsplit('.').next().unwrap_or(di_ref);
+        let Some(candidates) = all_player_types_by_simple.get(simple) else {
+            continue;
+        };
+        let suffix = if di_ref.contains('.') {
+            Some(format!(".{di_ref}"))
+        } else {
+            None
+        };
+        let mut matched_qualified = false;
+        if let Some(ref suf) = suffix {
+            for (asm_name, full_name) in candidates {
+                if full_name == di_ref || full_name.ends_with(suf) {
+                    preserved_types
+                        .entry(asm_name.clone())
+                        .or_default()
+                        .insert(full_name.clone());
+                    matched_qualified = true;
+                }
+            }
+        }
+        if !matched_qualified {
+            for (asm_name, full_name) in candidates {
+                preserved_types
+                    .entry(asm_name.clone())
+                    .or_default()
+                    .insert(full_name.clone());
+            }
+        }
+    }
 }
 
 /// Extracts all concrete, non-generic `class` / `struct` simple+full names declared in a C#
@@ -8543,34 +8637,14 @@ fn compile_ios_scripts(
                             .or_default()
                             .insert(full_name.clone());
                     }
-                    if text.contains("JsonProperty")
-                        || text.contains("JsonConstructor")
-                        || text.contains("JsonObject")
-                        || text.contains("DataContract")
-                        || text.contains("DataMember")
-                    {
-                        // JSON/DataContract DTOs frequently bind properties (getters/setters)
-                        // via reflection, so preserve all members rather than fields alone.
-                        preserved_types
-                            .entry(asm.name.clone())
-                            .or_default()
-                            .insert(full_name.clone());
-                        for ser_ty in extract_serializable_type_names(text, &namespace) {
-                            let entry = preserved_types.entry(asm.name.clone()).or_default();
-                            entry.insert(ser_ty.replace('+', "/"));
-                        }
-                    } else if text.contains("Serializable") {
-                        // Include the primary class so nested `[Serializable]` structs/classes
-                        // declared inside it (e.g. `Outer/Settings`) are preserved.
-                        serializable_types
-                            .entry(asm.name.clone())
-                            .or_default()
-                            .insert(full_name.clone());
-                        for ser_ty in extract_serializable_type_names(text, &namespace) {
-                            let entry = serializable_types.entry(asm.name.clone()).or_default();
-                            entry.insert(ser_ty.replace('+', "/"));
-                        }
-                    }
+                    classify_source_serialization_trim_roots(
+                        &asm.name,
+                        &full_name,
+                        &namespace,
+                        text,
+                        &mut preserved_types,
+                        &mut serializable_types,
+                    );
                     for di_ref in extract_di_bound_type_names(text) {
                         di_bound_type_refs.insert(di_ref);
                     }
@@ -8614,42 +8688,11 @@ fn compile_ios_scripts(
         }
     }
 
-    // Preserve constructors, fields, and properties on concrete player types referenced in DI
-    // container bindings or JSON deserialization calls (e.g. `Container.Bind<T>()`, `.To<T>()`,
-    // `Register<T>()`, `DeserializeObject<T>()`) so reflection-based DI instantiation and
-    // property-binding attributes (`[Inject]`, `[JsonProperty]`, config binders) work under
-    // NativeAOT trimming.
-    for di_ref in &di_bound_type_refs {
-        let simple = di_ref.rsplit('.').next().unwrap_or(di_ref);
-        let Some(candidates) = all_player_types_by_simple.get(simple) else {
-            continue;
-        };
-        let suffix = if di_ref.contains('.') {
-            Some(format!(".{di_ref}"))
-        } else {
-            None
-        };
-        let mut matched_qualified = false;
-        if let Some(ref suf) = suffix {
-            for (asm_name, full_name) in candidates {
-                if full_name == di_ref || full_name.ends_with(suf) {
-                    preserved_types
-                        .entry(asm_name.clone())
-                        .or_default()
-                        .insert(full_name.clone());
-                    matched_qualified = true;
-                }
-            }
-        }
-        if !matched_qualified {
-            for (asm_name, full_name) in candidates {
-                preserved_types
-                    .entry(asm_name.clone())
-                    .or_default()
-                    .insert(full_name.clone());
-            }
-        }
-    }
+    resolve_di_bound_trim_roots(
+        &di_bound_type_refs,
+        &all_player_types_by_simple,
+        &mut preserved_types,
+    );
 
     // Preserve compiled player `MonoBehaviour` / `ScriptableObject` / `UIBehaviour` subclasses
     // (including transitive hierarchies like `DerivedKernel : BaseKernel : MonoBehaviour`) so
@@ -14845,5 +14888,170 @@ ld: unresolved entries not found for architecture arm64
             plugins[0].rel_path,
             "Assets/Analytics/Plugins/iOS/Analytics.m"
         );
+    }
+
+    #[test]
+    fn classifies_json_and_datacontract_dtos_as_preserve_all_and_plain_serializable_as_fields() {
+        let mut preserved: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut serializable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        // Multi-DTO file WITHOUT `[Serializable]` containing `[DataContract]`/`[DataMember]`,
+        // `[JsonProperty]`, `[JsonObject]`, `[JsonConstructor]`, a nested DTO, and a static helper.
+        let dto_src = r#"
+namespace Game.Dto
+{
+    [DataContract]
+    public class OrderDto
+    {
+        [DataMember] public string Id { get; set; }
+    }
+
+    public class ItemDto
+    {
+        [JsonProperty("sku")] public string Sku { get; set; }
+
+        [JsonObject(MemberSerialization.OptIn)]
+        public class NestedEntry
+        {
+            [JsonConstructor]
+            public NestedEntry(int qty) { Qty = qty; }
+            [JsonProperty("qty")] public int Qty { get; }
+        }
+    }
+
+    public static class DtoHelpers
+    {
+        public static string Normalize(string s) => s;
+    }
+}
+"#;
+        classify_source_serialization_trim_roots(
+            "Assembly-CSharp",
+            "Game.Dto.OrderDto",
+            "Game.Dto",
+            dto_src,
+            &mut preserved,
+            &mut serializable,
+        );
+
+        // Control: plain `[Serializable]` file without JSON/DataContract attributes stays in
+        // `serializable_types` (`preserve="fields"` + `.ctor`), and unannotated siblings are skipped.
+        let plain_src = r#"
+namespace Game.Data
+{
+    [Serializable]
+    public class SaveBlob
+    {
+        public int score;
+
+        [Serializable]
+        public struct Entry
+        {
+            public int id;
+        }
+    }
+
+    public class UnannotatedHelper
+    {
+        public int temp;
+    }
+}
+"#;
+        classify_source_serialization_trim_roots(
+            "Assembly-CSharp",
+            "Game.Data.SaveBlob",
+            "Game.Data",
+            plain_src,
+            &mut preserved,
+            &mut serializable,
+        );
+
+        let pset = preserved.get("Assembly-CSharp").expect("preserved set");
+        assert!(pset.contains("Game.Dto.OrderDto"));
+        assert!(pset.contains("Game.Dto.ItemDto"));
+        assert!(pset.contains("Game.Dto.ItemDto/NestedEntry"));
+        assert!(!pset.contains("Game.Dto.DtoHelpers"));
+        assert!(!pset.contains("Game.Data.SaveBlob"));
+
+        let sset = serializable
+            .get("Assembly-CSharp")
+            .expect("serializable set");
+        assert!(sset.contains("Game.Data.SaveBlob"));
+        assert!(sset.contains("Game.Data.SaveBlob/Entry"));
+        assert!(!sset.contains("Game.Data.UnannotatedHelper"));
+        assert!(!sset.contains("Game.Dto.OrderDto"));
+
+        let compiled = IosCompiledManaged {
+            root_types: preserved,
+            serializable_types: serializable,
+            ..Default::default()
+        };
+        let xml = build_game_trim_roots_xml(&compiled).expect("non-empty trim xml");
+        assert!(xml.contains("<type fullname=\"Game.Dto.OrderDto\" preserve=\"all\" />"));
+        assert!(xml.contains("<type fullname=\"Game.Dto.ItemDto\" preserve=\"all\" />"));
+        assert!(
+            xml.contains("<type fullname=\"Game.Dto.ItemDto/NestedEntry\" preserve=\"all\" />")
+        );
+        assert!(xml.contains(
+            "<type fullname=\"Game.Data.SaveBlob\" preserve=\"fields\"><method name=\".ctor\" /></type>"
+        ));
+        assert!(xml.contains(
+            "<type fullname=\"Game.Data.SaveBlob/Entry\" preserve=\"fields\"><method name=\".ctor\" /></type>"
+        ));
+    }
+
+    #[test]
+    fn resolves_di_and_json_deserialized_types_into_preserve_all_roots() {
+        let mut all_by_simple: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        all_by_simple.insert(
+            "ConfigModel".to_string(),
+            vec![
+                (
+                    "Assembly-CSharp".to_string(),
+                    "Game.A.ConfigModel".to_string(),
+                ),
+                (
+                    "Assembly-CSharp".to_string(),
+                    "Game.B.ConfigModel".to_string(),
+                ),
+            ],
+        );
+        all_by_simple.insert(
+            "PlayerService".to_string(),
+            vec![(
+                "Assembly-CSharp".to_string(),
+                "Game.PlayerService".to_string(),
+            )],
+        );
+
+        let caller_src = r#"
+public class Bootstrap
+{
+    void Init(Container c, string raw)
+    {
+        c.Bind<IService>().To<PlayerService>();
+        var cfg = JsonConvert.DeserializeObject<Game.B.ConfigModel>(raw);
+    }
+}
+"#;
+        let di_refs: BTreeSet<String> = extract_di_bound_type_names(caller_src)
+            .into_iter()
+            .collect();
+        let mut preserved: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        resolve_di_bound_trim_roots(&di_refs, &all_by_simple, &mut preserved);
+
+        let pset = preserved.get("Assembly-CSharp").expect("preserved set");
+        assert!(pset.contains("Game.PlayerService"));
+        assert!(pset.contains("Game.B.ConfigModel"));
+        // Qualified reference must not pull in the unrelated namespace sibling.
+        assert!(!pset.contains("Game.A.ConfigModel"));
+
+        let compiled = IosCompiledManaged {
+            root_types: preserved,
+            ..Default::default()
+        };
+        let xml = build_game_trim_roots_xml(&compiled).expect("non-empty trim xml");
+        assert!(xml.contains("<type fullname=\"Game.PlayerService\" preserve=\"all\" />"));
+        assert!(xml.contains("<type fullname=\"Game.B.ConfigModel\" preserve=\"all\" />"));
     }
 }
