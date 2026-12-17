@@ -214,6 +214,12 @@ pub fn upload_imported_mesh(handle: u64, mesh: owned::Mesh) {
 /// `compute-declarations`, `compute-kernel-threads`, `gpu-info`, `shader-warmup`,
 /// `graphics-fence`, `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
 pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
+    if method == "stage-profile-counters" {
+        if request == "sync" {
+            unbound_graphics::stage_profile::sync_burst_watermark();
+        }
+        return Some(Ok(unbound_graphics::stage_profile::format_rpc_counters()));
+    }
     if method == "shader-list" {
         let names = precompiled_shader_names();
         return Some(Ok(serde_json::json!(names).to_string()));
@@ -304,6 +310,7 @@ impl AndroidUnifiedRenderer {
             backend_order.retain(|b| *b != wgpu::Backends::VULKAN);
             backend_order.insert(0, wgpu::Backends::VULKAN);
         }
+        let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
         let mut last_err = None;
         let mut created = None;
         for backends in backend_order {
@@ -343,6 +350,7 @@ impl AndroidUnifiedRenderer {
         }
 
         let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
+        gpu_span.finish("gpu_device_init");
 
         let latest = {
             // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity

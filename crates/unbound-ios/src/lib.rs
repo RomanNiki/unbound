@@ -133,6 +133,15 @@ fn engine() -> &'static Mutex<IosEngineState> {
 pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32 {
     #[cfg(target_os = "ios")]
     ios_tracing::install();
+    unbound_graphics::stage_profile::set_log_sink(crate::ios_log_info);
+    if unbound_graphics::stage_profile::enable_from_host(false) {
+        #[cfg(unix)]
+        unsafe {
+            libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 0);
+        }
+        unbound_graphics::stage_profile::emit_process_entry();
+    }
+    let asset_index_span = unbound_graphics::stage_profile::StageSpan::begin();
     let manifest = if bundle_data_dir.is_null() {
         manifest::IosPackManifest::default()
     } else {
@@ -144,6 +153,7 @@ pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32
         unified_render::load_precompiled_shaders(data_path);
         manifest
     };
+    asset_index_span.finish("asset_index_init");
 
     plugins::init_graphics_interface();
     audio::init_device();
@@ -257,6 +267,8 @@ pub extern "C" fn unbound_ios_render_frame() -> i32 {
         return 0;
     }
 
+    let pres_start = (state.frame_count == 0 && unbound_graphics::stage_profile::is_enabled())
+        .then(Instant::now);
     #[cfg(target_os = "ios")]
     if let Err(err) = unified_render::present_latest_frame() {
         ios_log_error(&format!("present_latest_frame failed: {err:#}"));
@@ -264,9 +276,16 @@ pub extern "C" fn unbound_ios_render_frame() -> i32 {
     }
     state.frame_count += 1;
     if state.frame_count == 1 {
+        if let Some(start) = pres_start {
+            unbound_graphics::stage_profile::emit_first_frame_present(
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         // Re-anchor the frame clock after frame #1 finishes so initial shader compilation or
         // boot work does not hand frame #2 a 250ms delta and trigger a FixedUpdate catch-up burst.
         state.last_frame_at = Some(Instant::now());
+    } else {
+        unbound_graphics::stage_profile::maybe_emit_burst();
     }
     if state.frame_count == 1 || (dispatched > 0 && state.frame_count <= 5) {
         ios_log_info(&format!(

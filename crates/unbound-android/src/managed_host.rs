@@ -3136,6 +3136,7 @@ mod android_coreclr {
             screen_height: u32,
             prefetched_extract: Option<std::thread::JoinHandle<Result<PathBuf>>>,
         ) -> Result<Self> {
+            let runtime_span = unbound_graphics::stage_profile::StageSpan::begin();
             prepare_thread();
             crate::jni_bridge::ensure_looper_prepared();
             configure_android_tls_certs();
@@ -3347,6 +3348,7 @@ mod android_coreclr {
                 "Unbound: RegisterCallbacks completed in {}ms",
                 t_del.elapsed().as_millis()
             ));
+            runtime_span.finish("runtime_init");
 
             let callbacks = REGISTERED_CALLBACKS
                 .get()

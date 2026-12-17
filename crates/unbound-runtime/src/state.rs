@@ -2181,6 +2181,12 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         }
         "ime-state" => crate::ime::state(request),
         "ime-request" => crate::ime::request(request),
+        "stage-profile-counters" => {
+            if request == "sync" {
+                crate::stage_profile::sync_burst_watermark();
+            }
+            Ok(crate::stage_profile::format_rpc_counters())
+        }
         "bundle-open" => open_bundle(request),
         "bundle-cache-form" => bundle_cache_form(request),
         "bundle-close" => {

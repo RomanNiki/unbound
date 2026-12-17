@@ -197,6 +197,7 @@ pub unsafe fn attach_metal_layer(
         return Ok(());
     }
 
+    let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
     let (resources, surface) = unbound_render::device::initialize_mobile_surface_renderer(
         wgpu::Backends::METAL,
         |instance| unsafe {
@@ -220,6 +221,7 @@ pub unsafe fn attach_metal_layer(
         (width.max(1), height.max(1)),
         PresentMode::AutoVsync,
     )?;
+    gpu_span.finish("gpu_device_init");
 
     // Every newly created `wgpu::Device` gets a fresh `UnityRenderer` and empty `latest` slot so
     // re-attaching after `shutdown()` never presents stale `TextureView`s from a previous device.
@@ -355,6 +357,12 @@ pub fn upload_imported_mesh(handle: u64, mesh: owned::Mesh) {
 /// `compute-declarations`, `compute-kernel-threads`, `graphics-fence`,
 /// `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`, `shader-list`).
 pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
+    if method == "stage-profile-counters" {
+        if request == "sync" {
+            unbound_graphics::stage_profile::sync_burst_watermark();
+        }
+        return Some(Ok(unbound_graphics::stage_profile::format_rpc_counters()));
+    }
     if method == "shader-list" {
         let names = precompiled_shader_names();
         return Some(Ok(serde_json::json!(names).to_string()));

@@ -625,9 +625,21 @@ impl Game {
     ) -> Result<Self> {
         let mut project = project.clone();
         apply_define_overrides(&mut project.settings);
+        let scan_start = crate::stage_profile::is_enabled().then(Instant::now);
         let (mut plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
+        let scan_dur_ms = scan_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+        let runtime_start = crate::stage_profile::is_enabled().then(Instant::now);
         let runtime = ManagedRuntime::start()?;
+        let runtime_start_ms = runtime_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+        let db_start = crate::stage_profile::is_enabled().then(Instant::now);
         let runtime_state = state::initialize_with_db(&project, db)?;
+        if let Some(s) = db_start {
+            crate::stage_profile::emit_phase(
+                "asset_index_init",
+                scan_dur_ms + s.elapsed().as_secs_f64() * 1000.0,
+                "",
+            );
+        }
         // Play-mode sessions pack the atlases (sprite_atlases); an Edit-mode session can enter
         // Play mode (EditorApplication.EnterPlaymode) with the sprites it loaded unpacked.
         if options.edit_mode
@@ -658,6 +670,7 @@ impl Game {
             Some(&db),
             Some(&scripts),
         )?;
+        let runtime_bind_start = crate::stage_profile::is_enabled().then(Instant::now);
         let (start, frame, shutdown) = unsafe {
             (
                 runtime.function::<StartFn>("Unbound.Host.Game, Unbound.Host", "Start")?,
@@ -665,6 +678,13 @@ impl Game {
                 runtime.function::<ShutdownFn>("Unbound.Host.Game, Unbound.Host", "Shutdown")?,
             )
         };
+        if let Some(s) = runtime_bind_start {
+            crate::stage_profile::emit_phase(
+                "runtime_init",
+                runtime_start_ms + s.elapsed().as_secs_f64() * 1000.0,
+                "",
+            );
+        }
         let api = Box::new(native_api::api());
         let config = serde_json::to_vec(&config)?;
         let began = Instant::now();
@@ -1362,6 +1382,13 @@ impl Game {
             self.apply_changes();
             if restart_requested() || !self.frame(&input) {
                 break;
+            }
+            if i == 0 && crate::stage_profile::is_enabled() {
+                crate::stage_profile::emit_first_frame_present(
+                    now.elapsed().as_secs_f64() * 1000.0,
+                );
+            } else {
+                crate::stage_profile::maybe_emit_burst();
             }
             // While watching, frames keep real time (60 Hz) so edits land during the run.
             if self.watcher.is_some() {

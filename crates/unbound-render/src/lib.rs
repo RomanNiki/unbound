@@ -17,6 +17,7 @@ pub mod async_shader_config;
 pub mod commands;
 pub mod frame_debugger;
 pub mod protocol;
+pub use unbound_graphics::stage_profile;
 pub mod stats;
 
 const FORCED_MT_UNSET: u8 = 0;

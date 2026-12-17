@@ -861,6 +861,7 @@ fn main() {
                     bind_group_layouts: &[Some(&layout)],
                     immediate_size: 0,
                 });
+        let _pso_scope = crate::stage_profile::scope_pso();
         let module = self
             .gpu
             .device
@@ -881,6 +882,7 @@ fn main() {
                         crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
+        drop(_pso_scope);
         self.shaders.unaligned_count = Some((pipeline.clone(), layout.clone()));
         (pipeline, layout)
     }
@@ -1923,6 +1925,7 @@ pub(super) fn build_kernel_gpu(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
+    let _pso_scope = crate::stage_profile::scope_pso();
     // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
     // `unbound-shaders` using `compiled::shader_runtime_checks()`.
     let module = unsafe {
@@ -1943,6 +1946,7 @@ pub(super) fn build_kernel_gpu(
         cache: pipeline_cache
             .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
     });
+    drop(_pso_scope);
     tracing::info!(
         "compute kernel `{kernel}` of {file}: compiled ({})",
         if compiled.keywords.is_empty() {

@@ -408,10 +408,14 @@ mod app_loop {
                             let pres_us = t_pres0.elapsed().as_micros() as u64;
                             self.frame_count += 1;
                             if self.frame_count == 1 {
+                                unbound_graphics::stage_profile::emit_first_frame_present(
+                                    pres_us as f64 / 1000.0,
+                                );
                                 // Re-anchor frame clock after frame #1 finishes shader/pipeline
                                 // setup so frame #2 does not incur a 250ms FixedUpdate burst.
                                 self.last_frame = Instant::now();
                             } else {
+                                unbound_graphics::stage_profile::maybe_emit_burst();
                                 self.perf_window_frames += 1;
                                 self.perf_tick_us += tick_us;
                                 self.perf_present_us += pres_us;
@@ -535,7 +539,17 @@ mod app_loop {
             crate::android_log_error(&format!("Unbound panic: {info}\n{bt}"));
         }));
         jni_bridge::register_from_android_app(app.vm_as_ptr(), app.activity_as_ptr());
+        unbound_graphics::stage_profile::set_log_sink(crate::android_log_info);
+        let intent_stage_profile = jni_bridge::intent_extra_stage_profile_enabled();
+        if unbound_graphics::stage_profile::enable_from_host(intent_stage_profile) {
+            unsafe {
+                libc::setenv(c"UNBOUND_STAGE_PROFILE".as_ptr(), c"1".as_ptr(), 0);
+            }
+            unbound_graphics::stage_profile::emit_process_entry();
+        }
+        let asset_index_span = unbound_graphics::stage_profile::StageSpan::begin();
         let manifest = load_android_manifest(&app);
+        asset_index_span.finish("asset_index_init");
         crate::android_log_info(&format!(
             "Unbound: android_main '{}' v{} (scenes={}, runtime_dlls={}, game_asms={}, plugins={})",
             manifest.product_name,

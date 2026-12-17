@@ -2350,6 +2350,8 @@ pub fn upload_texture_with_packed(
     native_metal_packed: bool,
     allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
 ) -> GpuTexture {
+    let _tex_scope =
+        (!t.data.is_empty() || existing.is_none()).then(crate::stage_profile::scope_texture);
     // A packet without pixels only changes the sampler state: a block-compressed import (whose
     // managed side knows it by its pixels' format) keeps its format and blocks.
     let keep_compressed;

@@ -300,6 +300,7 @@ impl Pipelines {
                 .as_deref()
                 .map(VulkanPipelineCache::wgpu_cache_for_create),
         };
+        let _pso_scope = crate::stage_profile::scope_pso();
         let pipeline = if key
             .packed
             .iter()
@@ -311,6 +312,7 @@ impl Pipelines {
         } else {
             device.create_render_pipeline(&desc)
         };
+        drop(_pso_scope);
         self.clears.insert(key, pipeline.clone());
         pipeline
     }
@@ -327,6 +329,7 @@ impl Pipelines {
         if let Some(p) = self.blits.get(&format) {
             return p.clone();
         }
+        let _pso_scope = crate::stage_profile::scope_pso();
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("unbound present"),
             layout: Some(&self.blit_pipeline_layout),
@@ -355,6 +358,7 @@ impl Pipelines {
                 .as_deref()
                 .map(VulkanPipelineCache::wgpu_cache_for_create),
         });
+        drop(_pso_scope);
         self.blits.insert(format, pipeline.clone());
         pipeline
     }
@@ -741,6 +745,7 @@ fn create_pipeline_inner(
         multiview_mask: None,
         cache: pipeline_cache.map(VulkanPipelineCache::wgpu_cache_for_create),
     };
+    let _pso_scope = crate::stage_profile::scope_pso();
     if let Some(native) = native {
         device.create_render_pipeline_native_stages(&desc, native)
     } else if key

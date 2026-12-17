@@ -79,6 +79,7 @@ fn adapter_usable(adapter: &wgpu::Adapter) -> bool {
 }
 
 fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
+    let stage = crate::stage_profile::StageSpan::begin();
     #[cfg_attr(debug_assertions, allow(unused_mut))]
     let mut flags = wgpu::InstanceFlags::default();
     #[cfg(not(debug_assertions))]
@@ -184,6 +185,7 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
     tracing::debug!("configured wgpu adapter limits: {:#?}", device.limits());
     tracing::debug!("configured wgpu adapter features: {:#?}", device.features());
 
+    stage.finish("gpu_device_init");
     Some(RenderResources {
         device,
         queue,

@@ -35,6 +35,7 @@ pub mod scene_prefetch;
 pub mod scripted;
 pub mod shader_declarations;
 pub mod sprite_atlases;
+pub use unbound_graphics::stage_profile;
 pub mod state;
 pub mod video;
 pub mod view;

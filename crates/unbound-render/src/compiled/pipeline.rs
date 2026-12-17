@@ -64,6 +64,7 @@ pub(crate) fn build_program_gpu(
     );
     let runtime_checks = shader_runtime_checks();
     let module = |label: &str, wgsl: &str| {
+        let _pso_scope = crate::stage_profile::scope_pso();
         // SAFETY: Shaders are compiled from trusted project HLSL/ShaderLab sources by
         // `unbound-shaders`; see `shader_runtime_checks()` for per-backend bounds semantics.
         unsafe {
@@ -358,14 +359,17 @@ pub(crate) fn build_render_pipeline_for_program(
             stripped.map(|(wgsl, entry)| Depthless {
                 // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
                 // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
-                module: unsafe {
-                    device.create_shader_module_trusted(
-                        wgpu::ShaderModuleDescriptor {
-                            label: Some(&format!("{shader} (fragment, no depth)")),
-                            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                        },
-                        shader_runtime_checks(),
-                    )
+                module: {
+                    let _pso_scope = crate::stage_profile::scope_pso();
+                    unsafe {
+                        device.create_shader_module_trusted(
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some(&format!("{shader} (fragment, no depth)")),
+                                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                            },
+                            shader_runtime_checks(),
+                        )
+                    }
                 },
                 entry,
                 wgsl,

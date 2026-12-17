@@ -568,6 +568,104 @@ mod android_impl {
         }
     }
 
+    /// Reads the `unbound_stage_profile` intent extra (boolean `true` or truthy string `"1"`/`"true"`)
+    /// from the launch `Activity`'s `Intent`. Called once at startup in `android_main`.
+    pub fn intent_extra_stage_profile_enabled_impl() -> bool {
+        let activity = CURRENT_ACTIVITY.load(Ordering::Acquire) as jobject;
+        if activity.is_null() {
+            return false;
+        }
+        let Some(env) = current_env() else {
+            return false;
+        };
+        unsafe {
+            let act_cls = env_fn!(env, GetObjectClass)(env, activity);
+            if act_cls.is_null() {
+                env_fn!(env, ExceptionClear)(env);
+                return false;
+            }
+            let get_intent = env_fn!(env, GetMethodID)(
+                env,
+                act_cls,
+                c"getIntent".as_ptr(),
+                c"()Landroid/content/Intent;".as_ptr(),
+            );
+            env_fn!(env, DeleteLocalRef)(env, act_cls);
+            if get_intent.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                env_fn!(env, ExceptionClear)(env);
+                return false;
+            }
+            let intent = env_fn!(env, CallObjectMethod)(env, activity, get_intent);
+            if intent.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                env_fn!(env, ExceptionClear)(env);
+                return false;
+            }
+            let intent_cls = env_fn!(env, GetObjectClass)(env, intent);
+            if intent_cls.is_null() {
+                env_fn!(env, DeleteLocalRef)(env, intent);
+                env_fn!(env, ExceptionClear)(env);
+                return false;
+            }
+            let key_jstr = env_fn!(env, NewStringUTF)(env, c"unbound_stage_profile".as_ptr());
+            if key_jstr.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
+                env_fn!(env, ExceptionClear)(env);
+                env_fn!(env, DeleteLocalRef)(env, intent_cls);
+                env_fn!(env, DeleteLocalRef)(env, intent);
+                return false;
+            }
+
+            let mut enabled = false;
+            let get_bool = env_fn!(env, GetMethodID)(
+                env,
+                intent_cls,
+                c"getBooleanExtra".as_ptr(),
+                c"(Ljava/lang/String;Z)Z".as_ptr(),
+            );
+            if !get_bool.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
+                let v = env_fn!(env, CallBooleanMethod)(env, intent, get_bool, key_jstr, 0u8);
+                if env_fn!(env, ExceptionCheck)(env) == 0 && v != 0 {
+                    enabled = true;
+                } else {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+            } else {
+                env_fn!(env, ExceptionClear)(env);
+            }
+
+            if !enabled {
+                let get_str = env_fn!(env, GetMethodID)(
+                    env,
+                    intent_cls,
+                    c"getStringExtra".as_ptr(),
+                    c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+                );
+                if !get_str.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
+                    let val_jstr = env_fn!(env, CallObjectMethod)(env, intent, get_str, key_jstr);
+                    if !val_jstr.is_null() && env_fn!(env, ExceptionCheck)(env) == 0 {
+                        let chars =
+                            env_fn!(env, GetStringUTFChars)(env, val_jstr, std::ptr::null_mut());
+                        if !chars.is_null() {
+                            if let Ok(s) = CStr::from_ptr(chars).to_str() {
+                                enabled = unbound_graphics::stage_profile::parse_flag_value(s);
+                            }
+                            env_fn!(env, ReleaseStringUTFChars)(env, val_jstr, chars);
+                        }
+                        env_fn!(env, DeleteLocalRef)(env, val_jstr);
+                    } else {
+                        env_fn!(env, ExceptionClear)(env);
+                    }
+                } else {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+            }
+
+            env_fn!(env, DeleteLocalRef)(env, key_jstr);
+            env_fn!(env, DeleteLocalRef)(env, intent_cls);
+            env_fn!(env, DeleteLocalRef)(env, intent);
+            enabled
+        }
+    }
+
     unsafe fn replace_global_ref(env: *mut JNIEnv, slot: &AtomicPtr<c_void>, new_obj: jobject) {
         let next = if new_obj.is_null() {
             std::ptr::null_mut()
@@ -2074,6 +2172,17 @@ pub fn ensure_looper_prepared() -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub fn ensure_looper_prepared() -> bool {
+    false
+}
+
+/// Checks whether the Android launch `Intent` sets `unbound_stage_profile` (`true` or `"1"`).
+#[cfg(target_os = "android")]
+pub fn intent_extra_stage_profile_enabled() -> bool {
+    android_impl::intent_extra_stage_profile_enabled_impl()
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn intent_extra_stage_profile_enabled() -> bool {
     false
 }
 

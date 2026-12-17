@@ -212,6 +212,7 @@ impl UnityRenderer {
             if count == 0 {
                 return;
             }
+            let _pso_scope = crate::stage_profile::scope_pso();
             let module = self
                 .gpu
                 .device
@@ -232,6 +233,7 @@ impl UnityRenderer {
                         crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
+            drop(_pso_scope);
             let group = self
                 .gpu
                 .device

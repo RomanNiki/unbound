@@ -1742,6 +1742,8 @@ impl App {
                         .values()
                         .any(|h| h.state.grab_mode == CursorGrabMode::Locked))
                     && !self.driver.cursor_released;
+                let pres_start =
+                    unbound_runtime::stage_profile::is_first_frame_pending().then(Instant::now);
                 presenter.present_with_overlay(
                     window,
                     minimized,
@@ -1750,6 +1752,13 @@ impl App {
                     self.settings.last_main_thread_ms,
                     cursor_locked,
                 );
+                if let Some(start) = pres_start {
+                    unbound_runtime::stage_profile::emit_first_frame_present(
+                        start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                } else {
+                    unbound_runtime::stage_profile::maybe_emit_burst();
+                }
                 if capture_path.is_some() {
                     self.overlay_screenshot_saved = true;
                     self.settings.saved.store(true, Ordering::SeqCst);
@@ -1760,7 +1769,16 @@ impl App {
             {
                 presenter.poll_captures();
             } else {
+                let pres_start =
+                    unbound_runtime::stage_profile::is_first_frame_pending().then(Instant::now);
                 presenter.present(window, minimized);
+                if let Some(start) = pres_start {
+                    unbound_runtime::stage_profile::emit_first_frame_present(
+                        start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                } else {
+                    unbound_runtime::stage_profile::maybe_emit_burst();
+                }
             }
         }
         // Apply any secondary OS window open/close/title commands emitted during the main pass

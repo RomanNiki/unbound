@@ -709,6 +709,12 @@ pub fn handle_render_call(
     request: &str,
 ) -> Option<Result<String>> {
     match method {
+        "stage-profile-counters" => {
+            if request == "sync" {
+                crate::stage_profile::sync_burst_watermark();
+            }
+            Some(Ok(crate::stage_profile::format_rpc_counters()))
+        }
         "shader-passes" => Some(
             backend
                 .shader_passes(request)

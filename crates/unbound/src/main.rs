@@ -38,6 +38,10 @@ struct Cli {
     /// `Library/Unbound`). Same as `UNBOUND_PROJECT_DATA`.
     #[arg(long = "project-data", global = true, value_name = "DIR")]
     project_data: Option<PathBuf>,
+    /// Emit opt-in per-stage load-time and runtime profiler telemetry (`[UNBOUND_STAGE]`).
+    /// Same as `UNBOUND_STAGE_PROFILE=1`.
+    #[arg(long = "unbound-stage-profile", global = true)]
+    stage_profile: bool,
 }
 
 #[derive(clap::Args, Clone)]
@@ -904,6 +908,13 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     // Before any thread starts: the project is opened again in-process (by the runtime), and
     // reads these.
+    unbound_runtime::stage_profile::set_log_sink(|line| tracing::info!("{line}"));
+    if unbound_runtime::stage_profile::enable_from_host(cli.stage_profile) {
+        if cli.stage_profile {
+            unsafe { std::env::set_var(unbound_runtime::stage_profile::ENV_VAR, "1") };
+        }
+        unbound_runtime::stage_profile::emit_process_entry();
+    }
     if let Some(unity) = &cli.unity {
         unsafe { std::env::set_var("UNBOUND_UNITY", unity) };
     }

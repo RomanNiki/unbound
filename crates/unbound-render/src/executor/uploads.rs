@@ -1247,6 +1247,7 @@ impl UnityRenderer {
         handle: u64,
         mut mesh: crate::protocol::owned::PrepackedMesh,
     ) {
+        let _mesh_scope = crate::stage_profile::scope_mesh();
         // Steady-state fast path for dynamic particle/trail meshes whose existing GPU buffers
         // already cover the new upload: stage directly in place without removing/reinserting the
         // `GpuMesh`, allocating a fresh `Vec<SubMesh>`, or churning `wgpu::Buffer` handles.
@@ -1392,6 +1393,7 @@ impl UnityRenderer {
                 normals,
                 tangents,
             } => {
+                let _mesh_scope = crate::stage_profile::scope_mesh();
                 let n = positions.len();
                 let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
                     if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes
@@ -1448,6 +1450,7 @@ impl UnityRenderer {
                 }
             }
             Upload::UploadMesh(handle, mesh) => {
+                let _mesh_scope = crate::stage_profile::scope_mesh();
                 let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
                 let (sections, indices, submeshes) = resources::build_mesh_soa(&mesh, &mut scratch);
                 let extra_vertices = resources::build_extra(&mesh);

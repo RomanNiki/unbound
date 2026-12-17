@@ -17,6 +17,8 @@
 //! and a MacStandaloneSupport list of OpenGL Core and Vulkan too (tests/projects/urp CapsProbe,
 //! `caps-metal.jsonl`; arm64). Not measured: that the active build target's list is not read.
 
+pub mod stage_profile;
+
 use std::fmt;
 use std::sync::OnceLock;
 
