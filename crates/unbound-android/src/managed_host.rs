@@ -2087,6 +2087,24 @@ pub unsafe extern "C" fn unbound_android_call_binary(
             }
         }
         other => {
+            if let Some(res) = unbound_mobile_runtime::rpc::handle_common_mobile_call_binary(
+                other, &req_str, blob_slice,
+            ) {
+                match res {
+                    Ok((json_str, out_bytes)) => {
+                        unsafe {
+                            *out_json = NativeBuffer::from_vec(json_str.into_bytes());
+                            *out_blob = NativeBuffer::from_vec(out_bytes);
+                        }
+                        return 0;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                        return 1;
+                    }
+                }
+            }
             let msg = format!("unsupported Android binary call '{other}'");
             unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
             1

@@ -95,8 +95,98 @@ pub fn handle_common_mobile_call(method: &str, request: &str) -> Option<Result<S
         "sprite-atlases-ensure" | "sprite-atlases-pack" => Some(Ok("{}".to_string())),
         "model-messages" => Some(Ok(r#"{"errors":[],"warnings":[]}"#.to_string())),
         "realtime-gi-load" => Some(Ok("null".to_string())),
+        "baked-gi-default-reflection" => Some(default_reflection_json(request)),
         _ => None,
     }
+}
+
+/// Dispatches platform-neutral mobile binary RPCs (`Native.CallBinary`) shared by Android and iOS.
+/// Returns `None` if `method` belongs to platform-specific dispatch or is unknown.
+pub fn handle_common_mobile_call_binary(
+    method: &str,
+    request: &str,
+    blob: &[u8],
+) -> Option<Result<(String, Vec<u8>)>> {
+    match method {
+        "baked-gi-default-reflection" => Some(default_reflection_binary(request, blob)),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MobileBlobField {
+    Base64(String),
+    Slice { offset: usize, len: usize },
+}
+
+impl MobileBlobField {
+    fn resolve(&self, blob: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Base64(encoded) => crate::bundles::decode_base64(encoded),
+            Self::Slice { offset, len } => {
+                let end = offset
+                    .checked_add(*len)
+                    .ok_or_else(|| anyhow::anyhow!("default reflection blob slice overflow"))?;
+                if end > blob.len() {
+                    bail!(
+                        "default reflection blob slice {offset}..{end} exceeds blob length {}",
+                        blob.len()
+                    );
+                }
+                Ok(blob[*offset..end].to_vec())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DefaultReflectionReq {
+    size: u32,
+    faces: MobileBlobField,
+    #[serde(default)]
+    gamma: bool,
+}
+
+fn convolve_default_reflection_req(request: &str, blob: &[u8]) -> Result<(u32, usize, Vec<u8>)> {
+    let req: DefaultReflectionReq =
+        serde_json::from_str(request).context("invalid baked-gi-default-reflection request")?;
+    let raw = req.faces.resolve(blob)?;
+    if raw.len() % 4 != 0 {
+        bail!("default reflection faces have {} bytes", raw.len());
+    }
+    let floats: Vec<f32> = raw
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let (levels, bytes) = unbound_bundle::specular::convolve_default_reflection_rgba16f(
+        req.size, &floats, req.gamma,
+    )?;
+    Ok((req.size, levels, bytes))
+}
+
+/// Shared JSON RPC handler for `"baked-gi-default-reflection"` on Android and iOS.
+pub fn default_reflection_json(request: &str) -> Result<String> {
+    let (size, levels, bytes) = convolve_default_reflection_req(request, &[])?;
+    Ok(json!({
+        "size": size,
+        "levels": levels,
+        "texels": crate::bundles::base64_encode(&bytes),
+    })
+    .to_string())
+}
+
+/// Shared binary RPC handler for `"baked-gi-default-reflection"` on Android and iOS.
+pub fn default_reflection_binary(request: &str, blob: &[u8]) -> Result<(String, Vec<u8>)> {
+    let (size, levels, bytes) = convolve_default_reflection_req(request, blob)?;
+    let len = bytes.len();
+    let reply = json!({
+        "size": size,
+        "levels": levels,
+        "texels": { "offset": 0, "len": len },
+    })
+    .to_string();
+    Ok((reply, bytes))
 }
 
 /// Decodes one compressed Unity texture level via direct binary FFI (`NativeApi.TextureDecodeBlocks`).
@@ -475,5 +565,46 @@ mod tests {
         assert!(image_encode(1, 75, &pixels, 0, 2, false).is_none());
         assert!(image_encode(1, 75, &pixels[..8], 2, 2, false).is_none());
         assert!(image_encode(3, 75, &pixels, 2, 2, false).is_none());
+    }
+
+    #[test]
+    fn baked_gi_default_reflection_mobile_json_and_binary_match() {
+        let size = 4u32;
+        let texels = (size * size) as usize;
+        let faces = vec![0.25f32; 6 * texels * 3];
+        let raw: Vec<u8> = faces.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let json_req = json!({
+            "size": size,
+            "gamma": true,
+            "faces": crate::bundles::base64_encode(&raw),
+        })
+        .to_string();
+        let json_reply: Value = serde_json::from_str(
+            &handle_common_mobile_call("baked-gi-default-reflection", &json_req)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let bin_req = json!({
+            "size": size,
+            "gamma": true,
+            "faces": { "offset": 0, "len": raw.len() },
+        })
+        .to_string();
+        let (bin_reply_str, bin_blob) =
+            handle_common_mobile_call_binary("baked-gi-default-reflection", &bin_req, &raw)
+                .unwrap()
+                .unwrap();
+        let bin_reply: Value = serde_json::from_str(&bin_reply_str).unwrap();
+        assert_eq!(json_reply["size"], 4);
+        assert_eq!(json_reply["levels"], 3);
+        assert_eq!(bin_reply["size"], 4);
+        assert_eq!(bin_reply["levels"], 3);
+        assert_eq!(bin_reply["texels"]["offset"], 0);
+        assert_eq!(bin_reply["texels"]["len"], bin_blob.len());
+        let json_bytes =
+            crate::bundles::decode_base64(json_reply["texels"].as_str().unwrap()).unwrap();
+        assert_eq!(bin_blob, json_bytes);
+        assert!(handle_common_mobile_call_binary("unknown-binary", "{}", &[]).is_none());
     }
 }

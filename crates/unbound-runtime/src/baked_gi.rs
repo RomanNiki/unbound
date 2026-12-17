@@ -2350,6 +2350,8 @@ fn faces_of_with_blob(request: &DefaultReflectionRequest, blob: &[u8]) -> Result
 pub struct DefaultReflectionRequest {
     size: u32,
     faces: BlobField,
+    #[serde(default)]
+    gamma: bool,
 }
 
 fn build_default_reflection(
@@ -2358,22 +2360,9 @@ fn build_default_reflection(
 ) -> Result<(u32, usize, Vec<u8>)> {
     let size = request.size;
     let floats = faces_of_with_blob(request, blob)?;
-    let texels = (size * size) as usize;
-    let stored = |v: f32| half::f16::from_f32(v).to_f32();
-    let faces: [Vec<f32>; 6] = std::array::from_fn(|face| {
-        floats[face * texels * 3..(face + 1) * texels * 3]
-            .chunks_exact(3)
-            .flat_map(|c| [stored(c[0]), stored(c[1]), stored(c[2]), 1.0])
-            .collect()
-    });
-    let levels = unbound_assets::texture::convolve_cube(size, &faces);
-    let bytes: Vec<u8> = levels
-        .iter()
-        .flatten()
-        .flatten()
-        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-        .collect();
-    Ok((size, levels.len(), bytes))
+    let (levels, bytes) =
+        unbound_assets::texture::convolve_default_reflection_rgba16f(size, &floats, request.gamma)?;
+    Ok((size, levels, bytes))
 }
 
 /// The default reflection a bake makes of the sky's faces (matches the Unity 6000.0.71f1
@@ -2521,6 +2510,7 @@ mod tests {
         let out = default_reflection(DefaultReflectionRequest {
             size,
             faces: encode(&bytes),
+            gamma: false,
         })
         .unwrap();
         assert_eq!(
@@ -2550,13 +2540,30 @@ mod tests {
         let short = default_reflection(DefaultReflectionRequest {
             size: 8,
             faces: encode(&bytes),
+            gamma: false,
         });
         assert!(short.is_err());
         let odd = default_reflection(DefaultReflectionRequest {
             size: 3,
             faces: encode(&vec![0u8; 6 * 9 * 3 * 4]),
+            gamma: false,
         });
         assert!(odd.is_err());
+        // Gamma-space default reflection encodes every convolved mip level in gamma space.
+        let gamma_out = default_reflection(DefaultReflectionRequest {
+            size,
+            faces: encode(&bytes),
+            gamma: true,
+        })
+        .unwrap();
+        let gamma_halves: Vec<f32> = base64::engine::general_purpose::STANDARD
+            .decode(gamma_out["texels"].as_str().unwrap())
+            .unwrap()
+            .chunks_exact(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
+        assert_eq!(gamma_halves.len(), halves.len());
+        assert!(gamma_halves[0] > halves[0] && (gamma_halves[3] - 1.0).abs() < 1e-3);
     }
 
     #[test]

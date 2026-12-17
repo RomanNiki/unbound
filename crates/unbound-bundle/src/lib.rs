@@ -7,6 +7,7 @@ pub mod font_features;
 pub mod fsb5;
 pub mod lighting;
 pub mod serialized;
+pub mod specular;
 pub mod udoc;
 pub mod umesh;
 pub mod utex;

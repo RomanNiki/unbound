@@ -799,8 +799,10 @@ namespace UnityEngine
 
         /// <summary>The skybox's default reflection at <paramref name="size"/> texels a side: its
         /// faces stored as half floats and glossy-convolved, every level down to one texel, in a
-        /// readable RGBAHalf cube (the Editor's imported one is BC6H and not readable).</summary>
-        static Cubemap DefaultReflection(int size, float[] faces)
+        /// readable RGBAHalf cube (the Editor's imported one is BC6H and not readable). When
+        /// <paramref name="gamma"/> is true, every convolved mip level is gamma-encoded matching
+        /// Unity 6000.0.71f1 Gamma-space reflection baking.</summary>
+        internal static Cubemap DefaultReflection(int size, float[] faces, bool gamma = false, bool persistent = false)
         {
             var faceSpan = System.Runtime.InteropServices.MemoryMarshal.AsBytes(faces.AsSpan());
             int levels;
@@ -808,7 +810,7 @@ namespace UnityEngine
             if (Native.HasCallBinary)
             {
                 var json = Native.CallBinary("baked-gi-default-reflection",
-                    JsonSerializer.Serialize(new { size, faces = new { offset = 0, len = faceSpan.Length } }),
+                    JsonSerializer.Serialize(new { size, gamma, faces = new { offset = 0, len = faceSpan.Length } }),
                     faceSpan, out var outBlob);
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
@@ -818,13 +820,26 @@ namespace UnityEngine
             else
             {
                 var json = Native.Call("baked-gi-default-reflection",
-                    JsonSerializer.Serialize(new { size, faces = Convert.ToBase64String(faceSpan) }));
+                    JsonSerializer.Serialize(new { size, gamma, faces = Convert.ToBase64String(faceSpan) }));
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 levels = root.GetProperty("levels").GetInt32();
                 texels = Convert.FromBase64String(root.GetProperty("texels").GetString());
             }
-            var cube = new Cubemap(size, TextureFormat.RGBAHalf, levels) { name = "ReflectionProbe-0" };
+            Cubemap cube;
+            if (persistent)
+            {
+                using (ObjectRegistry.AsAssets())
+                    cube = new Cubemap(size, TextureFormat.RGBAHalf, levels)
+                    {
+                        name = "ReflectionProbe-0",
+                        hideFlags = HideFlags.HideAndDontSave,
+                    };
+            }
+            else
+            {
+                cube = new Cubemap(size, TextureFormat.RGBAHalf, levels) { name = "ReflectionProbe-0" };
+            }
             int at = 0;
             for (int level = 0; level < levels; level++)
             {

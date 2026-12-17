@@ -4469,6 +4469,8 @@ pub use bcn::{
     BlockFormat, compress_editor_level, compress_level, compress_runtime_level, decode_bc6h_f32,
     decode_level as decode_blocks, decode_level_as_gpu,
 };
+pub use unbound_bundle::specular::convolve_default_reflection_rgba16f;
+
 /// A cube's mip chain as the texture importer convolves a cubemap for glossy reflection
 /// (Convolution Type: Specular): `faces` are six square faces of `size` texels a side, linear
 /// RGBA floats in Unity's order (+x, -x, +y, -y, +z, -z), rows from the top. Every level down

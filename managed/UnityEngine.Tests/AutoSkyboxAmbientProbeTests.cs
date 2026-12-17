@@ -19,8 +19,11 @@ namespace Unbound.Tests
         readonly ColorSpace m_PrevColorSpace;
         readonly Material m_PrevSkybox;
         readonly AmbientMode m_PrevAmbientMode;
+        readonly DefaultReflectionMode m_PrevReflectionMode;
+        readonly int m_PrevReflectionResolution;
         readonly bool m_PrevAndroidPlayer;
         readonly bool m_PrevAmbientBaking;
+        readonly bool m_PrevReflectionBaking;
         readonly Material m_SkyMaterial;
 
         public AutoSkyboxAmbientProbeTests()
@@ -28,18 +31,25 @@ namespace Unbound.Tests
             m_PrevColorSpace = QualitySettings.s_ColorSpace;
             m_PrevSkybox = RenderSettings.skybox;
             m_PrevAmbientMode = RenderSettings.ambientMode;
+            m_PrevReflectionMode = RenderSettings.defaultReflectionMode;
+            m_PrevReflectionResolution = RenderSettings.defaultReflectionResolution;
             m_PrevAndroidPlayer = ProjectInfo.IsAndroidPlayer;
             m_PrevAmbientBaking = SupportedRenderingFeatures.active.ambientProbeBaking;
+            m_PrevReflectionBaking = SupportedRenderingFeatures.active.defaultReflectionProbeBaking;
             m_SkyMaterial = new Material();
         }
 
         public void Dispose()
         {
+            RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
             QualitySettings.s_ColorSpace = m_PrevColorSpace;
             ProjectInfo.IsAndroidPlayer = m_PrevAndroidPlayer;
             SupportedRenderingFeatures.active.ambientProbeBaking = m_PrevAmbientBaking;
+            SupportedRenderingFeatures.active.defaultReflectionProbeBaking = m_PrevReflectionBaking;
             RenderSettings.skybox = m_PrevSkybox;
             RenderSettings.ambientMode = m_PrevAmbientMode;
+            RenderSettings.defaultReflectionMode = m_PrevReflectionMode;
+            RenderSettings.defaultReflectionResolution = m_PrevReflectionResolution;
             RenderSettings.ClearDomainState();
             if (m_SkyMaterial != null) Object.DestroyImmediate(m_SkyMaterial);
         }
@@ -51,7 +61,9 @@ namespace Unbound.Tests
             int lightmapSettingsVersion,
             int lightmapGiWorkflowMode,
             int bakeOnSceneLoad,
-            int? lightingSettingsGiWorkflowMode)
+            int? lightingSettingsGiWorkflowMode,
+            DefaultReflectionMode reflectionMode = DefaultReflectionMode.Skybox,
+            int reflectionResolution = 128)
         {
             var file = new LoadedFile { Path = scene.Path };
             const long skyFileId = 1001;
@@ -71,7 +83,7 @@ namespace Unbound.Tests
             string lsRef = lightingSettingsGiWorkflowMode.HasValue ? $"{{fileID: {lsFileId}}}" : "{fileID: 0}";
 
             var rsDoc = UnityYaml.Parse(
-                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 9\n  m_AmbientMode: {(int)ambientMode}\n  m_SkyboxMaterial: {skyRef}\n")[0];
+                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 9\n  m_AmbientMode: {(int)ambientMode}\n  m_DefaultReflectionMode: {(int)reflectionMode}\n  m_DefaultReflectionResolution: {reflectionResolution}\n  m_SkyboxMaterial: {skyRef}\n")[0];
             var lmDoc = UnityYaml.Parse(
                 $"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {lightmapSettingsVersion}\n  m_GIWorkflowMode: {lightmapGiWorkflowMode}\n  m_BakeOnSceneLoad: {bakeOnSceneLoad}\n  m_LightingDataAsset: {{fileID: 0}}\n  m_LightingSettings: {lsRef}\n")[0];
 
@@ -207,6 +219,112 @@ namespace Unbound.Tests
                 if (hadSkyCls) BuiltinObjects.ExtraClasses[106L] = prevSkyCls; else BuiltinObjects.ExtraClasses.Remove(106L);
                 if (hadStd) BuiltinShaders.ExtraNames[46L] = prevStdName; else BuiltinShaders.ExtraNames.Remove(46L);
                 if (hadStdCls) BuiltinObjects.ExtraClasses[46L] = prevStdCls; else BuiltinObjects.ExtraClasses.Remove(46L);
+            }
+        }
+
+        [Fact]
+        public void LegacyAutoGenerateSchedulesAndResolvesDefaultSkyboxReflectionIndependentlyOfAmbientMode()
+        {
+            QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+            SupportedRenderingFeatures.active.ambientProbeBaking = true;
+            SupportedRenderingFeatures.active.defaultReflectionProbeBaking = true;
+
+            var scene = SceneManager.CreateScene("LegacyAutoReflectionGamma");
+            var data = scene.Data;
+            data.Path = "Assets/LegacyAutoReflectionGamma.unity";
+            SceneManager.SetActiveScene(scene);
+            var created = new List<Cubemap>();
+            int bakeCalls = 0;
+            int lastSize = 0;
+            bool lastGamma = false;
+            RenderSettings.s_BakeAutoSkyboxReflectionForTests = (size, gamma) =>
+            {
+                bakeCalls++;
+                lastSize = size;
+                lastGamma = gamma;
+                var cube = new Cubemap(size, TextureFormat.RGBAHalf, true) { name = "ReflectionProbe-0" };
+                created.Add(cube);
+                return cube;
+            };
+            try
+            {
+                // Standalone Gamma scene with AmbientMode.Trilight + DefaultReflectionMode.Skybox:
+                // ambient probe is NOT scheduled, but default skybox reflection IS scheduled.
+                ProjectInfo.IsAndroidPlayer = true;
+                data.OpenedInEditor = false;
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 64);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Reading ReflectionProbe.defaultTexture lazily resolves and caches the reflection cubemap.
+                var resolved = ReflectionProbe.defaultTexture;
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Equal(1, bakeCalls);
+                Assert.Equal(64, lastSize);
+                Assert.True(lastGamma);
+                Assert.Same(created[0], resolved);
+                Assert.NotSame(ReflectionProbe.Black, resolved);
+
+                // Re-applying identical scene settings reuses the cached cubemap without re-baking.
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 64);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+                var cached = ReflectionProbe.defaultTexture;
+                Assert.Equal(1, bakeCalls);
+                Assert.Same(created[0], cached);
+
+                // Switching to Linear color space invalidates cache key and passes gamma=false.
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
+                    reflectionResolution: 64);
+                var linearCube = ReflectionProbe.defaultTexture;
+                Assert.Equal(2, bakeCalls);
+                Assert.False(lastGamma);
+                Assert.Same(created[1], linearCube);
+
+                // Negative controls: Custom reflection mode, disabled feature, missing skybox, manual workflow.
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Custom);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                SupportedRenderingFeatures.active.defaultReflectionProbeBaking = false;
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+                SupportedRenderingFeatures.active.defaultReflectionProbeBaking = true;
+
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: false,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 1, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // m_BakeOnSceneLoad: 1 schedules reflection even for v13 scenes.
+                ApplySceneLighting(data, AmbientMode.Flat, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: 1, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+            }
+            finally
+            {
+                RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
+                RealtimeGI.SceneUnloaded(data.Handle.Value);
+                SceneManagerInternal.Close(data, remove: true);
+                foreach (var c in created)
+                    if (c != null && !c.m_Destroyed) Object.DestroyImmediate(c);
             }
         }
     }
