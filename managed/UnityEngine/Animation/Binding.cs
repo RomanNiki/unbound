@@ -1708,7 +1708,9 @@ namespace Unbound.Runtime
         List<int> m_QuaternionStarts = new List<int>();
         int m_QuaternionGroupsSeen;
         HashSet<int> m_OwnParameterChannels;
-        int m_OwnParameterGroupsSeen;
+        AnimatorPlayer m_OwnFedPlayer;
+        int m_OwnFedEpoch = -1;
+        int m_OwnFedOverride = -1;
 
         /// <summary>The first channels of the rotation groups (blended as quaternions).</summary>
         internal List<int> QuaternionStarts
@@ -1722,12 +1724,22 @@ namespace Unbound.Runtime
         }
 
         /// <summary>True when <paramref name="channel"/> belongs to a <see cref="ParameterCurveGroup"/>
-        /// owned by the Animator's own controller.</summary>
-        internal bool IsOwnParameterChannel(int channel)
+        /// owned by the Animator's own controller and fed by at least one clip in
+        /// <paramref name="player"/>.</summary>
+        internal bool IsControllerFedParameterChannel(AnimatorPlayer player, int channel)
         {
-            for (; m_OwnParameterGroupsSeen < Groups.Count; m_OwnParameterGroupsSeen++)
-                if (Groups[m_OwnParameterGroupsSeen] is ParameterCurveGroup { OwnDriven: true } g)
-                    (m_OwnParameterChannels ??= new HashSet<int>()).Add(g.First);
+            if (player == null) return false;
+            int ov = player.Controller?.OverrideVersion ?? 0;
+            if (!ReferenceEquals(player, m_OwnFedPlayer) || m_OwnFedEpoch != ClipEpoch || m_OwnFedOverride != ov)
+            {
+                m_OwnFedPlayer = player;
+                m_OwnFedEpoch = ClipEpoch;
+                m_OwnFedOverride = ov;
+                m_OwnParameterChannels?.Clear();
+                for (int i = 0; i < Groups.Count; i++)
+                    if (Groups[i] is ParameterCurveGroup { OwnDriven: true } g && Feeds(player, g.First))
+                        (m_OwnParameterChannels ??= new HashSet<int>()).Add(g.First);
+            }
             return m_OwnParameterChannels != null && m_OwnParameterChannels.Contains(channel);
         }
 
