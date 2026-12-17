@@ -10345,6 +10345,12 @@
       "type": "UnityEngine.TextCore.Text.TextAsset"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "candidate",
+      "type": "UnityEngine.TextCore.Text.TextColorGradient"
+    },
+    {
       "category": "class",
       "module": "UnityEngine.TextCoreTextEngineModule",
       "status": "abstract",

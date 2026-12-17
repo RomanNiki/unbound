@@ -19089,4 +19089,12 @@
 {"key":"UnityEditor.Android.AndroidProjectFilesModifierContext/Property/UnityEditor.Android.AndroidProjectFilesModifierContext/Outputs","status":"value","value":"UnityEditor.Android.AndroidProjectFilesModifierContext+AdditionalOutputs{}"}
 {"key":"UnityEditor.Android.AndroidProjectFilesModifierContext+AdditionalDependencies/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.Android.AndroidProjectFilesModifierContext+AdditionalOutputs/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/@factory","status":"value","value":"scriptable"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Field/UnityEngine.TextCore.Text.TextColorGradient/bottomLeft","status":"value","value":"UnityEngine.Color{r=1;g=1;b=1;a=1}"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Field/UnityEngine.TextCore.Text.TextColorGradient/bottomRight","status":"value","value":"UnityEngine.Color{r=1;g=1;b=1;a=1}"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Field/UnityEngine.TextCore.Text.TextColorGradient/colorMode","status":"value","value":"enum:3"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Field/UnityEngine.TextCore.Text.TextColorGradient/topLeft","status":"value","value":"UnityEngine.Color{r=1;g=1;b=1;a=1}"}
+{"key":"UnityEngine.TextCore.Text.TextColorGradient/Field/UnityEngine.TextCore.Text.TextColorGradient/topRight","status":"value","value":"UnityEngine.Color{r=1;g=1;b=1;a=1}"}
 {"key":"complete","status":"value","value":"1"}

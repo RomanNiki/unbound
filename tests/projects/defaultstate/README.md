@@ -1,5 +1,12 @@
 # Default state of implemented API types
 
+The TextCore `<gradient>` slice adds 8 rows and 1 inventory entry for newly hand-written
+`UnityEngine.TextCore.Text.TextColorGradient` (`scriptable`: `@factory`, inherited `Object`
+`hideFlags`/`name`, `colorMode` `enum:3`, and white `topLeft`/`topRight`/`bottomLeft`/`bottomRight`),
+appended before the completion row from two independent Linux GPU Editor captures (`6000.0.71f1`,
+`s005-r1` and `s005-r2`) that agree byte for byte; every earlier row and inventory entry is
+unchanged, all 8 new rows match Unbound directly, and constructor stores report 0 differences.
+
 The Unity 6 `AndroidProjectFilesModifier` and `Unity.Android.Gradle.Manifest` slice adds 89 rows
 and 33 inventory entries for newly hand-written `UnityEditor.Android.AndroidProjectFiles`,
 `AndroidProjectFilesModifier` (`abstract`), `AndroidProjectFilesModifierContext` (and its nested
