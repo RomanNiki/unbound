@@ -34,6 +34,9 @@ enum PassKind {
     ForwardBase,
     ForwardAdd,
     ShadowCaster,
+    Deferred,
+    Meta,
+    MotionVectors,
 }
 
 impl PassKind {
@@ -41,6 +44,9 @@ impl PassKind {
         match light_mode {
             Some(m) if m.eq_ignore_ascii_case("ForwardAdd") => Self::ForwardAdd,
             Some(m) if m.eq_ignore_ascii_case("ShadowCaster") => Self::ShadowCaster,
+            Some(m) if m.eq_ignore_ascii_case("Deferred") => Self::Deferred,
+            Some(m) if m.eq_ignore_ascii_case("Meta") => Self::Meta,
+            Some(m) if m.eq_ignore_ascii_case("MotionVectors") => Self::MotionVectors,
             _ => Self::ForwardBase,
         }
     }
@@ -50,18 +56,22 @@ impl PassKind {
             Self::ForwardBase => "ForwardBase",
             Self::ForwardAdd => "ForwardAdd",
             Self::ShadowCaster => "ShadowCaster",
+            Self::Deferred => "Deferred",
+            Self::Meta => "Meta",
+            Self::MotionVectors => "MotionVectors",
         }
     }
 }
 
 /// `#pragma surface`: the surface function, the lighting model and the options that shape the
-/// generated passes (`ForwardBase`, `ForwardAdd`, `ShadowCaster`).
+/// generated passes (`ForwardBase`, `ForwardAdd`, `Deferred`, `ShadowCaster`, `Meta`, `MotionVectors`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Surface {
     surf: String,
     model: String,
     vertex: Option<String>,
     final_color: Option<String>,
+    final_gbuffer: Option<String>,
     alpha: Alpha,
     alpha_test: Option<String>,
     /// The output keeps its alpha (`keepalpha`, blending); otherwise it is 1, as opaque.
@@ -90,6 +100,7 @@ impl Surface {
             model: model.clone(),
             vertex: None,
             final_color: None,
+            final_gbuffer: None,
             alpha: Alpha::Opaque,
             alpha_test: None,
             keep_alpha: false,
@@ -131,6 +142,10 @@ impl Surface {
                 ("finalcolor", _) => {
                     bail!("#pragma surface {option}: missing finalcolor function name")
                 }
+                ("finalgbuffer", Some(f)) if !f.is_empty() => s.final_gbuffer = Some(f.to_string()),
+                ("finalgbuffer", _) => {
+                    bail!("#pragma surface {option}: missing finalgbuffer function name")
+                }
                 ("nofog", None) => s.fog = false,
                 ("noambient", None) => s.ambient = false,
                 ("novertexlights", None) => s.vertex_lights = false,
@@ -170,6 +185,9 @@ impl Surface {
                 PassKind::ForwardBase => source.push_str(&self.pass(a, false)),
                 PassKind::ForwardAdd => source.push_str(&self.pass(a, true)),
                 PassKind::ShadowCaster => source.push_str(&self.shadow_pass(a)),
+                PassKind::Deferred => source.push_str(&self.deferred_pass(a)),
+                PassKind::Meta => source.push_str(&self.meta_pass(a)),
+                PassKind::MotionVectors => source.push_str(&self.motion_vectors_pass(a)),
             }
         }
         Program {
@@ -194,16 +212,38 @@ impl Surface {
             PassKind::ShadowCaster => {
                 "// The shadow caster pass Unity generates for a surface shader."
             }
+            PassKind::Deferred => "// The deferred pass Unity generates for a surface shader.",
+            PassKind::Meta => "// The meta pass Unity generates for a surface shader.",
+            PassKind::MotionVectors => {
+                "// The motion vectors pass Unity generates for a surface shader."
+            }
         });
         line(&format!("#pragma vertex {VERTEX_ENTRY}"));
         line(&format!("#pragma fragment {FRAGMENT_ENTRY}"));
-        if kind != PassKind::ShadowCaster && self.fog {
+        if matches!(kind, PassKind::ForwardBase | PassKind::ForwardAdd) && self.fog {
             line("#pragma multi_compile_fog");
         }
         match kind {
             PassKind::ShadowCaster => {
                 line("#pragma multi_compile_shadowcaster");
             }
+            PassKind::Deferred => {
+                let mut pragma = String::from("#pragma multi_compile_prepassfinal");
+                if !self.lightmap {
+                    pragma.push_str(" nolightmap noshadowmask");
+                }
+                if !self.dyn_lightmap {
+                    pragma.push_str(" nodynlightmap");
+                }
+                if !self.dir_lightmap {
+                    pragma.push_str(" nodirlightmap");
+                }
+                line(&pragma);
+            }
+            PassKind::Meta => {
+                line("#pragma shader_feature EDITOR_VISUALIZATION");
+            }
+            PassKind::MotionVectors => {}
             PassKind::ForwardAdd => {
                 if self.full_forward_shadows && self.alpha == Alpha::Opaque && self.shadows {
                     line("#pragma multi_compile_fwdadd_fullshadows");
@@ -242,6 +282,21 @@ impl Surface {
                 line("#define UNITY_PASS_SHADOWCASTER");
                 line("#endif");
             }
+            PassKind::Deferred => {
+                line("#ifndef UNITY_PASS_DEFERRED");
+                line("#define UNITY_PASS_DEFERRED");
+                line("#endif");
+            }
+            PassKind::Meta => {
+                line("#ifndef UNITY_PASS_META");
+                line("#define UNITY_PASS_META");
+                line("#endif");
+            }
+            PassKind::MotionVectors => {
+                line("#ifndef UNITY_PASS_MOTIONVECTORS");
+                line("#define UNITY_PASS_MOTIONVECTORS");
+                line("#endif");
+            }
             PassKind::ForwardAdd => {
                 line("#ifndef UNITY_PASS_FORWARDADD");
                 line("#define UNITY_PASS_FORWARDADD");
@@ -253,7 +308,10 @@ impl Surface {
                 line("#endif");
             }
         }
-        if kind != PassKind::ShadowCaster {
+        if matches!(
+            kind,
+            PassKind::ForwardBase | PassKind::ForwardAdd | PassKind::Deferred
+        ) {
             if self.alpha == Alpha::Premultiplied {
                 line("#define _ALPHAPREMULTIPLY_ON 1");
             }
@@ -275,7 +333,11 @@ impl Surface {
         if matches!(self.model.as_str(), "Standard" | "StandardSpecular") {
             line("#include \"UnityPBSLighting.cginc\"");
         }
-        line("#include \"AutoLight.cginc\"");
+        if kind == PassKind::Meta {
+            line("#include \"UnityMetaPass.cginc\"");
+        } else {
+            line("#include \"AutoLight.cginc\"");
+        }
         if tangent_normal {
             line(
                 "#define INTERNAL_DATA half3 internalSurfaceTtoW0; half3 internalSurfaceTtoW1; half3 internalSurfaceTtoW2;",
@@ -328,11 +390,12 @@ impl Surface {
         let output = surf.params[1].ty.clone();
         let input_fields =
             fields(&input).ok_or_else(|| anyhow!("the input struct `{input}` is not defined"))?;
-        let output_members: Vec<String> = fields(&output)
-            .ok_or_else(|| anyhow!("the output struct `{output}` is not defined"))?
-            .into_iter()
-            .map(|f| f.name)
-            .collect();
+        let output_fields = fields(&output)
+            .ok_or_else(|| anyhow!("the output struct `{output}` is not defined"))?;
+        let specular_is_color = output_fields
+            .iter()
+            .any(|f| f.name == "Specular" && f.ty.ends_with('3'));
+        let output_members: Vec<String> = output_fields.into_iter().map(|f| f.name).collect();
         let tangent_normal = output_members.iter().any(|m| m == "Normal")
             && writes(&t, &items, &surf.body, &surf.params[1].name, "Normal", 0);
 
@@ -356,6 +419,13 @@ impl Surface {
 
         let name = format!("Lighting{}", self.model);
         let has_gi = !functions(&format!("{name}_GI")).is_empty();
+        let deferred_lighting = functions(&format!("{name}_Deferred"))
+            .iter()
+            .find_map(|f| match f.params.len() {
+                5 => Some(DeferredLighting::NoView),
+                6 => Some(DeferredLighting::WithView),
+                _ => None,
+            });
         let forms: Vec<Lighting> = functions(&name)
             .iter()
             .filter_map(|f| {
@@ -404,17 +474,35 @@ impl Surface {
             declare.push(format!("fixed {cutoff};"));
         }
 
+        let motion_declare = [
+            ("_NonJitteredVP", "float4x4 _NonJitteredVP;"),
+            ("_PreviousVP", "float4x4 _PreviousVP;"),
+            ("unity_MatrixPreviousM", "float4x4 unity_MatrixPreviousM;"),
+            (
+                "unity_MotionVectorsParams",
+                "float4 unity_MotionVectorsParams;",
+            ),
+        ]
+        .into_iter()
+        .filter(|(n, _)| !names.contains(n))
+        .map(|(_, decl)| decl.to_string())
+        .collect();
+
         Ok(Analysis {
             input,
             input_fields,
             output,
             output_members,
+            specular_is_color,
             tangent_normal,
             appdata,
             appdata_members,
             custom_data,
             lighting,
+            has_gi,
+            deferred_lighting,
             declare,
+            motion_declare,
         })
     }
 
@@ -862,6 +950,465 @@ impl Surface {
         s.push_str("  SHADOW_CASTER_FRAGMENT(IN)\n}\n");
         s
     }
+
+    /// The generated `Deferred` G-buffer pass (`LightMode = Deferred`): writes diffuse/occlusion
+    /// (`SV_Target0`), specular/smoothness (`SV_Target1`), world normal (`SV_Target2`), emission
+    /// and indirect lighting (`SV_Target3`), and optional baked shadowmask (`SV_Target4`).
+    fn deferred_pass(&self, a: &Analysis) -> String {
+        let tangent = a.tangent_normal;
+        let member = |m: &str| a.output_members.iter().any(|o| o == m);
+        let mut slot = 0u32;
+        let mut texcoord = || {
+            slot += 1;
+            slot - 1
+        };
+
+        let (mut v2f, custom, mut computed, unpack) = Self::pack_input_fields(a, &mut texcoord);
+        if tangent {
+            for i in 0..3 {
+                let _ = writeln!(v2f, "  float4 tSpace{i} : TEXCOORD{};", texcoord());
+            }
+        } else {
+            let _ = writeln!(v2f, "  float3 worldNormal : TEXCOORD{};", texcoord());
+            let _ = writeln!(v2f, "  float3 worldPos : TEXCOORD{};", texcoord());
+        }
+        let _ = writeln!(v2f, "  float4 lmap : TEXCOORD{};", texcoord());
+        let _ = writeln!(
+            v2f,
+            "  #ifndef LIGHTMAP_ON\n  #if UNITY_SHOULD_SAMPLE_SH && !UNITY_SAMPLE_FULL_SH_PER_PIXEL\n  half3 sh : TEXCOORD{};\n  #endif\n  #endif",
+            texcoord()
+        );
+        let uv1 = if a.appdata_members.iter().any(|m| m == "texcoord1") {
+            "v.texcoord1.xy"
+        } else {
+            "float2(0,0)"
+        };
+        let uv2 = if a.appdata_members.iter().any(|m| m == "texcoord2") {
+            "v.texcoord2.xy"
+        } else {
+            "float2(0,0)"
+        };
+        if self.lightmap {
+            let _ = writeln!(
+                computed,
+                "  #ifdef LIGHTMAP_ON\n  o.lmap.xy = {uv1} * unity_LightmapST.xy + unity_LightmapST.zw;\n  #else\n  o.lmap.xy = 0;\n  #endif"
+            );
+        } else {
+            computed.push_str("  o.lmap.xy = 0;\n");
+        }
+        if self.dyn_lightmap {
+            let _ = writeln!(
+                computed,
+                "  #ifdef DYNAMICLIGHTMAP_ON\n  o.lmap.zw = {uv2} * unity_DynamicLightmapST.xy + unity_DynamicLightmapST.zw;\n  #else\n  o.lmap.zw = 0;\n  #endif"
+            );
+        } else {
+            computed.push_str("  o.lmap.zw = 0;\n");
+        }
+
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "// vertex-to-fragment interpolation data\n\
+             struct v2f_surf {{\n  UNITY_POSITION(pos);\n{v2f}  UNITY_VERTEX_INPUT_INSTANCE_ID\n  UNITY_VERTEX_OUTPUT_STEREO\n}};\n"
+        );
+        for d in &a.declare {
+            let _ = writeln!(s, "{d}");
+        }
+
+        self.emit_vertex_start_and_modifier(&mut s, a, &custom);
+        let world_normal_expr = Self::world_normal_expr(a);
+        let _ = write!(
+            s,
+            "  o.pos = UnityObjectToClipPos(v.vertex);\n{computed}  float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;\n  float3 worldNormal = {world_normal_expr};\n"
+        );
+        if tangent {
+            Self::emit_tbn(&mut s);
+        } else {
+            s.push_str("  o.worldPos.xyz = worldPos;\n  o.worldNormal = worldNormal;\n");
+        }
+        s.push_str(
+            "  #ifndef LIGHTMAP_ON\n  #if UNITY_SHOULD_SAMPLE_SH && !UNITY_SAMPLE_FULL_SH_PER_PIXEL\n  o.sh = ShadeSHPerVertex (worldNormal, 0);\n  #endif\n  #endif\n  return o;\n}\n",
+        );
+
+        let facing = a
+            .input_fields
+            .iter()
+            .any(|f| matches!(role(f), Role::Facing));
+        let _ = write!(
+            s,
+            "\n// fragment shader\nvoid {FRAGMENT_ENTRY} (v2f_surf IN{},\n\
+             \x20 out half4 outGBuffer0 : SV_Target0,\n\
+             \x20 out half4 outGBuffer1 : SV_Target1,\n\
+             \x20 out half4 outGBuffer2 : SV_Target2,\n\
+             \x20 out half4 outEmission : SV_Target3\n\
+             #if defined(SHADOWS_SHADOWMASK) && (UNITY_ALLOWED_MRT_COUNT > 4)\n\
+             \x20 , out half4 outShadowMask : SV_Target4\n\
+             #endif\n\
+             ) {{\n  UNITY_SETUP_INSTANCE_ID(IN);\n",
+            if facing { ", fixed facing : VFACE" } else { "" }
+        );
+        if tangent {
+            s.push_str("  UNITY_EXTRACT_TBN(IN);\n");
+        }
+        let _ = write!(
+            s,
+            "  // prepare and unpack data\n  {0} surfIN;\n  UNITY_INITIALIZE_OUTPUT({0},surfIN);\n{unpack}",
+            a.input
+        );
+        s.push_str(if tangent {
+            "  float3 worldPos = float3(IN.tSpace0.w, IN.tSpace1.w, IN.tSpace2.w);\n"
+        } else {
+            "  float3 worldPos = IN.worldPos.xyz;\n"
+        });
+        s.push_str("  float3 worldViewDir = normalize(UnityWorldSpaceViewDir(worldPos));\n");
+        self.emit_surface_body(&mut s, a, tangent);
+        if tangent {
+            s.push_str(
+                "  float3 worldN;\n  worldN.x = dot(_unity_tbn_0, o.Normal);\n  worldN.y = dot(_unity_tbn_1, o.Normal);\n  worldN.z = dot(_unity_tbn_2, o.Normal);\n  worldN = normalize(worldN);\n  o.Normal = worldN;\n",
+            );
+        }
+        let lighting = format!("Lighting{}", self.model);
+        s.push_str(
+            "\n  // Setup lighting environment\n\
+             \x20 UnityGI gi;\n\
+             \x20 UNITY_INITIALIZE_OUTPUT(UnityGI, gi);\n\
+             \x20 gi.indirect.diffuse = 0;\n\
+             \x20 gi.indirect.specular = 0;\n\
+             \x20 gi.light.color = 0;\n\
+             \x20 gi.light.dir = half3(0,1,0);\n\
+             \x20 UnityGIInput giInput;\n\
+             \x20 UNITY_INITIALIZE_OUTPUT(UnityGIInput, giInput);\n\
+             \x20 giInput.light = gi.light;\n\
+             \x20 giInput.worldPos = worldPos;\n\
+             \x20 giInput.worldViewDir = worldViewDir;\n\
+             \x20 giInput.atten = 1;\n\
+             \x20 giInput.lightmapUV = IN.lmap;\n\
+             \x20 #if !defined(LIGHTMAP_ON) && UNITY_SHOULD_SAMPLE_SH && !UNITY_SAMPLE_FULL_SH_PER_PIXEL\n\
+             \x20   giInput.ambient = IN.sh;\n\
+             \x20 #else\n\
+             \x20   giInput.ambient.rgb = 0.0;\n\
+             \x20 #endif\n\
+             \x20 giInput.probeHDR[0] = unity_SpecCube0_HDR;\n\
+             \x20 giInput.probeHDR[1] = unity_SpecCube1_HDR;\n\
+             \x20 #if defined(UNITY_SPECCUBE_BLENDING) || defined(UNITY_SPECCUBE_BOX_PROJECTION)\n\
+             \x20   giInput.boxMin[0] = unity_SpecCube0_BoxMin;\n\
+             \x20 #endif\n\
+             \x20 #ifdef UNITY_SPECCUBE_BOX_PROJECTION\n\
+             \x20   giInput.boxMax[0] = unity_SpecCube0_BoxMax;\n\
+             \x20   giInput.probePosition[0] = unity_SpecCube0_ProbePosition;\n\
+             \x20   giInput.boxMax[1] = unity_SpecCube1_BoxMax;\n\
+             \x20   giInput.boxMin[1] = unity_SpecCube1_BoxMin;\n\
+             \x20   giInput.probePosition[1] = unity_SpecCube1_ProbePosition;\n\
+             \x20 #endif\n",
+        );
+        if a.has_gi {
+            let _ = writeln!(s, "  {lighting}_GI(o, giInput, gi);");
+        } else {
+            s.push_str("  gi.indirect.diffuse = giInput.ambient;\n");
+        }
+        match a.deferred_lighting {
+            Some(DeferredLighting::WithView) => {
+                let _ = writeln!(
+                    s,
+                    "  outEmission = {lighting}_Deferred (o, worldViewDir, gi, outGBuffer0, outGBuffer1, outGBuffer2);"
+                );
+            }
+            Some(DeferredLighting::NoView) => {
+                let _ = writeln!(
+                    s,
+                    "  outEmission = {lighting}_Deferred (o, gi, outGBuffer0, outGBuffer1, outGBuffer2);"
+                );
+            }
+            None => {
+                s.push_str(
+                    "  UnityStandardData data;\n\
+                     \x20 data.diffuseColor = o.Albedo;\n\
+                     \x20 data.occlusion = 1.0;\n\
+                     \x20 data.specularColor = 0;\n\
+                     \x20 data.smoothness = 0;\n\
+                     \x20 data.normalWorld = o.Normal;\n\
+                     \x20 UnityStandardDataToGbuffer(data, outGBuffer0, outGBuffer1, outGBuffer2);\n\
+                     \x20 outEmission = half4(o.Albedo * gi.indirect.diffuse, 1.0);\n",
+                );
+                if member("Emission") {
+                    s.push_str("  outEmission.rgb += o.Emission;\n");
+                }
+            }
+        }
+        if let Some(f) = &self.final_gbuffer {
+            let _ = writeln!(
+                s,
+                "  {f} (surfIN, o, outGBuffer0, outGBuffer1, outGBuffer2, outEmission);"
+            );
+        }
+        s.push_str(
+            "  #ifndef UNITY_HDR_ON\n\
+             \x20   outEmission.rgb = exp2(-outEmission.rgb);\n\
+             \x20 #endif\n\
+             \x20 #if defined(SHADOWS_SHADOWMASK) && (UNITY_ALLOWED_MRT_COUNT > 4)\n\
+             \x20   outShadowMask = UnityGetRawBakedOcclusions (IN.lmap.xy, worldPos);\n\
+             \x20 #endif\n\
+             }\n",
+        );
+        s
+    }
+
+    /// The generated `Meta` pass (`LightMode = Meta`): extracts surface albedo and emission into
+    /// lightmap UV space via `UnityMetaVertexPosition` and `UnityMetaFragment`.
+    fn meta_pass(&self, a: &Analysis) -> String {
+        let tangent = a.tangent_normal;
+        let member = |m: &str| a.output_members.iter().any(|o| o == m);
+        let has_role = |pred: fn(&Role) -> bool| a.input_fields.iter().any(|f| pred(&role(f)));
+        let needs_tbn = tangent
+            && has_role(|r| {
+                matches!(
+                    r,
+                    Role::ViewDir | Role::WorldNormal | Role::WorldRefl | Role::Internal(_)
+                )
+            });
+        let needs_view = has_role(|r| matches!(r, Role::ViewDir | Role::WorldRefl));
+        let needs_world_pos = needs_view || has_role(|r| matches!(r, Role::WorldPos));
+        let needs_world_normal = !tangent
+            && (has_role(|r| matches!(r, Role::WorldNormal | Role::WorldRefl)) || member("Normal"));
+        let mut slot = 0u32;
+        let mut texcoord = || {
+            slot += 1;
+            slot - 1
+        };
+
+        let (mut v2f, custom, computed, unpack) = Self::pack_input_fields(a, &mut texcoord);
+        if needs_tbn {
+            for i in 0..3 {
+                let _ = writeln!(v2f, "  float4 tSpace{i} : TEXCOORD{};", texcoord());
+            }
+        } else {
+            if needs_world_normal {
+                let _ = writeln!(v2f, "  float3 worldNormal : TEXCOORD{};", texcoord());
+            }
+            if needs_world_pos {
+                let _ = writeln!(v2f, "  float3 worldPos : TEXCOORD{};", texcoord());
+            }
+        }
+        let viz_slot = texcoord();
+        let light_coord_slot = texcoord();
+        let _ = writeln!(
+            v2f,
+            "  #ifdef EDITOR_VISUALIZATION\n  float2 vizUV : TEXCOORD{viz_slot};\n  float4 lightCoord : TEXCOORD{light_coord_slot};\n  #endif"
+        );
+
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "// vertex-to-fragment interpolation data\n\
+             struct v2f_surf {{\n  UNITY_POSITION(pos);\n{v2f}  UNITY_VERTEX_INPUT_INSTANCE_ID\n  UNITY_VERTEX_OUTPUT_STEREO\n}};\n"
+        );
+        for d in &a.declare {
+            let _ = writeln!(s, "{d}");
+        }
+
+        let uv0 = if a.appdata_members.iter().any(|m| m == "texcoord") {
+            "v.texcoord.xy"
+        } else {
+            "float2(0,0)"
+        };
+        let uv1 = if a.appdata_members.iter().any(|m| m == "texcoord1") {
+            "v.texcoord1.xy"
+        } else {
+            "float2(0,0)"
+        };
+        let uv2 = if a.appdata_members.iter().any(|m| m == "texcoord2") {
+            "v.texcoord2.xy"
+        } else {
+            "float2(0,0)"
+        };
+        self.emit_vertex_start_and_modifier(&mut s, a, &custom);
+        let _ = writeln!(
+            s,
+            "  o.pos = UnityMetaVertexPosition(v.vertex, {uv1}, {uv2}, unity_LightmapST, unity_DynamicLightmapST);"
+        );
+        let _ = writeln!(
+            s,
+            "  #ifdef EDITOR_VISUALIZATION\n  o.vizUV = 0;\n  o.lightCoord = 0;\n  if (unity_VisualizationMode == EDITORVIZ_TEXTURE)\n    o.vizUV = UnityMetaVizUV(unity_EditorViz_UVIndex, {uv0}, {uv1}, {uv2}, unity_EditorViz_Texture_ST);\n  else if (unity_VisualizationMode == EDITORVIZ_SHOWLIGHTMASK) {{\n    o.vizUV = {uv1} * unity_LightmapST.xy + unity_LightmapST.zw;\n    o.lightCoord = mul(unity_EditorViz_WorldToLight, mul(unity_ObjectToWorld, float4(v.vertex.xyz, 1)));\n  }}\n  #endif"
+        );
+        s.push_str(&computed);
+        let world_normal_expr = Self::world_normal_expr(a);
+        if needs_tbn {
+            let _ = write!(
+                s,
+                "  float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;\n\
+                 \x20 float3 worldNormal = {world_normal_expr};\n"
+            );
+            Self::emit_tbn(&mut s);
+        } else {
+            if needs_world_pos {
+                s.push_str("  o.worldPos.xyz = mul(unity_ObjectToWorld, v.vertex).xyz;\n");
+            }
+            if needs_world_normal {
+                let _ = writeln!(s, "  o.worldNormal = {world_normal_expr};");
+            }
+        }
+        s.push_str("  return o;\n}\n");
+
+        let facing = has_role(|r| matches!(r, Role::Facing));
+        let _ = write!(
+            s,
+            "\n// fragment shader\nfixed4 {FRAGMENT_ENTRY} (v2f_surf IN{}) : SV_Target {{\n  UNITY_SETUP_INSTANCE_ID(IN);\n",
+            if facing { ", fixed facing : VFACE" } else { "" }
+        );
+        if needs_tbn {
+            s.push_str("  UNITY_EXTRACT_TBN(IN);\n");
+        }
+        let _ = write!(
+            s,
+            "  // prepare and unpack data\n  {0} surfIN;\n  UNITY_INITIALIZE_OUTPUT({0},surfIN);\n{unpack}",
+            a.input
+        );
+        if needs_world_pos {
+            s.push_str(if needs_tbn {
+                "  float3 worldPos = float3(IN.tSpace0.w, IN.tSpace1.w, IN.tSpace2.w);\n"
+            } else {
+                "  float3 worldPos = IN.worldPos.xyz;\n"
+            });
+        }
+        if needs_view {
+            s.push_str("  float3 worldViewDir = normalize(UnityWorldSpaceViewDir(worldPos));\n");
+        }
+        self.emit_surface_body(&mut s, a, needs_tbn);
+        s.push_str(
+            "  UnityMetaInput metaIN;\n  UNITY_INITIALIZE_OUTPUT(UnityMetaInput, metaIN);\n",
+        );
+        if member("Albedo") {
+            s.push_str("  metaIN.Albedo = o.Albedo;\n");
+        }
+        if member("Emission") {
+            s.push_str("  metaIN.Emission = o.Emission;\n");
+        }
+        if a.specular_is_color {
+            s.push_str("  metaIN.SpecularColor = o.Specular;\n");
+        }
+        s.push_str(
+            "  #ifdef EDITOR_VISUALIZATION\n  metaIN.VizUV = IN.vizUV;\n  metaIN.LightCoord = IN.lightCoord;\n  #endif\n  return UnityMetaFragment(metaIN);\n}\n",
+        );
+        s
+    }
+
+    /// The generated `MotionVectors` pass (`LightMode = MotionVectors`): transforms current and
+    /// previous object positions, applies surface cutout clipping, and writes screen-space motion.
+    fn motion_vectors_pass(&self, a: &Analysis) -> String {
+        let tangent = a.tangent_normal;
+        let member = |m: &str| a.output_members.iter().any(|o| o == m);
+        let has_role = |pred: fn(&Role) -> bool| a.input_fields.iter().any(|f| pred(&role(f)));
+        let needs_tbn = tangent
+            && has_role(|r| {
+                matches!(
+                    r,
+                    Role::ViewDir | Role::WorldNormal | Role::WorldRefl | Role::Internal(_)
+                )
+            });
+        let needs_view = has_role(|r| matches!(r, Role::ViewDir | Role::WorldRefl));
+        let needs_world_pos = needs_view || has_role(|r| matches!(r, Role::WorldPos));
+        let needs_world_normal = !tangent
+            && (has_role(|r| matches!(r, Role::WorldNormal | Role::WorldRefl)) || member("Normal"));
+        let mut slot = 0u32;
+        let mut texcoord = || {
+            slot += 1;
+            slot - 1
+        };
+
+        let (mut v2f, custom, computed, unpack) = Self::pack_input_fields(a, &mut texcoord);
+        let cur_slot = texcoord();
+        let prev_slot = texcoord();
+        let _ = writeln!(v2f, "  float4 transferPos : TEXCOORD{cur_slot};");
+        let _ = writeln!(v2f, "  float4 transferPosOld : TEXCOORD{prev_slot};");
+        if needs_tbn {
+            for i in 0..3 {
+                let _ = writeln!(v2f, "  float4 tSpace{i} : TEXCOORD{};", texcoord());
+            }
+        } else {
+            if needs_world_normal {
+                let _ = writeln!(v2f, "  float3 worldNormal : TEXCOORD{};", texcoord());
+            }
+            if needs_world_pos {
+                let _ = writeln!(v2f, "  float3 worldPos : TEXCOORD{};", texcoord());
+            }
+        }
+
+        let mut s = String::new();
+        for d in &a.motion_declare {
+            let _ = writeln!(s, "{d}");
+        }
+        let _ = write!(
+            s,
+            "// vertex-to-fragment interpolation data\n\
+             struct v2f_surf {{\n  UNITY_POSITION(pos);\n{v2f}  UNITY_VERTEX_INPUT_INSTANCE_ID\n  UNITY_VERTEX_OUTPUT_STEREO\n}};\n"
+        );
+        for d in &a.declare {
+            let _ = writeln!(s, "{d}");
+        }
+
+        self.emit_vertex_start_and_modifier(&mut s, a, &custom);
+        s.push_str(
+            "  o.pos = UnityObjectToClipPos(v.vertex);\n\
+             \x20 o.transferPos = mul(_NonJitteredVP, mul(unity_ObjectToWorld, v.vertex));\n\
+             \x20 o.transferPosOld = mul(_PreviousVP, mul(unity_MatrixPreviousM, v.vertex));\n",
+        );
+        s.push_str(&computed);
+        let world_normal_expr = Self::world_normal_expr(a);
+        if needs_tbn {
+            let _ = write!(
+                s,
+                "  float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;\n\
+                 \x20 float3 worldNormal = {world_normal_expr};\n"
+            );
+            Self::emit_tbn(&mut s);
+        } else {
+            if needs_world_pos {
+                s.push_str("  o.worldPos.xyz = mul(unity_ObjectToWorld, v.vertex).xyz;\n");
+            }
+            if needs_world_normal {
+                let _ = writeln!(s, "  o.worldNormal = {world_normal_expr};");
+            }
+        }
+        s.push_str("  return o;\n}\n");
+
+        let facing = has_role(|r| matches!(r, Role::Facing));
+        let _ = write!(
+            s,
+            "\n// fragment shader\nhalf4 {FRAGMENT_ENTRY} (v2f_surf IN{}) : SV_Target {{\n  UNITY_SETUP_INSTANCE_ID(IN);\n",
+            if facing { ", fixed facing : VFACE" } else { "" }
+        );
+        if needs_tbn {
+            s.push_str("  UNITY_EXTRACT_TBN(IN);\n");
+        }
+        let _ = write!(
+            s,
+            "  // prepare and unpack data\n  {0} surfIN;\n  UNITY_INITIALIZE_OUTPUT({0},surfIN);\n{unpack}",
+            a.input
+        );
+        if needs_world_pos {
+            s.push_str(if needs_tbn {
+                "  float3 worldPos = float3(IN.tSpace0.w, IN.tSpace1.w, IN.tSpace2.w);\n"
+            } else {
+                "  float3 worldPos = IN.worldPos.xyz;\n"
+            });
+        }
+        if needs_view {
+            s.push_str("  float3 worldViewDir = normalize(UnityWorldSpaceViewDir(worldPos));\n");
+        }
+        self.emit_surface_body(&mut s, a, needs_tbn);
+        s.push_str(
+            "  float2 hPos = IN.transferPos.xy / IN.transferPos.w;\n\
+             \x20 float2 hPosOld = IN.transferPosOld.xy / IN.transferPosOld.w;\n\
+             \x20 float2 vPos = (hPos - hPosOld) * 0.5;\n\
+             \x20 #if UNITY_UV_STARTS_AT_TOP\n\
+             \x20   vPos.y = -vPos.y;\n\
+             \x20 #endif\n\
+             \x20 half2 motion = unity_MotionVectorsParams.y == 0.0 ? half2(0.0, 0.0) : half2(vPos);\n\
+             \x20 return half4(motion, 0.0, 1.0);\n\
+             }\n",
+        );
+        s
+    }
 }
 
 /// What the generated pass needs to know of the shader's code (see [`Surface::analyse`]).
@@ -873,6 +1420,8 @@ pub(crate) struct Analysis {
     /// The output struct (`SurfaceOutput`, `SurfaceOutputStandard`, ...) and its members.
     output: String,
     output_members: Vec<String>,
+    /// Whether `Specular` on the output struct is a 3-component color (`SurfaceOutputStandardSpecular`).
+    specular_is_color: bool,
     /// The surface function writes `Normal` (in tangent space, then).
     tangent_normal: bool,
     /// The vertex shader's input struct (the vertex modifier's, else `appdata_full`).
@@ -881,8 +1430,23 @@ pub(crate) struct Analysis {
     /// The vertex modifier fills the input struct's custom members.
     custom_data: bool,
     lighting: Lighting,
+    /// Whether `Lighting<Model>_GI` is defined.
+    has_gi: bool,
+    /// The `Lighting<Model>_Deferred` overload when the lighting model defines one.
+    deferred_lighting: Option<DeferredLighting>,
     /// Declarations the pass needs that the shader lacks (`_MainTex_ST`, the alpha cutoff).
     declare: Vec<String>,
+    /// Motion-vector uniforms not already declared by the shader.
+    motion_declare: Vec<String>,
+}
+
+/// The form of `Lighting<Model>_Deferred`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DeferredLighting {
+    /// `(s, gi, outGBuffer0, outGBuffer1, outGBuffer2)` (e.g. `LightingLambert_Deferred`).
+    NoView,
+    /// `(s, viewDir, gi, outGBuffer0, outGBuffer1, outGBuffer2)` (e.g. `LightingStandard_Deferred`).
+    WithView,
 }
 
 /// The form of the lighting function.
@@ -1567,5 +2131,189 @@ void surf (Input IN, inout SurfaceOutput o) { o.Normal = fixed3(0, 0, 1); o.Alph
         );
         assert!(!sc_wpos.contains("tSpace0"), "{sc_wpos}");
         assert!(!sc_wpos.contains("UNITY_EXTRACT_TBN"), "{sc_wpos}");
+    }
+
+    #[test]
+    fn generates_deferred_meta_and_motion_vectors_passes() {
+        let code = r#"
+struct SurfaceOutputStandard { fixed3 Albedo; fixed3 Normal; half3 Emission; half Metallic; half Smoothness; half Occlusion; fixed Alpha; };
+struct SurfaceOutputStandardSpecular { fixed3 Albedo; fixed3 Specular; fixed3 Normal; half3 Emission; half Smoothness; half Occlusion; fixed Alpha; };
+struct appdata_full { float4 vertex : POSITION; float4 tangent : TANGENT; float3 normal : NORMAL; float4 texcoord : TEXCOORD0; float4 texcoord1 : TEXCOORD1; float4 texcoord2 : TEXCOORD2; };
+inline half4 LightingStandard (SurfaceOutputStandard s, float3 viewDir, UnityGI gi) { return 0; }
+inline void LightingStandard_GI (SurfaceOutputStandard s, UnityGIInput data, inout UnityGI gi) { }
+inline half4 LightingStandard_Deferred (SurfaceOutputStandard s, float3 viewDir, UnityGI gi, out half4 outGBuffer0, out half4 outGBuffer1, out half4 outGBuffer2) { return 0; }
+inline half4 LightingStandardSpecular (SurfaceOutputStandardSpecular s, float3 viewDir, UnityGI gi) { return 0; }
+inline void LightingStandardSpecular_GI (SurfaceOutputStandardSpecular s, UnityGIInput data, inout UnityGI gi) { }
+inline half4 LightingStandardSpecular_Deferred (SurfaceOutputStandardSpecular s, float3 viewDir, UnityGI gi, out half4 outGBuffer0, out half4 outGBuffer1, out half4 outGBuffer2) { return 0; }
+struct Input { float2 uv_MainTex; };
+void surf (Input IN, inout SurfaceOutputStandard o) { o.Albedo = 1; o.Emission = 0.2; o.Normal = fixed3(0,0,1); }
+void surfSpec (Input IN, inout SurfaceOutputStandardSpecular o) { o.Albedo = 1; o.Specular = fixed3(0.5, 0.5, 0.5); }
+void modGbuf (Input IN, SurfaceOutputStandard o, inout half4 g0, inout half4 g1, inout half4 g2, inout half4 em) { em.rgb *= 0.5; }
+"#;
+        let s_std = Surface::parse(&words("surf Standard finalgbuffer:modGbuf")).unwrap();
+        let a_std = s_std.analyse(code).unwrap();
+        assert_eq!(a_std.deferred_lighting, Some(DeferredLighting::WithView));
+        assert!(!a_std.specular_is_color);
+
+        let def_head = s_std.head(a_std.tangent_normal, PassKind::Deferred);
+        assert!(
+            def_head.contains("#pragma multi_compile_prepassfinal"),
+            "{def_head}"
+        );
+        assert!(
+            def_head.contains("#define UNITY_PASS_DEFERRED"),
+            "{def_head}"
+        );
+
+        let def_body = s_std.deferred_pass(&a_std);
+        for expected in [
+            "out half4 outGBuffer0 : SV_Target0",
+            "out half4 outGBuffer1 : SV_Target1",
+            "out half4 outGBuffer2 : SV_Target2",
+            "out half4 outEmission : SV_Target3",
+            "out half4 outShadowMask : SV_Target4",
+            "LightingStandard_GI(o, giInput, gi);",
+            "outEmission = LightingStandard_Deferred (o, worldViewDir, gi, outGBuffer0, outGBuffer1, outGBuffer2);",
+            "modGbuf (surfIN, o, outGBuffer0, outGBuffer1, outGBuffer2, outEmission);",
+            "outEmission.rgb = exp2(-outEmission.rgb);",
+            "outShadowMask = UnityGetRawBakedOcclusions (IN.lmap.xy, worldPos);",
+        ] {
+            assert!(def_body.contains(expected), "{expected}:\n{def_body}");
+        }
+
+        let meta_head = s_std.head(a_std.tangent_normal, PassKind::Meta);
+        assert!(
+            meta_head.contains("#include \"UnityMetaPass.cginc\""),
+            "{meta_head}"
+        );
+        assert!(meta_head.contains("#define UNITY_PASS_META"), "{meta_head}");
+        let meta_body = s_std.meta_pass(&a_std);
+        for expected in [
+            "UnityMetaVertexPosition(v.vertex, v.texcoord1.xy, v.texcoord2.xy, unity_LightmapST, unity_DynamicLightmapST)",
+            "metaIN.Albedo = o.Albedo;",
+            "metaIN.Emission = o.Emission;",
+            "return UnityMetaFragment(metaIN);",
+        ] {
+            assert!(meta_body.contains(expected), "{expected}:\n{meta_body}");
+        }
+        assert!(!meta_body.contains("metaIN.SpecularColor"), "{meta_body}");
+
+        // Control: StandardSpecular sets metaIN.SpecularColor because Specular is a 3-component color.
+        let s_spec = Surface::parse(&words("surfSpec StandardSpecular")).unwrap();
+        let a_spec = s_spec.analyse(code).unwrap();
+        assert!(a_spec.specular_is_color);
+        let meta_spec = s_spec.meta_pass(&a_spec);
+        assert!(
+            meta_spec.contains("metaIN.SpecularColor = o.Specular;"),
+            "{meta_spec}"
+        );
+
+        // MotionVectors pass transforms current & previous positions and respects unity_MotionVectorsParams.
+        let mv_body = s_std.motion_vectors_pass(&a_std);
+        for expected in [
+            "float4x4 _NonJitteredVP;",
+            "float4x4 _PreviousVP;",
+            "float4x4 unity_MatrixPreviousM;",
+            "float4 unity_MotionVectorsParams;",
+            "o.transferPos = mul(_NonJitteredVP, mul(unity_ObjectToWorld, v.vertex));",
+            "o.transferPosOld = mul(_PreviousVP, mul(unity_MatrixPreviousM, v.vertex));",
+            "unity_MotionVectorsParams.y == 0.0",
+        ] {
+            assert!(mv_body.contains(expected), "{expected}:\n{mv_body}");
+        }
+    }
+
+    #[test]
+    fn compiles_standard_and_lambert_surface_deferred_meta_and_motion_vectors_to_wgsl() {
+        let hubs = [
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Unity/Hub/Editor")),
+            Some(std::path::PathBuf::from("/Applications/Unity/Hub/Editor")),
+        ];
+        let mut found: Vec<std::path::PathBuf> = hubs
+            .into_iter()
+            .flatten()
+            .flat_map(|hub| std::fs::read_dir(hub).into_iter().flatten().flatten())
+            .flat_map(|e| {
+                ["Editor/Data/CGIncludes", "Unity.app/Contents/CGIncludes"]
+                    .map(|sub| e.path().join(sub))
+            })
+            .filter(|p| p.join("UnityCG.cginc").is_file())
+            .collect();
+        found.sort();
+        let Some(cg) = found.into_iter().next() else {
+            eprintln!("no Unity release installed: skipped");
+            return;
+        };
+        let mut compiler = crate::ShaderCompiler::new(crate::Settings {
+            includes: crate::Includes {
+                cg_includes: Some(cg),
+                ..Default::default()
+            },
+            unity_version: 6000071,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let standard_source = r#"
+#pragma surface surf Standard fullforwardshadows
+sampler2D _MainTex;
+fixed4 _Color;
+half _Glossiness;
+half _Metallic;
+struct Input { float2 uv_MainTex; };
+void surf (Input IN, inout SurfaceOutputStandard o) {
+    fixed4 c = tex2D(_MainTex, IN.uv_MainTex) * _Color;
+    o.Albedo = c.rgb;
+    o.Metallic = _Metallic;
+    o.Smoothness = _Glossiness;
+    o.Alpha = c.a;
+}
+"#;
+        for light_mode in ["Deferred", "Meta", "MotionVectors"] {
+            let program = Program {
+                file: std::path::PathBuf::from("StandardSurface.shader"),
+                source: standard_source.into(),
+                cg: true,
+                light_mode: Some(light_mode.into()),
+            };
+            let compiled = compiler
+                .compile(&program, &[], true)
+                .unwrap_or_else(|e| panic!("Standard {light_mode} pass failed to compile: {e:#}"));
+            assert!(
+                !compiled.vertex.is_empty() && !compiled.fragment.is_empty(),
+                "Standard {light_mode} produced empty WGSL"
+            );
+            if light_mode == "Deferred" {
+                assert!(
+                    compiled.fragment.contains("@location(0)")
+                        && compiled.fragment.contains("@location(1)")
+                        && compiled.fragment.contains("@location(2)")
+                        && compiled.fragment.contains("@location(3)"),
+                    "Deferred fragment shader must write 4 G-buffer outputs:\n{}",
+                    compiled.fragment
+                );
+            }
+        }
+
+        // Control: Lambert (5-arg LightingLambert_Deferred without viewDir) compiles Deferred & Meta too.
+        let lambert_source = r#"
+#pragma surface surf Lambert
+sampler2D _MainTex;
+struct Input { float2 uv_MainTex; };
+void surf (Input IN, inout SurfaceOutput o) {
+    o.Albedo = tex2D(_MainTex, IN.uv_MainTex).rgb;
+}
+"#;
+        for light_mode in ["Deferred", "Meta"] {
+            let program = Program {
+                file: std::path::PathBuf::from("LambertSurface.shader"),
+                source: lambert_source.into(),
+                cg: true,
+                light_mode: Some(light_mode.into()),
+            };
+            compiler
+                .compile(&program, &[], true)
+                .unwrap_or_else(|e| panic!("Lambert {light_mode} pass failed to compile: {e:#}"));
+        }
     }
 }

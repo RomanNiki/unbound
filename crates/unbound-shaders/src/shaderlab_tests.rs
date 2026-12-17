@@ -658,11 +658,13 @@ Pass { Name "TAIL" Tags { "LightMode"="Always" } }
     assert_eq!(shader.forward_passes(), [0, 5]);
     assert!(!shader.passes[0].unsupported_surface_pass());
     assert!(!shader.passes[1].unsupported_surface_pass());
-    assert!(shader.passes[2].unsupported_surface_pass()); // DEFERRED
+    assert!(!shader.passes[2].unsupported_surface_pass()); // DEFERRED
     assert!(!shader.passes[3].unsupported_surface_pass()); // ShadowCaster
-    assert!(shader.passes[4].unsupported_surface_pass()); // Meta
+    assert!(!shader.passes[4].unsupported_surface_pass()); // Meta
     assert!(!shader.passes[5].unsupported_surface_pass());
     assert_eq!(shader.tagged_pass("ShadowCaster"), Some(3));
+    assert_eq!(shader.tagged_pass("Deferred"), Some(2));
+    assert_eq!(shader.tagged_pass("Meta"), Some(4));
     let later = ShaderLab::parse(
         r#"Shader "S" { SubShader {
 CGPROGRAM
@@ -672,7 +674,7 @@ Pass { Name "CUSTOM" Tags { "LightMode"="Deferred" } }
 } }"#,
     )
     .unwrap();
-    assert_eq!(later.tagged_pass("Deferred"), Some(4));
+    assert_eq!(later.tagged_pass("Deferred"), Some(2));
     let shader = ShaderLab::parse(
         r#"Shader "S" { SubShader {
 CGPROGRAM
@@ -1703,7 +1705,17 @@ fn subshader_states_apply_in_declaration_order_per_pass() {
     let (last_pass, surface_passes) = lab.passes.split_last().unwrap();
     for pass in surface_passes {
         assert_eq!(pass.states.zwrite, Some(Value::Word("Off".into())));
-        assert_eq!(pass.states.cull, Some(Value::Word("Front".into())));
+        let expected_cull = if pass
+            .states
+            .tags
+            .get("LightMode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("Meta"))
+        {
+            "Off"
+        } else {
+            "Front"
+        };
+        assert_eq!(pass.states.cull, Some(Value::Word(expected_cull.into())));
     }
     assert_eq!(last_pass.states.zwrite, Some(Value::Word("On".into())));
     assert_eq!(last_pass.states.cull, Some(Value::Word("Back".into())));

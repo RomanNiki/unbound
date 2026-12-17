@@ -756,11 +756,12 @@ impl PassInfo {
                 self.light_mode(),
                 LightMode::ForwardBase | LightMode::ForwardAdd
             )
-            && !self
-                .states
-                .tags
-                .get("LightMode")
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("ShadowCaster"))
+            && !self.states.tags.get("LightMode").is_some_and(|tag| {
+                tag.eq_ignore_ascii_case("ShadowCaster")
+                    || tag.eq_ignore_ascii_case("Deferred")
+                    || tag.eq_ignore_ascii_case("Meta")
+                    || tag.eq_ignore_ascii_case("MotionVectors")
+            })
     }
 
     /// Whether the pass runs on the device its programs call `renderer` (`glcore`, `vulkan`,
@@ -1984,6 +1985,33 @@ fn surface_shadow_states() -> States {
     states
 }
 
+/// The states of a surface shader's generated `Deferred` pass: opaque G-buffer fill.
+fn surface_deferred_states() -> States {
+    let mut states = States::default();
+    states.tags.insert("LightMode".into(), "Deferred".into());
+    states
+}
+
+/// The states of a surface shader's generated `Meta` pass: lightmap/GI baking uses `Cull Off`.
+fn surface_meta_states() -> States {
+    let word = |w: &str| Value::Word(w.into());
+    let mut states = States::default();
+    states.cull = Some(word("Off"));
+    states.tags.insert("LightMode".into(), "Meta".into());
+    states
+}
+
+/// The states of a surface shader's generated `MotionVectors` pass: writes velocity without depth writes.
+fn surface_motion_vectors_states() -> States {
+    let word = |w: &str| Value::Word(w.into());
+    let mut states = States::default();
+    states.zwrite = Some(word("Off"));
+    states
+        .tags
+        .insert("LightMode".into(), "MotionVectors".into());
+    states
+}
+
 /// A ShaderLab command as Unbound matches it: Unity reads them case-insensitively (the screen-space
 /// shadow collector writes `Subshader`).
 fn command(word: &str) -> &str {
@@ -2553,7 +2581,10 @@ impl Parser<'_> {
                                     "ForwardAdd" => {
                                         surface_add_states(&program.code).unwrap_or_default()
                                     }
+                                    "Deferred" => surface_deferred_states(),
                                     "ShadowCaster" => surface_shadow_states(),
+                                    "Meta" => surface_meta_states(),
+                                    "MotionVectors" => surface_motion_vectors_states(),
                                     _ => States::default(),
                                 };
                                 pass_states
