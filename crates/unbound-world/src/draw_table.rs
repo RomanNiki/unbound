@@ -54,6 +54,7 @@ pub const SORT_CRITERIA_OPTIMIZE_STATE_CHANGES: u32 = 16;
 pub const SORT_CRITERIA_CANVAS_ORDER: u32 = 32;
 pub const SORT_CRITERIA_RENDERER_PRIORITY: u32 = 64;
 pub const SORT_MODE_BUILTIN_CAMERA: u32 = 1 << 16;
+pub const SORT_MODE_BUILTIN_NO_DISTANCE_SORT: u32 = 1 << 17;
 /// Skips re-sorting `dt.sort_keys` when re-encoding after a mid-replay stream epoch change.
 pub const SORT_FLAG_SKIP_SORT: u32 = 1 << 30;
 
@@ -1133,14 +1134,43 @@ pub(crate) fn compare_for_list(
     a.sequence.cmp(&b.sequence)
 }
 
+/// Built-in opaque comparator matching Unity's `Camera.opaqueSortMode` (`FrontToBack` uses
+/// quantized distance buckets followed by shader/material/mesh state; `NoDistanceSort` skips
+/// distance sorting).
+#[inline]
+fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: bool) -> Ordering {
+    let c = a.queue.cmp(&b.queue);
+    if c != Ordering::Equal {
+        return c;
+    }
+    if !no_dist {
+        let c = quantize_opaque_distance(a.distance).cmp(&quantize_opaque_distance(b.distance));
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    let c = a
+        .shader_id
+        .cmp(&b.shader_id)
+        .then_with(|| a.state_mat.cmp(&b.state_mat))
+        .then_with(|| a.mesh.cmp(&b.mesh))
+        .then_with(|| a.submesh_or_index_start.cmp(&b.submesh_or_index_start));
+    if c != Ordering::Equal {
+        return c;
+    }
+    a.sequence.cmp(&b.sequence)
+}
+
 /// Built-in camera comparator matching `FrameBuilder.SortForCamera`:
 /// opaque (`queue <= 2500`) before transparent (`queue > 2500`);
-/// opaque by `queue asc -> distance asc -> sequence asc`;
+/// opaque by `queue asc -> [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
+/// shader/material/mesh state asc -> sequence asc`;
 /// transparent by `compare_transparent`.
 #[inline]
 pub(crate) fn compare_builtin_camera(
     a: &NativeSortKey,
     b: &NativeSortKey,
+    criteria: u32,
     group_levels: &[NativeSortLevel],
 ) -> Ordering {
     let a_trans = a.queue > 2500;
@@ -1153,15 +1183,8 @@ pub(crate) fn compare_builtin_camera(
         };
     }
     if !a_trans {
-        let c = a.queue.cmp(&b.queue);
-        if c != Ordering::Equal {
-            return c;
-        }
-        let c = cmp_f32_csharp(a.distance, b.distance);
-        if c != Ordering::Equal {
-            return c;
-        }
-        return a.sequence.cmp(&b.sequence);
+        let no_dist = (criteria & SORT_MODE_BUILTIN_NO_DISTANCE_SORT) != 0;
+        return compare_builtin_camera_opaque(a, b, no_dist);
     }
     compare_transparent(a, b, group_levels)
 }
@@ -2893,11 +2916,13 @@ fn sort_ungrouped_transparent_subset_append(
 /// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out`.
 fn sort_builtin_camera_to_out(
     keys: &[NativeSortKey],
+    criteria: u32,
     group_levels: &[NativeSortLevel],
     scratch: &mut SortScratch,
 ) -> SortOutcome {
     let n = keys.len();
     let gl_len = group_levels.len();
+    let no_dist = (criteria & SORT_MODE_BUILTIN_NO_DISTANCE_SORT) != 0;
     scratch.idx_a.clear();
     scratch.trans_idx.clear();
     let mut trans_any_grouped = false;
@@ -2917,50 +2942,16 @@ fn sort_builtin_camera_to_out(
     scratch.keys_out.clear();
     scratch.keys_out.reserve(n);
 
-    // 1. Opaque partition: queue asc -> distance asc -> sequence asc.
+    // 1. Opaque partition: `compare_builtin_camera_opaque`.
     if opaque_n == 1 {
         scratch.keys_out.push(keys[scratch.idx_a[0] as usize]);
     } else if opaque_n > 1 {
-        let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
-        if opaque_n <= RADIX_SMALL_THRESHOLD {
-            if presort_subset_by_sequence(keys, &mut opaque_idx, scratch) {
-                scratch.idx_a = opaque_idx;
-                return SortOutcome::FallbackIntrosort;
-            }
-            for &idx in &opaque_idx {
-                scratch.keys_out.push(keys[idx as usize]);
-            }
-            introsort_by(&mut scratch.keys_out[..opaque_n], &|a, b| {
-                a.queue
-                    .cmp(&b.queue)
-                    .then_with(|| cmp_f32_csharp(a.distance, b.distance))
-                    .then_with(|| a.sequence.cmp(&b.sequence))
-            });
-        } else {
-            if presort_subset_by_sequence(keys, &mut opaque_idx, scratch) {
-                scratch.idx_a = opaque_idx;
-                return SortOutcome::FallbackIntrosort;
-            }
-
-            let first_q = keys[opaque_idx[0] as usize].queue;
-            let q_varies = opaque_idx[1..]
-                .iter()
-                .any(|&idx| keys[idx as usize].queue != first_q);
-
-            if !q_varies {
-                let in_b = build_and_radix_sort_key32(&opaque_idx, scratch, |idx| {
-                    f32_to_u32_asc(keys[idx as usize].distance)
-                });
-                append_key32_to_out(keys, scratch, opaque_n, in_b);
-            } else {
-                let in_b = build_and_radix_sort_key64(&opaque_idx, scratch, |idx| {
-                    let k = &keys[idx as usize];
-                    ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_asc(k.distance) as u64)
-                });
-                append_key64_to_out(keys, scratch, opaque_n, in_b);
-            }
+        for &idx in &scratch.idx_a {
+            scratch.keys_out.push(keys[idx as usize]);
         }
-        scratch.idx_a = opaque_idx;
+        introsort_by(&mut scratch.keys_out[..opaque_n], &|a, b| {
+            compare_builtin_camera_opaque(a, b, no_dist)
+        });
     }
 
     // 2. Transparent partition: `compare_transparent`.
@@ -3209,7 +3200,7 @@ fn sort_keys_core(
         return false;
     }
     let outcome = if (criteria & SORT_MODE_BUILTIN_CAMERA) != 0 {
-        sort_builtin_camera_to_out(keys, group_levels, scratch)
+        sort_builtin_camera_to_out(keys, criteria, group_levels, scratch)
     } else {
         let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
         let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
@@ -3272,7 +3263,9 @@ fn sort_keys_introsort(
         return;
     }
     if (criteria & SORT_MODE_BUILTIN_CAMERA) != 0 {
-        introsort_by(keys, &|a, b| compare_builtin_camera(a, b, group_levels));
+        introsort_by(keys, &|a, b| {
+            compare_builtin_camera(a, b, criteria, group_levels)
+        });
         return;
     }
     let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
@@ -7812,5 +7805,90 @@ mod tests {
         // Segment 2 (after fallback): MUST NOT emit REUSE_PROPERTIES on its first draw!
         assert_eq!(seg2.byte_len, 176);
         assert_eq!(bytes[seg2.byte_offset as usize + 113], 0);
+    }
+
+    #[test]
+    fn builtin_camera_opaque_sort_honors_quantized_distance_and_no_distance_sort() {
+        let mut scratch = SortScratch::default();
+        // Same queue (2000), same quantized distance bucket (160.27 vs 167.96), different shaders:
+        // lower shader_id draws first even though the higher shader_id item is slightly closer.
+        let mut same_bucket = vec![
+            NativeSortKey {
+                queue: 2000,
+                distance: 160.27,
+                shader_id: 20,
+                state_mat: 200,
+                sequence: 1,
+                index: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2000,
+                distance: 167.96,
+                shader_id: 10,
+                state_mat: 100,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        sort_keys_vec_with_scratch(
+            &mut same_bucket,
+            &[],
+            SORT_MODE_BUILTIN_CAMERA,
+            &mut scratch,
+        );
+        assert_eq!(
+            same_bucket.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        // Different quantized distance buckets (25.0 vs 250_000.0):
+        // FrontToBack draws nearer bucket first; NoDistanceSort skips distance and sorts by shader.
+        let base_diff = vec![
+            NativeSortKey {
+                queue: 2000,
+                distance: 25.0,
+                shader_id: 20,
+                state_mat: 200,
+                sequence: 1,
+                index: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2000,
+                distance: 250_000.0,
+                shader_id: 10,
+                state_mat: 100,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        let mut ftb = base_diff.clone();
+        sort_keys_vec_with_scratch(&mut ftb, &[], SORT_MODE_BUILTIN_CAMERA, &mut scratch);
+        assert_eq!(ftb.iter().map(|k| k.index).collect::<Vec<_>>(), vec![1, 2]);
+
+        let mut no_dist = base_diff;
+        let crit_no_dist = SORT_MODE_BUILTIN_CAMERA | SORT_MODE_BUILTIN_NO_DISTANCE_SORT;
+        sort_keys_vec_with_scratch(&mut no_dist, &[], crit_no_dist, &mut scratch);
+        assert_eq!(
+            no_dist.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        // Verify introsort reference matches fast path for skewed partitions under NoDistanceSort.
+        let mut rng = Lcg(0x5eed_cafe_1234_5678);
+        let mut skewed = make_fuzz_keys(&mut rng, 205, false, true, true, false);
+        for (i, k) in skewed.iter_mut().enumerate() {
+            k.queue = if i < 200 { 2000 } else { 3000 };
+        }
+        let mut skewed_exp = skewed.clone();
+        sort_keys_introsort(&mut skewed_exp, &[], crit_no_dist);
+        sort_keys_vec_with_scratch(&mut skewed, &[], crit_no_dist, &mut scratch);
+        assert_eq!(
+            skewed.iter().map(|k| k.index).collect::<Vec<_>>(),
+            skewed_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
     }
 }

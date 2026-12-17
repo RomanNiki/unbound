@@ -117,5 +117,59 @@ namespace UnityEngine.Tests
             // Group 2 is farther: drawn first. Inside group 1, order 1 before order 2.
             Assert.Equal("xab", Order(items));
         }
+
+        [Fact]
+        public void BuiltinOpaqueSortHonorsQuantizedDistanceAndNoDistanceSort()
+        {
+            Shader earlyShader, lateShader;
+            using (ObjectRegistry.AsAssets())
+            {
+                earlyShader = Shader.Create("Test/EarlyOpaque", 2000);
+                lateShader = Shader.Create("Test/LateOpaque", 2000);
+            }
+            Assert.True(earlyShader.GetInstanceID() < lateShader.GetInstanceID());
+            var earlyMat = new Material(earlyShader) { renderQueue = 2000 };
+            var lateMat = new Material(lateShader) { renderQueue = 2000 };
+            try
+            {
+                // Same quantized distance bucket (12.66^2 vs 12.96^2): FrontToBack breaks ties by
+                // shader/state, so earlyShader draws before lateShader even though lateShader is closer.
+                var sameBucket = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 160.27f, Material = lateMat, Sequence = 1, Color = new Color('L', 0, 0, 0) },
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 167.96f, Material = earlyMat, Sequence = 2, Color = new Color('E', 0, 0, 0) },
+                };
+                FrameBuilder.SortForCamera(sameBucket, UnityEngine.Rendering.OpaqueSortMode.FrontToBack);
+                Assert.Equal('E', (char)sameBucket[0].Color.r);
+                Assert.Equal('L', (char)sameBucket[1].Color.r);
+
+                // Control: different quantized distance buckets (5^2 vs 500^2): FrontToBack draws
+                // closer bucket first, whereas NoDistanceSort ignores distance and draws earlyShader first.
+                var diffBucketFtb = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 25f, Material = lateMat, Sequence = 1, Color = new Color('L', 0, 0, 0) },
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 250000f, Material = earlyMat, Sequence = 2, Color = new Color('E', 0, 0, 0) },
+                };
+                FrameBuilder.SortForCamera(diffBucketFtb, UnityEngine.Rendering.OpaqueSortMode.FrontToBack);
+                Assert.Equal('L', (char)diffBucketFtb[0].Color.r);
+                Assert.Equal('E', (char)diffBucketFtb[1].Color.r);
+
+                var diffBucketNoDist = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 25f, Material = lateMat, Sequence = 1, Color = new Color('L', 0, 0, 0) },
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 250000f, Material = earlyMat, Sequence = 2, Color = new Color('E', 0, 0, 0) },
+                };
+                FrameBuilder.SortForCamera(diffBucketNoDist, UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort);
+                Assert.Equal('E', (char)diffBucketNoDist[0].Color.r);
+                Assert.Equal('L', (char)diffBucketNoDist[1].Color.r);
+            }
+            finally
+            {
+                Object.DestroyImmediate(earlyMat);
+                Object.DestroyImmediate(lateMat);
+                Object.DestroyImmediate(earlyShader);
+                Object.DestroyImmediate(lateShader);
+            }
+        }
     }
 }

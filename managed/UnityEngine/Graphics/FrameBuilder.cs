@@ -5315,6 +5315,7 @@ namespace Unbound.Runtime
                 Vector3 camAxis = context.Metric == DistanceMetric.CustomAxis ? context.Axis : context.Forward;
                 bool inlineDirectSubmit = GfxStream.CanDirectSubmitNative && !GfxStream.Pending;
 
+                uint builtinSortCriteria = BuiltinCameraSortCriteria(camera.opaqueSortMode);
                 var vp = new NativeVisibleEmitParams
                 {
                     SequenceStart = s_Sequence,
@@ -5323,7 +5324,7 @@ namespace Unbound.Runtime
                     RenderingLayerMask = uint.MaxValue,
                     RangeLow = rangeLow,
                     RangeHigh = rangeHigh,
-                    SortingCriteria = RenderWorldNative.SortModeBuiltinCamera,
+                    SortingCriteria = builtinSortCriteria,
                     PerObjectData = (uint)(PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.OcclusionProbe | PerObjectData.ReflectionProbes),
                     GlobalKeywordBits = globalKwBits,
                     DefaultRenderingLayerMask = 0u,
@@ -5399,7 +5400,7 @@ namespace Unbound.Runtime
                     Stamp = stamp,
                     RangeLow = rangeLow,
                     RangeHigh = rangeHigh,
-                    SortingCriteria = RenderWorldNative.SortModeBuiltinCamera,
+                    SortingCriteria = builtinSortCriteria,
                     PerObjectData = vp.PerObjectData,
                     GlobalKeywordBits = globalKwBits,
                     UseQueue = 1,
@@ -5668,7 +5669,7 @@ namespace Unbound.Runtime
                     Triangles = tris,
                     Vertices = verts,
                     QueueKey = (uint)cm.Queue ^ 0x80000000u,
-                    ShaderIdKey = 0u,
+                    ShaderIdKey = (uint)cm.ShaderId ^ 0x80000000u,
                     SubmeshOrIndexStart = (uint)submesh,
                     Submesh = submesh,
                     SbIndexStart = 0,
@@ -7563,7 +7564,7 @@ namespace Unbound.Runtime
                 bool deferred = path == RenderingPath.DeferredShading;
                 bool vertexLit = path == RenderingPath.VertexLit;
                 if (vertexLit) VertexLitShaders(s_Items);
-                SortForCamera(s_Items);
+                SortForCamera(s_Items, camera.opaqueSortMode);
                 ForwardLights.BeginCamera(camera);
                 s_CameraView = context.View;
                 if (messages)
@@ -8760,13 +8761,36 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue then
-        /// front to back; transparent by sorting layer, order in layer, queue, then back to front.
-        /// Delegates to <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
-        internal static void SortForCamera(List<DrawItem> items)
+        /// <summary>Built-in RP sorting criteria for <paramref name="opaqueSortMode"/>:
+        /// <see cref="OpaqueSortMode.FrontToBack"/> sorts opaque draws by quantized distance then
+        /// shader/material state; <see cref="OpaqueSortMode.NoDistanceSort"/> skips distance
+        /// sorting; <see cref="OpaqueSortMode.Default"/> skips distance sorting on mobile GPUs and
+        /// uses quantized front-to-back on desktop (Unity Manual: <c>Camera.opaqueSortMode</c>).
+        /// </summary>
+        internal static uint BuiltinCameraSortCriteria(OpaqueSortMode opaqueSortMode)
+        {
+            bool noDist = opaqueSortMode switch
+            {
+                OpaqueSortMode.FrontToBack => false,
+                OpaqueSortMode.NoDistanceSort => true,
+                _ => Application.isMobilePlatform,
+            };
+            return noDist
+                ? (RenderWorldNative.SortModeBuiltinCamera | RenderWorldNative.SortModeBuiltinNoDistanceSort)
+                : RenderWorldNative.SortModeBuiltinCamera;
+        }
+
+        /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue,
+        /// optional quantized front-to-back distance (per <see cref="Camera.opaqueSortMode"/>),
+        /// shader/material/mesh state, then sequence; transparent by sorting layer, order in layer,
+        /// queue, then back to front. Delegates to <c>unbound-world::draw_table</c>'s unified Rust
+        /// sorter.</summary>
+        internal static void SortForCamera(List<DrawItem> items, OpaqueSortMode opaqueSortMode = OpaqueSortMode.Default)
         {
             int n = items.Count;
             if (n <= 1) return;
+            uint criteria = BuiltinCameraSortCriteria(opaqueSortMode);
+            bool noDist = (criteria & RenderWorldNative.SortModeBuiltinNoDistanceSort) != 0;
             if (!RenderWorldNative.HasNativeSort)
             {
                 items.Sort((a, b) =>
@@ -8778,7 +8802,24 @@ namespace Unbound.Runtime
                     {
                         c = a.Queue.CompareTo(b.Queue);
                         if (c != 0) return c;
-                        c = a.Distance.CompareTo(b.Distance);
+                        if (!noDist)
+                        {
+                            c = QuantizeOpaqueDistance(a.Distance).CompareTo(QuantizeOpaqueDistance(b.Distance));
+                            if (c != 0) return c;
+                        }
+                        int aShader = a.Material?.shader != null ? a.Material.shader.GetInstanceID() : 0;
+                        int bShader = b.Material?.shader != null ? b.Material.shader.GetInstanceID() : 0;
+                        c = aShader.CompareTo(bShader);
+                        if (c != 0) return c;
+                        int aMat = a.Material != null ? a.Material.GetInstanceID() : 0;
+                        int bMat = b.Material != null ? b.Material.GetInstanceID() : 0;
+                        c = aMat.CompareTo(bMat);
+                        if (c != 0) return c;
+                        c = a.Mesh.CompareTo(b.Mesh);
+                        if (c != 0) return c;
+                        uint aSub = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
+                        uint bSub = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;
+                        c = aSub.CompareTo(bSub);
                         return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
                     }
                     return CompareTransparent(a, b);
@@ -8816,9 +8857,15 @@ namespace Unbound.Runtime
                         };
                     }
                 }
+                int shaderId = it.Material?.shader != null ? it.Material.shader.GetInstanceID() : 0;
+                int matId = it.Material != null ? it.Material.GetInstanceID() : 0;
                 s_FallbackNativeSortKeys[i] = new NativeSortKey
                 {
+                    StateMat = (uint)matId ^ 0x80000000u,
+                    Mesh = it.Mesh,
                     Sequence = it.Sequence,
+                    ShaderId = (uint)shaderId ^ 0x80000000u,
+                    SubmeshOrIndexStart = it.StaticBatchIndexCount > 0 ? it.StaticBatchIndexStart : (uint)it.Submesh,
                     Index = i,
                     SortingLayer = it.SortingLayer,
                     SortingOrder = it.SortingOrder,
@@ -8832,7 +8879,7 @@ namespace Unbound.Runtime
             RenderWorldNative.DrawTableSortKeys(
                 s_FallbackNativeSortKeys.AsSpan(0, n),
                 s_FallbackNativeSortLevels.AsSpan(0, levelCount),
-                RenderWorldNative.SortModeBuiltinCamera);
+                criteria);
             span.CopyTo(s_SortForCameraScratch.AsSpan(0, n));
             for (int i = 0; i < n; i++)
                 span[i] = s_SortForCameraScratch[s_FallbackNativeSortKeys[i].Index];

@@ -453,7 +453,8 @@ namespace Unbound.IosHost
                 shaderName = mapped;
             if (!s_ProjectShaders.TryGetValue(shaderName, out var shader) || shader == null)
             {
-                shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
+                using (ObjectRegistry.AsAssets())
+                    shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
                 ApplyShaderHeaderState(shader, shaderName);
                 shader.IsPersistentAsset = true;
                 s_ProjectShaders[shaderName] = shader;
