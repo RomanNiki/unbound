@@ -2497,6 +2497,30 @@ namespace Unbound.Runtime
                         return Make(animator, "param:" + name, 0, () => new ParameterCurveGroup(animator, name, ownDriven: false) { MadeBy = clip });
                     break;
                 }
+                case Camera cam:
+                {
+                    var s = ResolveCamera(cam, attribute);
+                    if (s.Factory != null) return s;
+                    break;
+                }
+                case AudioSource audio:
+                {
+                    var s = ResolveAudioSource(audio, attribute);
+                    if (s.Factory != null) return s;
+                    break;
+                }
+                case Light light:
+                {
+                    var s = ResolveLight(light, attribute);
+                    if (s.Factory != null) return s;
+                    break;
+                }
+                case ReflectionProbe probe:
+                {
+                    if (TryComponent(attribute, "m_BackGroundColor", out int c))
+                        return Make(probe, "backgroundColor", c, () => new AccessorGroup(probe, 4, () => probe.backgroundColor, v => probe.backgroundColor = v));
+                    break;
+                }
             }
             if (component is SkinnedMeshRenderer skinned && attribute.StartsWith("blendShape.", StringComparison.Ordinal))
             {
@@ -2671,6 +2695,87 @@ namespace Unbound.Runtime
                     return Make(rt, "pivot", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.Pivot));
             }
             return default;
+        }
+
+        static Spec ResolveCamera(Camera cam, string attribute)
+        {
+            if (TryComponent(attribute, "m_BackGroundColor", out int c))
+                return Make(cam, "backgroundColor", c, () => new AccessorGroup(cam, 4, () => cam.backgroundColor, v => cam.backgroundColor = v));
+            switch (attribute)
+            {
+                case "field of view":
+                    return Make(cam, "fieldOfView", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.fieldOfView, 0f, 0f, 0f), v => cam.fieldOfView = v.x));
+                case "orthographic size":
+                    return Make(cam, "orthographicSize", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.orthographicSize, 0f, 0f, 0f), v => cam.orthographicSize = v.x));
+                case "near clip plane":
+                    return Make(cam, "nearClipPlane", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.nearClipPlane, 0f, 0f, 0f), v => cam.nearClipPlane = v.x));
+                case "far clip plane":
+                    return Make(cam, "farClipPlane", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.farClipPlane, 0f, 0f, 0f), v => cam.farClipPlane = v.x));
+                case "orthographic":
+                    return Make(cam, "orthographic", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.orthographic ? 1f : 0f, 0f, 0f, 0f), v => cam.orthographic = AnimationBindings.AnimatedBool(v.x)));
+                case "m_HDR":
+                    return Make(cam, "allowHDR", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.allowHDR ? 1f : 0f, 0f, 0f, 0f), v => cam.allowHDR = AnimationBindings.AnimatedBool(v.x)));
+                case "m_ForceIntoRT":
+                    return Make(cam, "forceIntoRT", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.forceIntoRenderTexture ? 1f : 0f, 0f, 0f, 0f), v => cam.forceIntoRenderTexture = AnimationBindings.AnimatedBool(v.x)));
+                case "m_OcclusionCulling":
+                    return Make(cam, "occlusionCulling", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.useOcclusionCulling ? 1f : 0f, 0f, 0f, 0f), v => cam.useOcclusionCulling = AnimationBindings.AnimatedBool(v.x)));
+                default:
+                    return default;
+            }
+        }
+
+        static Spec ResolveAudioSource(AudioSource audio, string attribute)
+        {
+            switch (attribute)
+            {
+                case "m_Volume":
+                    return Make(audio, "volume", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.volume, 0f, 0f, 0f), v => audio.volume = v.x));
+                case "m_Pitch":
+                    return Make(audio, "pitch", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.pitch, 0f, 0f, 0f), v => audio.pitch = v.x));
+                case "Loop":
+                    return Make(audio, "loop", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.loop ? 1f : 0f, 0f, 0f, 0f), v => audio.loop = AnimationBindings.AnimatedBool(v.x)));
+                case "Mute":
+                    return Make(audio, "mute", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.mute ? 1f : 0f, 0f, 0f, 0f), v => audio.mute = AnimationBindings.AnimatedBool(v.x)));
+                case "Spatialize":
+                    return Make(audio, "spatialize", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatialize ? 1f : 0f, 0f, 0f, 0f), v => audio.spatialize = AnimationBindings.AnimatedBool(v.x)));
+                case "SpatializePostEffects":
+                    return Make(audio, "spatializePostEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatializePostEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.spatializePostEffects = AnimationBindings.AnimatedBool(v.x)));
+                case "Priority":
+                    return Make(audio, "priority", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.priority, 0f, 0f, 0f), v => audio.priority = (int)MathF.Floor(v.x + 0.5f)));
+                case "DopplerLevel":
+                    return Make(audio, "dopplerLevel", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.dopplerLevel, 0f, 0f, 0f), v => audio.dopplerLevel = v.x));
+                case "MinDistance":
+                    return Make(audio, "minDistance", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.minDistance, 0f, 0f, 0f), v => audio.minDistance = v.x));
+                case "MaxDistance":
+                    return Make(audio, "maxDistance", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.maxDistance, 0f, 0f, 0f), v => audio.maxDistance = v.x));
+                case "Pan2D":
+                    return Make(audio, "pan2D", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.panStereo, 0f, 0f, 0f), v => audio.panStereo = v.x));
+                case "BypassEffects":
+                    return Make(audio, "bypassEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassEffects = AnimationBindings.AnimatedBool(v.x)));
+                case "BypassListenerEffects":
+                    return Make(audio, "bypassListenerEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassListenerEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassListenerEffects = AnimationBindings.AnimatedBool(v.x)));
+                case "BypassReverbZones":
+                    return Make(audio, "bypassReverbZones", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassReverbZones ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassReverbZones = AnimationBindings.AnimatedBool(v.x)));
+                default:
+                    return default;
+            }
+        }
+
+        static Spec ResolveLight(Light light, string attribute)
+        {
+            switch (attribute)
+            {
+                case "m_Shadows.m_Strength":
+                    return Make(light, "shadowStrength", 0, () => new AccessorGroup(light, 1, () => new Vector4(light.shadowStrength, 0f, 0f, 0f), v => light.shadowStrength = v.x));
+                case "m_Shadows.m_Bias":
+                    return Make(light, "shadowBias", 0, () => new AccessorGroup(light, 1, () => new Vector4(light.shadowBias, 0f, 0f, 0f), v => light.shadowBias = v.x));
+                case "m_Shadows.m_NormalBias":
+                    return Make(light, "shadowNormalBias", 0, () => new AccessorGroup(light, 1, () => new Vector4(light.shadowNormalBias, 0f, 0f, 0f), v => light.shadowNormalBias = v.x));
+                case "m_Shadows.m_NearPlane":
+                    return Make(light, "shadowNearPlane", 0, () => new AccessorGroup(light, 1, () => new Vector4(light.shadowNearPlane, 0f, 0f, 0f), v => light.shadowNearPlane = v.x));
+                default:
+                    return default;
+            }
         }
 
         /// <summary>`material._Color.r`, `material._Offset.x`, `material._Glossiness`: a material

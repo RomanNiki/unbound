@@ -228,7 +228,7 @@ namespace UnityEngine.Tests
             var go = new GameObject("animated");
             var light = go.AddComponent<Light>();
             var unread = new AnimationClip();
-            AnimationUtility.SetEditorCurve(unread, EditorCurveBinding.FloatCurve("", typeof(Light), "m_Shadows.m_Bias"), AnimationCurve.Constant(0f, 1f, 0.05f));
+            AnimationUtility.SetEditorCurve(unread, EditorCurveBinding.FloatCurve("", typeof(Light), "m_UnsupportedProperty"), AnimationCurve.Constant(0f, 1f, 0.05f));
             var euler = new AnimationClip();
             AnimationUtility.SetEditorCurve(euler, EditorCurveBinding.FloatCurve("", typeof(Transform), "localEulerAnglesRaw.y"), AnimationCurve.Constant(0f, 1f, 30f));
             go.transform.localRotation = Quaternion.Euler(0f, 10f, 0f);
