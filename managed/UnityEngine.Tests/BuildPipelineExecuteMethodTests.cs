@@ -1518,5 +1518,167 @@ namespace UnityEngine.Tests
                 BuildPipeline.s_NativeBuildPlayer = prevNative;
             }
         }
+
+        [Fact]
+        public void ScanPluginTypes_CollectsEcsClosedGenericDynamicDependenciesAndAutoReset()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-ecs-dyndep-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string ecsDll = Path.Combine(tempDir, "Leopotam.Ecs.dll");
+                EmitAssemblyWithUnityRef(ecsDll, "Leopotam.Ecs", """
+                    namespace Leopotam.Ecs
+                    {
+                        public interface IEcsSystem { }
+                        public interface IEcsRunSystem : IEcsSystem { void Run(); }
+                        public interface IEcsAutoReset<T> where T : struct { void AutoReset(ref T c); }
+                        public class EcsFilter { }
+                        public class EcsFilter<T> : EcsFilter where T : struct
+                        {
+                            public class Exclude<E> : EcsFilter<T> where E : struct { }
+                        }
+                        sealed class RemoveOneFrame<T> : IEcsRunSystem where T : struct
+                        {
+                            readonly EcsFilter<T> _oneFrames = null;
+                            void IEcsRunSystem.Run() { }
+                        }
+                        public sealed class EcsSystems
+                        {
+                            public EcsSystems OneFrame<T>() where T : struct => this;
+                            public EcsSystems Add(IEcsSystem s) => this;
+                        }
+                    }
+                    """);
+
+                string gameDll = Path.Combine(tempDir, "SampleGame.Ecs.dll");
+                EmitAssemblyWithUnityRef(gameDll, "SampleGame.Ecs", """
+                    using Leopotam.Ecs;
+                    namespace SampleGame
+                    {
+                        public struct SampleSignal { }
+                        public struct SampleFlag { }
+                        public struct UnusedSignal { }
+                        public struct ResettableComp : IEcsAutoReset<ResettableComp>
+                        {
+                            public void AutoReset(ref ResettableComp c) { }
+                        }
+                        public class FilteredSystem : IEcsRunSystem
+                        {
+                            readonly EcsFilter<SampleSignal>.Exclude<SampleFlag> _filter = null;
+                            public void Run() { }
+                        }
+                        public class GenericSystem<T> : IEcsRunSystem where T : struct
+                        {
+                            readonly EcsFilter<T> _items = null;
+                            public void Run() { }
+                        }
+                        public class Startup
+                        {
+                            public void Init(EcsSystems systems)
+                            {
+                                systems.OneFrame<SampleSignal>();
+                                systems.Add(new FilteredSystem());
+                                systems.Add(new GenericSystem<ResettableComp>());
+                            }
+                        }
+                    }
+                    """, extraRefs: new[] { ecsDll });
+
+                string plainDll = Path.Combine(tempDir, "SampleGame.Plain.dll");
+                EmitAssemblyWithUnityRef(plainDll, "SampleGame.Plain", """
+                    namespace SampleGame { public class PlainClass { public int Value; } }
+                    """);
+
+                // Control: without Leopotam.Ecs staged, no ECS DynamicDependency entries are emitted.
+                var control = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { plainDll },
+                });
+                Assert.Empty(control.DynamicDependencyTypes);
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { ecsDll, gameDll },
+                });
+                Assert.Contains(resp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.RemoveOneFrame`1[[SampleGame.SampleSignal, SampleGame.Ecs]]");
+                Assert.Contains(resp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.EcsFilter`1[[SampleGame.SampleSignal, SampleGame.Ecs]]");
+                Assert.Contains(resp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.EcsFilter`1+Exclude`1[[SampleGame.SampleSignal, SampleGame.Ecs],[SampleGame.SampleFlag, SampleGame.Ecs]]");
+                Assert.Contains(resp.DynamicDependencyTypes,
+                    d => d.Assembly == "SampleGame.Ecs"
+                        && d.FullName == "SampleGame.GenericSystem`1[[SampleGame.ResettableComp, SampleGame.Ecs]]");
+                Assert.Contains(resp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.EcsFilter`1[[SampleGame.ResettableComp, SampleGame.Ecs]]");
+                Assert.Contains(resp.Types,
+                    t => t.Assembly == "SampleGame.Ecs" && t.FullName == "SampleGame.ResettableComp");
+                Assert.DoesNotContain(resp.DynamicDependencyTypes,
+                    d => d.FullName.Contains("UnusedSignal", StringComparison.Ordinal));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void ScanPluginTypes_PreservesSameAssemblyFieldAndPropertyModelTypesOfRootedComponents()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-model-root-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string splineDll = Path.Combine(tempDir, "SampleLib.Spline.dll");
+                EmitAssemblyWithUnityRef(splineDll, "SampleLib.Spline", """
+                    using System;
+                    using UnityEngine;
+                    namespace SampleLib
+                    {
+                        public class RuntimePolyline { public readonly float length; }
+                        public class ControlCurve { public int segments; }
+                        public class UnrelatedHelper { public int count; }
+                        [Serializable]
+                        public class SplineData { public ControlCurve curve; }
+                        public class SplineComponent : MonoBehaviour
+                        {
+                            [SerializeField] SplineData data;
+                            public RuntimePolyline Polyline { get; }
+                        }
+                    }
+                    """);
+
+                string unrelatedDll = Path.Combine(tempDir, "SampleLib.Unrelated.dll");
+                EmitAssemblyWithUnityRef(unrelatedDll, "SampleLib.Unrelated", """
+                    namespace SampleUnrelated
+                    {
+                        public class HiddenModel { public float length; }
+                        public class PlainService { public HiddenModel Model { get; } }
+                    }
+                    """);
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { splineDll, unrelatedDll },
+                });
+
+                Assert.Contains(resp.Types, t => t.Assembly == "SampleLib.Spline" && t.FullName == "SampleLib.RuntimePolyline");
+                Assert.Contains(resp.Types, t => t.Assembly == "SampleLib.Spline" && t.FullName == "SampleLib.ControlCurve");
+                Assert.DoesNotContain(resp.Types, t => t.Assembly == "SampleLib.Spline" && t.FullName == "SampleLib.UnrelatedHelper");
+                Assert.DoesNotContain(resp.Types, t => t.Assembly == "SampleLib.Unrelated" && t.FullName == "SampleUnrelated.HiddenModel");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 }
