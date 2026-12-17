@@ -295,13 +295,23 @@ public interface IBaseRenderer<T> where T : IBaseRenderer<T>
     protected void Register(Emitter e) => CallCount++;
 }
 
+public interface INonGeneric
+{
+    public void Bind(Emitter e) => e.Loaded += OnNonGeneric;
+    private void OnNonGeneric(Emitter e) { }
+}
+
 public interface IActorRenderer<T> : IBaseRenderer<T> where T : IActorRenderer<T>
 {
     Emitter Host { get; }
     public void Enable() => Host.Loaded += OnLoaded;
     public void Disable() => Host.Loaded -= OnLoaded;
     public void DirectCall() => OnLoaded(Host);
+    public void BindProtected() => Host.Loaded += OnProtected;
+    public void BindStatic() => Host.Loaded += OnStatic;
     private void OnLoaded(Emitter e) => Register(e);
+    protected void OnProtected(Emitter e) => Register(e);
+    private static void OnStatic(Emitter e) { }
     private void UntouchedHelper() { }
 }
 
@@ -350,6 +360,24 @@ public static class Harness
                 var untouched = iface.Methods.Single(m => m.Name == "UntouchedHelper");
                 Assert.False(untouched.IsVirtual);
                 Assert.True(untouched.IsPrivate);
+
+                // Controls: static method on generic interface, already-virtual protected method,
+                // and private method on non-generic interface must NOT be rewritten.
+                var staticMethod = iface.Methods.Single(m => m.Name == "OnStatic");
+                Assert.False(staticMethod.IsVirtual);
+                Assert.True(staticMethod.IsStatic);
+                var bindStatic = iface.Methods.Single(m => m.Name == "BindStatic");
+                Assert.Contains(bindStatic.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Ldftn);
+
+                var protectedMethod = iface.Methods.Single(m => m.Name == "OnProtected");
+                Assert.True(protectedMethod.IsVirtual);
+                Assert.True(protectedMethod.IsFamily);
+
+                var nonGeneric = mod.GetType("INonGeneric");
+                Assert.NotNull(nonGeneric);
+                var nonGenericPrivate = nonGeneric!.Methods.Single(m => m.Name == "OnNonGeneric");
+                Assert.False(nonGenericPrivate.IsVirtual);
+                Assert.True(nonGenericPrivate.IsPrivate);
 
                 foreach (string mName in new[] { "Enable", "Disable" })
                 {

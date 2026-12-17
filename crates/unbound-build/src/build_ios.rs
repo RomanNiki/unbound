@@ -1326,7 +1326,7 @@ pub fn scan_ios_plugins_with_packages(
     packages: &[unbound_project::packages::Package],
     sdk: IosSdk,
 ) -> Result<Vec<IosPluginEntry>> {
-    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk, true, false)?.0)
+    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk, true, false, &[])?.0)
 }
 
 /// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins, optionally
@@ -1339,7 +1339,12 @@ fn scan_ios_plugins_with_skipped(
     sdk: IosSdk,
     prune_sim_binaries: bool,
     allow_bitcode_recompile: bool,
+    excluded_paths: &[String],
 ) -> Result<(Vec<IosPluginEntry>, Vec<PathBuf>)> {
+    let excluded_set: BTreeSet<String> = excluded_paths
+        .iter()
+        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+        .collect();
     let mut entries = Vec::new();
     let mut skipped_sim_archives = Vec::new();
     let mut scan_roots: Vec<(PathBuf, Option<String>)> = Vec::new();
@@ -1427,6 +1432,9 @@ fn scan_ios_plugins_with_skipped(
                 .split('/')
                 .any(|seg| seg.eq_ignore_ascii_case("Tests"))
             {
+                continue;
+            }
+            if !excluded_set.is_empty() && excluded_set.contains(&asset_path.to_ascii_lowercase()) {
                 continue;
             }
             let in_editor_dir = asset_path
@@ -2195,6 +2203,46 @@ fn forward_plugin_modulemap_headers_to_swift_bridge(xcode_dir: &Path) -> Result<
 ///
 /// Returns the resolved binary file paths of all unlinked device-only postprocess items (empty on
 /// `IosSdk::Device`) so weak Simulator stubs can be generated for their exported entries if needed.
+/// Replaces occurrences of `old_rel` with `new_rel` in a `project.pbxproj` string only at
+/// path/token boundaries so a prefix like `Libraries/Foo` never corrupts `Libraries/FooBar/...`.
+fn replace_pbx_path_prefix(raw: &mut String, old_rel: &str, new_rel: &str) -> bool {
+    if old_rel.is_empty() || old_rel == new_rel || !raw.contains(old_rel) {
+        return false;
+    }
+    let is_path_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/');
+    let is_end_boundary = |b: u8| {
+        matches!(
+            b,
+            b'/' | b'"' | b'\'' | b';' | b',' | b')' | b'}' | b' ' | b'\t' | b'\r' | b'\n'
+        )
+    };
+    let bytes = raw.as_bytes();
+    let needle = old_rel.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    let mut replaced = false;
+    while let Some(rel_idx) = raw[cursor..].find(old_rel) {
+        let start = cursor + rel_idx;
+        let end = start + needle.len();
+        let ok_before = start == 0 || !is_path_ident(bytes[start - 1]);
+        let ok_after = end == bytes.len() || is_end_boundary(bytes[end]);
+        if ok_before && ok_after {
+            out.push_str(&raw[cursor..start]);
+            out.push_str(new_rel);
+            cursor = end;
+            replaced = true;
+        } else {
+            out.push_str(&raw[cursor..end]);
+            cursor = end;
+        }
+    }
+    if replaced {
+        out.push_str(&raw[cursor..]);
+        *raw = out;
+    }
+    replaced
+}
+
 fn sanitize_postprocess_pbxproj(xcode_dir: &Path, sdk: IosSdk) -> Result<Vec<PathBuf>> {
     let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
     let Ok(mut raw) = fs::read_to_string(&pbxproj_path) else {
@@ -2202,10 +2250,10 @@ fn sanitize_postprocess_pbxproj(xcode_dir: &Path, sdk: IosSdk) -> Result<Vec<Pat
     };
     let mut changed = false;
 
-    let modulemap_remaps = relocate_postprocess_modulemaps(xcode_dir)?;
+    let mut modulemap_remaps = relocate_postprocess_modulemaps(xcode_dir)?;
+    modulemap_remaps.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     for (old_rel, new_rel) in &modulemap_remaps {
-        if raw.contains(old_rel.as_str()) {
-            raw = raw.replace(old_rel.as_str(), new_rel.as_str());
+        if replace_pbx_path_prefix(&mut raw, old_rel, new_rel) {
             changed = true;
         }
     }
@@ -4562,6 +4610,7 @@ pub(crate) fn generate_ios_xcode_project(
                     preprocess_count,
                     post_generate_gradle_count: 0,
                     postprocess_count,
+                    excluded_plugins: Vec::new(),
                 });
             }
             crate::execute_method::BuildHandlerCheck::NotPresent => {}
@@ -4652,7 +4701,7 @@ pub(crate) fn generate_ios_xcode_project(
         prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?
     };
     let mut additional_streaming_assets = Vec::new();
-    let mut excluded_plugins = Vec::new();
+    let mut excluded_plugins = callbacks.excluded_plugins.clone();
     if callbacks.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
@@ -4683,11 +4732,13 @@ pub(crate) fn generate_ios_xcode_project(
         sdk,
         true,
         allow_bitcode_recompile,
+        &excluded_plugins,
     )?;
     let excluded_plugin_count = filter_excluded_ios_plugins(&mut ios_plugins, &excluded_plugins);
-    if excluded_plugin_count > 0 {
+    if !excluded_plugins.is_empty() {
         println!(
-            "Excluded {} iOS native plugin(s) via PluginImporter.SetIncludeInBuildDelegate",
+            "Applied {} PluginImporter.SetIncludeInBuildDelegate exclusion(s) ({} post-filtered)",
+            excluded_plugins.len(),
             excluded_plugin_count
         );
     }
@@ -8150,6 +8201,7 @@ fn prepare_ios_build_callbacks(
                 preprocess_count: 1,
                 post_generate_gradle_count: 0,
                 postprocess_count: 1,
+                excluded_plugins: Vec::new(),
             })
         }
         crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
@@ -12831,7 +12883,7 @@ PluginImporter:
         .unwrap();
 
         let (before, _) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false, &[]).unwrap();
         assert_eq!(before.len(), 1);
         assert!(
             before[0]
@@ -12852,7 +12904,7 @@ PluginImporter:
         .unwrap();
 
         let (after, _) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false, false, &[]).unwrap();
         assert_eq!(after.len(), 1);
         assert!(
             after[0]
@@ -13288,7 +13340,7 @@ end
         // Simulator scan keeps arm64-simulator directly, retags complete arm64 device archives
         // (both LC_BUILD_VERSION and legacy LC_VERSION_MIN_IPHONEOS), and skips x86_64-only.
         let (kept_sim, skipped_sim) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false, &[]).unwrap();
         assert_eq!(kept_sim.len(), 3);
         let sim_entry = kept_sim
             .iter()
@@ -13331,7 +13383,7 @@ end
 
         // Device builds keep all archives untouched (no simulator pruning or retagging).
         let (kept_dev, skipped_dev) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false, &[]).unwrap();
         assert_eq!(kept_dev.len(), 4);
         assert!(kept_dev.iter().all(|e| !e.retag_arm64_for_sim));
         assert!(skipped_dev.is_empty());
@@ -13612,7 +13664,7 @@ end
         assert!(find_sibling_iphoneos_arm64_archive(&orphan_sim_archive, false).is_none());
 
         let (kept, skipped) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, true, false, &[]).unwrap();
         assert_eq!(kept.len(), 2);
         let audio = kept
             .iter()
@@ -14059,7 +14111,7 @@ ld: unresolved entries not found for architecture arm64
         .unwrap();
 
         let (kept, _) =
-            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false).unwrap();
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Device, true, false, &[]).unwrap();
         assert!(
             kept.iter()
                 .any(|p| p.rel_path.ends_with("IncludedBridge.mm"))
@@ -14361,6 +14413,36 @@ ld: unresolved entries not found for architecture arm64
                 .unwrap();
         assert!(swift_bridge.contains("#if !__has_feature(objc_modules)"));
         assert!(swift_bridge.contains("#import \"HapticsBridge.h\""));
+
+        // Control: path prefix replacement must respect path boundaries (never corrupt sibling dir).
+        let mut pbx_sibling =
+            "SWIFT_INCLUDE_PATHS = (Libraries/Foo, Libraries/Foo/Sub, Libraries/FooBar/Sub);"
+                .to_string();
+        assert!(replace_pbx_path_prefix(
+            &mut pbx_sibling,
+            "Libraries/Foo",
+            "Libraries/Plugins/Foo"
+        ));
+        assert_eq!(
+            pbx_sibling,
+            "SWIFT_INCLUDE_PATHS = (Libraries/Plugins/Foo, Libraries/Plugins/Foo/Sub, Libraries/FooBar/Sub);"
+        );
+
+        // Control: when a separate UnityFramework PBXNativeTarget exists, UnityFramework.framework
+        // must NOT be pruned from PBXFrameworksBuildPhase.
+        let pbx_with_uf = format!(
+            "{}\n\t\t888888888888888888888888 /* UnityFramework */ = {{\n\t\t\tisa = PBXNativeTarget;\n\t\t\tname = UnityFramework;\n\t\t}};\n",
+            pbxproj.trim_end_matches("}\n")
+        );
+        let pbx_with_uf = format!("{pbx_with_uf}\t}};\n}}\n");
+        fs::write(&pbxproj_path, pbx_with_uf).unwrap();
+        sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Device).unwrap();
+        let kept_uf = fs::read_to_string(&pbxproj_path).unwrap();
+        assert!(
+            kept_uf
+                .contains("333333333333333333333333 /* UnityFramework.framework in Frameworks */,"),
+            "UnityFramework.framework must stay linked when a UnityFramework target exists"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

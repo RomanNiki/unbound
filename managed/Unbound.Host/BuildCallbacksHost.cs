@@ -64,6 +64,7 @@ internal sealed class BuildCallbacksPrepareResponse
     public int PreprocessCount { get; set; }
     public int PostGenerateGradleCount { get; set; }
     public int PostprocessCount { get; set; }
+    public List<string> ExcludedPlugins { get; set; } = new();
 }
 
 internal sealed class RunBuildCallbacksRequest
@@ -364,6 +365,7 @@ public static class BuildCallbacksHost
             PreprocessCount = discovered.PreprocessCount,
             PostGenerateGradleCount = discovered.PostGenerateGradleCount,
             PostprocessCount = discovered.PostprocessCount,
+            ExcludedPlugins = AssetImporter.CollectExcludedBuildPlugins(),
         };
     }
 

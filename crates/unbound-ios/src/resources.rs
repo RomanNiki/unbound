@@ -121,6 +121,9 @@ impl ResourceIndex {
 
 static INDEX: OnceLock<Mutex<ResourceIndex>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) static TEST_INDEX_LOCK: Mutex<()> = Mutex::new(());
+
 fn index() -> &'static Mutex<ResourceIndex> {
     INDEX.get_or_init(|| Mutex::new(ResourceIndex::default()))
 }
@@ -806,12 +809,14 @@ mod tests {
 
     #[test]
     fn texture_pixels_decodes_readable_rgba8_utex_mip() {
+        let _guard = TEST_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("unbound-ios-tex-pixels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tex_dir = dir.join("unbound/assets/textures");
         std::fs::create_dir_all(&tex_dir).unwrap();
         let guid = "abcdef0123456789abcdef0123456789";
+        let astc_guid = "fedcba9876543210fedcba9876543210";
         let pixels = vec![
             10u8, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 255, 1, 2, 3, 255,
         ];
@@ -827,6 +832,17 @@ mod tests {
         .unwrap();
         let utex_path = tex_dir.join(format!("{guid}.utex"));
         std::fs::write(&utex_path, utex_bytes).unwrap();
+        let astc_bytes = unbound_bundle::utex::encode_mips(
+            unbound_bundle::utex::UtexFormat::Astc4x4,
+            true,
+            4,
+            4,
+            0,
+            1,
+            &[(4, 4, vec![0u8; 16])],
+        )
+        .unwrap();
+        std::fs::write(tex_dir.join(format!("{astc_guid}.utex")), astc_bytes).unwrap();
         std::fs::write(
             dir.join("unbound/assets/index.json"),
             json!({
@@ -842,6 +858,19 @@ mod tests {
                         "wrap_mode": 0,
                         "filter_mode": 1,
                         "raw_bytes": 16,
+                        "packed_bytes": 32,
+                    },
+                    astc_guid: {
+                        "name": "Compressed",
+                        "pack_path": format!("assets/textures/{astc_guid}.utex"),
+                        "width": 4,
+                        "height": 4,
+                        "format": "ASTC_4x4_sRGB",
+                        "srgb": true,
+                        "readable": false,
+                        "wrap_mode": 0,
+                        "filter_mode": 1,
+                        "raw_bytes": 64,
                         "packed_bytes": 32,
                     }
                 }
@@ -871,6 +900,24 @@ mod tests {
             unbound_mobile_runtime::bundles::decode_base64(reply["rgba"].as_str().unwrap())
                 .unwrap();
         assert_eq!(decoded, pixels);
+
+        // Controls: out-of-range mip and non-RGBA8 ASTC .utex must return errors.
+        assert!(
+            handle_native_call(
+                "texture-pixels",
+                &json!({"guid": guid, "mip": 3}).to_string(),
+            )
+            .expect("handled")
+            .is_err()
+        );
+        assert!(
+            handle_native_call(
+                "texture-pixels",
+                &json!({"guid": astc_guid, "mip": 0}).to_string(),
+            )
+            .expect("handled")
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

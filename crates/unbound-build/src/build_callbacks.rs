@@ -35,6 +35,7 @@ pub struct PreparedBuildCallbacks {
     pub preprocess_count: usize,
     pub post_generate_gradle_count: usize,
     pub postprocess_count: usize,
+    pub excluded_plugins: Vec<String>,
 }
 
 impl PreparedBuildCallbacks {
@@ -65,6 +66,8 @@ struct BuildCallbacksPrepareResponse {
     post_generate_gradle_count: usize,
     #[serde(default)]
     postprocess_count: usize,
+    #[serde(default)]
+    excluded_plugins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -575,6 +578,7 @@ pub fn prepare_editor_build_callbacks(
         preprocess_count: prep.preprocess_count,
         post_generate_gradle_count: prep.post_generate_gradle_count,
         postprocess_count: prep.postprocess_count,
+        excluded_plugins: prep.excluded_plugins,
     })
 }
 

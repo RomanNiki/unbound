@@ -127,10 +127,20 @@ namespace UnityEditor
         /// registered during preprocess hooks and returns normalized asset paths excluded from the build.</summary>
         internal static List<string> CollectExcludedBuildPlugins()
         {
-            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            void Check(PluginImporter pi)
+            var candidates = new List<PluginImporter>();
+            foreach (var pair in s_ByPath)
             {
-                if (pi == null || !pi.HasIncludeInBuildDelegate) return;
+                if (pair.Value is PluginImporter pi && pi.HasIncludeInBuildDelegate)
+                    candidates.Add(pi);
+            }
+            foreach (var pair in s_WeakByPath)
+            {
+                if (pair.Value.TryGetTarget(out var imp) && imp is PluginImporter pi && pi.HasIncludeInBuildDelegate)
+                    candidates.Add(pi);
+            }
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pi in candidates)
+            {
                 try
                 {
                     if (!pi.EvaluateIncludeInBuildDelegate() && !string.IsNullOrEmpty(pi.assetPath))
@@ -140,14 +150,6 @@ namespace UnityEditor
                 {
                     Debug.LogWarning($"Unbound: PluginImporter.SetIncludeInBuildDelegate for {pi.assetPath}: {e.Message}");
                 }
-            }
-            foreach (var pair in s_ByPath)
-            {
-                if (pair.Value is PluginImporter pi) Check(pi);
-            }
-            foreach (var pair in s_WeakByPath)
-            {
-                if (pair.Value.TryGetTarget(out var imp) && imp is PluginImporter pi) Check(pi);
             }
             var result = new List<string>(excluded);
             result.Sort(StringComparer.Ordinal);

@@ -927,6 +927,9 @@ mod tests {
 
     #[test]
     fn ios_native_call_serves_asset_info_resources_shaders_and_documents() {
+        let _guard = resources::TEST_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("unbound_ios_res_test_{}", std::process::id()));
         let unbound_dir = tmp.join("unbound");
         std::fs::create_dir_all(&unbound_dir).unwrap();

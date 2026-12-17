@@ -70,9 +70,12 @@ static class GenericInterfaceDelegates
         // (matching ECMA-335 rules for virtual default interface methods).
         foreach (var method in targeted)
         {
-            method.Attributes = (method.Attributes & ~Mono.Cecil.MethodAttributes.MemberAccessMask)
-                | Mono.Cecil.MethodAttributes.Family
-                | Mono.Cecil.MethodAttributes.Virtual
+            if (method.IsPrivate || method.IsFamilyAndAssembly)
+            {
+                method.Attributes = (method.Attributes & ~Mono.Cecil.MethodAttributes.MemberAccessMask)
+                    | Mono.Cecil.MethodAttributes.Family;
+            }
+            method.Attributes |= Mono.Cecil.MethodAttributes.Virtual
                 | Mono.Cecil.MethodAttributes.NewSlot
                 | Mono.Cecil.MethodAttributes.HideBySig;
         }

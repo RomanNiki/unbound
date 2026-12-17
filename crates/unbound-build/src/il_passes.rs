@@ -36,7 +36,7 @@ pub const ALL_MOBILE_IL_PASSES: [&str; 10] = [
     "GenericInterfaceDelegates",
 ];
 
-/// Runs all 9 Cecil IL passes from `Unbound.Host` on staged game and plugin DLLs under
+/// Runs all 10 Cecil IL passes from `Unbound.Host` on staged game and plugin DLLs under
 /// `managed_dir`.
 pub fn rewrite_mobile_assemblies(
     runtime: &unbound_host::ManagedRuntime,

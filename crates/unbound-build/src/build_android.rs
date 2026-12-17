@@ -713,6 +713,7 @@ pub(crate) fn build_android_with_runtime(
                     preprocess_count,
                     post_generate_gradle_count,
                     postprocess_count,
+                    excluded_plugins: Vec::new(),
                 });
             }
             crate::execute_method::BuildHandlerCheck::NotPresent => {}
@@ -1533,6 +1534,7 @@ fn prepare_editor_build_callbacks(
                 preprocess_count: 1,
                 post_generate_gradle_count: 1,
                 postprocess_count: 1,
+                excluded_plugins: Vec::new(),
             })
         }
         crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
