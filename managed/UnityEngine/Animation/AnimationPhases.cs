@@ -118,14 +118,14 @@ namespace Unbound.Runtime
 
         /// <summary>Applies a humanoid pose: at once with its IK passes, or (in the End leaf) before
         /// the IK passes of all Animators.</summary>
-        internal static void ApplyHuman(AnimatorHuman human, AnimatorPlayer player, bool playableIK)
+        internal static void ApplyHuman(AnimatorHuman human, AnimatorPlayer player, bool playableIK, ulong playableIKLayerMask = 0)
         {
             if (!s_CollectIK)
             {
-                human.Apply(player, playableIK);
+                human.Apply(player, playableIK, playableIKLayerMask);
                 return;
             }
-            if (human.ApplyPose(player, playableIK) > 0) s_IK.Add(human);
+            if (human.ApplyPose(player, playableIK, playableIKLayerMask) > 0) s_IK.Add(human);
         }
 
         /// <summary>Layer by layer: each posed humanoid with an IK pass on that layer, in update order.</summary>

@@ -1073,19 +1073,46 @@ namespace Unbound.Runtime.Playables
                 m_LastBody = into.BodyMotion;
             }
             if (into.BodyMotion.HasMotion) into.GoalsInMotion = true;
-            else if (e.MotionMode == RootMotionMode.Human && (player.SampledRootNodeMotion()
-                || RootAnimation.Channels(e, out int pos, out int rot, out int euler) && RootAnimation.Any(into.Animated, into.FloatCount, pos, rot, euler)))
-                Stubs.Ignored("AnimatorControllerPlayable root motion of states without humanoid clips on a humanoid",
-                    "a controller with humanoid clips played through an AnimatorControllerPlayable does not move the root while only its states "
-                    + "without a humanoid clip play (the root stays where it is; not measured)");
-            if (!allowGenericCrossfade && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator)))
-                Stubs.Ignored("AnimatorControllerPlayable root motion of a transition between humanoid and generic states",
-                    "moves the root by the humanoid motion alone while a transition runs between a humanoid and a generic state "
-                    + "(the Editor blends both motions; not modelled, tests/projects/humanoid genericCut.fade*)");
-            if (weight > 0f && player.BaseLayerIKPass) e.PlayableIK = true;
-            if (weight > 0f && player.UpperLayerIKPass)
-                Stubs.Ignored("AnimatorControllerPlayable IK passes of layers above the first",
-                    "an AnimatorControllerPlayable's controller runs the IK pass of its base layer only (the others are not measured)");
+            else if (e.MotionMode == RootMotionMode.Human
+                && player.GenericLocalRootMotion(out var genericDelta, out var genericTurn, genericBaseOnly: false)
+                && (genericDelta != Vector3.zero || !QuaternionMath.Equal(genericTurn, Quaternion.identity)))
+            {
+                into.BodyMotion = new Unbound.Runtime.Humanoid.HumanRootMotionSample
+                {
+                    HasMotion = true,
+                    Delta = new Unbound.Runtime.Humanoid.Trs(
+                        new Unbound.Runtime.Humanoid.F4(genericDelta.x, genericDelta.y, genericDelta.z, 0f),
+                        new Unbound.Runtime.Humanoid.F4(genericTurn.x, genericTurn.y, genericTurn.z, genericTurn.w),
+                        Unbound.Runtime.Humanoid.F4.One3),
+                    Body = Unbound.Runtime.Humanoid.Trs.Identity,
+                    Root = Unbound.Runtime.Humanoid.Trs.Identity,
+                    Motion = Unbound.Runtime.Humanoid.Trs.Identity,
+                    LeftFoot = Unbound.Runtime.Humanoid.Trs.Identity,
+                    RightFoot = Unbound.Runtime.Humanoid.Trs.Identity,
+                    LeftFootSlip = Unbound.Runtime.Humanoid.Trs.Identity,
+                    RightFootSlip = Unbound.Runtime.Humanoid.Trs.Identity,
+                    GravityWeight = 0f,
+                };
+            }
+            if (!allowGenericCrossfade && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator))
+                && player.GenericLocalRootMotion(out var fadeDelta, out var fadeTurn, genericBaseOnly: false)
+                && (fadeDelta != Vector3.zero || !QuaternionMath.Equal(fadeTurn, Quaternion.identity)))
+            {
+                var curT = into.BodyMotion.Delta.t;
+                var curQ = into.BodyMotion.Delta.q;
+                var combinedQ = QuaternionMath.Normalize(new Quaternion(curQ.x, curQ.y, curQ.z, curQ.w) * fadeTurn);
+                into.BodyMotion.HasMotion = true;
+                into.BodyMotion.Delta = new Unbound.Runtime.Humanoid.Trs(
+                    new Unbound.Runtime.Humanoid.F4(curT.x + fadeDelta.x, curT.y + fadeDelta.y, curT.z + fadeDelta.z, 0f),
+                    new Unbound.Runtime.Humanoid.F4(combinedQ.x, combinedQ.y, combinedQ.z, combinedQ.w),
+                    Unbound.Runtime.Humanoid.F4.One3);
+            }
+            if (weight > 0f)
+            {
+                if (player.BaseLayerIKPass) e.PlayableIK = true;
+                for (int layer = 0; layer < player.Layers.Length && layer < 64; layer++)
+                    if (player.Layers[layer].Def.IKPass) e.PlayableIKLayerMask |= 1UL << layer;
+            }
             player.MassCenterInto(into);
         }
 

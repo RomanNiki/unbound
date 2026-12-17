@@ -1003,11 +1003,13 @@ namespace Unbound.Runtime.Playables
             switch (node?.Kind)
             {
                 case ControllerKind controller when controller.Player is AnimatorPlayer player && player.Bindings == e.Bindings:
+                    if (e.MotionMode == RootMotionMode.Human && stream.BodyMotion.HasMotion && e.Animator?.Human is { } ctrlHuman)
+                        return Human(ctrlHuman, stream.BodyMotion, deltaTime);
                     if (!player.StreamRootMotion(deltaTime, out var start, out var startRotation, out var velocity, out var angular))
                     {
-                        Stubs.Ignored("AnimationStream root motion of humanoid clips",
-                            "is not computed: velocity and angularVelocity read zero for an AnimatorControllerPlayable playing humanoid clips");
-                        return new StreamMotion { StartPosition = start, StartRotation = startRotation };
+                        if (e.Animator?.Human is { } fallbackHuman && stream.BodyMotion.HasMotion)
+                            return Human(fallbackHuman, stream.BodyMotion, deltaTime);
+                        return new StreamMotion { Computed = true, StartPosition = start, StartRotation = startRotation };
                     }
                     return new StreamMotion
                     {

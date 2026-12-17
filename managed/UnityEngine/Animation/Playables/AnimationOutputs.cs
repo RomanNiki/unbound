@@ -403,6 +403,8 @@ namespace Unbound.Runtime.Playables
         /// <summary>Evaluating an additive layer's reference: clips sample their first frame.</summary>
         internal bool ReferencePose;
         internal bool PlayableIK;
+        /// <summary>Bitmask of layer indices requesting OnAnimatorIK from AnimatorControllerPlayable layers.</summary>
+        internal ulong PlayableIKLayerMask;
         /// <summary>The weight of the output being sampled: the clips' events report their own
         /// weight times it, as before, while it takes no part in whether they fire.</summary>
         internal float OutputWeight = 1f;
@@ -464,6 +466,7 @@ namespace Unbound.Runtime.Playables
             e.Bindings = null;
             e.DeltaTime = 0f;
             e.Seek = e.AutomaticFrame = e.RootMotion = e.ReferencePose = e.PlayableIK = e.Replay = false;
+            e.PlayableIKLayerMask = 0;
             e.UsesMeasuredJobVelocities = false;
             e.HasRootMotion = false;
             e.UsesMeasuredKinematicJobRoot = false;
@@ -1052,6 +1055,7 @@ namespace Unbound.Runtime.Playables
             pending.MovementDelivered = e.m_JobHumanStep.HasValue;
             pending.ControllerMovement = withController && animator.m_Player.DeferOutput;
             pending.PlayableIK = e.PlayableIK;
+            pending.PlayableIKLayerMask = e.PlayableIKLayerMask;
             pending.Manual = AnyManual(outputs);
             pending.Weights = AnimationOutputs.TreeWeights(animator);
             pending.Evaluation = animator.m_OutputEvaluations;
@@ -1165,6 +1169,7 @@ namespace Unbound.Runtime.Playables
                 // weight 0 fires its events; a PreviousInputs output follows unmeasured). An
                 // output at weight 0 asks for no IK pass, as before (unmeasured).
                 bool ik = e.PlayableIK;
+                ulong ikMask = e.PlayableIKLayerMask;
                 e.OutputWeight = o.Weight;
                 if (source == AnimationStreamSource.PreviousInputs)
                 {
@@ -1185,7 +1190,11 @@ namespace Unbound.Runtime.Playables
                     break;
                 }
                 e.OutputWeight = 1f;
-                if (!(o.Weight > 0f)) e.PlayableIK = ik;
+                if (!(o.Weight > 0f))
+                {
+                    e.PlayableIK = ik;
+                    e.PlayableIKLayerMask = ikMask;
+                }
                 if (e.MotionMode == RootMotionMode.Compute)
                 {
                     // Outputs blend their motion as their pose: over the motion so far by weight. A
@@ -1242,7 +1251,7 @@ namespace Unbound.Runtime.Playables
         /// the humanoid pose with its IK pass. <paramref name="preserveRoot"/> or
         /// <paramref name="rootWritten"/> (the movement step wrote it) leave the root alone.</summary>
         internal static void WriteOutput(Animator animator, AnimStream result, bool culled, bool playableIK, bool preserveRoot = false,
-            bool rootWritten = false)
+            bool rootWritten = false, ulong playableIKLayerMask = 0)
         {
             if (result.BodyMotion.HasMotion) animator.Human?.SetPoseMotion(result.BodyMotion);
             else if (result.GenericControllerPose) animator.Human?.ClearMotion();
@@ -1266,7 +1275,7 @@ namespace Unbound.Runtime.Playables
             // humanoid edits have already marked the pose dirty and take precedence.
             if (!culled && animator.m_Player == null && (result.DefaultHumanJobPose || result.ClipSampled && !result.JobRan))
                 animator.Human?.DefaultPoseUnlessWritten();
-            if (!culled) animator.ApplyPlayableHumanPose(playableIK);
+            if (!culled) animator.ApplyPlayableHumanPose(playableIK, playableIKLayerMask);
         }
 
         /// <summary>The result of the outputs before (a PreviousInputs output's starting stream).</summary>
@@ -1610,6 +1619,7 @@ namespace Unbound.Runtime.Playables
         internal AnimatorRootMotion? HumanMotion;
         internal float DeltaTime;
         internal bool SuppressMovement, MovementDelivered, ControllerMovement, PlayableIK, Manual;
+        internal ulong PlayableIKLayerMask;
         internal int Weights;
         /// <summary>The Animator's output evaluation count when sampled: a later evaluation (an
         /// explicit one between the two leaves) makes this write stale.</summary>
@@ -1662,8 +1672,8 @@ namespace Unbound.Runtime.Playables
                 return;
             }
             bool culled = Animator.cullingMode != AnimatorCullingMode.AlwaysAnimate && !Animator.AnyRendererVisible(Animator.gameObject);
-            AnimationEvaluation.WriteOutput(Animator, result, culled, PlayableIK, rootWritten: RootWritten);
-            var culledPose = AnimationOutputs.RememberCulled(Animator, result, Motion, DeltaTime, Mode, PlayableIK, Manual, HumanMotion);
+            AnimationEvaluation.WriteOutput(Animator, result, culled, PlayableIK, rootWritten: RootWritten, playableIKLayerMask: PlayableIKLayerMask);
+            var culledPose = AnimationOutputs.RememberCulled(Animator, result, Motion, DeltaTime, Mode, PlayableIK, Manual, HumanMotion, PlayableIKLayerMask);
             culledPose.Weights = Weights;
             culledPose.Events.Clear();
             culledPose.Events.AddRange(Events);
@@ -1674,6 +1684,7 @@ namespace Unbound.Runtime.Playables
             if (Result != null) AnimStream.Return(Result);
             Result = null;
             RootWritten = MovementDelivered = false;
+            PlayableIKLayerMask = 0;
             Animator = null;
             HumanMotion = null;
             Events.Clear();
@@ -1696,6 +1707,7 @@ namespace Unbound.Runtime.Playables
             internal float DeltaTime;
             internal RootMotionMode Mode;
             internal bool IK, Manual;
+            internal ulong IKLayerMask;
             /// <summary><see cref="AnimationOutputs.TreeWeights"/> when sampled.</summary>
             internal int Weights;
             internal readonly List<ClipEventInterval> Events = new List<ClipEventInterval>();
@@ -1796,7 +1808,7 @@ namespace Unbound.Runtime.Playables
 
         /// <summary>Replaces the Animator's retained sample (taking <paramref name="pose"/>); the
         /// caller fills the returned record's events.</summary>
-        internal static CulledPose RememberCulled(Animator animator, AnimStream pose, RootMotionStep motion, float dt, RootMotionMode mode, bool ik, bool manual, AnimatorRootMotion? humanMotion)
+        internal static CulledPose RememberCulled(Animator animator, AnimStream pose, RootMotionStep motion, float dt, RootMotionMode mode, bool ik, bool manual, AnimatorRootMotion? humanMotion, ulong ikLayerMask = 0)
         {
             if (s_Culled.TryGetValue(animator, out var frame) && !frame.Writing)
             {
@@ -1816,6 +1828,7 @@ namespace Unbound.Runtime.Playables
             frame.DeltaTime = dt;
             frame.Mode = mode;
             frame.IK = ik;
+            frame.IKLayerMask = ikLayerMask;
             frame.Manual = manual;
             return frame;
         }
@@ -1929,7 +1942,8 @@ namespace Unbound.Runtime.Playables
                         animator.m_Player?.RootMotionDeltaTime ?? frame.DeltaTime);
                 else if (move) animator.m_Player?.ProcessRootMotion();
                 AnimationEvaluation.WriteOutput(animator, frame.Pose, false, frame.IK,
-                    preserveRoot: !move && frame.Manual && frame.Mode == RootMotionMode.Zero && animator.m_Player != null);
+                    preserveRoot: !move && frame.Manual && frame.Mode == RootMotionMode.Zero && animator.m_Player != null,
+                    playableIKLayerMask: frame.IKLayerMask);
                 // Indexed: an event handler may replace this record (it is then retired).
                 if (move)
                     for (int i = 0; i < frame.Events.Count; i++) frame.Events[i].Fire(animator);

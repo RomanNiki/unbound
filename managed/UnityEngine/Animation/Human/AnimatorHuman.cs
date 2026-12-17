@@ -363,21 +363,22 @@ namespace Unbound.Runtime.Humanoid
         /// instead (<see cref="Unbound.Runtime.AnimationPhases"/>).</summary>
         /// <paramref name="playableIK"/>: playable outputs request an IK pass on the base layer;
         /// the controller's layers request theirs by their IK pass setting.
-        internal void Apply(Unbound.Runtime.AnimatorPlayer player, bool playableIK)
+        internal void Apply(Unbound.Runtime.AnimatorPlayer player, bool playableIK, ulong playableIKLayerMask = 0)
         {
-            int layers = ApplyPose(player, playableIK);
+            int layers = ApplyPose(player, playableIK, playableIKLayerMask);
             for (int layer = 0; layer < layers; layer++) RunIK(layer);
         }
 
         Unbound.Runtime.AnimatorPlayer m_IKPlayer;
         bool m_IKPlayable;
+        ulong m_IKPlayableLayerMask;
         int m_IKLayers;
         bool m_HasPrevFeet;
         Trs m_PrevLeftFoot, m_PrevRightFoot;
 
         /// <summary>Retargets and writes the pose the layers wrote, before any IK pass. Returns the
         /// number of layers whose IK pass <see cref="RunIK"/> may run (0 when nothing was posed).</summary>
-        internal int ApplyPose(Unbound.Runtime.AnimatorPlayer player, bool playableIK)
+        internal int ApplyPose(Unbound.Runtime.AnimatorPlayer player, bool playableIK, ulong playableIKLayerMask = 0)
         {
             m_IKLayers = 0;
             bool footIK = FootIK;
@@ -418,7 +419,14 @@ namespace Unbound.Runtime.Humanoid
             Write();
             m_IKPlayer = player;
             m_IKPlayable = playableIK;
-            m_IKLayers = Math.Max(playableIK ? 1 : 0, player?.Layers.Length ?? 0);
+            m_IKPlayableLayerMask = playableIKLayerMask;
+            int maskLayers = 0;
+            if (playableIKLayerMask != 0)
+            {
+                ulong m = playableIKLayerMask;
+                while (m != 0) { m >>= 1; maskLayers++; }
+            }
+            m_IKLayers = Math.Max(Math.Max(playableIK ? 1 : 0, maskLayers), player?.Layers.Length ?? 0);
             return m_IKLayers;
         }
 
@@ -427,7 +435,9 @@ namespace Unbound.Runtime.Humanoid
 
         /// <summary>Whether the last <see cref="ApplyPose"/> requested an IK pass on a layer.</summary>
         internal bool HasIKPass(int layer) => layer < m_IKLayers
-            && (layer == 0 && m_IKPlayable || m_IKPlayer != null && layer < m_IKPlayer.Layers.Length && m_IKPlayer.Layers[layer].Def.IKPass);
+            && (layer == 0 && m_IKPlayable
+                || (layer < 64 && (m_IKPlayableLayerMask & (1UL << layer)) != 0)
+                || m_IKPlayer != null && layer < m_IKPlayer.Layers.Length && m_IKPlayer.Layers[layer].Def.IKPass);
 
         /// <summary>One layer's IK pass: OnAnimatorIK(layer), then OnStateIK of that layer's
         /// states, then the solve of the goals they set (6000.0.71f1, tests/projects/animcallbacks).</summary>
@@ -595,12 +605,12 @@ namespace UnityEngine
         /// <summary>Applies the combined playable pose and its requested IK pass. Measured in
         /// Unity 6000.0.71f1: clip and mixer outputs request one pass on a humanoid Animator,
         /// including when its attached controller also requests IK.</summary>
-        internal void ApplyPlayableHumanPose(bool playableIK)
+        internal void ApplyPlayableHumanPose(bool playableIK, ulong playableIKLayerMask = 0)
         {
             var h = m_Human;
             var player = m_Player;
             if (h == null) return;
-            Unbound.Runtime.AnimationPhases.ApplyHuman(h, player, playableIK);
+            Unbound.Runtime.AnimationPhases.ApplyHuman(h, player, playableIK, playableIKLayerMask);
         }
     }
 }
