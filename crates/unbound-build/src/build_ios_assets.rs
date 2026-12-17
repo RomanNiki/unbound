@@ -615,6 +615,7 @@ pub fn pack_ios_assets_with_scenes(
         src_path: PathBuf,
     }
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
+    let mut seen_scripted_guids: BTreeSet<String> = BTreeSet::new();
 
     while let Some(path) = worklist.pop_front() {
         let path = &path;
@@ -665,21 +666,23 @@ pub fn pack_ios_assets_with_scenes(
                 .get("ScriptedImporter")
                 .and_then(|si| si.get("script"))
                 .and_then(|v| v.as_ref());
-            pending_scripted.push(PendingScriptedEntry {
-                req: ScriptedIosAssetRequest {
-                    guid: guid.clone(),
-                    path: rel_str.clone(),
-                    file: path.to_string_lossy().into_owned(),
-                    importer_guid: script_ref
-                        .filter(|r| !r.guid.is_zero())
-                        .map(|r| r.guid.to_string().to_ascii_lowercase())
-                        .unwrap_or_default(),
-                    importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
-                },
-                resource_path: None,
-                ext: ext.clone(),
-                src_path: path.clone(),
-            });
+            if seen_scripted_guids.insert(guid.clone()) {
+                pending_scripted.push(PendingScriptedEntry {
+                    req: ScriptedIosAssetRequest {
+                        guid: guid.clone(),
+                        path: rel_str.clone(),
+                        file: path.to_string_lossy().into_owned(),
+                        importer_guid: script_ref
+                            .filter(|r| !r.guid.is_zero())
+                            .map(|r| r.guid.to_string().to_ascii_lowercase())
+                            .unwrap_or_default(),
+                        importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
+                    },
+                    resource_path: None,
+                    ext: ext.clone(),
+                    src_path: path.clone(),
+                });
+            }
             if ext == "shadersubgraph" {
                 continue;
             }
@@ -700,18 +703,20 @@ pub fn pack_ios_assets_with_scenes(
             && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
             && !script_ref.guid.is_zero()
         {
-            pending_scripted.push(PendingScriptedEntry {
-                req: ScriptedIosAssetRequest {
-                    guid,
-                    path: rel_str,
-                    file: path.to_string_lossy().into_owned(),
-                    importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
-                    importer_file_id: script_ref.file_id,
-                },
-                resource_path,
-                ext,
-                src_path: path.clone(),
-            });
+            if seen_scripted_guids.insert(guid.clone()) {
+                pending_scripted.push(PendingScriptedEntry {
+                    req: ScriptedIosAssetRequest {
+                        guid,
+                        path: rel_str,
+                        file: path.to_string_lossy().into_owned(),
+                        importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
+                        importer_file_id: script_ref.file_id,
+                    },
+                    resource_path,
+                    ext,
+                    src_path: path.clone(),
+                });
+            }
             continue;
         }
 
@@ -891,6 +896,95 @@ pub fn pack_ios_assets_with_scenes(
         }
     }
 
+    // Ensure every non-Editor/non-Tests `.shadergraph` and `.shadersubgraph` asset across the
+    // project and packages is baked into `generated-shaders/` before `precompile_project_shaders`
+    // runs — even when referenced solely from Addressables bundles rather than `EditorBuildSettings`
+    // scenes (which are the only roots in `walk.reachable`).
+    let mut extra_shadergraphs: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in &discovered_shaders {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
+        {
+            extra_shadergraphs.insert(p.clone());
+        }
+    }
+    for p in guid_map.values() {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
+        {
+            extra_shadergraphs.insert(p.clone());
+        }
+    }
+    for sg_path in extra_shadergraphs {
+        if !sg_path.is_file() {
+            continue;
+        }
+        let rel_str = walk
+            .path_to_unity_rel
+            .get(&sg_path)
+            .cloned()
+            .or_else(|| {
+                sg_path
+                    .strip_prefix(&project.root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            })
+            .unwrap_or_default();
+        if rel_str.is_empty()
+            || rel_str.split('/').any(|seg| {
+                seg.eq_ignore_ascii_case("Editor")
+                    || seg.eq_ignore_ascii_case("Tests")
+                    || seg.ends_with('~')
+            })
+        {
+            continue;
+        }
+        let Some(ext) = sg_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str);
+        if seen_scripted_guids.insert(guid.clone()) {
+            let script_ref = meta_val
+                .get("ScriptedImporter")
+                .and_then(|si| si.get("script"))
+                .and_then(|v| v.as_ref());
+            pending_scripted.push(PendingScriptedEntry {
+                req: ScriptedIosAssetRequest {
+                    guid: guid.clone(),
+                    path: rel_str.clone(),
+                    file: sg_path.to_string_lossy().into_owned(),
+                    importer_guid: script_ref
+                        .filter(|r| !r.guid.is_zero())
+                        .map(|r| r.guid.to_string().to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
+                },
+                resource_path: None,
+                ext: ext.clone(),
+                src_path: sg_path.clone(),
+            });
+        }
+        if ext == "shadergraph" && !res_index.assets.contains_key(&guid) {
+            res_index.assets.insert(
+                guid.clone(),
+                PackedIosAssetEntry {
+                    guid,
+                    path: rel_str,
+                    kind: "shader".to_string(),
+                    main_file_id: 4_800_000,
+                    doc_path: String::new(),
+                    raw_path: String::new(),
+                },
+            );
+        }
+    }
+
     if !pending_scripted.is_empty() {
         let imported_map = if let Some(import_fn) = scripted_importer {
             let reqs: Vec<ScriptedIosAssetRequest> =
@@ -1032,10 +1126,24 @@ pub fn pack_ios_assets_with_scenes(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Graph");
-            let name = format!("Shader Graphs/{stem}");
+            let text_opt = fs::read_to_string(shader_path).ok();
+            let mut prefix = String::from("Shader Graphs");
+            if let Some(ref text) = text_opt {
+                let mut de =
+                    serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+                if let Some(Ok(first)) = de.next()
+                    && let Some(p) = first.get("m_Path").and_then(|v| v.as_str())
+                {
+                    let trimmed = p.trim().trim_matches('/');
+                    if !trimmed.is_empty() {
+                        prefix = trimmed.to_string();
+                    }
+                }
+            }
+            let name = format!("{prefix}/{stem}");
             shader_names.insert(name.clone());
-            if let Ok(text) = fs::read_to_string(shader_path) {
-                let synth = synthesize_shadergraph_header(&name, &text);
+            if let Some(ref text) = text_opt {
+                let synth = synthesize_shadergraph_header(&name, text);
                 shader_headers.entry(name.clone()).or_insert(synth);
             }
             let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
@@ -3508,6 +3616,127 @@ InputManager:
                 .iter()
                 .any(|p| p.ends_with("Common.shadersubgraph")),
             ".shadersubgraph should be passed to scripted importer: {seen_scripted:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bakes_addressables_only_shadergraphs_when_build_scene_filters_reachability() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-addr-sg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let scenes_dir = assets.join("Scenes");
+        let fx_dir = assets.join("Effects");
+        let editor_dir = assets.join("Editor");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&scenes_dir).unwrap();
+        fs::create_dir_all(&fx_dir).unwrap();
+        fs::create_dir_all(&editor_dir).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Boot.unity\n    guid: 10000000000000000000000000000001\n",
+        )
+        .unwrap();
+        fs::write(
+            scenes_dir.join("Boot.unity"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1\nGameObject:\n  m_Name: Root\n--- !u!114 &2\nMonoBehaviour:\n  m_Asset: {fileID: 2100000, guid: 10000000000000000000000000000002, type: 2}\n",
+        )
+        .unwrap();
+        fs::write(
+            scenes_dir.join("Boot.unity.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000001\nDefaultImporter:\n",
+        )
+        .unwrap();
+        fs::write(
+            scenes_dir.join("BootMat.mat"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: BootMat\n",
+        )
+        .unwrap();
+        fs::write(
+            scenes_dir.join("BootMat.mat.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000002\nNativeFormatImporter:\n",
+        )
+        .unwrap();
+        // Unreachable from Boot.unity (simulating an Addressables-only ShaderGraph + SubGraph).
+        fs::write(
+            fx_dir.join("Banner.shadergraph"),
+            r#"{"m_SGVersion":2,"m_Type":"UnityEditor.ShaderGraph.GraphData","m_Path":"Custom Graphs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fx_dir.join("Banner.shadergraph.meta"),
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000001\nScriptedImporter:\n  script: {fileID: 11500000, guid: 625f186215c104763be7675aa2d941aa, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(fx_dir.join("BannerHelper.shadersubgraph"), "{}").unwrap();
+        fs::write(
+            fx_dir.join("BannerHelper.shadersubgraph.meta"),
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000002\nScriptedImporter:\n  script: {fileID: 11500000, guid: 625f186215c104763be7675aa2d941aa, type: 3}\n",
+        )
+        .unwrap();
+        // Control: Editor-folder ShaderGraph must not be baked.
+        fs::write(editor_dir.join("Preview.shadergraph"), "{}").unwrap();
+        fs::write(
+            editor_dir.join("Preview.shadergraph.meta"),
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000003\nDefaultImporter:\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let out_dir = dir.join("out");
+        let mut seen_scripted: Vec<String> = Vec::new();
+        let mut cb = |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
+            for r in reqs {
+                seen_scripted.push(r.path.clone());
+            }
+            Ok(BTreeMap::new())
+        };
+        pack_ios_assets_with_scripted(&project, &out_dir, Some(&mut cb)).expect("pack iOS assets");
+
+        assert!(
+            seen_scripted
+                .iter()
+                .any(|p| p.ends_with("Banner.shadergraph")),
+            "Addressables-only .shadergraph must be baked even with build-scene reachability filtering: {seen_scripted:?}"
+        );
+        assert!(
+            seen_scripted
+                .iter()
+                .any(|p| p.ends_with("BannerHelper.shadersubgraph")),
+            "Addressables-only .shadersubgraph must be baked: {seen_scripted:?}"
+        );
+        assert!(
+            !seen_scripted
+                .iter()
+                .any(|p| p.ends_with("Preview.shadergraph")),
+            "Editor/ .shadergraph control must remain excluded: {seen_scripted:?}"
+        );
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            res_json
+                .shader_guids
+                .get("20000000000000000000000000000001")
+                .map(String::as_str),
+            Some("Custom Graphs/Banner")
+        );
+        assert!(
+            res_json
+                .assets
+                .contains_key("20000000000000000000000000000001"),
+            "Addressables-only .shadergraph should also be registered in resources.json assets"
         );
 
         let _ = fs::remove_dir_all(&dir);
