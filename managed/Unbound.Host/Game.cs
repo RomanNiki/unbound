@@ -449,9 +449,7 @@ public static unsafe class Game
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 
-    /// <summary>Installs the shared Editor/runtime assembly adaptation filter and cache identity
-    /// so <c>unbound run</c>, <c>unbound edit</c>, and <c>unbound build</c>/<c>--execute-method</c>
-    /// share identical IL compatibility semantics and <c>AdaptedAssemblies</c> cache entries.</summary>
+    /// <summary>Populates managed built-in resource name, class, and path tables from host config.</summary>
     internal static void ApplyBuiltinResources(Dictionary<string, Dictionary<string, BuiltinConfig>>? builtins)
     {
         if (builtins == null || builtins.Count == 0) return;
@@ -471,6 +469,9 @@ public static unsafe class Game
         }
     }
 
+    /// <summary>Installs the shared Editor/runtime assembly adaptation filter and cache identity
+    /// so <c>unbound run</c>, <c>unbound edit</c>, and <c>unbound build</c>/<c>--execute-method</c>
+    /// share identical IL compatibility semantics and <c>AdaptedAssemblies</c> cache entries.</summary>
     internal static void InstallImageFilter(string facadeDir)
     {
         GameDomain.ImageFilter = (image, pdb) =>

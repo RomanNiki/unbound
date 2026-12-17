@@ -126,11 +126,18 @@ namespace UnityEngine
 
         void EnsureMaterial()
         {
-            if (m_Material != null || m_Source == null) return;
+            if (m_Source == null) return;
             m_Atlas ??= new FontAtlas(this);
-            var shader = Shader.Find("GUI/Text Shader") ?? Shader.Create("GUI/Text Shader", 3000);
-            m_Material = new Material(shader) { name = "Font Material", mainTexture = m_Atlas.Texture };
-            m_Material.IsPersistentAsset = IsPersistentAsset;
+            if (m_Material == null)
+            {
+                var shader = Shader.Find("GUI/Text Shader") ?? Shader.Create("GUI/Text Shader", 3000);
+                m_Material = new Material(shader) { name = "Font Material", mainTexture = m_Atlas.Texture };
+                m_Material.IsPersistentAsset = IsPersistentAsset;
+            }
+            else if (m_Material.mainTexture == null || m_Material.mainTexture == m_Texture)
+            {
+                m_Material.mainTexture = m_Atlas.Texture;
+            }
             m_Texture = m_Atlas.Texture;
         }
 
@@ -449,7 +456,8 @@ namespace UnityEngine
                 m_CharacterRects.Add(info);
             }
             m_Dynamic = false;
-            var fontData = body.HexBytes("m_FontData");
+            bool isDynamicData = m_CharacterRects.Count == 0 && body.Int("m_ConvertCase", -2) == -2;
+            var fontData = isDynamicData ? body.HexBytes("m_FontData") : Array.Empty<byte>();
             if (fontData.Length > 0)
             {
                 var source = NativeGlyphSource.OpenData(Convert.ToBase64String(fontData), quiet: true);
@@ -464,7 +472,7 @@ namespace UnityEngine
                     if (serializedAscent != 0f) m_Ascent = serializedAscent;
                     if (serializedDescent != 0f) m_Descent = serializedDescent;
                     if (serializedLineSpacing != 0f) m_LineSpacing = serializedLineSpacing;
-                    m_Dynamic = m_CharacterRects.Count == 0 && body.Int("m_ConvertCase", -2) == -2;
+                    m_Dynamic = true;
                 }
             }
         }

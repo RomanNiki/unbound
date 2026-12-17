@@ -109,6 +109,95 @@ namespace UnityEngine.Tests
                 {
                     Object.DestroyImmediate(customFont);
                 }
+
+                // Dynamic bundled font with resolved m_DefaultMaterial + placeholder m_Texture:
+                // EnsureMaterial must still create m_Atlas and bind Atlas.Texture onto m_Material.
+                var placeholderTex = new Texture2D(2, 2);
+                var bundledMat = new Material(Shader.Find("GUI/Text Shader") ?? Shader.Create("GUI/Text Shader", 3000))
+                {
+                    name = "Font Material",
+                    mainTexture = placeholderTex,
+                };
+                var matBody = new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "m_Name", "m_DefaultMaterial", "m_Texture", "m_FontData" },
+                    Values = new[]
+                    {
+                        new YNode { Kind = YKind.Scalar, Scalar = "BundleDisplay-WithMat" },
+                        new YNode { Kind = YKind.Map, Keys = new[] { "fileID" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "2100000" } } },
+                        new YNode { Kind = YKind.Map, Keys = new[] { "fileID" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "2800000" } } },
+                        new YNode { Kind = YKind.Scalar, RawBytes = sampleSfnt },
+                    },
+                };
+                var fontWithMat = new Font { name = "BundleDisplay-WithMat" };
+                try
+                {
+                    var resolver = new FixedResolver(new Dictionary<long, Object>
+                    {
+                        [2100000] = bundledMat,
+                        [2800000] = placeholderTex,
+                    });
+                    fontWithMat.ReadSerialized(matBody, resolver);
+                    Assert.True(fontWithMat.dynamic);
+                    Assert.NotNull(fontWithMat.Atlas);
+                    Assert.Same(bundledMat, fontWithMat.material);
+                    Assert.Same(fontWithMat.Atlas.Texture, bundledMat.mainTexture);
+                    Assert.NotNull(fontWithMat.characterInfo);
+                    fontWithMat.RequestCharactersInTexture("A");
+                    fontWithMat.GetCharacterInfo('A', out _);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(fontWithMat);
+                    Object.DestroyImmediate(bundledMat);
+                    Object.DestroyImmediate(placeholderTex);
+                }
+
+                // Baked/static font with non-empty m_CharacterRects and retained m_FontData:
+                // must remain non-dynamic and preserve serialized m_CharacterRects without opening m_Source.
+                int callsBeforeBaked = calls.Count;
+                var bakedBody = new YNode
+                {
+                    Kind = YKind.Map,
+                    Keys = new[] { "m_Name", "m_FontData", "m_CharacterRects" },
+                    Values = new[]
+                    {
+                        new YNode { Kind = YKind.Scalar, Scalar = "BakedFont" },
+                        new YNode { Kind = YKind.Scalar, RawBytes = sampleSfnt },
+                        new YNode
+                        {
+                            Kind = YKind.Seq,
+                            Items = new[]
+                            {
+                                new YNode
+                                {
+                                    Kind = YKind.Map,
+                                    Keys = new[] { "index", "advance" },
+                                    Values = new[]
+                                    {
+                                        new YNode { Kind = YKind.Scalar, Scalar = "65" },
+                                        new YNode { Kind = YKind.Scalar, Scalar = "12" },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                };
+                var bakedFont = new Font { name = "BakedFont" };
+                try
+                {
+                    bakedFont.ReadSerialized(bakedBody, NullReferenceResolver.Instance);
+                    Assert.False(bakedFont.dynamic);
+                    Assert.Null(bakedFont.m_Source);
+                    Assert.Equal(callsBeforeBaked, calls.Count);
+                    var ci = Assert.Single(bakedFont.characterInfo);
+                    Assert.Equal(65, ci.index);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(bakedFont);
+                }
             }
             finally
             {
@@ -121,6 +210,14 @@ namespace UnityEngine.Tests
         {
             internal static readonly NullReferenceResolver Instance = new NullReferenceResolver();
             public Object Resolve(ObjectRef reference, Type expectedType) => null;
+        }
+
+        sealed class FixedResolver : IReferenceResolver
+        {
+            readonly Dictionary<long, Object> m_ById;
+            internal FixedResolver(Dictionary<long, Object> byId) => m_ById = byId;
+            public Object Resolve(ObjectRef reference, Type expectedType) =>
+                m_ById.TryGetValue(reference.FileId, out var obj) ? obj : null;
         }
     }
 }
