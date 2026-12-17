@@ -357,9 +357,11 @@ namespace UnityEditor
         {
             if (objectToUndo == null) return;
             var go = objectToUndo as GameObject;
+            var snapshot = ObjectSnapshot.Capture(objectToUndo);
             Add(new DestroyedOperation
             {
                 Description = $"{objectToUndo.GetType().Name} '{objectToUndo.name}'", Name = "Destroy Object", Target = objectToUndo,
+                Snapshot = snapshot,
                 Id = ObjectChangeEvents.Id(objectToUndo), ParentId = go != null ? ObjectChangeEvents.ParentId(go.transform.parent) : 0,
                 OwnerId = objectToUndo is Component component ? ObjectChangeEvents.Id(component.gameObject) : 0,
                 Scene = ObjectChangeEvents.SceneOf(objectToUndo),
@@ -720,6 +722,7 @@ namespace UnityEditor
             int m_TargetId;
             GUID m_AssetGuid;
             Scene m_Scene;
+            ObjectSnapshot m_Snapshot;
             /// <summary>Made by RegisterCreatedObjectUndo (not an added component).</summary>
             public bool Registered;
 
@@ -748,11 +751,27 @@ namespace UnityEditor
 
             public override void Undo()
             {
-                if (Target != null) Object.DestroyImmediate(Target);
+                if (Target != null)
+                {
+                    m_Snapshot = ObjectSnapshot.Capture(Target);
+                    Object.DestroyImmediate(Target);
+                }
             }
 
-            public override void Redo() =>
-                Debug.LogError($"Unbound: redoing the creation of an object undo destroyed is not supported ({Name}).");
+            public override void Redo()
+            {
+                if (m_Snapshot != null && Target == null)
+                {
+                    Target = m_Snapshot.Restore();
+                    if (Target != null)
+                    {
+                        m_Owner = Target as GameObject ?? (Target as Component)?.gameObject;
+                        m_OwnerId = ObjectChangeEvents.Id(m_Owner);
+                        m_TargetId = ObjectChangeEvents.Id(Target);
+                        m_Scene = ObjectChangeEvents.SceneOf(m_Owner);
+                    }
+                }
+            }
 
             public override bool Concerns(Object o) => Target == o;
 
@@ -784,6 +803,7 @@ namespace UnityEditor
         {
             public string Description;
             public Object Target;
+            public ObjectSnapshot Snapshot;
             public int Id, ParentId, OwnerId;
             public Scene Scene;
             public GUID AssetGuid;
@@ -800,7 +820,17 @@ namespace UnityEditor
             /// non-Component object publishes DestroyAssetObject (tests/projects/editormenusevents).</summary>
             public override void NoteChanges(bool undone)
             {
-                if (!ObjectChangeEvents.Listening || undone) return;
+                if (!ObjectChangeEvents.Listening) return;
+                if (undone)
+                {
+                    if (Target is GameObject)
+                        ObjectChangeEvents.Note(ObjectChangeKind.CreateGameObjectHierarchy, new CreateGameObjectHierarchyEventArgs(Id, Scene));
+                    else if (OwnerId != 0)
+                        ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(OwnerId, Scene));
+                    else if (Compat.EditorMenusEventsMeasured)
+                        ObjectChangeEvents.NoteCreatedAsset(Id, AssetGuid);
+                    return;
+                }
                 if (Target is GameObject)
                     ObjectChangeEvents.Note(ObjectChangeKind.DestroyGameObjectHierarchy, new DestroyGameObjectHierarchyEventArgs(Id, ParentId, Scene));
                 else if (OwnerId != 0)
@@ -811,10 +841,266 @@ namespace UnityEditor
                     Stubs.NotImplemented("ObjectChangeEvents for a destroyed object that is neither a GameObject nor a component");
             }
 
-            public override void Undo() =>
-                Debug.LogError($"Unbound: undoing the destruction of {Description} is not supported (the object is not recreated).");
+            public override void Undo()
+            {
+                if (Snapshot != null && Target == null)
+                {
+                    Target = Snapshot.Restore();
+                    if (Target != null)
+                    {
+                        Id = ObjectChangeEvents.Id(Target);
+                        if (Target is GameObject go)
+                        {
+                            ParentId = ObjectChangeEvents.ParentId(go.transform.parent);
+                            Scene = ObjectChangeEvents.SceneOf(go);
+                        }
+                        else if (Target is Component comp)
+                        {
+                            OwnerId = ObjectChangeEvents.Id(comp.gameObject);
+                            Scene = ObjectChangeEvents.SceneOf(comp);
+                        }
+                    }
+                }
+            }
 
-            public override void Redo() { }
+            public override void Redo()
+            {
+                if (Target != null)
+                {
+                    Snapshot = ObjectSnapshot.Capture(Target);
+                    Object.DestroyImmediate(Target);
+                }
+            }
+
+            public override bool Concerns(Object o) => Target == o;
+        }
+
+        /// <summary>Full serializable snapshot of a GameObject hierarchy, Component, or standalone
+        /// Object so Undo/Redo of <see cref="DestroyObjectImmediate"/> and
+        /// <see cref="RegisterCreatedObjectUndo"/> can recreate objects faithfully.</summary>
+        sealed class ObjectSnapshot
+        {
+            enum Kind { GameObject, Component, Standalone }
+
+            readonly Kind m_Kind;
+            readonly GameObjectSnapshot m_GameObject;
+            readonly ComponentSnapshot m_Component;
+            readonly StandaloneSnapshot m_Standalone;
+
+            ObjectSnapshot(GameObjectSnapshot go) { m_Kind = Kind.GameObject; m_GameObject = go; }
+            ObjectSnapshot(ComponentSnapshot comp) { m_Kind = Kind.Component; m_Component = comp; }
+            ObjectSnapshot(StandaloneSnapshot obj) { m_Kind = Kind.Standalone; m_Standalone = obj; }
+
+            internal static ObjectSnapshot Capture(Object target)
+            {
+                if (target == null) return null;
+                if (target is GameObject go)
+                    return new ObjectSnapshot(GameObjectSnapshot.Capture(go, captureParent: true));
+                if (target is Component comp)
+                    return new ObjectSnapshot(ComponentSnapshot.Capture(comp));
+                return new ObjectSnapshot(StandaloneSnapshot.Capture(target));
+            }
+
+            internal Object Restore() => m_Kind switch
+            {
+                Kind.GameObject => m_GameObject?.Restore(parentOverride: null),
+                Kind.Component => m_Component?.Restore(),
+                Kind.Standalone => m_Standalone?.Restore(),
+                _ => null,
+            };
+
+            static void TryRestoreInstanceId(Object obj, int originalId)
+            {
+                if (obj != null && originalId != 0 && ObjectRegistry.FindById(originalId) == null)
+                    ObjectRegistry.ReassignId(obj, originalId);
+            }
+
+            sealed class GameObjectSnapshot
+            {
+                public string Name;
+                public bool ActiveSelf;
+                public int Layer;
+                public string Tag;
+                public HideFlags HideFlags;
+                public bool IsStatic;
+                public Scene Scene;
+                public Transform Parent;
+                public int ParentId;
+                public int SiblingIndex;
+                public int OriginalId;
+                public int TransformOriginalId;
+                public bool IsRectTransform;
+                public ObjectState TransformState;
+                public List<(Type Type, int OriginalId, ObjectState State)> Components;
+                public List<GameObjectSnapshot> Children;
+
+                internal static GameObjectSnapshot Capture(GameObject go, bool captureParent)
+                {
+                    var tr = go.transform;
+                    var snap = new GameObjectSnapshot
+                    {
+                        Name = go.name,
+                        ActiveSelf = go.activeSelf,
+                        Layer = go.layer,
+                        Tag = go.tag,
+                        HideFlags = go.HideFlagsNoThrow,
+                        IsStatic = go.isStatic,
+                        Scene = go.scene,
+                        Parent = captureParent ? tr.parent : null,
+                        ParentId = captureParent && tr.parent != null ? tr.parent.GetInstanceID() : 0,
+                        SiblingIndex = tr.GetSiblingIndex(),
+                        OriginalId = go.GetInstanceID(),
+                        TransformOriginalId = tr.GetInstanceID(),
+                        IsRectTransform = tr is RectTransform,
+                        TransformState = ObjectState.Capture(tr),
+                        Components = new List<(Type, int, ObjectState)>(),
+                        Children = new List<GameObjectSnapshot>(),
+                    };
+                    foreach (var comp in go.GetComponents<Component>())
+                    {
+                        if (comp == null || comp is Transform) continue;
+                        snap.Components.Add((comp.GetType(), comp.GetInstanceID(), ObjectState.Capture(comp)));
+                    }
+                    int childCount = tr.childCount;
+                    for (int i = 0; i < childCount; i++)
+                    {
+                        var child = tr.GetChild(i);
+                        if (child != null && child.gameObject != null)
+                            snap.Children.Add(Capture(child.gameObject, captureParent: false));
+                    }
+                    return snap;
+                }
+
+                internal GameObject Restore(Transform parentOverride)
+                {
+                    GameObject go = IsRectTransform
+                        ? new GameObject(Name, typeof(RectTransform))
+                        : new GameObject(Name);
+                    TryRestoreInstanceId(go, OriginalId);
+                    TryRestoreInstanceId(go.transform, TransformOriginalId);
+
+                    if (parentOverride != null)
+                    {
+                        go.transform.SetParent(parentOverride, false);
+                    }
+                    else
+                    {
+                        if (Scene.IsValid() && go.scene != Scene)
+                            SceneManager.MoveGameObjectToScene(go, Scene);
+                        var parent = Parent != null ? Parent : (ParentId != 0 ? ObjectRegistry.FindById(ParentId) as Transform : null);
+                        if (parent != null)
+                            go.transform.SetParent(parent, false);
+                    }
+                    go.layer = Layer;
+                    if (!string.IsNullOrEmpty(Tag))
+                    {
+                        try { go.tag = Tag; } catch (Exception) { }
+                    }
+                    go.hideFlags = HideFlags;
+                    go.isStatic = IsStatic;
+                    TransformState?.Restore(go.transform);
+
+                    foreach (var (type, compId, state) in Components)
+                    {
+                        try
+                        {
+                            var comp = go.AddComponent(type);
+                            if (comp != null)
+                            {
+                                TryRestoreInstanceId(comp, compId);
+                                state?.Restore(comp);
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e);
+                        }
+                    }
+
+                    for (int i = 0; i < Children.Count; i++)
+                        Children[i].Restore(go.transform);
+
+                    if (SiblingIndex >= 0)
+                        go.transform.SetSiblingIndex(SiblingIndex);
+                    go.SetActive(ActiveSelf);
+
+                    if (go.scene.Data is SceneData sceneData)
+                        SceneManagement.EditorSceneManager.Dirty(sceneData);
+                    return go;
+                }
+            }
+
+            sealed class ComponentSnapshot
+            {
+                public GameObject Owner;
+                public int OwnerId;
+                public Type ComponentType;
+                public int OriginalId;
+                public ObjectState State;
+
+                internal static ComponentSnapshot Capture(Component comp) => new ComponentSnapshot
+                {
+                    Owner = comp.gameObject,
+                    OwnerId = comp.gameObject != null ? comp.gameObject.GetInstanceID() : 0,
+                    ComponentType = comp.GetType(),
+                    OriginalId = comp.GetInstanceID(),
+                    State = ObjectState.Capture(comp),
+                };
+
+                internal Component Restore()
+                {
+                    var owner = Owner != null ? Owner : (OwnerId != 0 ? ObjectRegistry.FindById(OwnerId) as GameObject : null);
+                    if (owner == null || ComponentType == null) return null;
+                    var comp = owner.AddComponent(ComponentType);
+                    if (comp == null) return null;
+                    TryRestoreInstanceId(comp, OriginalId);
+                    State?.Restore(comp);
+                    if (owner.scene.Data is SceneData sceneData)
+                        SceneManagement.EditorSceneManager.Dirty(sceneData);
+                    return comp;
+                }
+            }
+
+            sealed class StandaloneSnapshot
+            {
+                public Type ObjectType;
+                public string Name;
+                public HideFlags HideFlags;
+                public int OriginalId;
+                public Shader MaterialShader;
+                public ObjectState State;
+
+                internal static StandaloneSnapshot Capture(Object obj) => new StandaloneSnapshot
+                {
+                    ObjectType = obj.GetType(),
+                    Name = obj.name,
+                    HideFlags = obj.HideFlagsNoThrow,
+                    OriginalId = obj.GetInstanceID(),
+                    MaterialShader = obj is Material mat ? mat.shader : null,
+                    State = ObjectState.Capture(obj),
+                };
+
+                internal Object Restore()
+                {
+                    if (ObjectType == null) return null;
+                    Object restored = null;
+                    if (typeof(ScriptableObject).IsAssignableFrom(ObjectType))
+                        restored = ScriptableObject.CreateInstance(ObjectType);
+                    else if (ObjectType == typeof(Material))
+                        restored = MaterialShader != null ? new Material(MaterialShader) : new Material();
+                    else
+                    {
+                        try { restored = (Object)Activator.CreateInstance(ObjectType, nonPublic: true); }
+                        catch (Exception) { return null; }
+                    }
+                    if (restored == null) return null;
+                    TryRestoreInstanceId(restored, OriginalId);
+                    restored.name = Name;
+                    restored.hideFlags = HideFlags;
+                    State?.Restore(restored);
+                    return restored;
+                }
+            }
         }
 
         sealed class MoveSceneOperation : Operation

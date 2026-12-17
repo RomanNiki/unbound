@@ -506,7 +506,18 @@ namespace UnityEditor
         internal static bool IsOverride(Object target, string path)
         {
             var link = PrefabLinks.Of(target);
-            return link != null && link.Instance.Modifies(link.SourceGuid, link.SourceFileId, path);
+            if (link == null) return false;
+            if (link.Instance.Modifies(link.SourceGuid, link.SourceFileId, path)) return true;
+            if (!PrefabRecords.IsRecorded(target)) return false;
+            foreach (var m in PrefabInstances.Modifications(link.Instance))
+            {
+                if (m.Target.IsNull) continue;
+                var guid = m.Target.Guid ?? link.Instance.SourceGuid;
+                if (m.Target.FileId != link.SourceFileId || !string.Equals(guid, link.SourceGuid, StringComparison.OrdinalIgnoreCase)) continue;
+                if (m.Path.Length == path.Length ? m.Path == path : m.Path.Length > path.Length && m.Path[path.Length] == '.' && m.Path.StartsWith(path, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>The object's script fields are overrides from now on: a scene save records

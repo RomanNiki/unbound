@@ -640,11 +640,25 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>The instance modifies the property or a part of it.</summary>
+        /// <summary>The instance modifies the property or a part of it. Setting false reverts the
+        /// override to the prefab asset value; setting true records the instance's property overrides.</summary>
         public bool prefabOverride
         {
             get => UnityEditor.PrefabUtility.IsOverride(m_SerializedObject.targetObject, N.Path);
-            set => Unbound.Runtime.Stubs.Ignored("SerializedProperty.prefabOverride", "is not honoured yet: overrides are not reverted or recorded in Play mode");
+            set
+            {
+                var target = m_SerializedObject.targetObject;
+                if (target == null || Unbound.Runtime.PrefabLinks.Of(target) == null) return;
+                if (!value)
+                {
+                    UnityEditor.PrefabUtility.RevertPropertyOverride(this, UnityEditor.InteractionMode.AutomatedAction);
+                    m_SerializedObject.Update();
+                }
+                else
+                {
+                    UnityEditor.PrefabUtility.RecordPrefabInstancePropertyModifications(target);
+                }
+            }
         }
 
         /// <summary>A property every instance overrides: the instance root's names and local pose.</summary>

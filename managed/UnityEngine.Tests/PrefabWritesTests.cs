@@ -414,6 +414,28 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SerializedPropertyPrefabOverrideSetterRevertsAndRecordsOverrides()
+        {
+            var instance = Instance();
+            var holder = instance.GetComponent<PrefabTestHolder>();
+            holder.count = 11;
+            var so = new SerializedObject(holder);
+            var prop = so.FindProperty("count");
+
+            // Setting prefabOverride = true records the modified instance value as an override.
+            prop.prefabOverride = true;
+            Assert.True(prop.prefabOverride);
+            Assert.Equal("11", ValueOf(instance, "count"));
+
+            // Setting prefabOverride = false reverts the override back to the prefab asset value (3).
+            prop.prefabOverride = false;
+            Assert.False(prop.prefabOverride);
+            Assert.Equal(3, holder.count);
+            Assert.Equal(3, prop.intValue);
+            Assert.Null(ValueOf(instance, "count"));
+        }
+
+        [Fact]
         public void AnAppliedPropertyIsWrittenAndEveryInstanceTakesItButForItsOwnOverride()
         {
             var first = Instance();
