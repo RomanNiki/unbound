@@ -2985,7 +2985,11 @@ public static class BuildCallbacksHost
             {
                 ".prefab" => "prefab",
                 ".cs" => "script",
-                ".asset" or ".mat" or ".anim" or ".controller" or ".overridecontroller" or ".guiskin" or ".fontsettings" => "yaml",
+                ".asset" or ".mat" or ".anim" or ".controller" or ".overridecontroller" or ".guiskin"
+                    or ".fontsettings" or ".shadervariants" or ".physicmaterial" or ".physicsmaterial"
+                    or ".physicsmaterial2d" or ".rendertexture" or ".mixer" or ".mask" or ".cubemap"
+                    or ".flare" or ".lighting" or ".terrainlayer" or ".playable" or ".signal"
+                    or ".spriteatlas" or ".spriteatlasv2" or ".brush" or ".giparams" => "yaml",
                 ".txt" or ".json" or ".bytes" or ".xml" or ".csv" or ".yaml" or ".yml" or ".hlsl" or ".cginc" or ".template" => "text",
                 ".shader" => "shader",
                 ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",

@@ -4173,9 +4173,9 @@ fn packed_asset_kind(path: &Path) -> &'static str {
         Some("unity") => "scene",
         Some(
             "mat" | "asset" | "controller" | "anim" | "overridecontroller" | "physicmaterial"
-            | "physicsmaterial2d" | "mixer" | "spriteatlas" | "spriteatlasv2" | "lighting"
-            | "rendertexture" | "flare" | "guiskin" | "terrainlayer" | "playable" | "signal"
-            | "mask" | "brush" | "cubemap",
+            | "physicsmaterial" | "physicsmaterial2d" | "mixer" | "spriteatlas" | "spriteatlasv2"
+            | "lighting" | "rendertexture" | "flare" | "guiskin" | "fontsettings" | "terrainlayer"
+            | "playable" | "signal" | "mask" | "brush" | "cubemap" | "shadervariants" | "giparams",
         ) => "yaml",
         Some(
             "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "psd" | "tif" | "tiff" | "exr" | "hdr"
@@ -5834,5 +5834,25 @@ mod tests {
         assert_ne!(dir_a1, dir_b);
         assert!(dir_a1.starts_with(cache.join("unbound/builds/android-targets")));
         assert_eq!(default_android_target_dir(ws_a, None), ws_a.join("target"));
+    }
+
+    #[test]
+    fn packed_asset_kind_classifies_shadervariants_and_native_yaml_assets() {
+        assert_eq!(
+            packed_asset_kind(Path::new("Assets/Shaders/Warmup.shadervariants")),
+            "yaml"
+        );
+        assert_eq!(
+            packed_asset_kind(Path::new("Assets/Physics/Slippery.physicsmaterial")),
+            "yaml"
+        );
+        assert_eq!(
+            packed_asset_kind(Path::new("Assets/Fonts/Custom.fontsettings")),
+            "yaml"
+        );
+        assert_eq!(
+            packed_asset_kind(Path::new("Assets/Lighting/Default.giparams")),
+            "yaml"
+        );
     }
 }

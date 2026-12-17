@@ -295,7 +295,12 @@ fn is_yaml_doc_asset_ext(ext: &str) -> bool {
             | "lighting"
             | "terrainlayer"
             | "physicmaterial"
+            | "physicsmaterial"
             | "physicsmaterial2d"
+            | "signal"
+            | "brush"
+            | "shadervariants"
+            | "giparams"
     )
 }
 
