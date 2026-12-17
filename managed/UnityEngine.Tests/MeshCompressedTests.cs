@@ -663,6 +663,60 @@ Mesh:
                 Assert.Equal(0, truncated.vertexCount);
             }
             finally { Object.DestroyImmediate(truncated); }
+
+            // Huge constant-vector m_NumItems with m_BitSize: 0 must be rejected without OOM.
+            string hugeConstYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: HugeConstMesh
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 1000000000
+      m_Range: 0
+      m_Start: 0
+      m_Data:
+      m_BitSize: 0
+";
+            var hugeConst = new Mesh();
+            try
+            {
+                hugeConst.ReadSerialized(TestYaml.DocumentBody(hugeConstYaml), new NullResolver());
+                Assert.Equal(0, hugeConst.vertexCount);
+            }
+            finally { Object.DestroyImmediate(hugeConst); }
+
+            // When both m_FloatColors and legacy m_Colors exist, m_FloatColors takes precedence.
+            string bothColorsYaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!43 &4300000
+Mesh:
+  m_Name: FloatColorsPrecedence
+  m_CompressedMesh:
+    m_Vertices:
+      m_NumItems: 3
+      m_Range: 0
+      m_Start: 0
+      m_Data:
+      m_BitSize: 0
+    m_FloatColors:
+      m_NumItems: 4
+      m_Range: 0
+      m_Start: 0.5
+      m_Data:
+      m_BitSize: 0
+    m_Colors:
+      m_NumItems: 1
+      m_Data: {PackIntsHex(new uint[] { 0xFF_00_00_FFu }, 32)}
+      m_BitSize: 32
+";
+            var both = new Mesh();
+            try
+            {
+                both.ReadSerialized(TestYaml.DocumentBody(bothColorsYaml), new NullResolver());
+                Assert.Equal(new Color32(128, 128, 128, 128), both.colors32[0]);
+            }
+            finally { Object.DestroyImmediate(both); }
         }
     }
 }

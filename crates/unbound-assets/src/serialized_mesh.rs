@@ -129,6 +129,9 @@ fn packed_bytes(v: &Value, key: &str) -> Result<Vec<u8>> {
     }
 }
 
+const MAX_CONSTANT_PACKED_ITEMS: usize = 64 * 1024 * 1024;
+const MAX_VERTEX_STREAMS: usize = 8;
+
 fn unpack_int_vector(v: Option<&Value>) -> Result<Vec<u32>> {
     let Some(v) = v else {
         return Ok(Vec::new());
@@ -139,6 +142,11 @@ fn unpack_int_vector(v: Option<&Value>) -> Result<Vec<u32>> {
     }
     let bit_size = int(v, "m_BitSize").clamp(0, 32) as usize;
     if bit_size == 0 {
+        if num_items > MAX_CONSTANT_PACKED_ITEMS {
+            bail!(
+                "compressed mesh constant packed vector too large: {num_items} items (max {MAX_CONSTANT_PACKED_ITEMS})"
+            );
+        }
         return Ok(vec![0u32; num_items]);
     }
     let data = packed_bytes(v, "m_Data")?;
@@ -188,6 +196,11 @@ fn unpack_float_vector(v: Option<&Value>) -> Result<Vec<f32>> {
     let start = float(v, "m_Start") as f64;
     let range = float(v, "m_Range") as f64;
     if bit_size == 0 {
+        if num_items > MAX_CONSTANT_PACKED_ITEMS {
+            bail!(
+                "compressed mesh constant packed float vector too large: {num_items} items (max {MAX_CONSTANT_PACKED_ITEMS})"
+            );
+        }
         return Ok(vec![start as f32; num_items]);
     }
     let raw = unpack_int_vector(Some(v))?;
@@ -300,13 +313,13 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
     // Streams: each holds its channels interleaved; a stream starts 16-byte aligned.
     let streams = channels
         .iter()
-        .filter(|c| c.3 > 0)
+        .filter(|c| c.3 > 0 && c.0 < MAX_VERTEX_STREAMS)
         .map(|c| c.0 + 1)
         .max()
         .unwrap_or(0);
     let mut stride = vec![0usize; streams];
     for &(s, offset, format, dim) in &channels {
-        if dim > 0 {
+        if dim > 0 && s < streams {
             stride[s] =
                 stride[s].max(offset.saturating_add(format_size(format).saturating_mul(dim)));
         }
@@ -417,8 +430,9 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
         }
     }
     if mesh.bone_weights.is_empty()
+        && count > 0
         && let Some(skin) = object.get("m_Skin").and_then(Value::as_seq)
-        && !skin.is_empty()
+        && skin.len() == count
     {
         let mut weights = Vec::with_capacity(skin.len());
         let mut indices = Vec::with_capacity(skin.len());
@@ -574,7 +588,9 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
                 })
                 .collect();
         }
-        let c_colors = unpack_float_vector(cm.get("m_FloatColors"))?;
+        let fc_node = cm.get("m_FloatColors");
+        let fc_declared = fc_node.map_or(0, |v| int(v, "m_NumItems"));
+        let c_colors = unpack_float_vector(fc_node)?;
         if !c_colors.is_empty() {
             if v_count == 0 || c_colors.len() != v_count.saturating_mul(4) {
                 bail!(
@@ -583,7 +599,7 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
                     v_count
                 );
             }
-            let fc = cm.get("m_FloatColors").unwrap();
+            let fc = fc_node.unwrap();
             let start = float(fc, "m_Start");
             let range = float(fc, "m_Range");
             // Matches Unity 6000.0.71f1: colors whose packed range stays within [0, 1]
@@ -604,7 +620,7 @@ pub fn read_mesh(object: &Value) -> Result<SerializedMesh> {
                     }
                 })
                 .collect();
-        } else {
+        } else if fc_declared <= 0 {
             // Legacy Unity 3.5/4.x compressed mesh vertex colors: PackedIntVector of RGBA32.
             let c_legacy_colors = unpack_int_vector(cm.get("m_Colors"))?;
             if !c_legacy_colors.is_empty() {
@@ -1113,6 +1129,56 @@ m_Skin:
         let ch_skin = read_mesh(&unbound_yaml::parse_value(&ch_skin_yaml).unwrap()).unwrap();
         assert_eq!(ch_skin.bone_weights, vec![[0.6, 0.4, 0.0, 0.0]]);
         assert_eq!(ch_skin.bone_indices, vec![[4, 12, 0, 0]]);
+
+        // Uncompressed 1-bone skinning: channel 13 (BlendIndices) dim=1 with channel 12 absent -> weight [1, 0, 0, 0].
+        let mut raw_1b = Vec::new();
+        raw_1b.extend_from_slice(&0.0f32.to_le_bytes());
+        raw_1b.extend_from_slice(&0.0f32.to_le_bytes());
+        raw_1b.extend_from_slice(&0.0f32.to_le_bytes());
+        raw_1b.extend_from_slice(&[0u8; 4]);
+        raw_1b.extend_from_slice(&7u32.to_le_bytes());
+        let hex_1b: String = raw_1b.iter().map(|b| format!("{b:02x}")).collect();
+        let mut ch_1b_yaml =
+            String::from("    - {stream: 0, offset: 0, format: 0, dimension: 3}\n");
+        for _ in 1..13 {
+            ch_1b_yaml.push_str("    - {stream: 0, offset: 0, format: 0, dimension: 0}\n");
+        }
+        ch_1b_yaml.push_str("    - {stream: 1, offset: 0, format: 10, dimension: 1}\n");
+        let one_bone_yaml = format!(
+            "m_Name: OneBoneSkin\nm_VertexData:\n  m_VertexCount: 1\n  m_Channels:\n{ch_1b_yaml}  _typelessdata: \"{hex_1b}\"\n"
+        );
+        let one_bone = read_mesh(&unbound_yaml::parse_value(&one_bone_yaml).unwrap()).unwrap();
+        assert_eq!(one_bone.bone_weights, vec![[1.0, 0.0, 0.0, 0.0]]);
+        assert_eq!(one_bone.bone_indices, vec![[7, 0, 0, 0]]);
+
+        // When both m_FloatColors and legacy m_Colors are present, m_FloatColors takes precedence.
+        let both_colors_yaml = format!(
+            r#"
+m_Name: FloatColorsPrecedence
+m_CompressedMesh:
+  m_Vertices:
+    m_NumItems: 3
+    m_Range: 0
+    m_Start: 0
+    m_Data: ""
+    m_BitSize: 0
+  m_FloatColors:
+    m_NumItems: 4
+    m_Range: 0
+    m_Start: 0.5
+    m_Data: ""
+    m_BitSize: 0
+  m_Colors:
+    m_NumItems: 1
+    m_Data: "{}"
+    m_BitSize: 32
+"#,
+            pack_ints_hex(&[0xFF_00_00_FF], 32)
+        );
+        let both = read_mesh(&unbound_yaml::parse_value(&both_colors_yaml).unwrap()).unwrap();
+        assert_eq!(both.colors.len(), 1);
+        assert!((both.colors[0][0] - 128.0 / 255.0).abs() < 1e-6);
+        assert!((both.colors[0][3] - 128.0 / 255.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1185,5 +1251,18 @@ m_CompressedMesh:
     m_BitSize: 0
 "#;
         assert!(read_mesh(&unbound_yaml::parse_value(bad_verts).unwrap()).is_err());
+
+        // Huge constant-vector m_NumItems with m_BitSize: 0 is rejected instead of OOM.
+        let huge_const = r#"
+m_Name: HugeConst
+m_CompressedMesh:
+  m_Vertices:
+    m_NumItems: 1000000000
+    m_Range: 0
+    m_Start: 0
+    m_Data: ""
+    m_BitSize: 0
+"#;
+        assert!(read_mesh(&unbound_yaml::parse_value(huge_const).unwrap()).is_err());
     }
 }

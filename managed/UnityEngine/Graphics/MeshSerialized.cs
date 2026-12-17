@@ -55,13 +55,23 @@ namespace UnityEngine
             return Array.Empty<byte>();
         }
 
+        const int MaxConstantPackedItems = 64 * 1024 * 1024;
+
         static uint[] UnpackIntVector(YNode vector)
         {
             if (vector == null) return Array.Empty<uint>();
             int numItems = vector.Int("m_NumItems");
             if (numItems <= 0) return Array.Empty<uint>();
             int bitSize = vector.Int("m_BitSize");
-            if (bitSize <= 0) return new uint[numItems];
+            if (bitSize <= 0)
+            {
+                if (numItems > MaxConstantPackedItems)
+                {
+                    Debug.LogWarning($"Unbound: compressed mesh constant int vector too large ({numItems} items).");
+                    return Array.Empty<uint>();
+                }
+                return new uint[numItems];
+            }
             if (bitSize > 32) bitSize = 32;
             var data = PackedBytes(vector, "m_Data");
             long requiredBytes = ((long)numItems * bitSize + 7L) / 8L;
@@ -105,6 +115,11 @@ namespace UnityEngine
             double range = vector.Float("m_Range");
             if (bitSize <= 0)
             {
+                if (numItems > MaxConstantPackedItems)
+                {
+                    Debug.LogWarning($"Unbound: compressed mesh constant float vector too large ({numItems} items).");
+                    return Array.Empty<float>();
+                }
                 var filled = new float[numItems];
                 Array.Fill(filled, (float)start);
                 return filled;
@@ -553,7 +568,7 @@ namespace UnityEngine
                     }
 
                     var cNormals = UnpackFloatVector(compressed.Get("m_Normals"));
-                    if (cNormals.Length > 0 && count > 0 && cNormals.Length == count * 2)
+                    if (cNormals.Length > 0 && count > 0 && cNormals.Length == (long)count * 2)
                     {
                         var nSigns = UnpackIntVector(compressed.Get("m_NormalSigns"));
                         if (nSigns.Length == count)
@@ -568,10 +583,10 @@ namespace UnityEngine
                     }
 
                     var cTangents = UnpackFloatVector(compressed.Get("m_Tangents"));
-                    if (cTangents.Length > 0 && count > 0 && cTangents.Length == count * 2)
+                    if (cTangents.Length > 0 && count > 0 && cTangents.Length == (long)count * 2)
                     {
                         var tSigns = UnpackIntVector(compressed.Get("m_TangentSigns"));
-                        if (tSigns.Length == count * 2)
+                        if (tSigns.Length == (long)count * 2)
                         {
                             var tangents = new Vector4[count];
                             for (int i = 0; i < count; i++)
@@ -587,10 +602,10 @@ namespace UnityEngine
                         }
                     }
 
-                    bool hasCompressedColors = false;
                     var floatColorsNode = compressed.Get("m_FloatColors");
+                    bool hasFloatColorsField = floatColorsNode != null && floatColorsNode.Int("m_NumItems") > 0;
                     var cFloatColors = UnpackFloatVector(floatColorsNode);
-                    if (cFloatColors.Length > 0 && count > 0 && cFloatColors.Length == count * 4)
+                    if (cFloatColors.Length > 0 && count > 0 && cFloatColors.Length == (long)count * 4)
                     {
                         float start = floatColorsNode.Float("m_Start");
                         float range = floatColorsNode.Float("m_Range");
@@ -614,10 +629,9 @@ namespace UnityEngine
                                 cols[i] = new Color(cFloatColors[i * 4], cFloatColors[i * 4 + 1], cFloatColors[i * 4 + 2], cFloatColors[i * 4 + 3]);
                             SetColorsFloatSpan(cols);
                         }
-                        hasCompressedColors = true;
                         compressedApplied = true;
                     }
-                    if (!hasCompressedColors)
+                    else if (!hasFloatColorsField)
                     {
                         // Legacy Unity 3.5/4.x compressed mesh colors: PackedIntVector of RGBA32.
                         var cLegacyColors = UnpackIntVector(compressed.Get("m_Colors"));
