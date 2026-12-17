@@ -543,3 +543,18 @@ fn promote_readonly_const_locals_assigns_deterministic_names_for_multiple_arrays
         }
     }
 }
+
+#[test]
+fn spv_parser_guard_converts_naga_panics_into_errors() {
+    let err = run_spv_parser_guarded(|| -> std::result::Result<Module, naga::front::spv::Error> {
+        panic!("Atomic operations on Access expressions only work for arrays");
+    })
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("naga parser panicked"));
+    assert!(msg.contains("Atomic operations on Access expressions"));
+
+    // Control: normal valid SPIR-V parses without error.
+    let spv = fragment_spirv("float4 frag() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }");
+    assert!(parse(&spv, ClipSpace::Renderer).is_ok());
+}

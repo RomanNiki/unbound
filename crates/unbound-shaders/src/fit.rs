@@ -1754,6 +1754,22 @@ fn widen_image_writes(words: &[u32]) -> Result<Vec<u32>> {
     Ok(out.finish())
 }
 
+fn run_spv_parser_guarded<F>(f: F) -> Result<Module>
+where
+    F: FnOnce() -> std::result::Result<Module, naga::front::spv::Error> + std::panic::UnwindSafe,
+{
+    std::panic::catch_unwind(f)
+        .map_err(|payload| {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            anyhow!("reading SPIR-V: naga parser panicked: {msg}")
+        })?
+        .map_err(|e| anyhow!("reading SPIR-V: {e:?}"))
+}
+
 pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
     let switched = strip_redundant_switch_default_cases(words)?;
     let widened = widen_image_writes(&switched)?;
@@ -1766,8 +1782,9 @@ pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
         strict_capabilities: false,
         block_ctx_dump_prefix: None,
     };
-    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
-        .map_err(|e| anyhow!("reading SPIR-V: {e:?}"))?;
+    let mut module = run_spv_parser_guarded(std::panic::AssertUnwindSafe(|| {
+        naga::front::spv::parse_u8_slice(&bytes, &options)
+    }))?;
     finite_float_literals(&mut module);
     vector_logical_operators(&mut module);
     for function in module_functions(&mut module) {
