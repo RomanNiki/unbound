@@ -5,7 +5,7 @@
 //! `.udoc` descriptors under `Data/unbound/` with content-addressed host disk caching.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
@@ -488,9 +488,11 @@ pub fn pack_ios_assets_with_scenes(
     let mut index = PackedIosAssetIndex::default();
     let mut res_index = PackedIosResourcesIndex::default();
     let mut summary = IosAssetPackSummary::default();
-    let (walk, discovered_scenes, discovered_shaders) =
+    let (walk, discovered_scenes, mut discovered_shaders) =
         collect_reachable_assets(project, &asset_db, override_scenes);
     summary.reachable_guids = walk.reachable_guids;
+    let mut discovered_shaders_set: BTreeSet<PathBuf> =
+        discovered_shaders.iter().cloned().collect();
 
     let guid_map = walk.guid_to_path;
     let models_dir_for_synth = models_out.clone();
@@ -561,6 +563,10 @@ pub fn pack_ios_assets_with_scenes(
         is_model(b).cmp(&is_model(a)).then_with(|| a.cmp(b))
     });
 
+    let mut worklist: VecDeque<PathBuf> = files.into_iter().collect();
+    let mut seen_files: BTreeSet<PathBuf> = worklist.iter().cloned().collect();
+    let project_settings_root = project.root.join("ProjectSettings");
+
     struct PendingScriptedEntry {
         req: ScriptedIosAssetRequest,
         resource_path: Option<String>,
@@ -569,7 +575,8 @@ pub fn pack_ios_assets_with_scenes(
     }
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
 
-    for path in &files {
+    while let Some(path) = worklist.pop_front() {
+        let path = &path;
         let rel_str = walk
             .path_to_unity_rel
             .get(path)
@@ -697,12 +704,22 @@ pub fn pack_ios_assets_with_scenes(
                 Err(err) => {
                     tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
                 }
-                Ok((model_main_fid, model_doc_rel)) => {
+                Ok((model_main_fid, model_doc_rel, model_ref_guids)) => {
                     if model_main_fid != 0 {
                         main_file_id = model_main_fid;
                     }
                     doc_rel = model_doc_rel;
                     packed_kind = Some("model");
+                    enqueue_discovered_model_guids(
+                        &model_ref_guids,
+                        &guid_map,
+                        &project_settings_root,
+                        &mut summary.reachable_guids,
+                        &mut seen_files,
+                        &mut worklist,
+                        &mut discovered_shaders,
+                        &mut discovered_shaders_set,
+                    );
                 }
             }
         } else if ext == "mat" {
@@ -1660,6 +1677,132 @@ fn single_sprite_alignment_pivot(alignment: i32, custom: [f32; 2]) -> [f32; 2] {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn enqueue_discovered_model_guids(
+    seed_guids: &[String],
+    guid_map: &BTreeMap<String, PathBuf>,
+    project_settings_root: &Path,
+    reachable_guids: &mut BTreeSet<String>,
+    seen_files: &mut BTreeSet<PathBuf>,
+    worklist: &mut VecDeque<PathBuf>,
+    discovered_shaders: &mut Vec<PathBuf>,
+    discovered_shaders_set: &mut BTreeSet<PathBuf>,
+) {
+    let mut bfs: VecDeque<String> = seed_guids.iter().cloned().collect();
+    let mut visited_guids: BTreeSet<String> = BTreeSet::new();
+    let mut scanned = Vec::new();
+
+    while let Some(raw_guid) = bfs.pop_front() {
+        let g = raw_guid.to_ascii_lowercase();
+        if !visited_guids.insert(g.clone()) {
+            continue;
+        }
+        reachable_guids.insert(g.clone());
+        let Some(ref_path) = guid_map.get(&g) else {
+            continue;
+        };
+        if !ref_path.is_file() || ref_path.starts_with(project_settings_root) {
+            continue;
+        }
+        if !seen_files.insert(ref_path.clone()) {
+            continue;
+        }
+        let ext = ref_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "shader" | "shadergraph")
+            && discovered_shaders_set.insert(ref_path.clone())
+        {
+            discovered_shaders.push(ref_path.clone());
+        }
+        worklist.push_back(ref_path.clone());
+
+        // Transitively follow GUID references inside newly discovered YAML/text assets (for
+        // example legacy external `.mat` files found by `find_material` referencing textures or
+        // custom shaders) as well as their `.meta` files.
+        let is_scannable = matches!(
+            ext.as_str(),
+            "mat"
+                | "prefab"
+                | "asset"
+                | "controller"
+                | "overridecontroller"
+                | "anim"
+                | "playable"
+                | "spriteatlas"
+                | "spriteatlasv2"
+                | "shader"
+                | "shadergraph"
+                | "shadersubgraph"
+                | "rendertexture"
+                | "mixer"
+                | "terrainlayer"
+                | "guiskin"
+                | "fontsettings"
+                | "physicmaterial"
+                | "physicsmaterial2d"
+                | "flare"
+                | "lighting"
+                | "cubemap"
+                | "mask"
+        );
+        if is_scannable && let Ok(bytes) = fs::read(ref_path) {
+            scanned.clear();
+            crate::asset_discovery::scan_guid_references(&bytes, &mut scanned);
+            for next in &scanned {
+                bfs.push_back(next.to_string().to_ascii_lowercase());
+            }
+        }
+        let meta_path = PathBuf::from(format!("{}.meta", ref_path.display()));
+        if meta_path.is_file()
+            && let Ok(meta_bytes) = fs::read(&meta_path)
+        {
+            scanned.clear();
+            crate::asset_discovery::scan_guid_references(&meta_bytes, &mut scanned);
+            for next in &scanned {
+                bfs.push_back(next.to_string().to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn collect_doc_external_guids(docs: &[unbound_yaml::Document], out: &mut Vec<String>) {
+    fn walk_value(val: &unbound_yaml::Value, out: &mut BTreeSet<String>) {
+        if let Some(r) = val.as_ref() {
+            if !r.guid.is_zero() {
+                let g = r.guid.to_string().to_ascii_lowercase();
+                if g != "0000000000000000e000000000000000"
+                    && g != "0000000000000000f000000000000000"
+                {
+                    out.insert(g);
+                }
+            }
+            return;
+        }
+        match val {
+            unbound_yaml::Value::Seq(items) => {
+                for item in items {
+                    walk_value(item, out);
+                }
+            }
+            unbound_yaml::Value::Map(map) => {
+                for (_, v) in map.iter() {
+                    walk_value(v, out);
+                }
+            }
+            unbound_yaml::Value::Null | unbound_yaml::Value::Scalar(_) => {}
+        }
+    }
+
+    let mut set = BTreeSet::new();
+    for doc in docs {
+        walk_value(&doc.body, &mut set);
+    }
+    out.extend(set);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack_single_model(
     path: &Path,
     guid: &str,
@@ -1671,11 +1814,11 @@ fn pack_single_model(
     models_out: &Path,
     cache_dir: Option<&Path>,
     summary: &mut IosAssetPackSummary,
-) -> Result<(i64, String)> {
+) -> Result<(i64, String, Vec<String>)> {
     use unbound_assets::Importer as _;
 
     let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) else {
-        return Ok((0, String::new()));
+        return Ok((0, String::new(), Vec::new()));
     };
     let bytes = fs::read(path)?;
     let meta_bytes =
@@ -1726,13 +1869,16 @@ fn pack_single_model(
         let cached_umesh = cdir.join(format!("{key}.umesh"));
         if let Ok(hit) = fs::read(&cached_umesh)
             && let Ok(main_file_id) = unbound_bundle::umesh::read_main_file_id(&hit)
-            && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
+            && let Ok(docs_blob) = unbound_bundle::umesh::read_docs_blob(&hit)
+            && let Ok(docs) = unbound_scene::decode_documents(&docs_blob)
         {
+            let mut ref_guids = Vec::new();
+            collect_doc_external_guids(&docs, &mut ref_guids);
             fs::write(models_out.join(&umesh_name), &hit)?;
             summary.model_count += 1;
             summary.model_cache_hits += 1;
             summary.packed_doc_count += 1;
-            return Ok((main_file_id, doc_rel));
+            return Ok((main_file_id, doc_rel, ref_guids));
         }
     }
 
@@ -1740,8 +1886,10 @@ fn pack_single_model(
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
     let docs = unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
     if docs.is_empty() {
-        return Ok((0, String::new()));
+        return Ok((0, String::new(), Vec::new()));
     }
+    let mut ref_guids = Vec::new();
+    collect_doc_external_guids(&docs, &mut ref_guids);
     let main_file_id = docs
         .iter()
         .find(|d| d.class_id == 1)
@@ -1762,7 +1910,7 @@ fn pack_single_model(
     }
     summary.model_count += 1;
     summary.packed_doc_count += 1;
-    Ok((main_file_id, doc_rel))
+    Ok((main_file_id, doc_rel, ref_guids))
 }
 
 /// Extracts `(assembly_name, full_type_name)` entries from Unity `[SerializeReference]`
@@ -2367,7 +2515,7 @@ mod tests {
         let fp = [0u8; 32];
 
         let mut msum1 = IosAssetPackSummary::default();
-        let (fid1, rel1) = pack_single_model(
+        let (fid1, rel1, _) = pack_single_model(
             &obj_path,
             "aabbccdd00112233445566778899aabb",
             "Assets/tri.obj",
@@ -2391,7 +2539,7 @@ mod tests {
         assert_eq!(mesh_val["vertexCount"], 3);
 
         let mut msum2 = IosAssetPackSummary::default();
-        let (fid2, rel2) = pack_single_model(
+        let (fid2, rel2, _) = pack_single_model(
             &obj_path,
             "aabbccdd00112233445566778899aabb",
             "Assets/tri.obj",
@@ -3016,6 +3164,119 @@ InputManager:
                 .any(|p| p.ends_with("Common.shadersubgraph")),
             ".shadersubgraph should be passed to scripted importer: {seen_scripted:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_discovers_model_embedded_material_textures_and_external_materials() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-model-tex-discover-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Models")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Textures")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: 10000000000000000000000000000001\n",
+        )
+        .unwrap();
+
+        // Model referenced by the enabled scene; its embedded `.mtl` references `FloorTex.png`,
+        // which is NOT referenced by any YAML scene/prefab/material file.
+        let model_guid = "20000000000000000000000000000002";
+        let used_tex_guid = "30000000000000000000000000000003";
+        let unused_tex_guid = "40000000000000000000000000000004";
+
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!1001 &10\nPrefabInstance:\n  m_SourcePrefab: {{fileID: 100100000, guid: {model_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000001\n",
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("Assets/Models/Room.mtl"),
+            "newmtl FloorMat\nKd 1.0 1.0 1.0\nmap_Kd FloorTex.png\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Models/Room.obj"),
+            "mtllib Room.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl FloorMat\nf 1/1 2/2 3/3\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Models/Room.obj.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {model_guid}\nModelImporter:\n  materials:\n    materialImportMode: 2\n    materialLocation: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([120, 180, 90, 255]));
+        img.save(dir.join("Assets/Textures/FloorTex.png")).unwrap();
+        fs::write(
+            dir.join("Assets/Textures/FloorTex.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {used_tex_guid}\nTextureImporter:\n  serializedVersion: 11\n"),
+        )
+        .unwrap();
+
+        // Control: an unrelated texture that must remain pruned when reachability is active.
+        img.save(dir.join("Assets/Textures/Unused.png")).unwrap();
+        fs::write(
+            dir.join("Assets/Textures/Unused.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {unused_tex_guid}\nTextureImporter:\n  serializedVersion: 11\n"),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        // Run twice: first populates `ios-model-cache` (cache miss), second hits `ios-model-cache`.
+        for (pass, out_name) in [(1, "out1"), (2, "out2")] {
+            let out_dir = dir.join(out_name);
+            let summary =
+                pack_ios_assets_with_scripted(&project, &out_dir, None).expect("pack iOS assets");
+            if pass == 2 {
+                assert!(
+                    summary.model_cache_hits >= 1,
+                    "second pass must exercise .umesh cache hit path"
+                );
+            }
+            let res_json: PackedIosResourcesIndex =
+                serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                    .unwrap();
+            assert!(
+                res_json.assets.contains_key(used_tex_guid),
+                "pass {pass}: embedded model material texture FloorTex.png must be packed"
+            );
+            assert!(
+                summary.reachable_guids.contains(used_tex_guid),
+                "pass {pass}: FloorTex.png GUID must be recorded in reachable_guids"
+            );
+            assert!(
+                !res_json.assets.contains_key(unused_tex_guid),
+                "pass {pass}: unreferenced control texture must stay excluded"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
