@@ -162,6 +162,27 @@ namespace UnityEngine.TextCore.Text
                     elementScale = (float)((double)fontScale * m_FontScaleMultiplier * m_CachedTextElement.scale);
                     measured[m_CharacterCount].elementType = TextElementType.Character;
                 }
+                else if (m_TextElementType == TextElementType.Sprite)
+                {
+                    m_CachedTextElement = textInfo.textElementInfo[m_CharacterCount].textElement;
+                    if (m_CachedTextElement == null || m_CachedTextElement.m_Glyph == null) continue;
+                    var spriteAsset = textInfo.textElementInfo[m_CharacterCount].spriteAsset;
+                    m_CurrentFontAsset = textInfo.textElementInfo[m_CharacterCount].fontAsset ?? generationSettings.fontAsset;
+                    m_CurrentMaterial = textInfo.textElementInfo[m_CharacterCount].material;
+                    m_CurrentMaterialIndex = textInfo.textElementInfo[m_CharacterCount].materialReferenceIndex;
+                    charCode = textInfo.textElementInfo[m_CharacterCount].character;
+                    var face = m_CurrentFontAsset.m_FaceInfo;
+                    float fontScale = (float)((double)m_CurrentFontSize / face.pointSize * face.scale);
+                    var spriteMetrics = m_CachedTextElement.m_Glyph.metrics;
+                    float spriteFaceSpan = spriteAsset != null ? spriteAsset.faceInfo.ascentLine - spriteAsset.faceInfo.descentLine : 0f;
+                    float referenceSpan = spriteFaceSpan > 0f ? spriteFaceSpan : (spriteMetrics.height > 0f ? spriteMetrics.height : face.pointSize);
+                    float fontSpan = face.ascentLine - face.descentLine;
+                    float spriteRatio = referenceSpan > 0f && fontSpan > 0f ? fontSpan / referenceSpan : 1f;
+                    elementScale = (float)((double)fontScale * spriteRatio * m_FontScaleMultiplier * m_CachedTextElement.scale * m_CachedTextElement.m_Glyph.scale);
+                    elementAscender = spriteMetrics.horizontalBearingY;
+                    elementDescender = spriteMetrics.horizontalBearingY - spriteMetrics.height;
+                    measured[m_CharacterCount].elementType = TextElementType.Sprite;
+                }
                 float unhiddenScale = elementScale;
                 if (charCode == k_SoftHyphen || charCode == k_EndOfText) elementScale = 0f;
                 ref var info = ref measured[m_CharacterCount];

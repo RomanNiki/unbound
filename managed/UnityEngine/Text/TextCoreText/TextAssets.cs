@@ -400,4 +400,46 @@ namespace UnityEngine.TextCore.Text
             return set;
         }
     }
+
+    /// <summary>Four-corner (or single / horizontal / vertical) vertex color gradient preset for
+    /// TextCore &lt;gradient&gt; tags.</summary>
+    [Serializable]
+    public partial class TextColorGradient : ScriptableObject
+    {
+        public ColorGradientMode colorMode;
+        public Color topLeft;
+        public Color topRight;
+        public Color bottomLeft;
+        public Color bottomRight;
+
+        const ColorGradientMode k_DefaultColorMode = ColorGradientMode.FourCornersGradient;
+        static readonly Color k_DefaultColor = Color.white;
+
+        public TextColorGradient()
+        {
+            colorMode = k_DefaultColorMode;
+            topLeft = k_DefaultColor;
+            topRight = k_DefaultColor;
+            bottomLeft = k_DefaultColor;
+            bottomRight = k_DefaultColor;
+        }
+
+        public TextColorGradient(Color color)
+        {
+            colorMode = ColorGradientMode.Single;
+            topLeft = color;
+            topRight = color;
+            bottomLeft = color;
+            bottomRight = color;
+        }
+
+        public TextColorGradient(Color color0, Color color1, Color color2, Color color3)
+        {
+            colorMode = ColorGradientMode.FourCornersGradient;
+            topLeft = color0;
+            topRight = color1;
+            bottomLeft = color2;
+            bottomRight = color3;
+        }
+    }
 }

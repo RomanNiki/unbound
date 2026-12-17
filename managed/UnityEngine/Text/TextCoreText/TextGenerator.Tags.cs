@@ -121,16 +121,18 @@ namespace UnityEngine.TextCore.Text
                             NextAttribute(ref attribute, false);
                             break;
                         case TagValueType.StringValue:
-                            if ((!doubleQuoted || c != '"') && (!singleQuoted || c != '\''))
+                            if ((doubleQuoted && c == '"') || (singleQuoted && c == '\'') || (!doubleQuoted && !singleQuoted && c == ' '))
                             {
-                                current.valueHashCode = Hash(current.valueHashCode, c);
-                                current.valueLength++;
+                                stage = 2;
+                                valueType = TagValueType.None;
+                                unit = TagUnitType.Pixels;
+                                singleQuoted = false;
+                                doubleQuoted = false;
+                                NextAttribute(ref attribute, true);
                                 break;
                             }
-                            stage = 2;
-                            valueType = TagValueType.None;
-                            unit = TagUnitType.Pixels;
-                            NextAttribute(ref attribute, true);
+                            current.valueHashCode = Hash(current.valueHashCode, c);
+                            current.valueLength++;
                             break;
                     }
                 }
@@ -336,6 +338,8 @@ namespace UnityEngine.TextCore.Text
                     m_CurrentMaterialIndex = reference.index;
                     return true;
                 }
+                case MarkupTag.MATERIAL:
+                    return OpenMaterial(generationSettings, ref isThreadSuccess);
                 case MarkupTag.SLASH_MATERIAL:
                 {
                     var reference = m_MaterialReferenceStack.Remove();
@@ -343,6 +347,14 @@ namespace UnityEngine.TextCore.Text
                     m_CurrentMaterialIndex = reference.index;
                     return true;
                 }
+                case MarkupTag.SPRITE:
+                    return OpenSprite(generationSettings, textInfo, ref isThreadSuccess);
+                case MarkupTag.GRADIENT:
+                    return OpenGradient(generationSettings, textInfo, ref isThreadSuccess);
+                case MarkupTag.SLASH_GRADIENT:
+                    m_ColorGradientPreset = m_ColorGradientStack.Remove();
+                    m_ColorGradientPresetIsTinted = false;
+                    return true;
                 case MarkupTag.SPACE:
                     value = AttributeValue(0);
                     if (value == -32768f || !Length(value, unit, null, out float space)) return false;
@@ -527,8 +539,7 @@ namespace UnityEngine.TextCore.Text
                     m_FXRotation = Quaternion.identity;
                     return true;
                 default:
-                    // Sprites, materials, gradients, classes and tables are not supported (Unity draws
-                    // the latter two as text as well); unknown tags are text.
+                    // Classes and tables are drawn as literal text in Unity as well; unknown tags are text.
                     return false;
             }
         }
@@ -645,8 +656,8 @@ namespace UnityEngine.TextCore.Text
             return true;
         }
 
-        /// <summary>&lt;font="name"&gt;: a font asset already loaded under that name or in Resources
-        /// (default: the text's own); material presets are not supported.</summary>
+        /// <summary>&lt;font="name" [material="preset"]&gt;: a font asset already loaded under that
+        /// name or in Resources (default: the text's own), with an optional material preset.</summary>
         bool OpenFont(TextGenerationSettings generationSettings, ref bool isThreadSuccess)
         {
             int fontName = m_XmlAttribute[0].valueHashCode;
@@ -660,6 +671,112 @@ namespace UnityEngine.TextCore.Text
             }
             if (!TextResourceManager.TryGetFontAssetByName(fontName, out var fontAsset) || fontAsset == null)
             {
+                if (!MaterialReferenceManager.TryGetFontAsset(fontName, out fontAsset) || fontAsset == null)
+                {
+                    if (!OnMainThread)
+                    {
+                        isThreadSuccess = false;
+                        return false;
+                    }
+                    try
+                    {
+                        string path = (generationSettings.textSettings != null ? generationSettings.textSettings.defaultFontAssetPath : string.Empty)
+                            + new string(m_HtmlTag, m_XmlAttribute[0].valueStartIndex, m_XmlAttribute[0].valueLength);
+                        fontAsset = Resources.Load<FontAsset>(path);
+                    }
+                    catch (Exception)
+                    {
+                        fontAsset = null;
+                    }
+                    if (fontAsset == null) return false;
+                    MaterialReferenceManager.AddFontAsset(fontAsset);
+                }
+            }
+            Material material = fontAsset.material;
+            if (m_XmlAttribute[1].nameHashCode == (int)MarkupTag.MATERIAL)
+            {
+                if (!ResolveMaterialPreset(m_XmlAttribute[1], generationSettings, ref isThreadSuccess, out var preset))
+                    return false;
+                material = preset;
+            }
+            else if (m_XmlAttribute[1].nameHashCode != 0 || m_XmlAttribute[1].valueHashCode != 0)
+            {
+                return false;
+            }
+            m_CurrentMaterial = material;
+            m_CurrentMaterialIndex = MaterialReference.AddMaterialReference(m_CurrentMaterial, fontAsset, ref m_MaterialReferences, m_MaterialReferenceIndexLookup);
+            m_MaterialReferenceStack.Add(m_MaterialReferences[m_CurrentMaterialIndex]);
+            m_CurrentFontAsset = fontAsset;
+            return true;
+        }
+
+        bool ResolveMaterialPreset(in RichTextTagAttribute attr, TextGenerationSettings generationSettings, ref bool isThreadSuccess, out Material material)
+        {
+            material = null;
+            int matHash = attr.valueHashCode;
+            if (matHash == (int)MarkupTag.DEFAULT)
+            {
+                material = m_MaterialReferences[0].material;
+                return material != null;
+            }
+            if (MaterialReferenceManager.TryGetMaterial(matHash, out material) && material != null)
+                return true;
+            if (attr.valueLength <= 0) return false;
+            if (!OnMainThread)
+            {
+                isThreadSuccess = false;
+                return false;
+            }
+            try
+            {
+                string path = (generationSettings.textSettings != null ? generationSettings.textSettings.defaultFontAssetPath : string.Empty)
+                    + new string(m_HtmlTag, attr.valueStartIndex, attr.valueLength);
+                material = Resources.Load<Material>(path);
+            }
+            catch (Exception)
+            {
+                material = null;
+            }
+            if (material == null) return false;
+            MaterialReferenceManager.AddFontMaterial(matHash, material);
+            return true;
+        }
+
+        /// <summary>&lt;material="preset"&gt; or &lt;material=index&gt;: switches the active material
+        /// and pushes it on the material stack for &lt;/material&gt;.</summary>
+        bool OpenMaterial(TextGenerationSettings generationSettings, ref bool isThreadSuccess)
+        {
+            ref var attr = ref m_XmlAttribute[0];
+            Material material;
+            if (attr.valueType == TagValueType.NumericalValue)
+            {
+                float num = AttributeValue(0);
+                if (num == -32768f) return false;
+                int index = (int)num;
+                if (index < 0 || index >= m_MaterialReferenceIndexLookup.Count || m_MaterialReferences[index].material == null)
+                    return false;
+                material = m_MaterialReferences[index].material;
+                m_CurrentMaterial = material;
+                m_CurrentMaterialIndex = index;
+                m_MaterialReferenceStack.Add(m_MaterialReferences[index]);
+                return true;
+            }
+            if (!ResolveMaterialPreset(attr, generationSettings, ref isThreadSuccess, out material))
+                return false;
+            m_CurrentMaterial = material;
+            m_CurrentMaterialIndex = MaterialReference.AddMaterialReference(m_CurrentMaterial, m_CurrentFontAsset, ref m_MaterialReferences, m_MaterialReferenceIndexLookup);
+            m_MaterialReferenceStack.Add(m_MaterialReferences[m_CurrentMaterialIndex]);
+            return true;
+        }
+
+        /// <summary>&lt;gradient="preset" [tint=1]&gt;: applies a TextColorGradient preset to
+        /// subsequent character vertices until &lt;/gradient&gt;.</summary>
+        bool OpenGradient(TextGenerationSettings generationSettings, TextInfo textInfo, ref bool isThreadSuccess)
+        {
+            int presetHash = m_XmlAttribute[0].valueHashCode;
+            if (!MaterialReferenceManager.TryGetColorGradientPreset(presetHash, out var preset) || preset == null)
+            {
+                if (m_XmlAttribute[0].valueLength <= 0) return false;
                 if (!OnMainThread)
                 {
                     isThreadSuccess = false;
@@ -667,19 +784,124 @@ namespace UnityEngine.TextCore.Text
                 }
                 try
                 {
-                    fontAsset = Resources.Load<FontAsset>(generationSettings.textSettings.defaultFontAssetPath + new string(m_HtmlTag, m_XmlAttribute[0].valueStartIndex, m_XmlAttribute[0].valueLength));
+                    string path = (generationSettings.textSettings != null ? generationSettings.textSettings.defaultColorGradientPresetsPath : string.Empty)
+                        + new string(m_HtmlTag, m_XmlAttribute[0].valueStartIndex, m_XmlAttribute[0].valueLength);
+                    preset = Resources.Load<TextColorGradient>(path);
                 }
                 catch (Exception)
                 {
-                    fontAsset = null;
+                    preset = null;
                 }
-                if (fontAsset == null) return false;
+                if (preset == null) return false;
+                MaterialReferenceManager.AddColorGradientPreset(presetHash, preset);
             }
-            if (m_XmlAttribute[1].nameHashCode != 0 || m_XmlAttribute[1].valueHashCode != 0) return false;
-            m_CurrentMaterial = fontAsset.material;
-            m_CurrentMaterialIndex = MaterialReference.AddMaterialReference(m_CurrentMaterial, fontAsset, ref m_MaterialReferences, m_MaterialReferenceIndexLookup);
-            m_MaterialReferenceStack.Add(m_MaterialReferences[m_CurrentMaterialIndex]);
-            m_CurrentFontAsset = fontAsset;
+            bool tinted = false;
+            for (int i = 1; i < m_XmlAttribute.Length && m_XmlAttribute[i].nameHashCode != 0; i++)
+            {
+                if ((MarkupTag)m_XmlAttribute[i].nameHashCode == MarkupTag.TINT)
+                    tinted = m_XmlAttribute[i].valueType == TagValueType.None || AttributeValue(i) != 0f;
+            }
+            m_ColorGradientPreset = preset;
+            m_ColorGradientPresetIsTinted = tinted;
+            m_ColorGradientStack.Add(preset);
+            if (textInfo != null) textInfo.hasMultipleColors = true;
+            return true;
+        }
+
+        /// <summary>&lt;sprite[="asset"] [index=n | name="glyph"] [tint=1] [color=#hex]&gt;:
+        /// resolves an inline sprite from the specified or default SpriteAsset.</summary>
+        bool OpenSprite(TextGenerationSettings generationSettings, TextInfo textInfo, ref bool isThreadSuccess)
+        {
+            var textSettings = generationSettings.textSettings;
+            SpriteAsset spriteAsset = m_DefaultSpriteAsset ?? textSettings?.defaultSpriteAsset;
+            int spriteIndex = -1;
+            bool tint = false;
+            var spriteColor = new Color32(255, 255, 255, 255);
+            bool hasColor = false;
+
+            if (m_XmlAttribute[0].valueType == TagValueType.NumericalValue)
+            {
+                float val = AttributeValue(0);
+                if (val == -32768f) return false;
+                spriteIndex = (int)val;
+            }
+            else if (m_XmlAttribute[0].valueType == TagValueType.StringValue)
+            {
+                int assetHash = m_XmlAttribute[0].valueHashCode;
+                if (spriteAsset != null && spriteAsset.hashCode == assetHash)
+                {
+                    // Already matches the default sprite asset.
+                }
+                else if (MaterialReferenceManager.TryGetSpriteAsset(assetHash, out var registered) && registered != null)
+                {
+                    spriteAsset = registered;
+                }
+                else
+                {
+                    if (!OnMainThread)
+                    {
+                        isThreadSuccess = false;
+                        return false;
+                    }
+                    try
+                    {
+                        string path = (textSettings != null ? textSettings.defaultSpriteAssetPath : string.Empty)
+                            + new string(m_HtmlTag, m_XmlAttribute[0].valueStartIndex, m_XmlAttribute[0].valueLength);
+                        spriteAsset = Resources.Load<SpriteAsset>(path);
+                    }
+                    catch (Exception)
+                    {
+                        spriteAsset = null;
+                    }
+                    if (spriteAsset != null) MaterialReferenceManager.AddSpriteAsset(assetHash, spriteAsset);
+                }
+            }
+
+            if (spriteAsset == null) return false;
+
+            for (int i = 1; i < m_XmlAttribute.Length && m_XmlAttribute[i].nameHashCode != 0; i++)
+            {
+                switch ((MarkupTag)m_XmlAttribute[i].nameHashCode)
+                {
+                    case MarkupTag.INDEX:
+                    {
+                        float val = AttributeValue(i);
+                        if (val == -32768f) return false;
+                        spriteIndex = (int)val;
+                        break;
+                    }
+                    case MarkupTag.NAME:
+                    {
+                        var found = SpriteAsset.SearchForSpriteByHashCode(spriteAsset, m_XmlAttribute[i].valueHashCode, true, out int idx, textSettings);
+                        if (found == null || idx < 0) return false;
+                        spriteAsset = found;
+                        spriteIndex = idx;
+                        break;
+                    }
+                    case MarkupTag.TINT:
+                        tint = m_XmlAttribute[i].valueType == TagValueType.None || AttributeValue(i) != 0f;
+                        break;
+                    case MarkupTag.COLOR:
+                        if (m_XmlAttribute[i].valueType == TagValueType.ColorValue)
+                        {
+                            spriteColor = TextGeneratorUtilities.HexCharsToColor(m_HtmlTag, m_XmlAttribute[i].valueStartIndex, m_XmlAttribute[i].valueLength);
+                            hasColor = true;
+                        }
+                        break;
+                }
+            }
+
+            if (spriteIndex < 0) return false;
+            var table = spriteAsset.spriteCharacterTable;
+            if (table == null || spriteIndex >= table.Count || table[spriteIndex] == null || table[spriteIndex].glyph == null)
+                return false;
+
+            m_CurrentSpriteAsset = spriteAsset;
+            m_SpriteIndex = spriteIndex;
+            m_TintSprite = tint;
+            m_SpriteColor = spriteColor;
+            m_TextElementType = TextElementType.Sprite;
+            if (textInfo != null && (tint || hasColor)) textInfo.hasMultipleColors = true;
             return true;
         }
 

@@ -127,6 +127,24 @@ namespace UnityEngine.TextCore.Text
             mesh.vertexCount = start + 4;
         }
 
+        /// <summary>Copies a sprite element's quad into its sprite material's vertex buffer, flipping y
+        /// into the screen rect (y down from its top).</summary>
+        public static void FillSpriteVertexBuffers(int i, bool convertToLinearSpace, TextGenerationSettings generationSettings, TextInfo textInfo)
+        {
+            ref var element = ref textInfo.textElementInfo[i];
+            ref var mesh = ref textInfo.meshInfo[element.materialReferenceIndex];
+            int start = mesh.vertexCount;
+            if (start >= mesh.vertexBufferSize) mesh.ResizeMeshInfo(Mathf.NextPowerOfTwo((start + 4) / 4), generationSettings.isIMGUI);
+            if (mesh.vertexData.Length < start + 4) return;
+            element.vertexIndex = start;
+            float height = generationSettings.screenRect.height;
+            WriteVertex(ref mesh.vertexData[start], element.vertexBottomLeft, height, convertToLinearSpace);
+            WriteVertex(ref mesh.vertexData[start + 1], element.vertexTopLeft, height, convertToLinearSpace);
+            WriteVertex(ref mesh.vertexData[start + 2], element.vertexTopRight, height, convertToLinearSpace);
+            WriteVertex(ref mesh.vertexData[start + 3], element.vertexBottomRight, height, convertToLinearSpace);
+            mesh.vertexCount = start + 4;
+        }
+
         static void WriteVertex(ref TextCoreVertex target, in TextVertex source, float height, bool linear)
         {
             var position = source.position;
@@ -289,5 +307,14 @@ namespace UnityEngine.TextCore.Text
             In(c, 0x31C0, 0x31EF) || In(c, 0x2FF0, 0x2FFF) || In(c, 0x3040, 0x309F) || In(c, 0x1B100, 0x1B12F) || In(c, 0x1AFF0, 0x1AFFF) ||
             In(c, 0x1B000, 0x1B0FF) || In(c, 0x1B130, 0x1B16F) || In(c, 0x3190, 0x319F) || In(c, 0x30A0, 0x30FF) || In(c, 0x31F0, 0x31FF) ||
             In(c, 0xFF65, 0xFF9F);
+
+        internal static bool IsEmoji(uint c) =>
+            c == 0x00A9 || c == 0x00AE || c == 0x203C || c == 0x2049 || c == 0x2122 || c == 0x2139 ||
+            In(c, 0x2194, 0x21AA) || In(c, 0x231A, 0x23FA) || In(c, 0x24C2, 0x24C2) ||
+            In(c, 0x25AA, 0x25FE) || In(c, 0x2600, 0x27BF) || In(c, 0x2934, 0x2935) ||
+            In(c, 0x2B05, 0x2B55) || c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299 ||
+            In(c, 0x1F000, 0x1FAFF);
+
+        internal static bool IsEmojiPresentationForm(uint c) => c == 0xFE0F;
     }
 }

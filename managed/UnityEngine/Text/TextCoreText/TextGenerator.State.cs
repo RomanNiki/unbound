@@ -50,6 +50,12 @@ namespace UnityEngine.TextCore.Text
             internal TextProcessingStack<int> actionStack;
             internal TextProcessingStack<MaterialReference> materialReferenceStack;
             internal TextProcessingStack<TextAlignment> lineJustificationStack;
+            internal TextColorGradient colorGradientPreset;
+            internal bool colorGradientPresetIsTinted;
+            internal TextProcessingStack<TextColorGradient> colorGradientStack;
+            internal SpriteAsset currentSpriteAsset;
+            internal bool tintSprite;
+            internal Color32 spriteColor;
             internal int lastBaseGlyphIndex;
             internal FontAsset currentFontAsset;
             internal Material currentMaterial;
@@ -123,6 +129,12 @@ namespace UnityEngine.TextCore.Text
             state.actionStack = m_ActionStack;
             state.materialReferenceStack = m_MaterialReferenceStack;
             state.lineJustificationStack = m_LineJustificationStack;
+            state.colorGradientPreset = m_ColorGradientPreset;
+            state.colorGradientPresetIsTinted = m_ColorGradientPresetIsTinted;
+            state.colorGradientStack = m_ColorGradientStack;
+            state.currentSpriteAsset = m_CurrentSpriteAsset;
+            state.tintSprite = m_TintSprite;
+            state.spriteColor = m_SpriteColor;
             state.lastBaseGlyphIndex = m_LastBaseGlyphIndex;
             if (m_LineNumber < textInfo.lineInfo.Length) state.lineInfo = textInfo.lineInfo[m_LineNumber];
         }
@@ -181,6 +193,12 @@ namespace UnityEngine.TextCore.Text
             m_ActionStack = state.actionStack;
             m_MaterialReferenceStack = state.materialReferenceStack;
             m_LineJustificationStack = state.lineJustificationStack;
+            m_ColorGradientPreset = state.colorGradientPreset;
+            m_ColorGradientPresetIsTinted = state.colorGradientPresetIsTinted;
+            m_ColorGradientStack = state.colorGradientStack;
+            m_CurrentSpriteAsset = state.currentSpriteAsset;
+            m_TintSprite = state.tintSprite;
+            m_SpriteColor = state.spriteColor;
             m_LastBaseGlyphIndex = state.lastBaseGlyphIndex;
             if (m_LineNumber < textInfo.lineInfo.Length) textInfo.lineInfo[m_LineNumber] = state.lineInfo;
             return state.previousWordBreak;

@@ -170,8 +170,16 @@ namespace UnityEngine.TextCore.Text
             return null;
         }
 
-        /// <summary>Emoji fallbacks: the first font asset of the list with the character (sprite
-        /// assets are not supported).</summary>
+        public static SpriteCharacter GetSpriteCharacterFromSpriteAsset(uint unicode, SpriteAsset spriteAsset, bool includeFallbacks)
+        {
+            if (spriteAsset == null) return null;
+            var found = SpriteAsset.SearchForSpriteByUnicode(spriteAsset, unicode, includeFallbacks, out int spriteIndex);
+            if (found != null && found.spriteCharacterLookupTable != null && found.spriteCharacterLookupTable.TryGetValue(unicode, out var spriteChar))
+                return spriteChar;
+            return null;
+        }
+
+        /// <summary>Emoji fallbacks: the first font or sprite asset of the list with the character.</summary>
         internal static TextElement GetTextElementFromTextAssets(uint unicode, FontAsset sourceFontAsset, List<TextAsset> textAssets, bool includeFallbacks, FontStyles fontStyle, TextFontWeight fontWeight, out bool isAlternativeTypeface, bool populateLigatures)
         {
             isAlternativeTypeface = false;
@@ -179,10 +187,17 @@ namespace UnityEngine.TextCore.Text
             BeginSearch(includeFallbacks);
             foreach (var textAsset in textAssets)
             {
-                if (textAsset == null || textAsset.GetType() != typeof(FontAsset)) continue;
-                var fontAsset = (FontAsset)textAsset;
-                var character = FindCharacter(unicode, fontAsset, includeFallbacks, fontStyle, fontWeight, out isAlternativeTypeface, populateLigatures);
-                if (character != null) return character;
+                if (textAsset == null) continue;
+                if (textAsset is FontAsset fontAsset)
+                {
+                    var character = FindCharacter(unicode, fontAsset, includeFallbacks, fontStyle, fontWeight, out isAlternativeTypeface, populateLigatures);
+                    if (character != null) return character;
+                }
+                else if (textAsset is SpriteAsset spriteAsset)
+                {
+                    var spriteChar = GetSpriteCharacterFromSpriteAsset(unicode, spriteAsset, includeFallbacks);
+                    if (spriteChar != null) return spriteChar;
+                }
             }
             return null;
         }

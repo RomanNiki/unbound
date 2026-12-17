@@ -239,6 +239,16 @@ namespace UnityEngine.TextCore.Text
             referenceCount = 0;
         }
 
+        /// <summary>Whether <paramref name="fontAsset"/> already appears in <paramref name="materialReferences"/>.</summary>
+        public static bool Contains(MaterialReference[] materialReferences, FontAsset fontAsset)
+        {
+            if (materialReferences == null || fontAsset == null) return false;
+            int id = fontAsset.GetInstanceID();
+            for (int i = 0; i < materialReferences.Length && materialReferences[i].fontAsset != null; i++)
+                if (id == materialReferences[i].fontAsset.GetInstanceID()) return true;
+            return false;
+        }
+
         /// <summary>The index of a material in the references (by its hash code), added when new.</summary>
         public static int AddMaterialReference(Material material, FontAsset fontAsset, ref MaterialReference[] materialReferences, System.Collections.Generic.Dictionary<int, int> materialReferenceIndexLookup)
         {
@@ -250,8 +260,104 @@ namespace UnityEngine.TextCore.Text
             materialReferences[index].fontAsset = fontAsset;
             materialReferences[index].spriteAsset = null;
             materialReferences[index].material = material;
+            materialReferences[index].isFallbackMaterial = false;
+            materialReferences[index].fallbackMaterial = null;
             materialReferences[index].referenceCount = 0;
             return index;
         }
+
+        /// <summary>The index of a sprite material in the references (by its hash code), added when new.</summary>
+        public static int AddMaterialReference(Material material, SpriteAsset spriteAsset, ref MaterialReference[] materialReferences, System.Collections.Generic.Dictionary<int, int> materialReferenceIndexLookup)
+        {
+            int key = material.GetHashCode();
+            if (materialReferenceIndexLookup.TryGetValue(key, out var index)) return index;
+            index = materialReferenceIndexLookup[key] = materialReferenceIndexLookup.Count;
+            if (index >= materialReferences.Length) Array.Resize(ref materialReferences, Mathf.NextPowerOfTwo(index + 1));
+            materialReferences[index].index = index;
+            materialReferences[index].fontAsset = materialReferences[0].fontAsset;
+            materialReferences[index].spriteAsset = spriteAsset;
+            materialReferences[index].material = material;
+            materialReferences[index].isFallbackMaterial = false;
+            materialReferences[index].fallbackMaterial = null;
+            materialReferences[index].referenceCount = 0;
+            return index;
+        }
+    }
+
+    /// <summary>Registry of TextCore font assets, sprite assets, material presets and color gradient
+    /// presets indexed by case-insensitive name hash code for rich-text tag lookup.</summary>
+    internal partial class MaterialReferenceManager
+    {
+        static MaterialReferenceManager s_Instance;
+
+        readonly System.Collections.Generic.Dictionary<int, Material> m_FontMaterialReferenceLookup = new();
+        readonly System.Collections.Generic.Dictionary<int, FontAsset> m_FontAssetReferenceLookup = new();
+        readonly System.Collections.Generic.Dictionary<int, SpriteAsset> m_SpriteAssetReferenceLookup = new();
+        readonly System.Collections.Generic.Dictionary<int, TextColorGradient> m_ColorGradientReferenceLookup = new();
+
+        public MaterialReferenceManager() { }
+
+        public static MaterialReferenceManager instance => s_Instance ??= new MaterialReferenceManager();
+
+        public static void AddFontAsset(FontAsset fontAsset) => instance.AddFontAssetInternal(fontAsset);
+
+        void AddFontAssetInternal(FontAsset fontAsset)
+        {
+            if (fontAsset == null) return;
+            if (m_FontAssetReferenceLookup.ContainsKey(fontAsset.hashCode)) return;
+            m_FontAssetReferenceLookup.Add(fontAsset.hashCode, fontAsset);
+            if (fontAsset.material != null)
+                m_FontMaterialReferenceLookup.TryAdd(fontAsset.materialHashCode, fontAsset.material);
+        }
+
+        public static void AddSpriteAsset(SpriteAsset spriteAsset) => instance.AddSpriteAssetInternal(spriteAsset);
+
+        void AddSpriteAssetInternal(SpriteAsset spriteAsset)
+        {
+            if (spriteAsset == null) return;
+            if (m_SpriteAssetReferenceLookup.ContainsKey(spriteAsset.hashCode)) return;
+            m_SpriteAssetReferenceLookup.Add(spriteAsset.hashCode, spriteAsset);
+            if (spriteAsset.material != null)
+                m_FontMaterialReferenceLookup.TryAdd(spriteAsset.hashCode, spriteAsset.material);
+        }
+
+        public static void AddSpriteAsset(int hashCode, SpriteAsset spriteAsset) => instance.AddSpriteAssetInternal(hashCode, spriteAsset);
+
+        void AddSpriteAssetInternal(int hashCode, SpriteAsset spriteAsset)
+        {
+            if (spriteAsset == null) return;
+            if (m_SpriteAssetReferenceLookup.ContainsKey(hashCode)) return;
+            m_SpriteAssetReferenceLookup.Add(hashCode, spriteAsset);
+            if (spriteAsset.material != null)
+                m_FontMaterialReferenceLookup.TryAdd(hashCode, spriteAsset.material);
+        }
+
+        public static void AddFontMaterial(int hashCode, Material material) => instance.AddFontMaterialInternal(hashCode, material);
+
+        void AddFontMaterialInternal(int hashCode, Material material)
+        {
+            if (material == null) return;
+            m_FontMaterialReferenceLookup[hashCode] = material;
+        }
+
+        public static void AddColorGradientPreset(int hashCode, TextColorGradient spriteAsset) => instance.AddColorGradientPresetInternal(hashCode, spriteAsset);
+
+        void AddColorGradientPresetInternal(int hashCode, TextColorGradient gradientPreset)
+        {
+            if (gradientPreset == null) return;
+            m_ColorGradientReferenceLookup[hashCode] = gradientPreset;
+        }
+
+        public bool Contains(FontAsset font) => font != null && m_FontAssetReferenceLookup.ContainsKey(font.hashCode);
+
+        public bool Contains(SpriteAsset sprite) => sprite != null && m_SpriteAssetReferenceLookup.ContainsKey(sprite.hashCode);
+
+        public static bool TryGetFontAsset(int hashCode, out FontAsset fontAsset) => instance.m_FontAssetReferenceLookup.TryGetValue(hashCode, out fontAsset);
+
+        public static bool TryGetSpriteAsset(int hashCode, out SpriteAsset spriteAsset) => instance.m_SpriteAssetReferenceLookup.TryGetValue(hashCode, out spriteAsset);
+
+        public static bool TryGetColorGradientPreset(int hashCode, out TextColorGradient gradientPreset) => instance.m_ColorGradientReferenceLookup.TryGetValue(hashCode, out gradientPreset);
+
+        public static bool TryGetMaterial(int hashCode, out Material material) => instance.m_FontMaterialReferenceLookup.TryGetValue(hashCode, out material);
     }
 }

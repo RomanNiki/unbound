@@ -122,6 +122,16 @@ namespace UnityEngine.TextCore.Text
         TextProcessingStack<int> m_ItalicAngleStack = new TextProcessingStack<int>(new int[16]);
         TextProcessingStack<int> m_ActionStack = new TextProcessingStack<int>(new int[16]);
         TextProcessingStack<float> m_IndentStack = new TextProcessingStack<float>(new float[16]);
+        TextColorGradient m_ColorGradientPreset;
+        bool m_ColorGradientPresetIsTinted;
+        TextProcessingStack<TextColorGradient> m_ColorGradientStack = new TextProcessingStack<TextColorGradient>(new TextColorGradient[16]);
+        SpriteAsset m_CurrentSpriteAsset;
+        SpriteAsset m_DefaultSpriteAsset;
+        int m_SpriteIndex;
+        bool m_TintSprite;
+        Color32 m_SpriteColor = new Color32(255, 255, 255, 255);
+        int m_TotalSpriteCount;
+        static readonly Dictionary<int, Material> s_DefaultSpriteMaterials = new Dictionary<int, Material>();
         float m_LineOffset;
         float m_LineHeight;
         bool m_IsDrivenLineSpacing;
@@ -535,6 +545,15 @@ namespace UnityEngine.TextCore.Text
             m_CurrentFontAsset = generationSettings.fontAsset;
             m_CurrentMaterial = generationSettings.fontAsset.material;
             m_CurrentMaterialIndex = 0;
+            m_CurrentSpriteAsset = generationSettings.textSettings != null ? generationSettings.textSettings.defaultSpriteAsset : null;
+            m_DefaultSpriteAsset = m_CurrentSpriteAsset;
+            m_SpriteIndex = 0;
+            m_TintSprite = false;
+            m_SpriteColor = new Color32(255, 255, 255, 255);
+            m_TotalSpriteCount = 0;
+            m_ColorGradientPreset = null;
+            m_ColorGradientPresetIsTinted = false;
+            m_ColorGradientStack.SetDefault(null);
             m_MaterialReferenceStack.SetDefault(new MaterialReference(m_CurrentMaterialIndex, m_CurrentFontAsset, null, m_CurrentMaterial, m_Padding));
             m_MaterialReferenceIndexLookup.Clear();
             MaterialReference.AddMaterialReference(m_CurrentMaterial, m_CurrentFontAsset, ref m_MaterialReferences, m_MaterialReferenceIndexLookup);
@@ -589,9 +608,17 @@ namespace UnityEngine.TextCore.Text
                 int sourceIndex = i;
                 bool substitutedLigature = false;
                 uint unicode = elements[i].unicode;
+                m_TextElementType = TextElementType.Character;
                 if (generationSettings.richText && unicode == k_LessThan && ValidateHtmlTag(elements, i + 1, out int endIndex, generationSettings, textInfo, out _))
                 {
                     i = endIndex;
+                    if (m_TextElementType == TextElementType.Character) continue;
+                }
+                if (m_TextElementType == TextElementType.Sprite)
+                {
+                    if (RecordSpriteElement(m_CurrentSpriteAsset, m_SpriteIndex, elements[sourceIndex].stringIndex, i - sourceIndex + 1, textInfo))
+                        m_TotalCharacterCount++;
+                    m_TextElementType = TextElementType.Character;
                     continue;
                 }
                 var previousFontAsset = m_CurrentFontAsset;
@@ -601,6 +628,13 @@ namespace UnityEngine.TextCore.Text
                 uint next = i + 1 < elements.Length ? elements[i + 1].unicode : 0;
                 var element = FindTextElement(generationSettings, ref elements[i], ref unicode, next, textInfo, true, out bool alternative);
                 if (element == null) continue;
+                if (element.elementType == TextElementType.Sprite && element is SpriteCharacter emojiSprite)
+                {
+                    var spriteAsset = emojiSprite.textAsset as SpriteAsset;
+                    if (spriteAsset != null && RecordSpriteCharacter(spriteAsset, emojiSprite, elements[sourceIndex].stringIndex, elements[sourceIndex].length, textInfo))
+                        m_TotalCharacterCount++;
+                    continue;
+                }
                 ref var info = ref textInfo.textElementInfo[m_TotalCharacterCount];
                 info.alternativeGlyph = null;
                 bool switchedFont = false;
@@ -677,7 +711,7 @@ namespace UnityEngine.TextCore.Text
                 m_IsCalculatingPreferredValues = false;
                 return m_TotalCharacterCount;
             }
-            textInfo.spriteCount = 0;
+            textInfo.spriteCount = m_TotalSpriteCount;
             int materialCount = textInfo.materialCount = m_MaterialReferenceIndexLookup.Count;
             if (materialCount > textInfo.meshInfo.Length) TextInfo.Resize(ref textInfo.meshInfo, materialCount, false);
             if (m_VertexBufferAutoSizeReduction && textInfo.textElementInfo.Length - m_TotalCharacterCount > 256)
@@ -696,9 +730,61 @@ namespace UnityEngine.TextCore.Text
                     mesh.ResizeMeshInfo(quads > 1024 ? quads + 256 : Mathf.Max(Mathf.NextPowerOfTwo(quads), 256), generationSettings.isIMGUI);
                 }
                 mesh.material = m_MaterialReferences[m].material;
-                mesh.glyphRenderMode = m_MaterialReferences[m].fontAsset.atlasRenderMode;
+                bool isSpriteMesh = m_MaterialReferences[m].spriteAsset != null;
+                mesh.applySDF = !isSpriteMesh;
+                mesh.glyphRenderMode = isSpriteMesh
+                    ? GlyphRenderMode.SMOOTH
+                    : (m_MaterialReferences[m].fontAsset != null ? m_MaterialReferences[m].fontAsset.atlasRenderMode : GlyphRenderMode.DEFAULT);
             }
             return m_TotalCharacterCount;
+        }
+
+        static Material GetOrCreateSpriteMaterial(SpriteAsset spriteAsset)
+        {
+            if (spriteAsset == null) return null;
+            if (spriteAsset.material != null) return spriteAsset.material;
+            int id = spriteAsset.GetInstanceID();
+            if (s_DefaultSpriteMaterials.TryGetValue(id, out var cached) && cached != null)
+            {
+                if (spriteAsset.spriteSheet != null && cached.GetTexture(TextShaderUtilities.ID_MainTex) != spriteAsset.spriteSheet)
+                    cached.SetTexture(TextShaderUtilities.ID_MainTex, spriteAsset.spriteSheet);
+                return cached;
+            }
+            var material = new Material(TextShaderUtilities.ShaderRef_Sprite) { hideFlags = HideFlags.HideAndDontSave };
+            if (spriteAsset.spriteSheet != null) material.SetTexture(TextShaderUtilities.ID_MainTex, spriteAsset.spriteSheet);
+            s_DefaultSpriteMaterials[id] = material;
+            return material;
+        }
+
+        bool RecordSpriteElement(SpriteAsset spriteAsset, int spriteIndex, int stringIndex, int stringLength, TextInfo textInfo)
+        {
+            if (spriteAsset == null) return false;
+            var table = spriteAsset.spriteCharacterTable;
+            if (table == null || spriteIndex < 0 || spriteIndex >= table.Count) return false;
+            return RecordSpriteCharacter(spriteAsset, table[spriteIndex], stringIndex, stringLength, textInfo);
+        }
+
+        bool RecordSpriteCharacter(SpriteAsset spriteAsset, SpriteCharacter spriteCharacter, int stringIndex, int stringLength, TextInfo textInfo)
+        {
+            if (spriteAsset == null || spriteCharacter == null || spriteCharacter.glyph == null) return false;
+            var spriteMaterial = GetOrCreateSpriteMaterial(spriteAsset);
+            if (spriteMaterial == null) return false;
+            int spriteMaterialIndex = MaterialReference.AddMaterialReference(spriteMaterial, spriteAsset, ref m_MaterialReferences, m_MaterialReferenceIndexLookup);
+            m_MaterialReferences[spriteMaterialIndex].referenceCount++;
+            m_TotalSpriteCount++;
+            ref var info = ref textInfo.textElementInfo[m_TotalCharacterCount];
+            info.alternativeGlyph = null;
+            info.elementType = TextElementType.Sprite;
+            info.textElement = spriteCharacter;
+            info.isUsingAlternateTypeface = false;
+            info.character = spriteCharacter.unicode != 0 ? spriteCharacter.unicode : 0xFFFEu;
+            info.index = stringIndex;
+            info.stringLength = stringLength;
+            info.fontAsset = m_CurrentFontAsset;
+            info.spriteAsset = spriteAsset;
+            info.material = spriteMaterial;
+            info.materialReferenceIndex = spriteMaterialIndex;
+            return true;
         }
 
         static bool IsVariationSelector(uint c) => (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xE0100 && c <= 0xE01EF);
@@ -712,7 +798,7 @@ namespace UnityEngine.TextCore.Text
             bool populateLigatures = TextGenerationSettings.fontFeatures.Contains(OTL_FeatureTag.liga);
             alternative = false;
             TextElement element = null;
-            if (generationSettings.emojiFallbackSupport && IsEmojiCandidate(unicode, next) && textSettings.emojiFallbackTextAssets != null && textSettings.emojiFallbackTextAssets.Count > 0)
+            if (textSettings != null && textSettings.enableEmojiSupport && generationSettings.emojiFallbackSupport && IsEmojiCandidate(unicode, next) && textSettings.emojiFallbackTextAssets != null && textSettings.emojiFallbackTextAssets.Count > 0)
                 element = FontAssetUtilities.GetTextElementFromTextAssets(unicode, m_CurrentFontAsset, textSettings.emojiFallbackTextAssets, true, m_FontStyleInternal, m_FontWeightInternal, out alternative, populateLigatures);
             element ??= GetTextElement(generationSettings, unicode, m_CurrentFontAsset, m_FontStyleInternal, m_FontWeightInternal, out alternative, populateLigatures);
             if (element != null) return element;
@@ -740,7 +826,8 @@ namespace UnityEngine.TextCore.Text
             return element;
         }
 
-        static bool IsEmojiCandidate(uint unicode, uint next) => false;
+        static bool IsEmojiCandidate(uint unicode, uint next) =>
+            TextGeneratorUtilities.IsEmoji(unicode) || TextGeneratorUtilities.IsEmojiPresentationForm(next);
 
         /// <summary>A character's element in a font asset or its fallbacks, then the generation font
         /// asset and its fallbacks, the settings' fallbacks and OS fallbacks, and the default font
@@ -800,11 +887,17 @@ namespace UnityEngine.TextCore.Text
             for (int i = 0; i < elements.Length && elements[i].unicode != 0; i++)
             {
                 uint unicode = elements[i].unicode;
+                m_TextElementType = TextElementType.Character;
                 if (generationSettings.richText && unicode == k_LessThan)
                 {
                     if (ValidateHtmlTag(elements, i + 1, out int endIndex, generationSettings, null, out bool threadSuccess))
                     {
                         i = endIndex;
+                        if (m_TextElementType == TextElementType.Sprite)
+                        {
+                            m_TextElementType = TextElementType.Character;
+                            m_TotalCharacterCount++;
+                        }
                         continue;
                     }
                     if (!threadSuccess) return false;

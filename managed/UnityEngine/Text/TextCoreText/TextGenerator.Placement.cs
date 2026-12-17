@@ -36,7 +36,9 @@ namespace UnityEngine.TextCore.Text
         void PlaceCharacters(TextInfo textInfo, TextGenerationSettings generationSettings, float maxVisibleDescender)
         {
             int underlineVertexIndex = m_MaterialReferences[m_Underline.materialIndex].referenceCount * 4;
-            textInfo.meshInfo[m_CurrentMaterialIndex].Clear(false);
+            for (int m = 0; m < textInfo.materialCount && m < textInfo.meshInfo.Length; m++)
+                textInfo.meshInfo[m].Clear(false);
+            int spriteCount = 0;
             var anchor = AnchorOffset(generationSettings.textAlignment, maxVisibleDescender);
             var justification = Vector3.zero;
             int wordCount = 0;
@@ -114,6 +116,11 @@ namespace UnityEngine.TextCore.Text
                     }
                     if (elements[i].elementType == TextElementType.Character)
                         TextGeneratorUtilities.FillCharacterVertexBuffers(i, generationSettings.shouldConvertToLinearSpace, generationSettings, textInfo);
+                    else if (elements[i].elementType == TextElementType.Sprite)
+                    {
+                        TextGeneratorUtilities.FillSpriteVertexBuffers(i, generationSettings.shouldConvertToLinearSpace, generationSettings, textInfo);
+                        spriteCount++;
+                    }
                 }
                 elements[i].bottomLeft += offset;
                 elements[i].topLeft += offset;
@@ -162,7 +169,7 @@ namespace UnityEngine.TextCore.Text
                 previousLine = lineNumber;
             }
             textInfo.characterCount = m_CharacterCount;
-            textInfo.spriteCount = 0;
+            textInfo.spriteCount = spriteCount;
             textInfo.lineCount = lineCount;
             textInfo.wordCount = wordCount == 0 || m_CharacterCount <= 0 ? 1 : wordCount;
         }

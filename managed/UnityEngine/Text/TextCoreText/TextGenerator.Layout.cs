@@ -37,6 +37,11 @@ namespace UnityEngine.TextCore.Text
             m_StartOfLineAscender = 0f;
             m_IsDrivenLineSpacing = false;
             m_LastBaseGlyphIndex = int.MinValue;
+            m_ColorGradientPreset = null;
+            m_ColorGradientPresetIsTinted = false;
+            m_ColorGradientStack.SetDefault(null);
+            m_TintSprite = false;
+            m_SpriteColor = new Color32(255, 255, 255, 255);
         }
 
         /// <summary>
@@ -229,6 +234,30 @@ namespace UnityEngine.TextCore.Text
                     textInfo.textElementInfo[m_CharacterCount].scale = elementScale;
                     padding = m_Padding;
                 }
+                else if (m_TextElementType == TextElementType.Sprite)
+                {
+                    m_CachedTextElement = textInfo.textElementInfo[m_CharacterCount].textElement;
+                    if (m_CachedTextElement == null || m_CachedTextElement.m_Glyph == null) continue;
+                    var spriteAsset = textInfo.textElementInfo[m_CharacterCount].spriteAsset;
+                    m_CurrentFontAsset = textInfo.textElementInfo[m_CharacterCount].fontAsset ?? generationSettings.fontAsset;
+                    m_CurrentMaterial = textInfo.textElementInfo[m_CharacterCount].material;
+                    m_CurrentMaterialIndex = textInfo.textElementInfo[m_CharacterCount].materialReferenceIndex;
+                    charCode = textInfo.textElementInfo[m_CharacterCount].character;
+                    var face = m_CurrentFontAsset.m_FaceInfo;
+                    float fontScale = (float)((double)m_CurrentFontSize / face.pointSize * face.scale);
+                    var spriteMetrics = m_CachedTextElement.m_Glyph.metrics;
+                    float spriteFaceSpan = spriteAsset != null ? spriteAsset.faceInfo.ascentLine - spriteAsset.faceInfo.descentLine : 0f;
+                    float referenceSpan = spriteFaceSpan > 0f ? spriteFaceSpan : (spriteMetrics.height > 0f ? spriteMetrics.height : face.pointSize);
+                    float fontSpan = face.ascentLine - face.descentLine;
+                    float spriteRatio = referenceSpan > 0f && fontSpan > 0f ? fontSpan / referenceSpan : 1f;
+                    elementScale = (float)((double)fontScale * spriteRatio * m_FontScaleMultiplier * m_CachedTextElement.m_Scale * m_CachedTextElement.m_Glyph.scale);
+                    elementAscender = spriteMetrics.horizontalBearingY;
+                    elementDescender = spriteMetrics.horizontalBearingY - spriteMetrics.height;
+                    baselineShift = (float)((double)face.baseline * fontScale * m_FontScaleMultiplier * face.scale);
+                    textInfo.textElementInfo[m_CharacterCount].elementType = TextElementType.Sprite;
+                    textInfo.textElementInfo[m_CharacterCount].scale = elementScale;
+                    padding = 0f;
+                }
                 float unhiddenScale = elementScale;
                 if (charCode == k_SoftHyphen || charCode == k_EndOfText) elementScale = 0f;
 
@@ -293,7 +322,7 @@ namespace UnityEngine.TextCore.Text
 
                 // Synthesized bold: SDF atlases dilate the glyph (and the quad grows by the dilation);
                 // bold advances by the asset's bold spacing.
-                bool isSdf = m_CurrentFontAsset.atlasRenderMode != GlyphRenderMode.SMOOTH && m_CurrentFontAsset.atlasRenderMode != GlyphRenderMode.COLOR;
+                bool isSdf = m_TextElementType == TextElementType.Character && m_CurrentFontAsset.atlasRenderMode != GlyphRenderMode.SMOOTH && m_CurrentFontAsset.atlasRenderMode != GlyphRenderMode.COLOR;
                 float stylePadding;
                 float boldSpacing;
                 bool isSynthesizedBold = m_TextElementType == TextElementType.Character && !isUsingAlternateTypeface && (info.style & FontStyles.Bold) == FontStyles.Bold;
@@ -546,6 +575,7 @@ namespace UnityEngine.TextCore.Text
                     else
                     {
                         if (m_TextElementType == TextElementType.Character) SaveGlyphVertexInfo(padding, stylePadding, m_HtmlColor, generationSettings, textInfo);
+                        else if (m_TextElementType == TextElementType.Sprite) SaveSpriteVertexInfo(m_HtmlColor, generationSettings, textInfo);
                         if (isFirstVisibleOfLinePending)
                         {
                             isFirstVisibleOfLinePending = false;
@@ -890,10 +920,19 @@ namespace UnityEngine.TextCore.Text
             vertexColor.a = m_FontColor32.a < vertexColor.a ? m_FontColor32.a : vertexColor.a;
             bool isColorAtlas = ((int)m_CurrentFontAsset.m_AtlasRenderMode & 0x10000) == 0x10000;
             if (isColorAtlas) vertexColor = new Color32(255, 255, 255, vertexColor.a);
-            info.vertexBottomLeft.color = vertexColor;
-            info.vertexTopLeft.color = vertexColor;
-            info.vertexTopRight.color = vertexColor;
-            info.vertexBottomRight.color = vertexColor;
+            if (m_ColorGradientPreset != null)
+            {
+                ApplyColorGradient(m_ColorGradientPreset, vertexColor,
+                    out info.vertexBottomLeft.color, out info.vertexTopLeft.color,
+                    out info.vertexTopRight.color, out info.vertexBottomRight.color);
+            }
+            else
+            {
+                info.vertexBottomLeft.color = vertexColor;
+                info.vertexTopLeft.color = vertexColor;
+                info.vertexTopRight.color = vertexColor;
+                info.vertexBottomRight.color = vertexColor;
+            }
             var rect = info.alternativeGlyph?.glyphRect ?? m_CachedTextElement.m_Glyph.glyphRect;
             float width = m_CurrentFontAsset.atlasWidth;
             float height = m_CurrentFontAsset.atlasHeight;
@@ -906,6 +945,75 @@ namespace UnityEngine.TextCore.Text
             info.vertexTopLeft.uv = new Vector4(left, top, 0f, 0f);
             info.vertexTopRight.uv = new Vector4(right, top, 0f, 0f);
             info.vertexBottomRight.uv = new Vector4(right, bottom, 0f, 0f);
+        }
+
+        static void ApplyColorGradient(TextColorGradient preset, Color32 baseColor, out Color32 bottomLeft, out Color32 topLeft, out Color32 topRight, out Color32 bottomRight)
+        {
+            Color32 tl = preset.topLeft;
+            Color32 tr = preset.topRight;
+            Color32 bl = preset.bottomLeft;
+            Color32 br = preset.bottomRight;
+            switch (preset.colorMode)
+            {
+                case ColorGradientMode.Single:
+                    tr = bl = br = tl;
+                    break;
+                case ColorGradientMode.HorizontalGradient:
+                    bl = tl;
+                    br = tr;
+                    break;
+                case ColorGradientMode.VerticalGradient:
+                    tr = tl;
+                    br = bl;
+                    break;
+            }
+            bottomLeft = ColorUtilities.MultiplyColors(baseColor, bl);
+            topLeft = ColorUtilities.MultiplyColors(baseColor, tl);
+            topRight = ColorUtilities.MultiplyColors(baseColor, tr);
+            bottomRight = ColorUtilities.MultiplyColors(baseColor, br);
+        }
+
+        /// <summary>A visible sprite element's vertices before placement: quad, tint color and atlas UVs.</summary>
+        void SaveSpriteVertexInfo(Color32 vertexColor, TextGenerationSettings generationSettings, TextInfo textInfo)
+        {
+            ref var info = ref textInfo.textElementInfo[m_CharacterCount];
+            info.vertexBottomLeft.position = info.bottomLeft;
+            info.vertexTopLeft.position = info.topLeft;
+            info.vertexTopRight.position = info.topRight;
+            info.vertexBottomRight.position = info.bottomRight;
+
+            Color32 spriteColor = m_TintSprite ? ColorUtilities.MultiplyColors(m_SpriteColor, vertexColor) : m_SpriteColor;
+            spriteColor.a = m_FontColor32.a < spriteColor.a ? m_FontColor32.a : spriteColor.a;
+            if (m_TintSprite && m_ColorGradientPreset != null)
+            {
+                ApplyColorGradient(m_ColorGradientPreset, spriteColor,
+                    out info.vertexBottomLeft.color, out info.vertexTopLeft.color,
+                    out info.vertexTopRight.color, out info.vertexBottomRight.color);
+            }
+            else
+            {
+                info.vertexBottomLeft.color = spriteColor;
+                info.vertexTopLeft.color = spriteColor;
+                info.vertexTopRight.color = spriteColor;
+                info.vertexBottomRight.color = spriteColor;
+            }
+
+            var spriteAsset = info.spriteAsset;
+            var rect = m_CachedTextElement.m_Glyph.glyphRect;
+            float width = spriteAsset != null && spriteAsset.spriteSheet != null ? spriteAsset.spriteSheet.width : (spriteAsset != null && spriteAsset.width > 0f ? spriteAsset.width : 1f);
+            float height = spriteAsset != null && spriteAsset.spriteSheet != null ? spriteAsset.spriteSheet.height : (spriteAsset != null && spriteAsset.height > 0f ? spriteAsset.height : 1f);
+            float left = rect.x / width;
+            float bottom = rect.y / height;
+            float top = (rect.y + rect.height) / height;
+            float right = (rect.x + rect.width) / width;
+            info.vertexBottomLeft.uv = new Vector4(left, bottom, 0f, 0f);
+            info.vertexTopLeft.uv = new Vector4(left, top, 0f, 0f);
+            info.vertexTopRight.uv = new Vector4(right, top, 0f, 0f);
+            info.vertexBottomRight.uv = new Vector4(right, bottom, 0f, 0f);
+            info.vertexBottomLeft.uv2 = Vector2.zero;
+            info.vertexTopLeft.uv2 = Vector2.zero;
+            info.vertexTopRight.uv2 = Vector2.zero;
+            info.vertexBottomRight.uv2 = Vector2.zero;
         }
     }
 }
