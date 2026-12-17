@@ -9,7 +9,13 @@ namespace Unbound.ApiTools.Tests;
 
 public class InternalTypeAmbiguityTests
 {
-    static CompileRequest CreateRequest(string root, string engineAsmName, string engineSource, string externalSource, string consumerSource)
+    static CompileRequest CreateRequest(
+        string root,
+        string engineAsmName,
+        string engineSource,
+        string externalSource,
+        string consumerSource,
+        string consumerAsmName = "ConsumerPkg")
     {
         File.WriteAllText(Path.Combine(root, "Engine.cs"), engineSource);
         File.WriteAllText(Path.Combine(root, "External.cs"), externalSource);
@@ -25,7 +31,7 @@ public class InternalTypeAmbiguityTests
         request.Assemblies.Add(new AssemblySpec { Name = "ExternalLib", Sources = { Path.Combine(root, "External.cs") } });
         request.Assemblies.Add(new AssemblySpec
         {
-            Name = "ConsumerPkg",
+            Name = consumerAsmName,
             Sources = { Path.Combine(root, "Consumer.cs") },
             References = { engineAsmName, "ExternalLib" },
         });
@@ -33,7 +39,7 @@ public class InternalTypeAmbiguityTests
     }
 
     [Fact]
-    public void InternalEngineTypeCollisionResolvesToUniquePublicType()
+    public void InternalEngineTypeCollisionResolvesNestedGenericsAndDeclarationPlusBodyPasses()
     {
         var root = TestAssemblies.TempDir();
         try
@@ -44,20 +50,26 @@ namespace UnityEditor
 {
     internal class RecordInfo { }
     internal class Wrapper<T> { }
+    internal class @event { }
 }";
             const string external = @"
-namespace External.Model
+namespace External.@event
 {
     public class RecordInfo { public string Tag => ""external""; }
     public class Wrapper<T> { public T Value; }
 }";
             const string consumer = @"
 using UnityEditor;
-using External.Model;
+using External.@event;
 public static class UseRecords
 {
-    public static string Read(RecordInfo info) => info.Tag;
-    public static int Unwrap(Wrapper<int> box) => box.Value;
+    // Both outer generic type and inner type argument collide with internal engine types,
+    // and both declaration and method body reference ambiguous types across emit stages.
+    public static string ReadNested(Wrapper<RecordInfo> box)
+    {
+        RecordInfo created = new RecordInfo();
+        return (box.Value ?? created).Tag;
+    }
 }";
             var results = new CompilerService().Compile(CreateRequest(root, "UnityEditor", engine, external, consumer)).Assemblies;
             var pkg = results.Single(a => a.Name == "ConsumerPkg");
@@ -70,12 +82,10 @@ public static class UseRecords
                 var extAsm = alc.LoadFromAssemblyPath(results.Single(a => a.Name == "ExternalLib").Dll!);
                 var pkgAsm = alc.LoadFromAssemblyPath(pkg.Dll!);
                 var useType = pkgAsm.GetType("UseRecords")!;
-                var record = Activator.CreateInstance(extAsm.GetType("External.Model.RecordInfo")!)!;
-                Assert.Equal("external", useType.GetMethod("Read")!.Invoke(null, new[] { record }));
-                var boxType = extAsm.GetType("External.Model.Wrapper`1")!.MakeGenericType(typeof(int));
+                var recordType = extAsm.GetType("External.event.RecordInfo")!;
+                var boxType = extAsm.GetType("External.event.Wrapper`1")!.MakeGenericType(recordType);
                 var box = Activator.CreateInstance(boxType)!;
-                boxType.GetField("Value")!.SetValue(box, 42);
-                Assert.Equal(42, useType.GetMethod("Unwrap")!.Invoke(null, new[] { box }));
+                Assert.Equal("external", useType.GetMethod("ReadNested")!.Invoke(null, new[] { box }));
             }
             finally { alc.Unload(); }
         }
@@ -139,6 +149,37 @@ public static class UseHidden
 }";
             var results = new CompilerService().Compile(CreateRequest(root, "OtherLib", nonEngine, external, consumer)).Assemblies;
             var pkg = results.Single(a => a.Name == "ConsumerPkg");
+            Assert.Equal("failed", pkg.Status);
+            Assert.Contains(pkg.Errors, e => e.Id == "CS0104");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void SelfAssemblyNamedUnityEngineDoesNotDiscardOwnInternalType()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            const string engine = @"namespace UnityEngine { public class Placeholder { } }";
+            const string external = @"namespace External.Model { public class OwnType { } }";
+            const string consumer = @"
+using UnityEngine.CustomPkg;
+using External.Model;
+namespace UnityEngine.CustomPkg
+{
+    internal class OwnType { }
+}
+namespace ConsumerNs
+{
+    public static class UseOwn
+    {
+        public static void Take(OwnType value) { }
+    }
+}";
+            var results = new CompilerService().Compile(
+                CreateRequest(root, "UnityEngine", engine, external, consumer, consumerAsmName: "UnityEngine.CustomPkg")).Assemblies;
+            var pkg = results.Single(a => a.Name == "UnityEngine.CustomPkg");
             Assert.Equal("failed", pkg.Status);
             Assert.Contains(pkg.Errors, e => e.Id == "CS0104");
         }

@@ -948,15 +948,26 @@ public sealed partial class CompilerService
                     emittedCompilation = updated;
                     emit = Emit(emittedCompilation, out failedStage);
                 }
-                if ((emit == null || !emit.Success)
-                    && InternalTypeAmbiguity.Resolve(emittedCompilation, failedStage ?? emit!.Diagnostics) is { } disambiguated)
+                if (emit == null || !emit.Success)
                 {
-                    var retryEmit = Emit(disambiguated, out var retryFailedStage);
-                    if (retryEmit != null && retryEmit.Success)
+                    var candidate = emittedCompilation;
+                    var candidateDiags = failedStage ?? emit!.Diagnostics;
+                    // Declaration-stage failures stop before method bodies are bound, so allow up
+                    // to 3 passes to disambiguate declarations first and method bodies second.
+                    for (int pass = 0; pass < 3; pass++)
                     {
-                        emittedCompilation = disambiguated;
-                        emit = retryEmit;
-                        failedStage = retryFailedStage;
+                        var disambiguated = InternalTypeAmbiguity.Resolve(candidate, candidateDiags);
+                        if (disambiguated == null) break;
+                        var retryEmit = Emit(disambiguated, out var retryFailedStage);
+                        if (retryEmit != null && retryEmit.Success)
+                        {
+                            emittedCompilation = disambiguated;
+                            emit = retryEmit;
+                            failedStage = retryFailedStage;
+                            break;
+                        }
+                        candidate = disambiguated;
+                        candidateDiags = retryFailedStage ?? retryEmit!.Diagnostics;
                     }
                 }
                 foreach (var option in commandLine.Ignored)

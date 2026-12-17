@@ -495,6 +495,14 @@ namespace UnityEngine.Tests
                 @"C:\proj\Assets\sentinel.cs",
                 @"C:\proj\Library\Unbound",
                 '\\', '/', StringComparison.OrdinalIgnoreCase));
+            Assert.False(ConsoleLogPath.Inside(
+                @"C:\proj\Editor.log",
+                "",
+                '\\', '/', StringComparison.OrdinalIgnoreCase));
+            Assert.False(ConsoleLogPath.Inside(
+                "/tmp/Editor.log",
+                "",
+                '/', '/', StringComparison.Ordinal));
 
             Assert.Equal(
                 new[] { "proj", "Library", "Unbound", "Editor.log" },
@@ -502,6 +510,22 @@ namespace UnityEngine.Tests
             Assert.Equal(
                 new[] { "proj", @"Library\Unbound", "Editor.log" },
                 ConsoleLogPath.SplitPathSegments(@"proj/Library\Unbound/Editor.log", '/', '/'));
+
+            // Root-relative and drive-relative Windows paths preserve `..` segments for symlink resolution.
+            Assert.Equal(
+                @"C:\proj\Library\Unbound\link\..\Editor.log",
+                ConsoleLogPath.QualifyRelativePath(@"\proj/Library/Unbound/link/../Editor.log", @"C:\work", isWindows: true, _ => @"C:\work"));
+            Assert.Equal(
+                @"D:\active\link\..\Editor.log",
+                ConsoleLogPath.QualifyRelativePath(@"D:link/../Editor.log", @"C:\work", isWindows: true, d => d == "D:" ? @"D:\active" : @"C:\work"));
+            Assert.Equal(
+                @"\\server\share\Library\Unbound\Editor.log",
+                ConsoleLogPath.QualifyRelativePath(@"\\server\share/Library/Unbound/Editor.log", @"C:\work", isWindows: true, _ => @"C:\work"));
+
+            // Unix root-relative and relative paths.
+            Assert.Equal(
+                "/work/link/../Editor.log",
+                ConsoleLogPath.QualifyRelativePath("link/../Editor.log", "/work", isWindows: false, _ => "/work"));
         }
 
         public void Dispose()

@@ -392,8 +392,13 @@ fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        // On Windows, `is_symlink()` is true for both symbolic links and directory junctions
+        // (name-surrogate reparse points) and false for non-surrogate cloud/OneDrive directories
+        // (`is_dir() == true`). Guarding with `!is_dir()` ensures real OneDrive folders are still
+        // emptied while symlinks and junctions are never descended into.
         meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (!meta.file_type().is_dir()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     }
     #[cfg(not(windows))]
     {
@@ -429,84 +434,38 @@ fn is_transient_windows_remove_error(err: &std::io::Error) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+fn remove_with_retry(
+    path: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
     let mut attempt = 0;
     loop {
-        match std::fs::remove_file(path) {
+        let err = match remove(path) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    clear_readonly_if_real(path);
-                    match std::fs::remove_file(path) {
-                        Ok(()) => return Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(e)
-                            if is_transient_windows_remove_error(&e)
-                                && attempt < BACKOFF_MS.len() =>
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                BACKOFF_MS[attempt],
-                            ));
-                            attempt += 1;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                clear_readonly_if_real(path);
+                match remove(path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => e,
                 }
-                if is_transient_windows_remove_error(&err) && attempt < BACKOFF_MS.len() {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(err);
             }
+            Err(err) => err,
+        };
+        if is_transient_windows_remove_error(&err) && attempt < BACKOFF_MS.len() {
+            std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+            attempt += 1;
+            continue;
         }
-    }
-}
-
-#[cfg(any(windows, test))]
-fn remove_dir_clearing_readonly(path: &Path) -> std::io::Result<()> {
-    const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
-    let mut attempt = 0;
-    loop {
-        match std::fs::remove_dir(path) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    clear_readonly_if_real(path);
-                    match std::fs::remove_dir(path) {
-                        Ok(()) => return Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(e)
-                            if is_transient_windows_remove_error(&e)
-                                && attempt < BACKOFF_MS.len() =>
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                BACKOFF_MS[attempt],
-                            ));
-                            attempt += 1;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if is_transient_windows_remove_error(&err) && attempt < BACKOFF_MS.len() {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(err);
-            }
-        }
+        return Err(err);
     }
 }
 
 /// Removes one entry inside `ProjectView` without ever descending into a symbolic link or Windows
 /// directory junction. Handles nested junctions inside real folders (such as `Packages/`),
-/// read-only files/directories, and transient Windows file-removal delays.
+/// read-only files/directories, OneDrive cloud folders, and transient Windows file-removal delays.
 #[cfg(any(windows, test))]
 fn remove_view_entry(path: &Path) -> std::io::Result<()> {
     let meta = match std::fs::symlink_metadata(path) {
@@ -517,28 +476,23 @@ fn remove_view_entry(path: &Path) -> std::io::Result<()> {
     if is_link_or_reparse_point(&meta) {
         // A symlink or directory junction is unlinked directly so its target is never modified.
         #[cfg(windows)]
-        let try_dir_first = {
+        {
             use std::os::windows::fs::MetadataExt;
             const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-            (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
-        };
-        #[cfg(not(windows))]
-        let try_dir_first = false;
-
-        if try_dir_first {
-            return remove_dir_clearing_readonly(path)
-                .or_else(|_| remove_file_clearing_readonly(path));
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return remove_with_retry(path, |p| std::fs::remove_dir(p));
+            }
         }
-        return remove_file_clearing_readonly(path).or_else(|_| remove_dir_clearing_readonly(path));
+        return remove_with_retry(path, |p| std::fs::remove_file(p));
     }
     if meta.file_type().is_dir() {
         clear_readonly_if_real(path);
         for entry in std::fs::read_dir(path)? {
             remove_view_entry(&entry?.path())?;
         }
-        return remove_dir_clearing_readonly(path);
+        return remove_with_retry(path, |p| std::fs::remove_dir(p));
     }
-    remove_file_clearing_readonly(path)
+    remove_with_retry(path, |p| std::fs::remove_file(p))
 }
 
 #[cfg(any(windows, test))]
@@ -599,6 +553,18 @@ fn link_dir_with_fallback(
 }
 
 #[cfg(any(windows, test))]
+fn mirror_file_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // Copy read-only source files instead of hard-linking so clearing `ProjectView` never mutates
+    // the read-only attribute on authored or VCS-managed source files.
+    if std::fs::metadata(src).is_ok_and(|m| m.permissions().readonly()) {
+        std::fs::copy(src, dst)?;
+        clear_readonly_if_real(dst);
+        return Ok(());
+    }
+    std::fs::hard_link(src, dst).or_else(|_| std::fs::copy(src, dst).map(|_| ()))
+}
+
+#[cfg(any(windows, test))]
 fn link_file_with_fallback(
     target: &Path,
     at: &Path,
@@ -608,7 +574,7 @@ fn link_file_with_fallback(
         return Ok(());
     }
     remove_unusable_entry(at);
-    std::fs::hard_link(target, at).or_else(|_| std::fs::copy(target, at).map(|_| ()))
+    mirror_file_entry(target, at)
 }
 
 /// Windows: a symbolic link where the account may make one (Developer Mode or elevation), else a
@@ -691,16 +657,14 @@ fn mirror_dir_hardlink_inner(
                 match std::fs::metadata(&src) {
                     Ok(meta) if meta.is_dir() => mirror_dir_hardlink_inner(&src, &dst, visited)?,
                     Ok(meta) if meta.is_file() => {
-                        std::fs::hard_link(&src, &dst)
-                            .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+                        mirror_file_entry(&src, &dst)?;
                     }
                     _ => {}
                 }
             } else if file_type.is_dir() {
                 mirror_dir_hardlink_inner(&src, &dst, visited)?;
             } else {
-                std::fs::hard_link(&src, &dst)
-                    .or_else(|_| std::fs::copy(&src, &dst).map(|_| ()))?;
+                mirror_file_entry(&src, &dst)?;
             }
         }
         Ok(())
@@ -1334,6 +1298,28 @@ mod tests {
             "package"
         );
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "file");
+
+        // Mirroring a read-only source file and clearing the view must keep the source read-only.
+        let ro_source_dir = base.join("ro_source");
+        std::fs::create_dir_all(&ro_source_dir).unwrap();
+        let ro_source_file = ro_source_dir.join("authored.txt");
+        std::fs::write(&ro_source_file, "authored").unwrap();
+        let mut src_perms = std::fs::metadata(&ro_source_file).unwrap().permissions();
+        src_perms.set_readonly(true);
+        std::fs::set_permissions(&ro_source_file, src_perms).unwrap();
+
+        mirror_dir_hardlink(&ro_source_dir, &view.join("Assets")).unwrap();
+        clear_entries(&view).unwrap();
+        assert!(
+            std::fs::metadata(&ro_source_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "clearing a mirrored view must not mutate read-only source file permissions"
+        );
+        let mut restore = std::fs::metadata(&ro_source_file).unwrap().permissions();
+        restore.set_readonly(false);
+        std::fs::set_permissions(&ro_source_file, restore).unwrap();
 
         std::fs::remove_dir_all(&base).unwrap();
     }
