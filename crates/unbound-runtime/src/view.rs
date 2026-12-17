@@ -146,20 +146,29 @@ pub fn build(project: &Project) -> Result<PathBuf> {
     let data = project.unbound_dir();
     let canonical_data = unbound_project::canonical(&data).ok();
     let canonical_project_library = unbound_project::canonical(&project.root.join("Library")).ok();
+    let canonical_project_packages =
+        unbound_project::canonical(&project.root.join("Packages")).ok();
     for entry in std::fs::read_dir(&project.root)?.flatten() {
         let name = entry.file_name();
         let entry_path = entry.path();
         let entry_canonical = unbound_project::canonical(&entry_path).ok();
+        let reserved_name = if cfg!(windows) {
+            let text = name.to_string_lossy();
+            text.eq_ignore_ascii_case("Packages")
+                || text.eq_ignore_ascii_case("Library")
+                || text.eq_ignore_ascii_case(unbound_project::FORMER_UNBOUND_DIR)
+        } else {
+            name == "Packages" || name == "Library" || name == unbound_project::FORMER_UNBOUND_DIR
+        };
         // Unbound's own directory (current or former) is no part of the project the game sees,
-        // nor Unity's Library/ (matched canonically too so a case-variant `library/` on a
-        // case-insensitive volume is never linked into a loop).
-        if name == "Packages"
-            || name == "Library"
-            || name == unbound_project::FORMER_UNBOUND_DIR
+        // nor Unity's Library/ or Packages/ (matched canonically too so a case-variant folder on
+        // a case-insensitive volume is never linked into a loop or collision).
+        if reserved_name
             || entry_path == data
             || (entry_canonical.is_some()
                 && (entry_canonical == canonical_data
-                    || entry_canonical == canonical_project_library))
+                    || entry_canonical == canonical_project_library
+                    || entry_canonical == canonical_project_packages))
         {
             continue;
         }
@@ -377,24 +386,175 @@ fn clear(view: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(view)
 }
 
+#[cfg(any(windows, test))]
+fn is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn clear_readonly_if_real(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !is_link_or_reparse_point(&meta)
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_transient_windows_remove_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_DIR_NOT_EMPTY (145)
+        matches!(err.raw_os_error(), Some(5 | 32 | 145))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    clear_readonly_if_real(path);
+                    match std::fs::remove_file(path) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(e)
+                            if is_transient_windows_remove_error(&e)
+                                && attempt < BACKOFF_MS.len() =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                BACKOFF_MS[attempt],
+                            ));
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if is_transient_windows_remove_error(&err) && attempt < BACKOFF_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_dir_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    clear_readonly_if_real(path);
+                    match std::fs::remove_dir(path) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                        Err(e)
+                            if is_transient_windows_remove_error(&e)
+                                && attempt < BACKOFF_MS.len() =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                BACKOFF_MS[attempt],
+                            ));
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if is_transient_windows_remove_error(&err) && attempt < BACKOFF_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Removes one entry inside `ProjectView` without ever descending into a symbolic link or Windows
+/// directory junction. Handles nested junctions inside real folders (such as `Packages/`),
+/// read-only files/directories, and transient Windows file-removal delays.
+#[cfg(any(windows, test))]
+fn remove_view_entry(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if is_link_or_reparse_point(&meta) {
+        // A symlink or directory junction is unlinked directly so its target is never modified.
+        #[cfg(windows)]
+        let try_dir_first = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+            (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+        };
+        #[cfg(not(windows))]
+        let try_dir_first = false;
+
+        if try_dir_first {
+            return remove_dir_clearing_readonly(path)
+                .or_else(|_| remove_file_clearing_readonly(path));
+        }
+        return remove_file_clearing_readonly(path).or_else(|_| remove_dir_clearing_readonly(path));
+    }
+    if meta.file_type().is_dir() {
+        clear_readonly_if_real(path);
+        for entry in std::fs::read_dir(path)? {
+            remove_view_entry(&entry?.path())?;
+        }
+        return remove_dir_clearing_readonly(path);
+    }
+    remove_file_clearing_readonly(path)
+}
+
+#[cfg(any(windows, test))]
+fn clear_entries(view: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(view)? {
+        remove_view_entry(&entry?.path())?;
+    }
+    Ok(())
+}
+
 /// Windows: the view's entries, not the folder itself, which is the game's working directory when
 /// it restarts (Windows does not remove a process's working directory). A link (junction or
 /// symbolic link) is removed as a link, its target left alone.
 #[cfg(windows)]
 fn clear(view: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(view)? {
-        let path = entry?.path();
-        let kind = std::fs::symlink_metadata(&path)?.file_type();
-        if kind.is_dir() {
-            // A real folder (Temp/ the game wrote): its contents go too.
-            std::fs::remove_dir_all(&path)?;
-        } else if kind.is_symlink() || std::fs::remove_file(&path).is_err() {
-            // A directory link (junction or symbolic) is removed as a directory, without its
-            // contents; a file link as a file.
-            std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path))?;
-        }
-    }
-    Ok(())
+    clear_entries(view)
 }
 
 #[cfg(unix)]
@@ -480,9 +640,11 @@ fn link(target: &Path, at: &Path) -> Result<()> {
                     }
                 };
                 let quote = |text: &str| format!("\"{}\"", text.replace('"', ""));
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let cmdline = format!("/C mklink /J {} {}", quote(&plain(dst)), quote(&plain(src)));
                 let status = std::process::Command::new("cmd")
                     .raw_arg(&cmdline)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()?;
@@ -1130,6 +1292,48 @@ mod tests {
                 .join("Packages/com.example.tool@1.2.3/marker.txt")
                 .is_file()
         );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn clear_entries_removes_readonly_trees_and_preserves_link_targets() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-view-clear-entries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside_dir = base.join("outside_pkg");
+        let outside_file = base.join("outside.txt");
+        let view = base.join("ProjectView");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("keep.txt"), "package").unwrap();
+        std::fs::write(&outside_file, "file").unwrap();
+
+        let nested = view.join("Packages/nested_dir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ro_file = nested.join("readonly.dat");
+        std::fs::write(&ro_file, "locked").unwrap();
+        let mut file_perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, file_perms).unwrap();
+
+        let mut dir_perms = std::fs::metadata(&nested).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        std::fs::set_permissions(&nested, dir_perms).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, view.join("Packages/linked_pkg")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, view.join("linked_file")).unwrap();
+        }
+
+        clear_entries(&view).unwrap();
+        assert!(view.is_dir(), "view root itself must remain intact");
+        assert_eq!(std::fs::read_dir(&view).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(outside_dir.join("keep.txt")).unwrap(),
+            "package"
+        );
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "file");
 
         std::fs::remove_dir_all(&base).unwrap();
     }
