@@ -783,7 +783,7 @@ namespace UnityEngine
                 return;
             }
 
-            if (m_Count / ribbons < minParticles) return;
+            if (attach ? m_Count < 1 : m_Count / ribbons < 2) return;
             for (int offset = 0; offset < Mathf.Min(ribbons, m_Count); offset++)
             {
                 int group = (m_Count - 1 - offset) % ribbons;

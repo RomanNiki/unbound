@@ -922,7 +922,7 @@ namespace UnityEngine.TextCore.Text
             if (isColorAtlas) vertexColor = new Color32(255, 255, 255, vertexColor.a);
             if (m_ColorGradientPreset != null)
             {
-                ApplyColorGradient(m_ColorGradientPreset, vertexColor,
+                ApplyColorGradient(m_ColorGradientPreset, vertexColor, m_ColorGradientPresetIsTinted,
                     out info.vertexBottomLeft.color, out info.vertexTopLeft.color,
                     out info.vertexTopRight.color, out info.vertexBottomRight.color);
             }
@@ -947,7 +947,12 @@ namespace UnityEngine.TextCore.Text
             info.vertexBottomRight.uv = new Vector4(right, bottom, 0f, 0f);
         }
 
-        static void ApplyColorGradient(TextColorGradient preset, Color32 baseColor, out Color32 bottomLeft, out Color32 topLeft, out Color32 topRight, out Color32 bottomRight)
+        static Color32 ApplyGradientCorner(Color32 baseColor, Color32 corner, bool tint) =>
+            tint
+                ? ColorUtilities.MultiplyColors(baseColor, corner)
+                : new Color32(corner.r, corner.g, corner.b, (byte)((baseColor.a * corner.a) / 255));
+
+        static void ApplyColorGradient(TextColorGradient preset, Color32 baseColor, bool tint, out Color32 bottomLeft, out Color32 topLeft, out Color32 topRight, out Color32 bottomRight)
         {
             Color32 tl = preset.topLeft;
             Color32 tr = preset.topRight;
@@ -967,10 +972,10 @@ namespace UnityEngine.TextCore.Text
                     br = bl;
                     break;
             }
-            bottomLeft = ColorUtilities.MultiplyColors(baseColor, bl);
-            topLeft = ColorUtilities.MultiplyColors(baseColor, tl);
-            topRight = ColorUtilities.MultiplyColors(baseColor, tr);
-            bottomRight = ColorUtilities.MultiplyColors(baseColor, br);
+            bottomLeft = ApplyGradientCorner(baseColor, bl, tint);
+            topLeft = ApplyGradientCorner(baseColor, tl, tint);
+            topRight = ApplyGradientCorner(baseColor, tr, tint);
+            bottomRight = ApplyGradientCorner(baseColor, br, tint);
         }
 
         /// <summary>A visible sprite element's vertices before placement: quad, tint color and atlas UVs.</summary>
@@ -986,7 +991,7 @@ namespace UnityEngine.TextCore.Text
             spriteColor.a = m_FontColor32.a < spriteColor.a ? m_FontColor32.a : spriteColor.a;
             if (m_TintSprite && m_ColorGradientPreset != null)
             {
-                ApplyColorGradient(m_ColorGradientPreset, spriteColor,
+                ApplyColorGradient(m_ColorGradientPreset, spriteColor, m_ColorGradientPresetIsTinted,
                     out info.vertexBottomLeft.color, out info.vertexTopLeft.color,
                     out info.vertexTopRight.color, out info.vertexBottomRight.color);
             }
@@ -997,11 +1002,18 @@ namespace UnityEngine.TextCore.Text
                 info.vertexTopRight.color = spriteColor;
                 info.vertexBottomRight.color = spriteColor;
             }
+            // Reset per-sprite tag state so subsequent emoji sprites do not inherit a prior <sprite> tag's tint/color.
+            m_TintSprite = false;
+            m_SpriteColor = new Color32(255, 255, 255, 255);
 
             var spriteAsset = info.spriteAsset;
             var rect = m_CachedTextElement.m_Glyph.glyphRect;
-            float width = spriteAsset != null && spriteAsset.spriteSheet != null ? spriteAsset.spriteSheet.width : (spriteAsset != null && spriteAsset.width > 0f ? spriteAsset.width : 1f);
-            float height = spriteAsset != null && spriteAsset.spriteSheet != null ? spriteAsset.spriteSheet.height : (spriteAsset != null && spriteAsset.height > 0f ? spriteAsset.height : 1f);
+            float width = spriteAsset != null && spriteAsset.spriteSheet != null && spriteAsset.spriteSheet.width > 0
+                ? spriteAsset.spriteSheet.width
+                : (spriteAsset != null && spriteAsset.width > 0f ? spriteAsset.width : 1f);
+            float height = spriteAsset != null && spriteAsset.spriteSheet != null && spriteAsset.spriteSheet.height > 0
+                ? spriteAsset.spriteSheet.height
+                : (spriteAsset != null && spriteAsset.height > 0f ? spriteAsset.height : 1f);
             float left = rect.x / width;
             float bottom = rect.y / height;
             float top = (rect.y + rect.height) / height;

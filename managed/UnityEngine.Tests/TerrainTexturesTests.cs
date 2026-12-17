@@ -376,6 +376,28 @@ namespace UnityEngine.Tests
                 var alpha = td.GetAlphamaps(1, 1, 2, 2);
                 Assert.InRange(alpha[0, 0, 0], 64f / 255f - 1e-3f, 64f / 255f + 1e-3f);
                 Assert.InRange(alpha[0, 0, 1], 191f / 255f - 1e-3f, 191f / 255f + 1e-3f);
+
+                // Mixed delayed + immediate DirtyHeightmapRegion syncs the union of pending and immediate regions.
+                var hmTex = td.heightmapTexture;
+                TerrainData.s_TestReadbackOverride = (rt, rect, asFloat) =>
+                {
+                    if (!ReferenceEquals(rt, hmTex)) return null;
+                    int pixels = rect.width * rect.height;
+                    var buf = new byte[pixels * 16];
+                    bool split = rt.graphicsFormat == GraphicsFormat.R8G8_UNorm;
+                    for (int i = 0; i < pixels; i++)
+                    {
+                        float r = split ? (8192 & 0xFF) / 255f : 8192f / 65535f;
+                        float g = split ? ((8192 >> 8) & 0xFF) / 255f : 0f;
+                        Buffer.BlockCopy(BitConverter.GetBytes(r), 0, buf, i * 16, 4);
+                        Buffer.BlockCopy(BitConverter.GetBytes(g), 0, buf, i * 16 + 4, 4);
+                    }
+                    return buf;
+                };
+                td.DirtyHeightmapRegion(new RectInt(0, 0, 1, 1), TerrainHeightmapSyncControl.None);
+                td.DirtyHeightmapRegion(new RectInt(10, 10, 1, 1), TerrainHeightmapSyncControl.HeightAndLod);
+                Assert.InRange(td.GetHeights(0, 0, 1, 1)[0, 0], 0.249f, 0.251f);
+                Assert.InRange(td.GetHeights(10, 10, 1, 1)[0, 0], 0.249f, 0.251f);
             }
             finally
             {

@@ -198,6 +198,15 @@ namespace Unbound.Tests
             // After </gradient>, 'B' reverts to white.
             Assert.Equal(new Color32(255, 255, 255, 255), v[4].color);
             Assert.Equal(new Color32(255, 255, 255, 255), v[5].color);
+
+            // Control: under non-white <color>, untinted <gradient> preserves preset RGB while tint=1 multiplies.
+            var untintedInfo = new TextInfo();
+            gen.GenerateText(MakeSettings(font, settingsObj, "<color=#ff0000><gradient=\"FourCorner\">A</gradient></color>"), untintedInfo);
+            Assert.Equal(new Color32(0, 255, 0, 255), untintedInfo.meshInfo[0].vertexData[2].color);
+
+            var tintedInfo = new TextInfo();
+            gen.GenerateText(MakeSettings(font, settingsObj, "<color=#ff0000><gradient=\"FourCorner\" tint=1>A</gradient></color>"), tintedInfo);
+            Assert.Equal(new Color32(0, 0, 0, 255), tintedInfo.meshInfo[0].vertexData[2].color);
         }
 
         [Fact]

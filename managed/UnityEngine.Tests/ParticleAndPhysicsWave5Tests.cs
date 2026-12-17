@@ -293,6 +293,15 @@ namespace UnityEngine.Tests
                 Assert.Equal(3, rendered[1].Points.Count);
                 Assert.Equal(new Vector3(10f, 0f, 0f), rendered[0].Points[0]);
                 Assert.Equal(new Vector3(10f, 0f, 0f), rendered[1].Points[0]);
+
+                // Single particle with attachRibbonsToTransform = true and ribbonCount > m_Count still emits an attached ribbon.
+                trails.splitSubEmitterRibbons = false;
+                trails.ribbonCount = 2;
+                child.SetParticles(p, 1);
+                child.RenderTrails(rendered);
+                Assert.Single(rendered);
+                Assert.Equal(2, rendered[0].Points.Count);
+                Assert.Equal(new Vector3(10f, 0f, 0f), rendered[0].Points[0]);
             }
             finally
             {
