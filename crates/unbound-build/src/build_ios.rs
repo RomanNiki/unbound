@@ -6832,7 +6832,9 @@ fn extract_di_bound_type_names(source: &str) -> Vec<String> {
                 || code.contains("Instantiate")
                 || code.contains("Register")
                 || code.contains("Deserialize")
-                || code.contains("FromJson"))
+                || code.contains("FromJson")
+                || code.contains("JsonConverter")
+                || code.contains("NamingStrategy"))
         {
             let mut search_from = 0usize;
             while let Some(rel) = code[search_from..].find("typeof(") {
@@ -7002,6 +7004,39 @@ fn build_link_trim_roots_xml(compiled: &IosCompiledManaged) -> Option<String> {
             "UnityEngine.ResourceManagement.ResourceProviders.SceneProvider",
             "UnityEngine.ResourceManagement.ResourceProviders.JsonAssetProvider",
             "UnityEngine.ResourceManagement.ResourceProviders.TextDataProvider",
+        ] {
+            rule.types
+                .entry(ty.to_string())
+                .or_insert_with(|| "all".to_string());
+        }
+    }
+    if available_assemblies.contains_key("newtonsoft.json") {
+        let rule = extra_link_rules
+            .assemblies
+            .entry("newtonsoft.json".to_string())
+            .or_default();
+        for ty in [
+            "Newtonsoft.Json.Converters.StringEnumConverter",
+            "Newtonsoft.Json.Converters.IsoDateTimeConverter",
+            "Newtonsoft.Json.Converters.JavaScriptDateTimeConverter",
+            "Newtonsoft.Json.Converters.UnixDateTimeConverter",
+            "Newtonsoft.Json.Converters.VersionConverter",
+            "Newtonsoft.Json.Converters.BinaryConverter",
+            "Newtonsoft.Json.Converters.BsonObjectIdConverter",
+            "Newtonsoft.Json.Converters.DataSetConverter",
+            "Newtonsoft.Json.Converters.DataTableConverter",
+            "Newtonsoft.Json.Converters.DiscriminatedUnionConverter",
+            "Newtonsoft.Json.Converters.EntityKeyMemberConverter",
+            "Newtonsoft.Json.Converters.ExpandoObjectConverter",
+            "Newtonsoft.Json.Converters.KeyValuePairConverter",
+            "Newtonsoft.Json.Converters.RegexConverter",
+            "Newtonsoft.Json.Converters.XmlNodeConverter",
+            "Newtonsoft.Json.Serialization.CamelCasePropertyNamesContractResolver",
+            "Newtonsoft.Json.Serialization.DefaultContractResolver",
+            "Newtonsoft.Json.Serialization.CamelCaseNamingStrategy",
+            "Newtonsoft.Json.Serialization.DefaultNamingStrategy",
+            "Newtonsoft.Json.Serialization.KebabCaseNamingStrategy",
+            "Newtonsoft.Json.Serialization.SnakeCaseNamingStrategy",
         ] {
             rule.types
                 .entry(ty.to_string())
@@ -11873,6 +11908,9 @@ PluginImporter:
                         var save = JsonUtility.FromJson<PlayerSaveData>(raw);
                     }
                 }
+                [JsonConverter(typeof(CustomEnumConverter))]
+                public enum Kind { A, B }
+                [JsonObject(NamingStrategyType = typeof(CustomNamingStrategy))]
                 public struct BonusEntry { public float Value; }
                 public abstract class IgnoredBase {}
             }
@@ -11883,6 +11921,8 @@ PluginImporter:
         assert!(di.contains(&"TelemetryMetricsService".to_string()));
         assert!(di.contains(&"NestedPriceConfig".to_string()));
         assert!(di.contains(&"PlayerSaveData".to_string()));
+        assert!(di.contains(&"CustomEnumConverter".to_string()));
+        assert!(di.contains(&"CustomNamingStrategy".to_string()));
 
         let declared = extract_declared_concrete_types(src, "SampleGame.Config");
         assert!(declared.contains(&(
@@ -11898,6 +11938,20 @@ PluginImporter:
             "SampleGame.Config.BonusEntry".to_string()
         )));
         assert!(!declared.iter().any(|(s, _)| s == "IgnoredBase"));
+    }
+
+    #[test]
+    fn link_trim_roots_preserves_newtonsoft_json_converters_when_present() {
+        let mut compiled = IosCompiledManaged::default();
+        assert!(build_link_trim_roots_xml(&compiled).is_none());
+
+        compiled
+            .dll_paths
+            .push(PathBuf::from("Newtonsoft.Json.dll"));
+        let xml = build_link_trim_roots_xml(&compiled).expect("Newtonsoft.Json trim descriptor");
+        assert!(xml.contains("assembly fullname=\"Newtonsoft.Json\""));
+        assert!(xml.contains("Newtonsoft.Json.Converters.StringEnumConverter"));
+        assert!(xml.contains("Newtonsoft.Json.Serialization.CamelCaseNamingStrategy"));
     }
 
     #[test]
