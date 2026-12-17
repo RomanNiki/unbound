@@ -330,6 +330,14 @@ fn is_shader_asset_ext(ext: &str) -> bool {
     matches!(ext, "shader" | "shadergraph")
 }
 
+fn is_shadergraph_ext(ext: &str) -> bool {
+    matches!(ext, "shadergraph" | "shadersubgraph")
+}
+
+fn is_compute_asset_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("compute")
+}
+
 /// Packs audio bytes for any asset in a reachability-pruned build or under `Resources/`, and
 /// caps unpruned fallback scans at 512 KiB so stray unused audio files do not bloat bundles.
 fn should_pack_audio_bytes(has_reachability: bool, is_resource: bool, byte_len: u64) -> bool {
@@ -386,6 +394,7 @@ fn collect_reachable_assets(
                                 | "mat"
                                 | "prefab"
                                 | "asset"
+                                | "compute"
                         )
                 })
         });
@@ -599,6 +608,35 @@ pub fn pack_ios_assets_with_scenes(
         let mut doc_rel = String::new();
         let mut raw_rel = String::new();
 
+        // Bake reachable `.shadergraph` / `.shadersubgraph` assets through the Editor
+        // `ScriptedImporter` (regardless of whether `.meta` uses `ScriptedImporter` or legacy
+        // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
+        // `generated-shaders/` before `precompile_project_shaders` runs.
+        if is_shadergraph_ext(&ext) {
+            let script_ref = meta_val
+                .get("ScriptedImporter")
+                .and_then(|si| si.get("script"))
+                .and_then(|v| v.as_ref());
+            pending_scripted.push(PendingScriptedEntry {
+                req: ScriptedIosAssetRequest {
+                    guid: guid.clone(),
+                    path: rel_str.clone(),
+                    file: path.to_string_lossy().into_owned(),
+                    importer_guid: script_ref
+                        .filter(|r| !r.guid.is_zero())
+                        .map(|r| r.guid.to_string().to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
+                },
+                resource_path: None,
+                ext: ext.clone(),
+                src_path: path.clone(),
+            });
+            if ext == "shadersubgraph" {
+                continue;
+            }
+        }
+
         // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
         // certificate/key or data importers producing ScriptableObjects).
         if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
@@ -609,6 +647,7 @@ pub fn pack_ios_assets_with_scenes(
             && !is_font_asset_ext(&ext)
             && !is_audio_asset_ext(&ext)
             && !is_shader_asset_ext(&ext)
+            && !is_compute_asset_ext(&ext)
             && let Some(si) = meta_val.get("ScriptedImporter")
             && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
             && !script_ref.guid.is_zero()
@@ -760,6 +799,14 @@ pub fn pack_ios_assets_with_scenes(
         } else if is_shader_asset_ext(&ext) {
             main_file_id = 4_800_000;
             packed_kind = Some("shader");
+        } else if is_compute_asset_ext(&ext) {
+            if let Ok(bytes) = fs::read(path) {
+                let out_file = raw_out.join(format!("{guid}.bin"));
+                fs::write(&out_file, bytes)?;
+                raw_rel = format!("raw/{guid}.bin");
+                main_file_id = 7_200_000;
+                packed_kind = Some("compute");
+            }
         }
 
         if let Some(kind) = packed_kind {
@@ -796,6 +843,11 @@ pub fn pack_ios_assets_with_scenes(
         };
         let mut extra_guids: Vec<unbound_yaml::Guid> = Vec::new();
         for item in pending_scripted {
+            if is_shadergraph_ext(&item.ext) {
+                // `.shadergraph` entries are already registered as `kind = "shader"` above;
+                // importing them via the scripted callback only populates `generated-shaders/`.
+                continue;
+            }
             let guid = item.req.guid;
             let rel_str = item.req.path;
             let mut packed_kind: Option<&'static str> = None;
@@ -2858,6 +2910,113 @@ InputManager:
         assert_eq!(axes[1].positive, "m");
         assert!(axes[1].invert);
         assert!(parse_input_manager_axes(&dir.join("Missing.asset")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packs_compute_shaders_and_bakes_shadergraphs_on_ios() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-compute-sg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let res_compute = assets.join("Resources/Compute");
+        let shaders_dir = assets.join("Shaders");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&res_compute).unwrap();
+        fs::create_dir_all(&shaders_dir).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            res_compute.join("Grid.compute"),
+            "#pragma kernel Build\n[numthreads(64,1,1)]\nvoid Build() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            res_compute.join("Grid.compute.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nComputeShaderImporter:\n",
+        )
+        .unwrap();
+        fs::write(
+            shaders_dir.join("Ocean.shadergraph"),
+            r#"{"m_Type":"UnityEditor.Rendering.Universal.ShaderGraph.UniversalLitSubTarget","m_SurfaceType":0}"#,
+        )
+        .unwrap();
+        fs::write(
+            shaders_dir.join("Ocean.shadergraph.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nDefaultImporter:\n",
+        )
+        .unwrap();
+        fs::write(shaders_dir.join("Common.shadersubgraph"), "{}").unwrap();
+        fs::write(
+            shaders_dir.join("Common.shadersubgraph.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nScriptedImporter:\n  script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let out_dir = dir.join("out");
+        let mut seen_scripted: Vec<String> = Vec::new();
+        let mut cb = |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
+            for r in reqs {
+                seen_scripted.push(r.path.clone());
+            }
+            Ok(BTreeMap::new())
+        };
+        let summary = pack_ios_assets_with_scripted(&project, &out_dir, Some(&mut cb))
+            .expect("pack iOS assets");
+        assert!(summary.resource_count >= 1);
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+
+        let compute = res_json
+            .assets
+            .get("11111111111111111111111111111111")
+            .expect("compute shader packed");
+        assert_eq!(compute.kind, "compute");
+        assert_eq!(compute.main_file_id, 7_200_000);
+        assert_eq!(compute.raw_path, "raw/11111111111111111111111111111111.bin");
+        assert!(out_dir.join(&compute.raw_path).is_file());
+        assert!(res_json.resources.iter().any(|r| {
+            r.resource_path == "Compute/Grid"
+                && r.guid == "11111111111111111111111111111111"
+                && r.kind == "compute"
+        }));
+
+        let sg = res_json
+            .assets
+            .get("22222222222222222222222222222222")
+            .expect("shadergraph stays registered as shader");
+        assert_eq!(sg.kind, "shader");
+        assert_eq!(sg.main_file_id, 4_800_000);
+        assert!(
+            !res_json
+                .assets
+                .contains_key("33333333333333333333333333333333"),
+            "shadersubgraph should not emit runtime asset entry"
+        );
+        assert!(
+            seen_scripted
+                .iter()
+                .any(|p| p.ends_with("Ocean.shadergraph")),
+            "legacy DefaultImporter .shadergraph should be passed to scripted importer: {seen_scripted:?}"
+        );
+        assert!(
+            seen_scripted
+                .iter()
+                .any(|p| p.ends_with("Common.shadersubgraph")),
+            ".shadersubgraph should be passed to scripted importer: {seen_scripted:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

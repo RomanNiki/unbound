@@ -796,6 +796,15 @@ public static class BuildCallbacksHost
                     continue;
                 try
                 {
+                    if (item.Path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase)
+                        || item.Path.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Shader Graph assets (including legacy metas with DefaultImporter) emit
+                        // compiled `.shader` sources into `generated-shaders/` when loaded through
+                        // the Editor AssetDatabase; they remain `kind = "shader"` in iOS packing.
+                        AssetDatabaseRuntime.LoadFile(item.Guid);
+                        continue;
+                    }
                     string assetPath = !string.IsNullOrEmpty(item.Path) && File.Exists(item.Path)
                         ? item.Path
                         : item.File;
