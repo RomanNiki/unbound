@@ -2339,3 +2339,128 @@ fn scene_culling_mask_filters_linear_and_bvh_and_builtin() {
         unsafe { hierarchy::destroy_header(h) };
     }
 }
+
+#[test]
+fn srp_culling_keeps_untrusted_bounds_renderers_in_both_linear_and_bvh_paths() {
+    use crate::culling::{NativePlane, SrpCullParams, cull_camera_srp};
+    use crate::render_world::{
+        NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_ALIVE, RENDERER_FLAG_TRUSTS_BOUNDS,
+        RENDERER_FLAG_VISIBLE, RenderWorld, SHADOW_CASTING_ON,
+    };
+
+    let mut rw = RenderWorld::default();
+    let trusted_flags = RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE | RENDERER_FLAG_TRUSTS_BOUNDS;
+    let untrusted_flags = RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE;
+
+    // Populate > 512 renderers so BVH builds, placing all filler renderers far outside the frustum.
+    let mut headers = Vec::new();
+    for i in 0..520 {
+        let h = hierarchy::create_root(false, 2000 + i as i32, 1);
+        headers.push(h);
+        unsafe {
+            *(*h).local_pos = [0.0, 0.0, -500.0 - i as f32];
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+        }
+        rw.renderers.add(
+            trusted_flags,
+            0,
+            SHADOW_CASTING_ON,
+            1,
+            0,
+            -1,
+            0,
+            -1,
+            h,
+            0,
+            [0.0; 3],
+            [0.5; 3],
+            [0.0; 3],
+            [0.5; 3],
+        );
+    }
+
+    let mut add_probe =
+        |rw: &mut RenderWorld, id: i32, flags: u32, layer: u8, pos: [f32; 3]| -> u32 {
+            let h = hierarchy::create_root(false, id, 1);
+            headers.push(h);
+            unsafe {
+                *(*h).local_pos = pos;
+                hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+            }
+            rw.renderers.add(
+                flags,
+                layer,
+                SHADOW_CASTING_ON,
+                1,
+                0,
+                -1,
+                0,
+                -1,
+                h,
+                0,
+                [0.0; 3],
+                [0.5; 3],
+                [0.0; 3],
+                [0.5; 3],
+            )
+        };
+
+    let untrusted_out = add_probe(&mut rw, 9001, untrusted_flags, 0, [0.0, 0.0, -50.0]);
+    let untrusted_in = add_probe(&mut rw, 9002, untrusted_flags, 0, [0.0, 0.0, 5.0]);
+    let trusted_out = add_probe(&mut rw, 9003, trusted_flags, 0, [0.0, 0.0, -50.0]);
+    let untrusted_other_layer = add_probe(&mut rw, 9004, untrusted_flags, 3, [0.0, 0.0, -50.0]);
+
+    // Single frustum plane: z >= 0 (normal +Z, distance 0).
+    let mut planes = [NativePlane::default(); 10];
+    planes[0] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: 0.0,
+    };
+    let n = rw.renderers.slot_count();
+    let mut vis = vec![0u32; n];
+    let mut newly = vec![0u32; n];
+    let mut gpu_new = vec![0u32; n];
+    let mut anchors = vec![0u32; n];
+
+    for (frame, force_brute) in [(1, 0i32), (2, 1i32)] {
+        // Reset visibility flags between BVH and linear passes to compare newly_visible identically.
+        for f in &mut rw.renderers.flags {
+            *f &= !RENDERER_FLAG_VISIBLE;
+        }
+        let params = SrpCullParams {
+            culling_mask: 1u32 << 0,
+            plane_count: 1,
+            planes,
+            lod: NativeLodParams::default(),
+            frame_count: frame,
+            mark_visible: 1,
+            transform_measured: 1,
+            bounds_measured: 1,
+            force_brute_force: force_brute,
+            scene_culling_mask: u64::MAX,
+        };
+        let c = cull_camera_srp(
+            &mut rw,
+            &params,
+            &mut vis,
+            &mut newly,
+            &mut gpu_new,
+            &mut anchors,
+        );
+        if force_brute == 0 {
+            assert!(rw.renderers.bvh.is_built(), "expected BVH to be built");
+        }
+        let visible_slice = &vis[..c.visible_count as usize];
+        let newly_slice = &newly[..c.newly_visible_count as usize];
+        assert_eq!(visible_slice, &[untrusted_out, untrusted_in]);
+        assert_eq!(newly_slice, &[untrusted_in]);
+        assert!(!visible_slice.contains(&trusted_out));
+        assert!(!visible_slice.contains(&untrusted_other_layer));
+    }
+
+    for h in headers {
+        unsafe { hierarchy::destroy_header(h) };
+    }
+}

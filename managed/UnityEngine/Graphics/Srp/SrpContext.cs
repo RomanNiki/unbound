@@ -2220,10 +2220,11 @@ namespace Unbound.Runtime
                     if (hasCamera && renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in lodParams, lodPass)) continue;
                     data.Renderers.Add(renderer);
                     renderer.PrepareCullingBounds();
-                    if (InsidePlanes(planes, absNormals, renderer.bounds))
+                    bool inView = InsidePlanes(planes, absNormals, renderer.bounds);
+                    if (inView || !FrameBuilder.Culler.TrustsBounds(renderer))
                     {
                         data.Visible.Add(renderer);
-                        if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                        if (!inView || renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
                         // Visible from the culling on, as with the built-in pipeline.
                         if (renderer.MarkRendered() && hasCamera)
                         {

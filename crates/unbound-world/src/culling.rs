@@ -649,21 +649,25 @@ pub fn cull_camera_srp(
             ) {
                 continue;
             }
-            if !planes.inside_srp_scalar(
+            let in_view = planes.inside_srp_scalar(
                 rw.renderers.world_cx[s],
                 rw.renderers.world_cy[s],
                 rw.renderers.world_cz[s],
                 rw.renderers.world_ex[s],
                 rw.renderers.world_ey[s],
                 rw.renderers.world_ez[s],
-            ) {
+            );
+            if !in_view && (f & RENDERER_FLAG_TRUSTS_BOUNDS) != 0 {
                 continue;
             }
             if (counts.visible_count as usize) < vis_cap {
                 out_visible[counts.visible_count as usize] = s as u32;
             }
             counts.visible_count += 1;
-            if mark_visible && rw.renderers.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY {
+            if mark_visible
+                && in_view
+                && rw.renderers.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY
+            {
                 rw.renderers.rendered_frames[s] = frame_count;
                 if (f & RENDERER_FLAG_VISIBLE) == 0 {
                     rw.renderers.flags[s] = f | RENDERER_FLAG_VISIBLE;
@@ -680,6 +684,7 @@ pub fn cull_camera_srp(
     // BVH + SIMD path: collect into reusable bitset, then extract in ascending insertion order.
     let words = slot_count.div_ceil(64);
     ensure_bitset(&mut rw.renderers.visible_bits, slot_count);
+    ensure_bitset(&mut rw.renderers.in_view_bits, slot_count);
     let all_planes_mask = if planes.count >= 32 {
         u32::MAX
     } else {
@@ -739,6 +744,7 @@ pub fn cull_camera_srp(
                     continue;
                 }
                 set_bit(&mut r.visible_bits, s);
+                set_bit(&mut r.in_view_bits, s);
             }
         }
     }
@@ -779,7 +785,35 @@ pub fn cull_camera_srp(
             r.world_ez[s],
         ) {
             set_bit(&mut r.visible_bits, s);
+            set_bit(&mut r.in_view_bits, s);
         }
+    }
+
+    // 2b. Untrusted bounds (e.g. multi-bone SkinnedMeshRenderer with updateWhenOffscreen): coarse
+    // bind-pose bounds cannot reject posed geometry, so keep them in out_visible without marking
+    // them in_view unless the frustum test also matched.
+    for &slot in &r.untrusted_camera_slots {
+        let s = slot as usize;
+        let f = r.flags[s];
+        if (f & (RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE))
+            != (RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE)
+            || (f & (RENDERER_FLAG_FORCE_OFF | RENDERER_FLAG_GPU_DRIVEN)) != 0
+        {
+            continue;
+        }
+        if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
+            continue;
+        }
+        if !lods.renderer_passes_lod(
+            r.lod_group_slots[s],
+            r.lod_level_masks[s],
+            &params.lod,
+            cull_pass,
+            transform_measured,
+        ) {
+            continue;
+        }
+        set_bit(&mut r.visible_bits, s);
     }
 
     // 3. Extract visible slots in exact ascending insertion order.
@@ -796,7 +830,10 @@ pub fn cull_camera_srp(
                 out_visible[counts.visible_count as usize] = s as u32;
             }
             counts.visible_count += 1;
-            if mark_visible && r.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY {
+            if mark_visible
+                && (r.in_view_bits[w] & (1u64 << bit)) != 0
+                && r.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY
+            {
                 r.rendered_frames[s] = frame_count;
                 let f = r.flags[s];
                 if (f & RENDERER_FLAG_VISIBLE) == 0 {
