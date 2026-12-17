@@ -2462,34 +2462,13 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             });
         }
     }
-    if serialized_objects.is_empty()
-        && let Some((path_id, offset, size)) = first_written
-    {
-        // Ensure at least one SerializedLocation exists for header-only or scene CAB files
-        // (SBP WriteSerializedFiles.CalculateFileMetadata inspects serializedObjects.First).
-        serialized_objects.push(SerializedObjectOutput {
-            guid: "00000000000000000000000000000000".to_string(),
-            local_id: path_id,
-            file_type: 0,
-            file_path: String::new(),
-            file_name: req.file_name.clone(),
-            offset,
-            size,
-        });
-    }
-    if let Some((scene_file_name, path_id, offset, size)) = split_scene_first_obj {
-        // SBP WriteSerializedFiles.CalculateFileMetadata requires at least one
-        // ObjectSerializedInfo matching every `serializedFile: true` ResourceFile's `fileAlias`.
-        serialized_objects.push(SerializedObjectOutput {
-            guid: "00000000000000000000000000000000".to_string(),
-            local_id: path_id,
-            file_type: 0,
-            file_path: String::new(),
-            file_name: scene_file_name,
-            offset,
-            size,
-        });
-    }
+    ensure_sbp_serialized_file_coverage(
+        &mut serialized_objects,
+        &resource_files,
+        &req.file_name,
+        first_written,
+        split_scene_first_obj,
+    );
 
     let mut seen_externals: HashSet<(String, String)> = HashSet::new();
     let mut external_file_references = Vec::new();
@@ -2574,6 +2553,70 @@ pub fn archive_bundle(request: &str) -> Result<String> {
         bail!("failed to serialize UnityFS bundle {}", out_path.display());
     }
     Ok(serde_json::to_string(&ArchiveBundleResponse { crc })?)
+}
+
+fn ensure_sbp_serialized_file_coverage(
+    serialized_objects: &mut Vec<SerializedObjectOutput>,
+    resource_files: &[ResourceFileOutput],
+    main_file_name: &str,
+    first_written: Option<(i64, u64, u64)>,
+    split_scene_first_obj: Option<(String, i64, u64, u64)>,
+) {
+    if let Some((path_id, offset, size)) = first_written
+        && !serialized_objects
+            .iter()
+            .any(|o| o.file_name == main_file_name)
+    {
+        // Ensure at least one SerializedLocation exists for header-only or scene CAB files
+        // (SBP WriteSerializedFiles.CalculateFileMetadata inspects serializedObjects.First).
+        serialized_objects.push(SerializedObjectOutput {
+            guid: "00000000000000000000000000000000".to_string(),
+            local_id: path_id,
+            file_type: 0,
+            file_path: String::new(),
+            file_name: main_file_name.to_string(),
+            offset,
+            size,
+        });
+    }
+    if let Some((scene_file_name, path_id, offset, size)) = split_scene_first_obj
+        && !serialized_objects
+            .iter()
+            .any(|o| o.file_name == scene_file_name)
+    {
+        serialized_objects.push(SerializedObjectOutput {
+            guid: "00000000000000000000000000000000".to_string(),
+            local_id: path_id,
+            file_type: 0,
+            file_path: String::new(),
+            file_name: scene_file_name,
+            offset,
+            size,
+        });
+    }
+    // SBP WriteSerializedFiles.CalculateFileMetadata requires at least one matching
+    // ObjectSerializedInfo for every `serializedFile: true` ResourceFile whenever
+    // `serializedObjects` is non-empty (e.g. a split-scene `.sharedAssets` file with zero
+    // objects alongside a non-empty scene CAB file).
+    if !serialized_objects.is_empty() {
+        for rf in resource_files {
+            if rf.serialized_file
+                && !serialized_objects
+                    .iter()
+                    .any(|o| o.file_name == rf.file_alias)
+            {
+                serialized_objects.push(SerializedObjectOutput {
+                    guid: "00000000000000000000000000000000".to_string(),
+                    local_id: 1,
+                    file_type: 0,
+                    file_path: String::new(),
+                    file_name: rf.file_alias.clone(),
+                    offset: 0,
+                    size: 0,
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3587,5 +3630,53 @@ mod tests {
             512.0,
             256.0,
         );
+    }
+
+    #[test]
+    fn ensure_sbp_serialized_file_coverage_covers_empty_shared_assets_in_split_scene() {
+        let resource_files = vec![
+            ResourceFileOutput {
+                file_name: "/tmp/CAB-scene.sharedAssets".to_string(),
+                file_alias: "CAB-scene.sharedAssets".to_string(),
+                serialized_file: true,
+            },
+            ResourceFileOutput {
+                file_name: "/tmp/CAB-scene".to_string(),
+                file_alias: "CAB-scene".to_string(),
+                serialized_file: true,
+            },
+            ResourceFileOutput {
+                file_name: "/tmp/CAB-scene.resS".to_string(),
+                file_alias: "CAB-scene.resS".to_string(),
+                serialized_file: false,
+            },
+        ];
+        // Split-scene bundle where `.sharedAssets` has zero written objects (`first_written = None`)
+        // while the scene file has objects: both serialized ResourceFiles must be represented.
+        let mut objs = Vec::new();
+        ensure_sbp_serialized_file_coverage(
+            &mut objs,
+            &resource_files,
+            "CAB-scene.sharedAssets",
+            None,
+            Some(("CAB-scene".to_string(), 100, 128, 64)),
+        );
+        assert!(objs.iter().any(|o| o.file_name == "CAB-scene"));
+        assert!(
+            objs.iter()
+                .any(|o| o.file_name == "CAB-scene.sharedAssets" && o.offset == 0)
+        );
+        assert!(!objs.iter().any(|o| o.file_name == "CAB-scene.resS"));
+
+        // Control: when both main and split-scene have no objects, serialized_objects stays empty.
+        let mut empty_objs = Vec::new();
+        ensure_sbp_serialized_file_coverage(
+            &mut empty_objs,
+            &resource_files,
+            "CAB-scene.sharedAssets",
+            None,
+            None,
+        );
+        assert!(empty_objs.is_empty());
     }
 }
