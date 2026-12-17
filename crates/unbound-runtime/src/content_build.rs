@@ -1123,6 +1123,30 @@ fn encode_bundle_texture_payload(
     Ok((texture_format, mip_count, buf))
 }
 
+fn clamp_bundle_sprite_axis(pos: f32, size: f32, tex_extent: f32) -> (f32, f32) {
+    let pos = if pos.is_finite() { pos } else { 0.0 };
+    let size = if size.is_finite() { size } else { 0.0 };
+    if tex_extent <= 0.0 || !tex_extent.is_finite() {
+        return (pos.max(0.0), size.max(1.0));
+    }
+    let min_size = 1.0_f32.min(tex_extent);
+    let max_pos = (tex_extent - min_size).max(0.0);
+    let clamped_pos = pos.clamp(0.0, max_pos);
+    let max_size = (tex_extent - clamped_pos).max(min_size);
+    let clamped_size = size.clamp(min_size, max_size);
+    (clamped_pos, clamped_size)
+}
+
+fn clamp_bundle_sprite_rect(
+    rect: &unbound_assets::sprite::Rect,
+    tex_w: f32,
+    tex_h: f32,
+) -> (f32, f32, f32, f32) {
+    let (rx, rw) = clamp_bundle_sprite_axis(rect.x, rect.width, tex_w);
+    let (ry, rh) = clamp_bundle_sprite_axis(rect.y, rect.height, tex_h);
+    (rx, ry, rw, rh)
+}
+
 fn synthesize_texture_and_sprites(
     imports: &unbound_assets::AssetCache,
     importer: &unbound_assets::texture::TextureImporter,
@@ -1225,31 +1249,7 @@ fn synthesize_texture_and_sprites(
         } else {
             100.0
         };
-        let rect = &sp.texture_rect;
-        let rx = if tex_w > 0.0 {
-            rect.x.clamp(0.0, tex_w)
-        } else {
-            rect.x.max(0.0)
-        };
-        let ry = if tex_h > 0.0 {
-            rect.y.clamp(0.0, tex_h)
-        } else {
-            rect.y.max(0.0)
-        };
-        let rw = if tex_w > 0.0 {
-            rect.width
-                .clamp(0.0, (tex_w - rx).max(0.0))
-                .max(1.0_f32.min(tex_w))
-        } else {
-            rect.width.max(1.0)
-        };
-        let rh = if tex_h > 0.0 {
-            rect.height
-                .clamp(0.0, (tex_h - ry).max(0.0))
-                .max(1.0_f32.min(tex_h))
-        } else {
-            rect.height.max(1.0)
-        };
+        let (rx, ry, rw, rh) = clamp_bundle_sprite_rect(&sp.texture_rect, tex_w, tex_h);
         let pivot_x = sp.pivot[0];
         let pivot_y = sp.pivot[1];
 
@@ -3553,5 +3553,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_bundle_sprite_rect_keeps_edge_overshoot_and_nan_within_bounds() {
+        let check = |x: f32, y: f32, w: f32, h: f32, tw: f32, th: f32| {
+            let rect = unbound_assets::sprite::Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            };
+            let (rx, ry, rw, rh) = clamp_bundle_sprite_rect(&rect, tw, th);
+            assert!(rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite());
+            assert!(rx >= 0.0 && ry >= 0.0 && rw >= 0.0 && rh >= 0.0);
+            assert!(rx + rw <= tw, "rx={rx} rw={rw} tw={tw}");
+            assert!(ry + rh <= th, "ry={ry} rh={rh} th={th}");
+            (rx, ry, rw, rh)
+        };
+        // 1-ULP overshoot above 512
+        let (rx, ry, rw, rh) = check(0.0, 0.0, 512.00003, 512.00003, 512.0, 512.0);
+        assert_eq!((rx, ry, rw, rh), (0.0, 0.0, 512.0, 512.0));
+        // Edge slice (511.5 + 0.5) must not be pushed past 512.0 when applying min size
+        check(511.5, 511.5, 0.5, 0.5, 512.0, 512.0);
+        // Right/top edge (rx == tex_w)
+        check(512.0, 512.0, 0.0, 0.0, 512.0, 512.0);
+        // Non-finite inputs sanitize to finite in-bounds rects
+        check(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            512.0,
+            256.0,
+        );
     }
 }

@@ -1374,6 +1374,10 @@ pub fn merge_manifest_strings(
         "android.permission.VIBRATE".into(),
         "<uses-permission android:name=\"android.permission.VIBRATE\" />".into(),
     );
+    permissions.insert(
+        "android.permission.ACCESS_NETWORK_STATE".into(),
+        "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />".into(),
+    );
     let mut features: BTreeMap<String, String> = BTreeMap::new();
     let mut queries_blocks: Vec<String> = Vec::new();
     let mut meta_data: BTreeMap<String, String> = BTreeMap::new();
@@ -4399,6 +4403,7 @@ PluginImporter:
         assert!(with_icon.contains("android:versionCode=\"19\""));
         assert!(with_icon.contains("android:versionName=\"2.1.0\""));
         assert!(with_icon.contains("android.permission.VIBRATE"));
+        assert!(with_icon.contains("android.permission.ACCESS_NETWORK_STATE"));
 
         // Control: when no app icon is configured, manifest omits android:icon cleanly
         // (even if a legacy Unity template manifest referenced `@drawable/app_icon`).

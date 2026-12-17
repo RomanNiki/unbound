@@ -1088,34 +1088,39 @@ public static unsafe class AndroidEntry
     }
 
     static long s_CachedReachabilityTicks = long.MinValue;
-    static NetworkReachability s_CachedReachability = NetworkReachability.ReachableViaLocalAreaNetwork;
+    static int s_CachedReachability = (int)NetworkReachability.ReachableViaLocalAreaNetwork;
+    static AndroidJavaClass s_UnityPlayerClass;
 
     static NetworkReachability QueryAndroidInternetReachability()
     {
         long now = Environment.TickCount64;
-        if (s_CachedReachabilityTicks != long.MinValue && (now - s_CachedReachabilityTicks) < 250)
-            return s_CachedReachability;
-        s_CachedReachabilityTicks = now;
+        long cachedTicks = System.Threading.Volatile.Read(ref s_CachedReachabilityTicks);
+        if (cachedTicks != long.MinValue && (now - cachedTicks) < 250)
+            return (NetworkReachability)System.Threading.Volatile.Read(ref s_CachedReachability);
         try
         {
-            using var playerClass = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-            using var activity = playerClass.GetStatic<AndroidJavaObject>("currentActivity");
-            if (activity != null)
+            s_UnityPlayerClass ??= new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+            using var activity = s_UnityPlayerClass.GetStatic<AndroidJavaObject>("currentActivity");
+            if (activity == null)
+                return (NetworkReachability)System.Threading.Volatile.Read(ref s_CachedReachability);
+            int code = activity.Call<int>("getInternetReachability");
+            var reachability = code switch
             {
-                int code = activity.Call<int>("getInternetReachability");
-                s_CachedReachability = code switch
-                {
-                    0 => NetworkReachability.NotReachable,
-                    1 => NetworkReachability.ReachableViaCarrierDataNetwork,
-                    _ => NetworkReachability.ReachableViaLocalAreaNetwork,
-                };
-            }
+                0 => NetworkReachability.NotReachable,
+                1 => NetworkReachability.ReachableViaCarrierDataNetwork,
+                _ => NetworkReachability.ReachableViaLocalAreaNetwork,
+            };
+            System.Threading.Volatile.Write(ref s_CachedReachability, (int)reachability);
+            System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, now);
+            return reachability;
         }
         catch
         {
-            s_CachedReachability = NetworkReachability.ReachableViaLocalAreaNetwork;
+            const int fallback = (int)NetworkReachability.ReachableViaLocalAreaNetwork;
+            System.Threading.Volatile.Write(ref s_CachedReachability, fallback);
+            System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, now);
+            return NetworkReachability.ReachableViaLocalAreaNetwork;
         }
-        return s_CachedReachability;
     }
 
     [UnmanagedCallersOnly]
@@ -1124,6 +1129,9 @@ public static unsafe class AndroidEntry
         if (!s_Initialized) return;
         Application.TargetFrameRateChanged = null;
         Application.InternetReachabilityProvider = null;
+        s_UnityPlayerClass?.Dispose();
+        s_UnityPlayerClass = null;
+        System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, long.MinValue);
         try
         {
             PlayerLoopDriver.Quit();

@@ -1605,7 +1605,8 @@ fn inline_texture_with_mode(
     let width = scalar_i64(map, "m_Width").unwrap_or(0).max(0) as usize;
     let height = scalar_i64(map, "m_Height").unwrap_or(0).max(0) as usize;
     let mips = scalar_i64(map, "m_MipCount").unwrap_or(1).max(1) as usize;
-    if keep_compressed_blocks {
+    let is_readable = scalar_i64(map, "m_IsReadable").unwrap_or(0) != 0;
+    if keep_compressed_blocks && !is_readable {
         if let Some(total) = compressed_mip_chain_len(format, &pixels, width, height, mips)? {
             pixels.truncate(total);
             set(map, "m_TextureFormat", Value::Scalar(format.to_string()));
@@ -3082,6 +3083,105 @@ mod crc_tests {
         slim_shader(&mut missing);
         assert_eq!(missing.get("m_Name").and_then(Value::as_str), Some(""));
     }
+
+    #[test]
+    fn compact_mode_keeps_non_readable_blocks_compact_and_decodes_readable_blocks() {
+        let make_etc2_tex = |readable: i64| {
+            // 4x4 ETC2_RGB4 (format 45) = 8 bytes (one compressed block)
+            Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Compressed".into())),
+                ("m_Width".into(), Value::Scalar("4".into())),
+                ("m_Height".into(), Value::Scalar("4".into())),
+                ("m_MipCount".into(), Value::Scalar("1".into())),
+                ("m_TextureFormat".into(), Value::Scalar("45".into())),
+                ("m_IsReadable".into(), Value::Scalar(readable.to_string())),
+                (
+                    "image data".into(),
+                    Value::Scalar("0000000000000000".into()),
+                ),
+            ]))
+        };
+        let empty = Archive {
+            unity_version: String::new(),
+            nodes: Vec::new(),
+            storage: ArchiveStorage::Eager(Vec::new()),
+        };
+
+        let mut non_readable = make_etc2_tex(0);
+        inline_texture_with_mode(&empty, &mut non_readable, true).unwrap();
+        assert_eq!(
+            non_readable.get("m_TextureFormat").and_then(Value::as_str),
+            Some("45"),
+            "non-readable compressed texture should stay compact"
+        );
+        assert_eq!(
+            non_readable
+                .get("image data")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(16),
+            "8 compressed bytes = 16 hex chars"
+        );
+
+        let mut readable = make_etc2_tex(1);
+        inline_texture_with_mode(&empty, &mut readable, true).unwrap();
+        assert_eq!(
+            readable.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4"),
+            "readable compressed texture must decode to RGBA32 so CPU GetPixel/GetPixels work"
+        );
+        assert_eq!(
+            readable
+                .get("image data")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(4 * 4 * 4 * 2),
+        );
+    }
+
+    #[test]
+    fn decode_eac_norm_rgba_f32_handles_eac_r_rg_measured_control_npot_and_errors() {
+        let to_f32s = |bytes: Vec<u8>| -> Vec<f32> {
+            assert_eq!(bytes.len() % 4, 0);
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        // EAC_R block: base=136 (0x88), multiplier=0 (effective 1), table=2, index=0 (modifier=-2)
+        // -> raw = 136*8 + 4 - 2 = 1090, where measured ((1090*65567+1024)/2048 = 34896) differs
+        // from unmeasured ((1090*65535+1023)/2047 = 34897) by 1 LSB.
+        let r_block = [0x88u8, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let measured = to_f32s(decode_eac_norm_rgba_f32(41, &r_block, 3, 2, true).unwrap());
+        let unmeasured = to_f32s(decode_eac_norm_rgba_f32(41, &r_block, 3, 2, false).unwrap());
+        assert_eq!(measured.len(), 3 * 2 * 4);
+        assert_eq!(unmeasured.len(), 3 * 2 * 4);
+        // R channel is decoded; G=0, B=0, A=1 for EAC_R.
+        assert_eq!(measured[0], 34896.0 / 65535.0);
+        assert_eq!(unmeasured[0], 34897.0 / 65535.0);
+        assert_eq!(measured[1], 0.0);
+        assert_eq!(measured[2], 0.0);
+        assert_eq!(measured[3], 1.0);
+        // Compat control: measured and unmeasured formulas produce distinct values at raw=1090.
+        assert_ne!(measured[0], unmeasured[0]);
+
+        // EAC_RG (43) decodes both R and G channels with B=0, A=1.
+        let mut rg_block = [0u8; 16];
+        rg_block[0] = 0x80;
+        rg_block[1] = 0x10;
+        rg_block[8] = 0x40;
+        rg_block[9] = 0x10;
+        let rg = to_f32s(decode_eac_norm_rgba_f32(43, &rg_block, 4, 4, true).unwrap());
+        assert_eq!(rg.len(), 4 * 4 * 4);
+        assert!(rg[0] > rg[1] && rg[1] > 0.0);
+        assert_eq!(rg[2], 0.0);
+        assert_eq!(rg[3], 1.0);
+
+        // Short buffers and unsupported formats fail explicitly.
+        assert!(decode_eac_norm_rgba_f32(41, &r_block[..4], 4, 4, true).is_none());
+        assert!(decode_eac_norm_rgba_f32(43, &r_block, 4, 4, true).is_none());
+        assert!(decode_eac_norm_rgba_f32(45, &rg_block, 4, 4, true).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3110,7 +3210,10 @@ mod storage_tests {
             data_start: 0,
         };
         let above_threshold = 2 * (128 * 1024) + 1;
-        assert!(layout(&[2, 3]).reads_on_demand(above_threshold, 0), "LZ4 chunks");
+        assert!(
+            layout(&[2, 3]).reads_on_demand(above_threshold, 0),
+            "LZ4 chunks"
+        );
         assert!(
             layout(&[0, 2]).reads_on_demand(above_threshold, 0),
             "uncompressed and LZ4 blocks"

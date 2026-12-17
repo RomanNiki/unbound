@@ -262,9 +262,7 @@ namespace UnityEngine
         public static SystemLanguage systemLanguage => Unbound.Runtime.SystemLocale.Language;
         internal static Func<NetworkReachability> InternetReachabilityProvider;
         public static NetworkReachability internetReachability =>
-            InternetReachabilityProvider != null
-                ? InternetReachabilityProvider()
-                : NetworkReachability.ReachableViaLocalAreaNetwork;
+            InternetReachabilityProvider?.Invoke() ?? NetworkReachability.ReachableViaLocalAreaNetwork;
         static ThreadPriority s_BackgroundLoadingPriority = ThreadPriority.BelowNormal;
         /// <summary>The loader's priority, which sets the per-frame integration limit of the
         /// scene-operation queue. BelowNormal by default (Scripting API 6000.0). The Linux Editor
