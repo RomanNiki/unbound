@@ -56,9 +56,7 @@ static class ModuleNestedTypes
             module.Types.Add(nested);
         }
 
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        return output.ToArray();
+        return AccessChecks.WriteOrOriginal(assembly, image);
     }
 
     static bool HasTypesNestedInModule(byte[] image)

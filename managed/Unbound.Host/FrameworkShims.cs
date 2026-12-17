@@ -301,9 +301,7 @@ static class FrameworkShims
             }
         }
         if (!changed) return image;
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        return output.ToArray();
+        return AccessChecks.WriteOrOriginal(assembly, image);
     }
 
     /// <summary>Redirects <c>System.Buffers.ArrayPool&lt;T&gt;.get_Shared()</c> to

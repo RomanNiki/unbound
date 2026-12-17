@@ -74,9 +74,7 @@ static partial class WideFloats
                     changed |= WidenBody(method, whole);
                 }
         if (!changed) return image;
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        return output.ToArray();
+        return AccessChecks.WriteOrOriginal(assembly, image);
     }
 
     static bool HasAttribute(ICustomAttributeProvider provider, string name) =>

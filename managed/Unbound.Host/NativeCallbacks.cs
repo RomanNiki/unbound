@@ -42,11 +42,13 @@ static class NativeCallbacks
             }
         }
         if (!changed) return image;
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        var dump = Environment.GetEnvironmentVariable("UNBOUND_DUMP_REWRITTEN");
-        if (!string.IsNullOrEmpty(dump)) File.WriteAllBytes(Path.Combine(dump, assembly.Name.Name + ".dll"), output.ToArray());
-        return output.ToArray();
+        var rewritten = AccessChecks.WriteOrOriginal(assembly, image);
+        if (!ReferenceEquals(rewritten, image))
+        {
+            var dump = Environment.GetEnvironmentVariable("UNBOUND_DUMP_REWRITTEN");
+            if (!string.IsNullOrEmpty(dump)) File.WriteAllBytes(Path.Combine(dump, assembly.Name.Name + ".dll"), rewritten);
+        }
+        return rewritten;
     }
 
     static bool HasPInvokes(byte[] image)

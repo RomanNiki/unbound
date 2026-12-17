@@ -219,5 +219,103 @@ namespace Later
                 Directory.Delete(dir, recursive: true);
             }
         }
+
+        [Fact]
+        public void AccessChecksRelax_FallsBackToOriginalImageWhenConstantEnumReferenceIsMissing()
+        {
+            // Construct an assembly with [module: UnverifiableCode] AND a const field whose enum
+            // type lives in an unresolvable external assembly (reproducing precompiled Mono plugins
+            // referencing Mono.Posix).
+            using var ms = new MemoryStream();
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"unbound_relax_test_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                using (var dep = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                    new Mono.Cecil.AssemblyNameDefinition("NonExistent.Mono.Posix", new Version(2, 0, 0, 0)),
+                    "NonExistent.Mono.Posix.dll",
+                    Mono.Cecil.ModuleKind.Dll))
+                {
+                    var enumType = new Mono.Cecil.TypeDefinition("Mono.Unix.Native", "FilePermissions",
+                        Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Sealed,
+                        dep.MainModule.ImportReference(typeof(Enum)));
+                    enumType.Fields.Add(new Mono.Cecil.FieldDefinition("value__",
+                        Mono.Cecil.FieldAttributes.Public | Mono.Cecil.FieldAttributes.SpecialName | Mono.Cecil.FieldAttributes.RTSpecialName,
+                        dep.MainModule.TypeSystem.Int32));
+                    dep.MainModule.Types.Add(enumType);
+                    dep.Write(Path.Combine(tmpDir, "NonExistent.Mono.Posix.dll"));
+                }
+                var buildResolver = new Mono.Cecil.DefaultAssemblyResolver();
+                buildResolver.AddSearchDirectory(tmpDir);
+                using var built = Mono.Cecil.AssemblyDefinition.CreateAssembly(
+                    new Mono.Cecil.AssemblyNameDefinition("UnresolvablePlugin", new Version(1, 0, 0, 0)),
+                    "UnresolvablePlugin.dll",
+                    new Mono.Cecil.ModuleParameters { Kind = Mono.Cecil.ModuleKind.Dll, AssemblyResolver = buildResolver });
+                var bmod = built.MainModule;
+                bmod.CustomAttributes.Add(new Mono.Cecil.CustomAttribute(
+                    bmod.ImportReference(typeof(System.Security.UnverifiableCodeAttribute).GetConstructor(Type.EmptyTypes))));
+                var bScope = new Mono.Cecil.AssemblyNameReference("NonExistent.Mono.Posix", new Version(2, 0, 0, 0));
+                bmod.AssemblyReferences.Add(bScope);
+                var bEnum = new Mono.Cecil.TypeReference("Mono.Unix.Native", "FilePermissions", bmod, bScope, valueType: true);
+                var bHolder = new Mono.Cecil.TypeDefinition("Plugin", "Holder",
+                    Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Class, bmod.TypeSystem.Object);
+                bHolder.Fields.Add(new Mono.Cecil.FieldDefinition("DefaultMode",
+                    Mono.Cecil.FieldAttributes.Public | Mono.Cecil.FieldAttributes.Static | Mono.Cecil.FieldAttributes.Literal, bEnum)
+                { Constant = 0 });
+                bmod.Types.Add(bHolder);
+                // Also include a native callback delegate so NativeCallbacks.KeepAlive attempts to rewrite and write.
+                var cb = new Mono.Cecil.TypeDefinition("Plugin", "NativeCb",
+                    Mono.Cecil.TypeAttributes.Public | Mono.Cecil.TypeAttributes.Sealed,
+                    bmod.ImportReference(typeof(MulticastDelegate)));
+                var ufpAttr = new Mono.Cecil.CustomAttribute(
+                    bmod.ImportReference(typeof(System.Runtime.InteropServices.UnmanagedFunctionPointerAttribute)
+                        .GetConstructor(new[] { typeof(System.Runtime.InteropServices.CallingConvention) })));
+                ufpAttr.ConstructorArguments.Add(new Mono.Cecil.CustomAttributeArgument(
+                    bmod.ImportReference(typeof(System.Runtime.InteropServices.CallingConvention)),
+                    (int)System.Runtime.InteropServices.CallingConvention.Cdecl));
+                cb.CustomAttributes.Add(ufpAttr);
+                var cbCtor = new Mono.Cecil.MethodDefinition(".ctor",
+                    Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.HideBySig | Mono.Cecil.MethodAttributes.SpecialName | Mono.Cecil.MethodAttributes.RTSpecialName,
+                    bmod.TypeSystem.Void);
+                cbCtor.Parameters.Add(new Mono.Cecil.ParameterDefinition(bmod.TypeSystem.Object));
+                cbCtor.Parameters.Add(new Mono.Cecil.ParameterDefinition(bmod.TypeSystem.IntPtr));
+                cbCtor.ImplAttributes = Mono.Cecil.MethodImplAttributes.Runtime | Mono.Cecil.MethodImplAttributes.Managed;
+                cb.Methods.Add(cbCtor);
+                bmod.Types.Add(cb);
+                var pInvoke = new Mono.Cecil.MethodDefinition("SetCallback",
+                    Mono.Cecil.MethodAttributes.Private | Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.PInvokeImpl,
+                    bmod.TypeSystem.Void);
+                pInvoke.Parameters.Add(new Mono.Cecil.ParameterDefinition(cb));
+                var nativeMod = new Mono.Cecil.ModuleReference("fake_native");
+                bmod.ModuleReferences.Add(nativeMod);
+                pInvoke.PInvokeInfo = new Mono.Cecil.PInvokeInfo(
+                    Mono.Cecil.PInvokeAttributes.CallConvCdecl,
+                    "SetCallback",
+                    nativeMod);
+                bHolder.Methods.Add(pInvoke);
+                var caller = new Mono.Cecil.MethodDefinition("Register",
+                    Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static,
+                    bmod.TypeSystem.Void);
+                var il = caller.Body.GetILProcessor();
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldnull);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ldftn, caller);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Newobj, cbCtor);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Call, pInvoke);
+                il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+                bHolder.Methods.Add(caller);
+                built.Write(ms);
+            }
+            finally
+            {
+                Directory.Delete(tmpDir, recursive: true);
+            }
+
+            byte[] image = ms.ToArray();
+            AccessChecks.SetSearchDirectories(Array.Empty<string>(), new Dictionary<string, string>());
+            byte[] relaxed = AccessChecks.Relax(image);
+            Assert.Same(image, relaxed);
+            byte[] keptAlive = NativeCallbacks.KeepAlive(image);
+            Assert.Same(image, keptAlive);
+        }
     }
 }

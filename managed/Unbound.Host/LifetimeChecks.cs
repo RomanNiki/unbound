@@ -232,9 +232,7 @@ static class LifetimeChecks
             }
         }
         if (!calls.Any) return image;
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        return output.ToArray();
+        return AccessChecks.WriteOrOriginal(assembly, image);
     }
 
     /// <summary>The key Unbound.ApiTools.CheckedMembers writes for the member.</summary>

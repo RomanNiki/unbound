@@ -121,6 +121,26 @@ static class AccessChecks
         assembly.Write(output);
     }
 
+    /// <summary>Writes a rewritten image, preserving <paramref name="original"/> (and its
+    /// matching <see cref="Symbols"/>) if Cecil's metadata writer cannot resolve an external
+    /// assembly referenced in metadata (e.g. legacy Mono plugins referencing <c>Mono.Posix</c>
+    /// in enum field constants).</summary>
+    internal static byte[] WriteOrOriginal(AssemblyDefinition assembly, byte[] original)
+    {
+        var savedSymbols = Symbols;
+        using var output = new MemoryStream();
+        try
+        {
+            Write(assembly, output);
+        }
+        catch (AssemblyResolutionException)
+        {
+            Symbols = savedSymbols;
+            return original;
+        }
+        return output.ToArray();
+    }
+
     internal static byte[] Relax(byte[] image)
     {
         bool skips = SkipsVerification(image);
@@ -147,9 +167,7 @@ static class AccessChecks
             custom.ConstructorArguments.Add(new CustomAttributeArgument(module.TypeSystem.String, target));
             assembly.CustomAttributes.Add(custom);
         }
-        using var output = new MemoryStream();
-        Write(assembly, output);
-        return output.ToArray();
+        return WriteOrOriginal(assembly, image);
     }
 
     /// <summary>Lets the module's code use <paramref name="target"/>'s non-public members, once.</summary>

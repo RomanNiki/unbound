@@ -149,9 +149,7 @@ static class GenericConstraints
             }
 
             if (!changed) return image;
-            using var output = new MemoryStream();
-            AccessChecks.Write(assembly, output);
-            return output.ToArray();
+            return AccessChecks.WriteOrOriginal(assembly, image);
         }
         catch (Exception e)
         {

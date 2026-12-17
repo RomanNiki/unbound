@@ -187,9 +187,7 @@ static class NumberFormatShims
             holder.Methods.Add(keep);
             module.Types.Add(holder);
         }
-        using var output = new MemoryStream();
-        AccessChecks.Write(assembly, output);
-        return output.ToArray();
+        return AccessChecks.WriteOrOriginal(assembly, image);
     }
 
     /// <summary>"constrained. T" is six bytes: six nops keep every offset after it.</summary>
