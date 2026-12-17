@@ -130,17 +130,15 @@ namespace UnityEngine.Video
             clip.m_AspectNumerator = root.GetProperty("aspectNumerator").GetUInt32();
             clip.m_AspectDenominator = root.GetProperty("aspectDenominator").GetUInt32();
             clip.m_AudioTrackInfo = ReadAudioTracks(root);
-            clip.m_Alpha = root.TryGetProperty("alpha", out var alpha) && alpha.ValueKind == JsonValueKind.True;
+            bool tagAlpha = root.TryGetProperty("alpha", out var alpha) && alpha.ValueKind == JsonValueKind.True;
+            bool pixelAlpha = root.TryGetProperty("pixelAlpha", out var pa) && pa.ValueKind == JsonValueKind.True;
+            clip.m_Alpha = tagAlpha || pixelAlpha;
             clip.m_Codec = root.TryGetProperty("codec", out var codec) ? codec.GetString() ?? "" : "";
-            // A source with per-pixel alpha in another codec (ProRes 4444, which the Editor imports
-            // for transcoding with Keep Alpha) is drawn opaque: said once.
-            if (root.TryGetProperty("pixelAlpha", out var pixelAlpha) && (pixelAlpha.ValueKind == JsonValueKind.True || clip.m_Alpha) && clip.m_Codec != "vp8")
-                Stubs.Ignored("UnityEngine.Video.VideoClip alpha of a non-VP8 source", $"{clip.m_Codec} video with alpha is drawn opaque ({assetPath ?? file})");
             if (guid != null)
             {
                 var importer = ImporterSettings(guid, assetPath ?? file);
                 clip.m_sRGB = ReadSRGB(importer, assetPath ?? file);
-                if (clip.m_Alpha && clip.m_Codec == "vp8") clip.m_Alpha = KeepsAlpha(importer, assetPath ?? file);
+                if (clip.m_Alpha) clip.m_Alpha = KeepsAlpha(importer, assetPath ?? file);
             }
             return clip;
         }
@@ -409,7 +407,7 @@ namespace UnityEngine.Video
         public ushort controlledAudioTrackCount { get => m_ControlledAudioTrackCount; set => m_ControlledAudioTrackCount = value; }
         public VideoAudioOutputMode audioOutputMode { get => m_AudioOutputMode; set => m_AudioOutputMode = value; }
         public bool sendFrameReadyEvents { get => m_SendFrameReadyEvents; set => m_SendFrameReadyEvents = value; }
-        public double clockTime => m_Time;
+        public double clockTime => m_TimeReference == VideoTimeReference.ExternalTime ? m_ExternalReferenceTime : m_Time;
 
         [Obsolete("VideoPlayer.canSetTimeSource is deprecated. Use canSetTimeUpdateMode instead. (UnityUpgradable) -> canSetTimeUpdateMode")]
         [Unbound.EditorFaithful("capability of the file backend; prepared and stopped states are measured in tests/projects/defaultstate")]
@@ -1039,6 +1037,15 @@ namespace UnityEngine.Video
             }
         }
 
+        double ResolveExternalTime()
+        {
+            double ext = m_ExternalReferenceTime;
+            if (!double.IsFinite(ext) || ext < 0.0) return 0.0;
+            if (m_Length <= 0.0) return ext;
+            if (m_Looping) return ext % Math.Max(m_Length, 1e-6);
+            return Math.Min(ext, m_Length);
+        }
+
         void UpdatePlayback()
         {
             // A network source prepares when its probe has answered.
@@ -1055,9 +1062,37 @@ namespace UnityEngine.Video
                 if (m_StartPending)
                 {
                     m_StartPending = false;
-                    if (m_Frame < 0) ShowFrame(0);
-                    SyncAudio();
+                    if (m_TimeReference == VideoTimeReference.ExternalTime)
+                    {
+                        double ext = ResolveExternalTime();
+                        m_Time = ext;
+                        long target = m_FrameCount > 0
+                            ? Math.Clamp((long)Math.Floor(m_Time * m_FrameRate + 1e-6), 0, (long)m_FrameCount - 1)
+                            : 0;
+                        ShowFrame(target);
+                        RestartAudio(m_Time);
+                    }
+                    else
+                    {
+                        if (m_Frame < 0) ShowFrame(0);
+                        SyncAudio();
+                    }
                     m_Pending.Add(() => started?.Invoke(this));
+                }
+                else if (m_TimeReference == VideoTimeReference.ExternalTime)
+                {
+                    double prev = m_Time;
+                    double ext = ResolveExternalTime();
+                    m_Time = ext;
+                    if (m_FrameCount > 0)
+                    {
+                        long target = Math.Clamp((long)Math.Floor(m_Time * m_FrameRate + 1e-6), 0, (long)m_FrameCount - 1);
+                        if (target != m_Frame)
+                        {
+                            ShowFrame(target);
+                            if (m_Time < prev || Math.Abs(m_Time - prev) > 0.5) RestartAudio(m_Time);
+                        }
+                    }
                 }
                 else
                 {

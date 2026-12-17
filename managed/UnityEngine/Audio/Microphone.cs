@@ -89,16 +89,37 @@ namespace UnityEngine
             return AudioClip.CreateMicrophoneClip(handle, frames, channels, frequency);
         }
 
-        public static void End(string deviceName) =>
-            AudioBackend.Current.MicrophoneEnd(deviceName);
+        public static void End(string deviceName)
+        {
+            var backend = AudioBackend.Current;
+            if (!backend.MicrophoneSupported) return;
+            backend.MicrophoneEnd(deviceName);
+        }
 
-        public static bool IsRecording(string deviceName) =>
-            AudioBackend.Current.MicrophoneIsRecording(deviceName);
+        public static bool IsRecording(string deviceName)
+        {
+            var backend = AudioBackend.Current;
+            if (!backend.MicrophoneSupported) return false;
+            return backend.MicrophoneIsRecording(deviceName);
+        }
 
-        public static int GetPosition(string deviceName) =>
-            AudioBackend.Current.MicrophoneGetPosition(deviceName);
+        public static int GetPosition(string deviceName)
+        {
+            var backend = AudioBackend.Current;
+            if (!backend.MicrophoneSupported) return 0;
+            return backend.MicrophoneGetPosition(deviceName);
+        }
 
-        public static void GetDeviceCaps(string deviceName, out int minFreq, out int maxFreq) =>
-            AudioBackend.Current.MicrophoneGetDeviceCaps(deviceName, out minFreq, out maxFreq);
+        public static void GetDeviceCaps(string deviceName, out int minFreq, out int maxFreq)
+        {
+            var backend = AudioBackend.Current;
+            if (!backend.MicrophoneSupported)
+            {
+                minFreq = 0;
+                maxFreq = 0;
+                return;
+            }
+            backend.MicrophoneGetDeviceCaps(deviceName, out minFreq, out maxFreq);
+        }
     }
 }

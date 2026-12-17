@@ -97,13 +97,50 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void ANonVp8SourceWithAlphaIsDrawnOpaqueAndSaid()
+        public void ANonVp8SourceWithAlphaPreservesAlphaWithoutIgnoredStub()
         {
             m_Probe = ProbeJson("prores", false, true);
             m_Importer = null;
             var clip = VideoClip.Probe("/tmp/clip.mov", "Assets/clip.mov", "0123456789abcdef0123456789abcdef");
-            Assert.False(clip.m_Alpha);
-            Assert.Contains(m_Log.Lines, line => line.Contains("VideoClip alpha of a non-VP8 source"));
+            Assert.True(clip.m_Alpha);
+            Assert.DoesNotContain(m_Log.Lines, line => line.Contains("VideoClip alpha of a non-VP8 source"));
+
+            // Control: transcoding with Keep Alpha disabled still drops alpha for non-VP8 clips.
+            m_Importer = Yaml(@"{""encodeAlpha"": ""0"", ""targetSettings"": [" + Default + "]}");
+            var transcoded = VideoClip.Probe("/tmp/clip.mov", "Assets/clip.mov", "0123456789abcdef0123456789abcdef");
+            Assert.False(transcoded.m_Alpha);
+
+            // VP9 with Matroska alpha tag also preserves alpha.
+            m_Probe = ProbeJson("vp9", true, false);
+            m_Importer = null;
+            var vp9 = VideoClip.Probe("/tmp/clip.webm", "Assets/clip.webm", "0123456789abcdef0123456789abcdef");
+            Assert.True(vp9.m_Alpha);
+        }
+
+        [Fact]
+        public void ExternalTimeReferenceDrivesClockTimeAndAudioSpeed()
+        {
+            var go = new GameObject("VideoExtTimeTest");
+            var vp = go.AddComponent<VideoPlayer>();
+            try
+            {
+                vp.timeReference = VideoTimeReference.ExternalTime;
+                vp.externalReferenceTime = 1.75;
+                Assert.Equal(1.75, vp.clockTime, 6);
+
+                // Control: InternalTime reports internal m_Time (0 before playback), not externalReferenceTime.
+                vp.timeReference = VideoTimeReference.InternalTime;
+                Assert.Equal(0.0, vp.clockTime, 6);
+
+                // Slow-motion EffectiveAudioSpeed scales with playbackSpeed and Time.timeScale.
+                vp.timeUpdateMode = VideoTimeUpdateMode.UnscaledGameTime;
+                vp.playbackSpeed = 0.5f;
+                Assert.Equal(0.5f, vp.EffectiveAudioSpeed, 4);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
         }
     }
 }

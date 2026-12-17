@@ -170,13 +170,10 @@ namespace UnityEngine.Video
             int count = output ? Math.Min((int)controlledAudioTrackCount, m_SourceAudioTracks) : 0;
             bool playing = m_Playing && !m_Paused && !m_StartPending;
             float speed = EffectiveAudioSpeed;
-            // Pictures slower than normal (a playback speed or Time.timeScale below 1, a paused
-            // game) would leave the sound running ahead of them (unmeasured): it is silent then.
-            if (playing && speed < 1f && count > 0)
-            {
-                Stubs.Ignored("UnityEngine.Video.VideoPlayer sound below normal speed", "the sound is silent while the pictures move slower than normal (playbackSpeed or Time.timeScale below 1)");
+            // Completely halted playback (speed <= 0 or Time.timeScale == 0) mutes video audio;
+            // slow-motion (0 < speed < 1) resamples decoded frames in the native AudioStream.
+            if (playing && speed <= 0f)
                 playing = false;
-            }
             double? restart = m_AudioRestart;
             m_AudioRestart = null;
             bool sync = m_AudioSync;

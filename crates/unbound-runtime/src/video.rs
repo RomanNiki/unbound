@@ -11,14 +11,18 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result, bail};
-use serde_json::{Value as Json, json};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value as Json};
 
 fn rate(text: &str) -> f64 {
     match text.split_once('/') {
         Some((n, d)) => {
             let (n, d): (f64, f64) = (n.parse().unwrap_or(0.0), d.parse().unwrap_or(1.0));
-            if d == 0.0 { 0.0 } else { n / d }
+            if d == 0.0 {
+                0.0
+            } else {
+                n / d
+            }
         }
         None => text.parse().unwrap_or(0.0),
     }
@@ -161,13 +165,29 @@ fn audio_track(stream: &Json) -> Json {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlphaDecoder {
+    None,
+    /// Use ffmpeg's default decoder for codecs whose pixel format natively carries alpha
+    /// (ProRes 4444, HEVC alpha, PNG, QTRLE, FFV1, etc.).
+    Default,
+    /// Explicit decoder override required because ffmpeg's built-in VP8/VP9 decoders drop alpha.
+    Explicit(&'static str),
+}
+
+impl AlphaDecoder {
+    fn has_alpha(self) -> bool {
+        !matches!(self, AlphaDecoder::None)
+    }
+}
+
 struct Decoder {
     path: String,
     width: usize,
     height: usize,
     fps: f64,
-    /// The stream's alpha is decoded too (by libvpx: ffmpeg's own VP8/VP9 decoders drop it).
-    alpha: Option<&'static str>,
+    /// Whether and how the stream's alpha plane is decoded alongside YUV.
+    alpha: AlphaDecoder,
     process: Option<(Child, ChildStdout)>,
     /// The frame the process writes next.
     next: i64,
@@ -179,10 +199,10 @@ impl Decoder {
         let time = frame.max(0) as f64 / self.fps.max(1e-6);
         let mut command = Command::new("ffmpeg");
         command.args(["-v", "error", "-nostdin", "-ss", &format!("{time:.6}")]);
-        if let Some(decoder) = self.alpha {
+        if let AlphaDecoder::Explicit(decoder) = self.alpha {
             command.args(["-c:v", decoder]);
         }
-        let pixels = if self.alpha.is_some() {
+        let pixels = if self.alpha.has_alpha() {
             "yuva420p"
         } else {
             "yuv420p"
@@ -211,14 +231,14 @@ impl Decoder {
     /// The decoded frame's planes as ffmpeg writes them: Y, then U and V at half the size (rounded
     /// up), then A at full size for a stream with alpha.
     fn planes(&self) -> Vec<(usize, usize)> {
-        frame_planes(self.width, self.height, self.alpha.is_some())
+        frame_planes(self.width, self.height, self.alpha.has_alpha())
     }
 
     /// The three textures Unity's Hidden/VideoDecode reads, each plane's rows top first: Y, U and
     /// V as decoded; with alpha (its YCbCrA passes) the Y texture twice as wide with A in its
     /// right half, and U and V twice as wide with the chroma in their left halves.
     fn textures<'a>(&self, data: &'a [u8]) -> Vec<(usize, usize, std::borrow::Cow<'a, [u8]>)> {
-        plane_textures(self.width, self.height, self.alpha.is_some(), data)
+        plane_textures(self.width, self.height, self.alpha.has_alpha(), data)
     }
 }
 
@@ -321,36 +341,43 @@ fn frame_planes(width: usize, height: usize, alpha: bool) -> Vec<(usize, usize)>
     planes
 }
 
-/// The libvpx decoder of a codec whose alpha is decoded (`None`: no alpha, or a codec Unbound does
-/// not decode alpha for: only VP8, the WebM codec the Editor imports).
-fn alpha_decoder(alpha: bool, codec: &str) -> Option<&'static str> {
-    match (alpha, codec) {
-        (true, "vp8") => Some("libvpx"),
-        _ => None,
+/// Selects how ffmpeg decodes alpha for a stream that carries an alpha channel.
+/// VP8 and VP9 require `libvpx`/`libvpx-vp9` because ffmpeg's built-in decoders drop Matroska
+/// alpha side-data; codecs with native alpha pixel formats (ProRes 4444, HEVC alpha, PNG, QTRLE,
+/// FFV1, etc.) decode directly through ffmpeg's default decoder into `yuva420p`.
+fn alpha_decoder(alpha: bool, codec: &str) -> AlphaDecoder {
+    if !alpha {
+        return AlphaDecoder::None;
+    }
+    match codec {
+        "vp8" => AlphaDecoder::Explicit("libvpx"),
+        "vp9" => AlphaDecoder::Explicit("libvpx-vp9"),
+        _ => AlphaDecoder::Default,
     }
 }
 
-/// Whether this machine's ffmpeg has libvpx's VP8 decoder (ffmpeg's own drops the alpha); said once
-/// when it has not.
-fn libvpx_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let found = Command::new("ffmpeg")
+/// Checks whether this machine's ffmpeg has a specific named decoder (cached once per process).
+fn ffmpeg_has_decoder(name: &str) -> bool {
+    static DECODERS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let set = DECODERS.get_or_init(|| {
+        Command::new("ffmpeg")
             .args(["-hide_banner", "-decoders"])
             .output()
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .lines()
-                    .any(|l| l.split_whitespace().nth(1) == Some("libvpx"))
+                    .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+                    .collect()
             })
-            .unwrap_or(false);
-        if !found {
-            tracing::warn!(
-                "this ffmpeg has no libvpx decoder: VP8 videos with alpha are drawn opaque"
-            );
-        }
-        found
-    })
+            .unwrap_or_default()
+    });
+    let found = set.contains(name);
+    if !found {
+        tracing::warn!(
+            "this ffmpeg has no {name} decoder: videos requiring {name} for alpha are drawn opaque"
+        );
+    }
+    found
 }
 
 /// A decoder of a video; its id and whether it decodes the stream's alpha.
@@ -362,7 +389,10 @@ pub fn open(
     alpha: bool,
     codec: &str,
 ) -> (u64, bool) {
-    let decoder = alpha_decoder(alpha, codec).filter(|_| libvpx_available());
+    let decoder = match alpha_decoder(alpha, codec) {
+        AlphaDecoder::Explicit(name) if !ffmpeg_has_decoder(name) => AlphaDecoder::None,
+        other => other,
+    };
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     decoders().lock().unwrap().insert(
@@ -377,7 +407,7 @@ pub fn open(
             next: 0,
         },
     );
-    (id, decoder.is_some())
+    (id, decoder.has_alpha())
 }
 
 pub fn close(id: u64) {
@@ -395,7 +425,12 @@ pub fn frame(id: u64, n: i64, handles: [u64; 3]) -> Result<bool> {
         let Some(data) = decoder.frame(n)? else {
             return Ok(false);
         };
-        (data, decoder.width, decoder.height, decoder.alpha.is_some())
+        (
+            data,
+            decoder.width,
+            decoder.height,
+            decoder.alpha.has_alpha(),
+        )
     };
     let (data, frame_width, frame_height, alpha) = data;
     for ((width, height, plane), handle) in plane_textures(frame_width, frame_height, alpha, &data)
@@ -573,10 +608,14 @@ mod tests {
         for format in ["yuv420p", "gbrp", "gray", "nv12", "rgb24", "yuyv422"] {
             assert!(!pixel_format_has_alpha(format), "{format}");
         }
-        assert_eq!(alpha_decoder(true, "vp8"), Some("libvpx"));
-        assert_eq!(alpha_decoder(true, "vp9"), None);
-        assert_eq!(alpha_decoder(true, "h264"), None);
-        assert_eq!(alpha_decoder(false, "vp8"), None);
+        assert_eq!(alpha_decoder(true, "vp8"), AlphaDecoder::Explicit("libvpx"));
+        assert_eq!(
+            alpha_decoder(true, "vp9"),
+            AlphaDecoder::Explicit("libvpx-vp9")
+        );
+        assert_eq!(alpha_decoder(true, "prores"), AlphaDecoder::Default);
+        assert_eq!(alpha_decoder(true, "hevc"), AlphaDecoder::Default);
+        assert_eq!(alpha_decoder(false, "vp8"), AlphaDecoder::None);
     }
 
     #[test]
@@ -586,7 +625,7 @@ mod tests {
             width: 4,
             height: 2,
             fps: 10.0,
-            alpha: Some("libvpx"),
+            alpha: AlphaDecoder::Explicit("libvpx"),
             process: None,
             next: 0,
         };
@@ -614,7 +653,7 @@ mod tests {
             width: 4,
             height: 2,
             fps: 10.0,
-            alpha: None,
+            alpha: AlphaDecoder::None,
             process: None,
             next: 0,
         };
@@ -663,6 +702,12 @@ struct AudioState {
     generation: Arc<AtomicU64>,
     /// Samples a speed above 1 still has to skip.
     skip: f64,
+    /// Fractional frame phase in `[0.0, 1.0)` for slow-motion linear resampling (`0 < speed < 1`).
+    resample_frac: f64,
+    /// Last consumed source frame for allocation-free linear interpolation (up to 8 channels).
+    prev_frame: [f32; 8],
+    /// Whether `prev_frame` has been seeded from the decoded stream.
+    has_prev_frame: bool,
     /// The track time (in frames) of the next frame given out: where decoding started plus the
     /// decoded frames given out or skipped since (silence for frames not decoded yet does not
     /// count).
@@ -781,6 +826,9 @@ impl AudioStream {
             let mine = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
             state.queue = queue.clone();
             state.skip = 0.0;
+            state.resample_frac = 0.0;
+            state.prev_frame = [0.0; 8];
+            state.has_prev_frame = false;
             state.hold = 0.0;
             state.position = time.max(0.0) * self.rate as f64;
             (state.generation.clone(), mine)
@@ -812,9 +860,65 @@ impl AudioStream {
     }
 
     /// Drains up to `out.len() / channels` interleaved frames from `state.queue` into `out`,
-    /// advancing `state.position` and skipping extra decoded frames when `state.speed > 1.0`.
+    /// advancing `state.position`, linearly resampling without allocations when `0 < speed < 1`,
+    /// and skipping extra decoded frames when `state.speed > 1.0`.
     fn drain_frames(&self, state: &mut AudioState, out: &mut [f32]) -> usize {
         let channels = self.channels.max(1);
+        if state.speed > 0.0 && state.speed < 1.0 {
+            let max_frames = out.len() / channels;
+            let mut queue = state.queue.lock().unwrap();
+            let mut written = 0usize;
+            if !state.has_prev_frame {
+                if queue.len() < channels {
+                    return 0;
+                }
+                for c in 0..channels {
+                    let s = queue.pop_front().unwrap_or(0.0);
+                    if c < state.prev_frame.len() {
+                        state.prev_frame[c] = s;
+                    }
+                }
+                state.has_prev_frame = true;
+                state.resample_frac = 0.0;
+                state.position += 1.0;
+            }
+            while written < max_frames {
+                while state.resample_frac >= 1.0 {
+                    if queue.len() < channels {
+                        return written;
+                    }
+                    for c in 0..channels {
+                        let s = queue.pop_front().unwrap_or(0.0);
+                        if c < state.prev_frame.len() {
+                            state.prev_frame[c] = s;
+                        }
+                    }
+                    state.resample_frac -= 1.0;
+                    state.position += 1.0;
+                }
+                let t = state.resample_frac as f32;
+                let base = written * channels;
+                let has_next = queue.len() >= channels;
+                for c in 0..channels {
+                    let a = if c < state.prev_frame.len() {
+                        state.prev_frame[c]
+                    } else {
+                        0.0
+                    };
+                    let b = if has_next {
+                        queue.get(c).copied().unwrap_or(a)
+                    } else {
+                        a
+                    };
+                    out[base + c] = a + (b - a) * t;
+                }
+                state.resample_frac += state.speed;
+                written += 1;
+            }
+            return written;
+        }
+        state.has_prev_frame = false;
+        state.resample_frac = 0.0;
         let taken = {
             let mut queue = state.queue.lock().unwrap();
             let n = out.len().min(queue.len()) / channels * channels;
@@ -1169,5 +1273,17 @@ mod audio_stream_tests {
         assert_eq!(fast.pull(&mut out), 2);
         assert_eq!(out, [5.0, -5.0, 6.0, -6.0]);
         assert_eq!(fast.state.lock().unwrap().position, 8.0);
+    }
+
+    #[test]
+    fn at_half_speed_audio_resamples_linearly_and_tracks_position() {
+        // Stereo frames: (0, 0), (2, -2), (4, -4), (6, -6).
+        let samples = [0.0, 0.0, 2.0, -2.0, 4.0, -4.0, 6.0, -6.0];
+        let slow = stream(&samples, true, 0.5, 10);
+        let mut out = [0.0; 10];
+        slow.provide(&mut out);
+        // At 0.5x speed: t = 0.0 -> (0,0), t = 0.5 -> (1,-1), t = 1.0 -> (2,-2), t = 1.5 -> (3,-3), t = 2.0 -> (4,-4).
+        assert_eq!(out, [0.0, 0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]);
+        assert_eq!(slow.state.lock().unwrap().position, 3.0);
     }
 }
