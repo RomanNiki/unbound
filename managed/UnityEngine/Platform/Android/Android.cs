@@ -5,15 +5,84 @@ using System;
 
 namespace UnityEngine.Android
 {
-    [Unbound.EditorFaithful("measured: tests/projects/platform")]
     public partial struct Permission
     {
-        public static bool ShouldShowRequestPermissionRationale(string permission) => true;
-        public static bool HasUserAuthorizedPermission(string permission) => true;
-        public static void RequestUserPermission(string permission) { }
-        public static void RequestUserPermissions(string[] permissions) { }
-        public static void RequestUserPermission(string permission, PermissionCallbacks callbacks) { }
-        public static void RequestUserPermissions(string[] permissions, PermissionCallbacks callbacks) { }
+        const int PermissionGrantedResult = 0;
+
+        public static bool ShouldShowRequestPermissionRationale(string permission)
+        {
+            if (string.IsNullOrEmpty(permission)) return false;
+            if (!AndroidBridge.IsActive) return true;
+            try
+            {
+                using var activity = AndroidApplication.currentActivity;
+                return activity != null && activity.Call<bool>("shouldShowRequestPermissionRationale", permission);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public static bool HasUserAuthorizedPermission(string permission)
+        {
+            if (string.IsNullOrEmpty(permission)) return false;
+            if (!AndroidBridge.IsActive) return true;
+            try
+            {
+                using var activity = AndroidApplication.currentActivity;
+                return activity != null && activity.Call<int>("checkSelfPermission", permission) == PermissionGrantedResult;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public static void RequestUserPermission(string permission) => RequestUserPermission(permission, null);
+
+        public static void RequestUserPermissions(string[] permissions) => RequestUserPermissions(permissions, null);
+
+        public static void RequestUserPermission(string permission, PermissionCallbacks callbacks)
+        {
+            if (string.IsNullOrEmpty(permission)) return;
+            RequestUserPermissions(new[] { permission }, callbacks);
+        }
+
+        public static void RequestUserPermissions(string[] permissions, PermissionCallbacks callbacks)
+        {
+            if (!AndroidBridge.IsActive || permissions == null || permissions.Length == 0) return;
+            var pending = new System.Collections.Generic.List<string>(permissions.Length);
+            for (int i = 0; i < permissions.Length; i++)
+            {
+                string perm = permissions[i];
+                if (string.IsNullOrEmpty(perm)) continue;
+                if (HasUserAuthorizedPermission(perm))
+                    callbacks?.RaiseGranted(perm);
+                else
+                    pending.Add(perm);
+            }
+            if (pending.Count == 0) return;
+            var toRequest = pending.ToArray();
+            AndroidApplication.InvokeOnUIThread(() =>
+            {
+                try
+                {
+                    using var activity = AndroidApplication.currentActivity;
+                    activity?.Call("requestPermissions", toRequest, 0x554E42);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: Android permission request failed: {e.Message}");
+                    if (callbacks != null)
+                        AndroidApplication.InvokeOnUnityMainThread(() =>
+                        {
+                            for (int i = 0; i < toRequest.Length; i++)
+                                callbacks.RaiseDenied(toRequest[i]);
+                        });
+                }
+            });
+        }
     }
 
     /// <summary>The Java callback a permission request reports to; Unity's player calls it with
@@ -27,6 +96,9 @@ namespace UnityEngine.Android
         [global::System.@ObsoleteAttribute("Unreliable. Query ShouldShowRequestPermissionRationale and use PermissionDenied event.", false)]
         public event Action<string> PermissionDeniedAndDontAskAgain;
         public event Action<string> PermissionRequestDismissed;
+
+        internal void RaiseGranted(string permission) => PermissionGranted?.Invoke(permission);
+        internal void RaiseDenied(string permission) => PermissionDenied?.Invoke(permission);
 
         public override IntPtr Invoke(string methodName, IntPtr javaArgs)
         {
@@ -74,11 +146,33 @@ namespace UnityEngine.Android
                 return raw == IntPtr.Zero ? null : new AndroidJavaObject(raw);
             }
         }
-        public static AndroidJavaObject unityPlayer => null;
-        public static AndroidConfiguration currentConfiguration => null;
-#pragma warning disable CS0067 // The configuration never changes in the Editor.
+        public static AndroidJavaObject unityPlayer => currentActivity;
+
+        public static AndroidConfiguration currentConfiguration
+        {
+            get
+            {
+                if (!AndroidBridge.IsActive) return null;
+                try
+                {
+                    using var activity = currentActivity;
+                    using var resources = activity?.Call<AndroidJavaObject>("getResources");
+                    using var cfg = resources?.Call<AndroidJavaObject>("getConfiguration");
+                    return cfg != null ? AndroidConfiguration.FromJava(cfg) : null;
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
+        }
+
         public static event Action<AndroidConfiguration> onConfigurationChanged;
-#pragma warning restore CS0067
+
+        internal static void RaiseConfigurationChanged(AndroidConfiguration config)
+        {
+            if (config != null) onConfigurationChanged?.Invoke(config);
+        }
     }
 }
 
@@ -89,6 +183,35 @@ namespace UnityEngine.Android
     {
         public AndroidConfiguration() { }
         public AndroidConfiguration(AndroidConfiguration otherConfiguration) => CopyFrom(otherConfiguration);
+
+        internal static AndroidConfiguration FromJava(AndroidJavaObject javaConfig)
+        {
+            var c = new AndroidConfiguration();
+            if (javaConfig == null) return c;
+            c.densityDpi = javaConfig.Get<int>("densityDpi");
+            c.fontScale = javaConfig.Get<float>("fontScale");
+            c.keyboard = (AndroidKeyboard)javaConfig.Get<int>("keyboard");
+            c.hardKeyboardHidden = (AndroidHardwareKeyboardHidden)javaConfig.Get<int>("hardKeyboardHidden");
+            c.keyboardHidden = (AndroidKeyboardHidden)javaConfig.Get<int>("keyboardHidden");
+            c.mobileCountryCode = javaConfig.Get<int>("mcc");
+            c.mobileNetworkCode = javaConfig.Get<int>("mnc");
+            c.navigation = (AndroidNavigation)javaConfig.Get<int>("navigation");
+            c.navigationHidden = (AndroidNavigationHidden)javaConfig.Get<int>("navigationHidden");
+            c.orientation = (AndroidOrientation)javaConfig.Get<int>("orientation");
+            c.screenHeightDp = javaConfig.Get<int>("screenHeightDp");
+            c.screenWidthDp = javaConfig.Get<int>("screenWidthDp");
+            c.smallestScreenWidthDp = javaConfig.Get<int>("smallestScreenWidthDp");
+            c.touchScreen = (AndroidTouchScreen)javaConfig.Get<int>("touchscreen");
+            int screenLayout = javaConfig.Get<int>("screenLayout");
+            c.m_Value_screenLayoutSize = (AndroidScreenLayoutSize)(screenLayout & 0x0F);
+            c.m_Value_screenLayoutLong = (AndroidScreenLayoutLong)(screenLayout & 0x30);
+            c.m_Value_screenLayoutDirection = (AndroidScreenLayoutDirection)(screenLayout & 0xC0);
+            c.m_Value_screenLayoutRound = (AndroidScreenLayoutRound)(screenLayout & 0x300);
+            int uiMode = javaConfig.Get<int>("uiMode");
+            c.m_Value_uiModeType = (AndroidUIModeType)(uiMode & 0x0F);
+            c.m_Value_uiModeNight = (AndroidUIModeNight)(uiMode & 0x30);
+            return c;
+        }
 
         public void CopyFrom(AndroidConfiguration otherConfiguration)
         {

@@ -144,8 +144,14 @@ namespace UnityEngine
             m_Selection = new RangeInt(m_Text.Length, 0);
         }
 
-        public static TouchScreenKeyboard Open(string text, [Internal.DefaultValue("TouchScreenKeyboardType.Default")] TouchScreenKeyboardType keyboardType, [Internal.DefaultValue("true")] bool autocorrection, [Internal.DefaultValue("false")] bool multiline, [Internal.DefaultValue("false")] bool secure, [Internal.DefaultValue("false")] bool alert, [Internal.DefaultValue("\"\"")] string textPlaceholder, [Internal.DefaultValue("0")] int characterLimit) =>
-            new TouchScreenKeyboard(text, keyboardType, autocorrection, multiline, secure, alert, textPlaceholder, characterLimit);
+        static TouchScreenKeyboard s_Active;
+
+        public static TouchScreenKeyboard Open(string text, [Internal.DefaultValue("TouchScreenKeyboardType.Default")] TouchScreenKeyboardType keyboardType, [Internal.DefaultValue("true")] bool autocorrection, [Internal.DefaultValue("false")] bool multiline, [Internal.DefaultValue("false")] bool secure, [Internal.DefaultValue("false")] bool alert, [Internal.DefaultValue("\"\"")] string textPlaceholder, [Internal.DefaultValue("0")] int characterLimit)
+        {
+            var kb = new TouchScreenKeyboard(text, keyboardType, autocorrection, multiline, secure, alert, textPlaceholder, characterLimit);
+            if (isSupported) s_Active = kb;
+            return kb;
+        }
 
         public static TouchScreenKeyboard Open(string text, TouchScreenKeyboardType keyboardType, bool autocorrection, bool multiline, bool secure, bool alert, string textPlaceholder) =>
             Open(text, keyboardType, autocorrection, multiline, secure, alert, textPlaceholder, 0);
@@ -167,11 +173,9 @@ namespace UnityEngine
 
         public static TouchScreenKeyboard Open(string text) => Open(text, TouchScreenKeyboardType.Default, true, false, false, false, "", 0);
 
-        [Unbound.EditorFaithful("measured: tests/projects/platform")]
-        public static bool isSupported => false;
+        public static bool isSupported => ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS();
 
-        [Unbound.EditorFaithful("in-place editing is Android-only")]
-        public static bool isInPlaceEditingAllowed => false;
+        public static bool isInPlaceEditingAllowed => ProjectInfo.IsAndroidPlayer;
 
         public static bool hideInput { get; set; }
 
@@ -179,8 +183,7 @@ namespace UnityEngine
 
         public static Rect area => new Rect(0f, 0f, 0f, 0f);
 
-        [Unbound.EditorFaithful("measured: tests/projects/platform")]
-        public static bool visible => false;
+        public static bool visible => isSupported && s_Active != null && s_Active.active;
 
         public string text
         {
@@ -191,7 +194,12 @@ namespace UnityEngine
         public bool active
         {
             get => m_Status == Status.Visible;
-            set => m_Status = value ? Status.Visible : Status.LostFocus;
+            set
+            {
+                m_Status = value ? Status.Visible : Status.LostFocus;
+                if (!value && ReferenceEquals(s_Active, this)) s_Active = null;
+                else if (value && isSupported) s_Active = this;
+            }
         }
 
         [global::System.@ObsoleteAttribute("Property done is deprecated, use status instead")]

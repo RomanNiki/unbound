@@ -234,6 +234,31 @@ namespace UnityEngine.Tests
             Assert.Equal(FullScreenMode.MaximizedWindow, Screen.fullScreenMode);
         }
 
+        [Fact]
+        public void TouchScreenKeyboard_MobileSupportAndVisibility_FollowsPlatformAndActiveState()
+        {
+            ProjectInfo.IsAndroidPlayer = false;
+            ProjectInfo.IsIosPlayer = false;
+            Assert.False(TouchScreenKeyboard.isSupported);
+            Assert.False(TouchScreenKeyboard.isInPlaceEditingAllowed);
+            var desktopKb = TouchScreenKeyboard.Open("hello");
+            Assert.False(TouchScreenKeyboard.visible);
+            desktopKb.active = false;
+
+            ProjectInfo.IsAndroidPlayer = true;
+            Assert.True(TouchScreenKeyboard.isSupported);
+            Assert.True(TouchScreenKeyboard.isInPlaceEditingAllowed);
+            var mobileKb = TouchScreenKeyboard.Open("hello");
+            Assert.True(TouchScreenKeyboard.visible);
+            mobileKb.active = false;
+            Assert.False(TouchScreenKeyboard.visible);
+
+            ProjectInfo.IsAndroidPlayer = false;
+            ProjectInfo.IsIosPlayer = true;
+            Assert.True(TouchScreenKeyboard.isSupported);
+            Assert.False(TouchScreenKeyboard.isInPlaceEditingAllowed);
+        }
+
         sealed class TestAsset : ScriptableObject { }
     }
 }
