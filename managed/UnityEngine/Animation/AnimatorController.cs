@@ -332,6 +332,9 @@ namespace UnityEngine
     public sealed partial class AvatarMask : Object
     {
         internal readonly List<(string Path, bool Active)> m_Elements = new List<(string, bool)>();
+        /// <summary>Transform mask entries keyed by CRC32 path hash (from compiled AssetBundle
+        /// AnimatorControllers whose m_TOS may omit bone path strings).</summary>
+        internal Dictionary<uint, bool> m_HashedElements;
 
         public AvatarMask() { }
 
@@ -388,9 +391,11 @@ namespace UnityEngine
         /// <summary>Whether the transform at a path below the animated root is animated by the layer.</summary>
         internal bool Allows(string path)
         {
-            if (m_Elements.Count == 0) return true;
-            foreach (var e in m_Elements)
-                if (e.Path == path) return e.Active;
+            if (m_Elements.Count == 0 && (m_HashedElements == null || m_HashedElements.Count == 0)) return true;
+            for (int i = 0; i < m_Elements.Count; i++)
+                if (m_Elements[i].Path == path) return m_Elements[i].Active;
+            if (m_HashedElements != null && m_HashedElements.TryGetValue(HashedBindings.Crc32(path ?? ""), out bool active))
+                return active;
             return false;
         }
 
@@ -399,16 +404,30 @@ namespace UnityEngine
         {
             get
             {
-                if (m_Elements.Count == 0) return false;
-                foreach (var e in m_Elements)
-                    if (e.Active) return true;
+                for (int i = 0; i < m_Elements.Count; i++)
+                    if (m_Elements[i].Active) return true;
+                if (m_HashedElements != null)
+                {
+                    foreach (var entry in m_HashedElements)
+                        if (entry.Value) return true;
+                }
                 return false;
             }
+        }
+
+        internal void Copy(AvatarMask other)
+        {
+            if (other == null) throw new ArgumentNullException(nameof(other));
+            m_Elements.Clear();
+            m_Elements.AddRange(other.m_Elements);
+            m_HashedElements = other.m_HashedElements != null ? new Dictionary<uint, bool>(other.m_HashedElements) : null;
+            Array.Copy(other.m_HumanoidParts, m_HumanoidParts, m_HumanoidParts.Length);
         }
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             m_Elements.Clear();
+            m_HashedElements = null;
             foreach (var e in body.Get("m_Elements")?.Seq() ?? Array.Empty<YNode>())
                 m_Elements.Add((e.Str("m_Path"), e.Float("m_Weight", 1f) > 0.5f));
             ReadHumanoidMask(body.Str("m_Mask"));

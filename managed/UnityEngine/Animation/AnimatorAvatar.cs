@@ -205,7 +205,10 @@ namespace UnityEngine
         }
 
         /// <summary>Whether the mask filters anything: transform entries or humanoid body parts.</summary>
-        internal bool Filters => m_Elements.Count > 0 || MasksHumanoidParts;
+        internal bool Filters => m_Elements.Count > 0 || (m_HashedElements != null && m_HashedElements.Count > 0) || MasksHumanoidParts;
+
+        internal bool hasFeetIK =>
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftFootIK] || m_HumanoidParts[(int)AvatarMaskBodyPart.RightFootIK];
 
         /// <summary>`m_Mask`: the body parts as hex-encoded little-endian 32-bit flags.</summary>
         internal void ReadHumanoidMask(string hex)
@@ -213,6 +216,24 @@ namespace UnityEngine
             if (string.IsNullOrEmpty(hex)) return;
             for (int i = 0; i < m_HumanoidParts.Length && (i + 1) * 8 <= hex.Length; i++)
                 m_HumanoidParts[i] = Convert.ToUInt32(hex.Substring(i * 8, 2), 16) != 0;
+        }
+
+        /// <summary>Decodes a compiled controller layer's `m_BodyMask` bitset into humanoid body parts.</summary>
+        internal void ReadCompiledBodyMask(uint word0, uint word1)
+        {
+            m_HumanoidParts[(int)AvatarMaskBodyPart.Root] = (word0 & 0x00000001u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.Body] = (word0 & 0x000003FEu) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.Head] = (word0 & 0x003FFC00u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftLeg] = (word0 & 0x3FC00000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.RightLeg] = (word0 & 0xC0000000u) != 0 || (word1 & 0x0000003Fu) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftArm] = (word1 & 0x00007FC0u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.RightArm] = (word1 & 0x00FF8000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftFingers] = (word1 & 0x10000000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.RightFingers] = (word1 & 0x20000000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftFootIK] = (word1 & 0x01000000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.RightFootIK] = (word1 & 0x02000000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftHandIK] = (word1 & 0x04000000u) != 0;
+            m_HumanoidParts[(int)AvatarMaskBodyPart.RightHandIK] = (word1 & 0x08000000u) != 0;
         }
     }
 

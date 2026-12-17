@@ -88,9 +88,8 @@ namespace Unbound.Runtime
                     DefaultWeight = layer.Float("m_DefaultWeight"),
                     SyncedLayerAffectsTiming = layer.Bool("m_SyncedLayerAffectsTiming"),
                     IKPass = layer.Bool("m_IKPass"),
+                    Mask = ReadLayerMask(layer, ctx),
                 };
-                if (Items(Data(layer.Get("m_SkeletonMask")), "m_Data") is var mask && System.Linq.Enumerable.Any(mask))
-                    Debug.LogWarning($"Unbound: animator controller '{controller.name}' layer '{data.Name}' has a mask built into its bundle; masks of compiled controllers are not supported yet, the layer animates everything.");
                 if (machineIndex >= 0 && machineIndex < machines.Count)
                 {
                     if (firstLayerOfMachine.TryGetValue(machineIndex, out int source))
@@ -119,6 +118,30 @@ namespace Unbound.Runtime
         }
 
         static readonly Dictionary<ControllerLayerData, List<AnimatorStateData>> s_Built = new Dictionary<ControllerLayerData, List<AnimatorStateData>>();
+
+        static AvatarMask ReadLayerMask(YNode layer, Context ctx)
+        {
+            AvatarMask mask = null;
+            var bodyMask = layer.Get("m_BodyMask");
+            if (bodyMask != null && (bodyMask.Get("word0") != null || bodyMask.Get("word1") != null))
+            {
+                var candidate = new AvatarMask();
+                candidate.ReadCompiledBodyMask(U(bodyMask, "word0"), U(bodyMask, "word1"));
+                if (candidate.MasksHumanoidParts) mask = candidate;
+            }
+            var skeletonData = Data(layer.Get("m_SkeletonMask"));
+            foreach (var element in Items(skeletonData, "m_Data"))
+            {
+                mask ??= new AvatarMask();
+                mask.m_HashedElements ??= new Dictionary<uint, bool>();
+                uint pathHash = U(element, "m_PathHash");
+                bool active = element.Float("m_Weight", 0f) > 0.5f;
+                mask.m_HashedElements[pathHash] = active;
+                var name = ctx.Name(pathHash);
+                if (name != null) mask.m_Elements.Add((name, active));
+            }
+            return mask != null && mask.Filters ? mask : null;
+        }
 
         /// <summary>State machine behaviours by the full path hash of their state or machine.</summary>
         static Dictionary<(uint, int), List<StateMachineBehaviour>> Behaviours(YNode body, IReferenceResolver resolver)

@@ -1711,8 +1711,7 @@ namespace UnityEngine.Animations
             k.Ensure((int)layerIndex);
             // The mask is copied, as Unity does: its transforms and its humanoid body parts.
             var copy = new AvatarMask();
-            copy.m_Elements.AddRange(mask.m_Elements);
-            Array.Copy(mask.m_HumanoidParts, copy.m_HumanoidParts, copy.m_HumanoidParts.Length);
+            copy.Copy(mask);
             k.Masks[(int)layerIndex] = copy;
         }
     }
