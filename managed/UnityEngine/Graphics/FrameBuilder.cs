@@ -7714,7 +7714,8 @@ namespace Unbound.Runtime
                 else if (buffers == null
                     && ((needs.Hdr && (sceneTarget == null || !GraphicsFormatUtility.IsHDRFormat(sceneTarget.graphicsFormat)))
                         || (needs.Samples > 1 && (fullScreen || onScreen)
-                            && (sceneTarget == null || sceneTarget.antiAliasing != needs.Samples))))
+                            && (sceneTarget == null || sceneTarget.antiAliasing != needs.Samples))
+                        || (camera.forceIntoRenderTexture && sceneTarget == null)))
                 {
                     // Native renders HDR at the camera's pixel size, even for a partial rect,
                     // then stretches the resolve across an explicit target. Buffer bindings
@@ -7857,14 +7858,36 @@ namespace Unbound.Runtime
                 RunEvent(camera, CameraEvent.BeforeImageEffectsOpaque, sceneTarget);
                 if (opaqueEffects.Count > 0) RunOpaqueImageEffects(opaqueEffects, sceneTarget, temporaries);
                 RunEvent(camera, CameraEvent.AfterImageEffectsOpaque, sceneTarget);
-                RunEvent(camera, CameraEvent.BeforeForwardAlpha, sceneTarget);
-                if (!(!deferred && !vertexLit && context.BuiltinVisibleCount >= 0
-                    && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, 2501, int.MaxValue, s_ScreenShadows)))
+                bool unjitterTransparent = !camera.useJitteredProjectionMatrixForTransparentRendering;
+                Matrix4x4 transparentProj = unjitterTransparent ? camera.nonJitteredProjectionMatrix : context.Projection;
+                bool swapTransparentProj = unjitterTransparent && transparentProj != context.Projection;
+                uint transparentCamFlags = swapTransparentProj ? Camera.CubeFaceInvertFlag(camera, context.View) : 0u;
+                if (swapTransparentProj)
                 {
-                    EmitItems(transparent, s_Items.Count);
+                    Immediate.Projection = transparentProj;
+                    GfxStream.Camera(context.View, transparentProj, transparentCamFlags | GfxStream.CameraProperties,
+                        context.HasClipPlanes ? context.NearClip : 0f, context.HasClipPlanes ? context.FarClip : 0f, context.HasClipPlanes);
                 }
-                CameraPlanes?.Invoke(camera, true);
-                RunEvent(camera, CameraEvent.AfterForwardAlpha, sceneTarget);
+                try
+                {
+                    RunEvent(camera, CameraEvent.BeforeForwardAlpha, sceneTarget);
+                    if (!(!deferred && !vertexLit && context.BuiltinVisibleCount >= 0
+                        && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, 2501, int.MaxValue, s_ScreenShadows)))
+                    {
+                        EmitItems(transparent, s_Items.Count);
+                    }
+                    CameraPlanes?.Invoke(camera, true);
+                    RunEvent(camera, CameraEvent.AfterForwardAlpha, sceneTarget);
+                }
+                finally
+                {
+                    if (swapTransparentProj)
+                    {
+                        Immediate.Projection = context.Projection;
+                        GfxStream.Camera(context.View, context.Projection, transparentCamFlags | GfxStream.CameraProperties,
+                            context.HasClipPlanes ? context.NearClip : 0f, context.HasClipPlanes ? context.FarClip : 0f, context.HasClipPlanes);
+                    }
+                }
                 // OnPostRender (the message, then Camera.onPostRender), the halos and lens flares
                 // between their events, then OnRenderObject (measured: tests/projects/builtinrp
                 // events.*.orderWithMessages, tests/projects/flares o.*).

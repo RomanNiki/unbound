@@ -236,8 +236,7 @@ namespace Unbound.Runtime
                 }
                 if (collector == null) return null;
             }
-            if (QualitySettings.shadowNearPlaneOffset != 3f)
-                Stubs.Ignored("QualitySettings.shadowNearPlaneOffset", "directional shadow maps keep the near plane measured at the default offset of 3");
+            float nearPlaneOffset = QualitySettings.shadowNearPlaneOffset;
             int cascades = collectScreenSpace ? BuiltinShadowCascades(context.Orthographic) : 1;
             var ratios = cascades == 4 ? QualitySettings.shadowCascade4Split : new Vector3(QualitySettings.shadowCascade2Split, 0f, 0f);
             int atlas = ShadowMapSize(light, Mathf.Max(width, height));
@@ -287,7 +286,7 @@ namespace Unbound.Runtime
             RunLightEvent(camera, light, LightEvent.BeforeShadowMap, shadowMap);
             for (int c = 0; c < cascades; c++)
             {
-                if (!CullingResults.DirectionalShadowSlice(context, lightToWorld, c, cascades, ratios, tile, distance, out var view, out var projection, out var sphere, out float cullingNear))
+                if (!CullingResults.DirectionalShadowSlice(context, lightToWorld, c, cascades, ratios, tile, distance, out var view, out var projection, out var sphere, out float cullingNear, nearPlaneOffset: nearPlaneOffset))
                     continue;
                 var rect = cascades == 1 ? new Rect(0, 0, atlas, atlas) : new Rect((c % 2) * tile, (c / 2) * tile, tile, tile);
                 var cascadePass = (ShadowMapPass)((int)ShadowMapPass.DirectionalCascade0 << c);
