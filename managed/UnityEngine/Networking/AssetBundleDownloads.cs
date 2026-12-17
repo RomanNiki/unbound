@@ -55,6 +55,7 @@ namespace UnityEngine.Networking
         BundleCaches.Version m_Version;
         bool m_Made;
         AssetBundle m_AssetBundle;
+        double m_StageOpenDurMs;
 
         public DownloadHandlerAssetBundle(string url, uint crc)
         {
@@ -199,6 +200,7 @@ namespace UnityEngine.Networking
         JsonElement? OpenNativeBinary(string requestJson, ReadOnlySpan<byte> blob, out bool crcMismatch)
         {
             crcMismatch = false;
+            long stageStart = StageProfile.BeginTimestamp();
             JsonElement info;
             try
             {
@@ -211,6 +213,7 @@ namespace UnityEngine.Networking
                 m_Failure = UnityWebRequest.Result.DataProcessingError;
                 return null;
             }
+            if (stageStart != 0L) m_StageOpenDurMs += StageProfile.ElapsedMsSince(stageStart);
             return FinishOpenNative(info, out crcMismatch);
         }
 
@@ -219,6 +222,7 @@ namespace UnityEngine.Networking
         JsonElement? OpenNative(string requestJson, out bool crcMismatch)
         {
             crcMismatch = false;
+            long stageStart = StageProfile.BeginTimestamp();
             JsonElement info;
             try
             {
@@ -232,6 +236,7 @@ namespace UnityEngine.Networking
                 m_Failure = UnityWebRequest.Result.DataProcessingError;
                 return null;
             }
+            if (stageStart != 0L) m_StageOpenDurMs += StageProfile.ElapsedMsSince(stageStart);
             return FinishOpenNative(info, out crcMismatch);
         }
 
@@ -279,6 +284,7 @@ namespace UnityEngine.Networking
         {
             m_Made = true;
             if (m_Opened is not { } opened) return null;
+            long stageStart = StageProfile.BeginTimestamp();
             m_Opened = null;
             m_AssetBundle = AssetBundle.FromOpened(opened, m_Url, out var error);
             if (m_AssetBundle != null && m_Version != null)
@@ -286,6 +292,8 @@ namespace UnityEngine.Networking
                 m_AssetBundle.m_CacheVersion = m_Version;
                 BundleCaches.Use(m_Version);
             }
+            if (stageStart != 0L)
+                StageProfile.EmitAssetBundleLoad(m_Url, async: true, m_StageOpenDurMs + StageProfile.ElapsedMsSince(stageStart));
             return m_AssetBundle == null ? error : null;
         }
 

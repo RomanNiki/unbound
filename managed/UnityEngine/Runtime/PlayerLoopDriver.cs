@@ -735,6 +735,7 @@ namespace Unbound.Runtime
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
             RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
             long tInits = swBoot?.ElapsedMilliseconds ?? 0;
+            long firstSceneStart = StageProfile.BeginTimestamp();
             if (EditorSession.PlaysStartSceneAsOpened)
             {
                 // Options that keep the scene: the one Edit mode opened plays, not loaded again;
@@ -770,6 +771,13 @@ namespace Unbound.Runtime
             long tScene = swBoot?.ElapsedMilliseconds ?? 0;
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            if (firstSceneStart != 0L)
+            {
+                string loadedSceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                if (string.IsNullOrEmpty(loadedSceneName) && !string.IsNullOrEmpty(firstScene))
+                    loadedSceneName = System.IO.Path.GetFileNameWithoutExtension(firstScene);
+                StageProfile.EmitFirstSceneLoad(loadedSceneName, StageProfile.ElapsedMsSince(firstSceneStart));
+            }
             long tAfter = swBoot?.ElapsedMilliseconds ?? 0;
             if (swBoot != null)
             {

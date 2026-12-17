@@ -615,6 +615,8 @@ namespace UnityEngine.SceneManagement
 
         static LoadResult QueueLoad(SceneData data, LoadSceneParameters parameters, bool async, bool sceneManagerLoad)
         {
+            long stageLoadStart = StageProfile.BeginTimestamp();
+            var stageCountersBefore = stageLoadStart != 0L ? StageProfile.SnapshotCounters(syncWatermark: false) : default;
             var op = new AsyncOperation();
             List<YDocument> documents = null;
             ulong prefetchGen = 0;
@@ -753,6 +755,8 @@ namespace UnityEngine.SceneManagement
                 {
                     s_Requested.Remove(data);
                     CleanupPrefetch();
+                    if (stageLoadStart != 0L)
+                        StageProfile.EmitSceneLoad(data.Name, parameters.loadSceneMode, async, StageProfile.ElapsedMsSince(stageLoadStart), stageCountersBefore);
                 }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {

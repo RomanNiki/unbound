@@ -51,54 +51,78 @@ namespace UnityEngine
         public static AssetBundle LoadFromFile(string path, uint crc) => LoadFromFile(path, crc, 0);
         public static AssetBundle LoadFromFile(string path, uint crc, ulong offset) => LoadFromFile_Internal(path, crc, offset);
 
-        internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset)
+        internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset) =>
+            LoadFromFile_Internal(path, crc, offset, async: false);
+
+        internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset, bool async)
         {
-            if (string.IsNullOrEmpty(path))
+            long stageStart = StageProfile.BeginTimestamp();
+            try
             {
-                LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path ?? ""));
-                return null;
-            }
-            if (ProjectInfo.IsAndroidPlayer
-                && !File.Exists(path)
-                && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
-                && path.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
-            {
-                try
+                if (string.IsNullOrEmpty(path))
                 {
-                    var encoded = JsonEncodedText.Encode(path);
-                    Native.Call("ensure-asset", $"{{\"path\":\"{encoded}\"}}");
+                    LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path ?? ""));
+                    return null;
                 }
-                catch
+                if (ProjectInfo.IsAndroidPlayer
+                    && !File.Exists(path)
+                    && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
+                    && path.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
                 {
-                    // Fall through to File.Exists check below so standard Unity error messages run.
+                    try
+                    {
+                        var encoded = JsonEncodedText.Encode(path);
+                        Native.Call("ensure-asset", $"{{\"path\":\"{encoded}\"}}");
+                    }
+                    catch
+                    {
+                        // Fall through to File.Exists check below so standard Unity error messages run.
+                    }
                 }
+                if (!File.Exists(path))
+                {
+                    LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
+                    return null;
+                }
+                if (!LoadErrors.IsArchive(path, offset))
+                {
+                    LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
+                    return null;
+                }
+                string escapedPath = JsonEncodedText.Encode(Path.GetFullPath(path)).ToString();
+                return Open($"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}", path);
             }
-            if (!File.Exists(path))
+            finally
             {
-                LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
-                return null;
+                if (stageStart != 0L)
+                    StageProfile.EmitAssetBundleLoad(path, async, StageProfile.ElapsedMsSince(stageStart));
             }
-            if (!LoadErrors.IsArchive(path, offset))
-            {
-                LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
-                return null;
-            }
-            string escapedPath = JsonEncodedText.Encode(Path.GetFullPath(path)).ToString();
-            return Open($"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}", path);
         }
 
         public static AssetBundle LoadFromMemory(byte[] binary) => LoadFromMemory(binary, 0);
         public static AssetBundle LoadFromMemory(byte[] binary, uint crc) => LoadFromMemory_Internal(binary, crc);
 
-        internal static AssetBundle LoadFromMemory_Internal(byte[] binary, uint crc)
+        internal static AssetBundle LoadFromMemory_Internal(byte[] binary, uint crc) =>
+            LoadFromMemory_Internal(binary, crc, async: false);
+
+        internal static AssetBundle LoadFromMemory_Internal(byte[] binary, uint crc, bool async)
         {
             if (binary == null) return null;
-            if (!LoadErrors.IsArchive(binary))
+            long stageStart = StageProfile.BeginTimestamp();
+            try
             {
-                Debug.LogError($"Failed to decompress data for the AssetBundle '{LoadErrors.Memory}'.");
-                return null;
+                if (!LoadErrors.IsArchive(binary))
+                {
+                    Debug.LogError($"Failed to decompress data for the AssetBundle '{LoadErrors.Memory}'.");
+                    return null;
+                }
+                return OpenBytes(binary, crc, LoadErrors.Memory);
             }
-            return OpenBytes(binary, crc, LoadErrors.Memory);
+            finally
+            {
+                if (stageStart != 0L)
+                    StageProfile.EmitAssetBundleLoad(LoadErrors.Memory, async, StageProfile.ElapsedMsSince(stageStart));
+            }
         }
 
         static AssetBundle OpenBytes(ReadOnlySpan<byte> binary, uint crc, string description)
@@ -120,28 +144,40 @@ namespace UnityEngine
             if (!stream.CanSeek) throw new ArgumentException("ManagedStream object must be seekable (stream.CanSeek must return true)", nameof(stream));
         }
 
-        internal static AssetBundle LoadFromStreamInternal(Stream stream, uint crc, uint managedReadBufferSize)
+        internal static AssetBundle LoadFromStreamInternal(Stream stream, uint crc, uint managedReadBufferSize) =>
+            LoadFromStreamInternal(stream, crc, managedReadBufferSize, async: false);
+
+        internal static AssetBundle LoadFromStreamInternal(Stream stream, uint crc, uint managedReadBufferSize, bool async)
         {
             ValidateLoadFromStream(stream);
-            int initialCapacity = 0;
-            if (stream.CanSeek)
+            long stageStart = StageProfile.BeginTimestamp();
+            try
             {
-                long remaining = stream.Length - stream.Position;
-                if (remaining > 0 && remaining <= int.MaxValue)
-                    initialCapacity = (int)remaining;
+                int initialCapacity = 0;
+                if (stream.CanSeek)
+                {
+                    long remaining = stream.Length - stream.Position;
+                    if (remaining > 0 && remaining <= int.MaxValue)
+                        initialCapacity = (int)remaining;
+                }
+                using var memory = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
+                stream.CopyTo(memory);
+                ReadOnlySpan<byte> binary = memory.TryGetBuffer(out var seg)
+                    ? new ReadOnlySpan<byte>(seg.Array, seg.Offset, seg.Count)
+                    : memory.ToArray();
+                if (!LoadErrors.IsArchive(binary))
+                {
+                    // A stream is read as an archive file without a path.
+                    LoadErrors.Unreadable("Unable to read header from archive file: ", LoadErrors.Stream);
+                    return null;
+                }
+                return OpenBytes(binary, crc, LoadErrors.Stream);
             }
-            using var memory = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
-            stream.CopyTo(memory);
-            ReadOnlySpan<byte> binary = memory.TryGetBuffer(out var seg)
-                ? new ReadOnlySpan<byte>(seg.Array, seg.Offset, seg.Count)
-                : memory.ToArray();
-            if (!LoadErrors.IsArchive(binary))
+            finally
             {
-                // A stream is read as an archive file without a path.
-                LoadErrors.Unreadable("Unable to read header from archive file: ", LoadErrors.Stream);
-                return null;
+                if (stageStart != 0L)
+                    StageProfile.EmitAssetBundleLoad(LoadErrors.Stream, async, StageProfile.ElapsedMsSince(stageStart));
             }
-            return OpenBytes(binary, crc, LoadErrors.Stream);
         }
 
         /// <summary>The errors of a load that finds no archive, as the Unity 6000.0.71f1 Editor
@@ -187,18 +223,18 @@ namespace UnityEngine
         public static AssetBundleCreateRequest LoadFromFileAsync(string path) => LoadFromFileAsync(path, 0, 0);
         public static AssetBundleCreateRequest LoadFromFileAsync(string path, uint crc) => LoadFromFileAsync(path, crc, 0);
         public static AssetBundleCreateRequest LoadFromFileAsync(string path, uint crc, ulong offset) => LoadFromFileAsync_Internal(path, crc, offset);
-        internal static AssetBundleCreateRequest LoadFromFileAsync_Internal(string path, uint crc, ulong offset) => Request(LoadFromFile(path, crc, offset));
+        internal static AssetBundleCreateRequest LoadFromFileAsync_Internal(string path, uint crc, ulong offset) => Request(LoadFromFile_Internal(path, crc, offset, async: true));
 
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary) => LoadFromMemoryAsync(binary, 0);
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary, uint crc) => LoadFromMemoryAsync_Internal(binary, crc);
         internal static AssetBundleCreateRequest LoadFromMemoryAsync_Internal(byte[] binary, uint crc) =>
             // No data makes no request (tests/projects/apierrors `bundle.load_memory_async_null_request`).
-            binary == null ? null : Request(LoadFromMemory(binary, crc));
+            binary == null ? null : Request(LoadFromMemory_Internal(binary, crc, async: true));
 
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream) => LoadFromStreamAsync(stream, 0, 0);
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream, uint crc) => LoadFromStreamAsync(stream, crc, 0);
         public static AssetBundleCreateRequest LoadFromStreamAsync(Stream stream, uint crc, uint managedReadBufferSize) => LoadFromStreamAsyncInternal(stream, crc, managedReadBufferSize);
-        internal static AssetBundleCreateRequest LoadFromStreamAsyncInternal(Stream stream, uint crc, uint managedReadBufferSize) => Request(LoadFromStream(stream, crc, managedReadBufferSize));
+        internal static AssetBundleCreateRequest LoadFromStreamAsyncInternal(Stream stream, uint crc, uint managedReadBufferSize) => Request(LoadFromStreamInternal(stream, crc, managedReadBufferSize, async: true));
 
         static AssetBundleCreateRequest Request(AssetBundle bundle)
         {

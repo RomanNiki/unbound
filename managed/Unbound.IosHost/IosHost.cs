@@ -403,6 +403,7 @@ namespace Unbound.IosHost
                 s_DataDir = ReadUtf8(dataDirUtf8);
                 string docsDir = ReadUtf8(docsDirUtf8);
                 string cacheDir = ReadUtf8(cacheDirUtf8);
+                long runtimeInitStart = StageProfile.BeginTimestamp();
 
                 string unboundDir = Path.Combine(s_DataDir, "unbound");
                 ProjectInfo.UnboundDirectoryPath = cacheDir;
@@ -487,7 +488,10 @@ namespace Unbound.IosHost
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.SubsystemRegistration);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSplashScreen);
+                if (runtimeInitStart != 0L)
+                    StageProfile.EmitPhase("runtime_init", StageProfile.ElapsedMsSince(runtimeInitStart));
 
+                long firstSceneStart = StageProfile.BeginTimestamp();
                 LoadInitialScene();
 
                 Application.Internal_SetFocusState(true);
@@ -495,6 +499,13 @@ namespace Unbound.IosHost
                 Lifecycle.BroadcastByObject(m => m.OnApplicationFocus, true);
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterSceneLoad);
+                if (firstSceneStart != 0L)
+                {
+                    string sceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                    if (string.IsNullOrEmpty(sceneName) && IosResourceLoader.Scenes.Count > 0)
+                        sceneName = Path.GetFileNameWithoutExtension(IosResourceLoader.Scenes[0].Path);
+                    StageProfile.EmitFirstSceneLoad(sceneName, StageProfile.ElapsedMsSince(firstSceneStart));
+                }
                 SyncTargetFrameRate(Application.targetFrameRate);
                 s_Booted = true;
                 LogDirect(LogType.Log, $"Unbound.IosHost: booted (unityVersion={ProjectInfo.UnityVersion}, audio={Native.HasAudio}, world={TransformWorldNative.HasNative}, jobs={Unbound.Runtime.Jobs.JobSystem.HasNative}, isEditor={Application.isEditor}, isPlaying={Application.isPlaying}, editorSession={EditorSession.IsPlaying})");
