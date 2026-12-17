@@ -248,6 +248,50 @@ namespace UnityEngine.Tests
 
             Assert.True(NavMesh.SamplePosition(new Vector3(16f, 0f, 16f), out var terrainHit, 2f, NavMesh.AllAreas));
             Assert.Equal(0.65f, terrainHit.position.y, 2);
+
+            // Rotated + Y-scaled SurfaceToTerrain maps terrain elevation back through TerrainToSurface.
+            var surfaceToTerrain = Matrix4x4.TRS(new Vector3(0f, 0.2f, 32f), Quaternion.Euler(0f, 90f, 0f), new Vector3(1f, 2f, 1f));
+            data.m_Heightmaps.Clear();
+            data.m_Heightmaps.Add(new NavMeshHeightmap
+            {
+                SurfaceToTerrain = surfaceToTerrain,
+                TerrainToSurface = surfaceToTerrain.inverse,
+                TerrainData = td,
+                IsRotated = true,
+            });
+            NavWorld.DataChanged(data);
+            Assert.True(NavMesh.SamplePosition(new Vector3(16f, 0f, 16f), out var rotatedHit, 2f, NavMesh.AllAreas));
+            // terrainY = 0.65 => 2 * dataY + 0.2 = 0.65 => dataY = 0.225.
+            Assert.Equal(0.225f, rotatedHit.position.y, 1e-3f);
+        }
+
+        [Fact]
+        public void PreservingUpdateRemovesGeneratedLinksFromNavWorld()
+        {
+            NavMesh.RemoveAllNavMeshData();
+            var sources = new List<NavMeshBuildSource>
+            {
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, transform = Matrix4x4.Translate(new Vector3(-3f, 2.5f, 0f)), size = new Vector3(6f, 1f, 6f), area = 0, generateLinks = true },
+                new NavMeshBuildSource { shape = NavMeshBuildSourceShape.Box, transform = Matrix4x4.Translate(new Vector3(3f, -0.5f, 0f)), size = new Vector3(6f, 1f, 6f), area = 0, generateLinks = true },
+            };
+            var settings = NavMesh.GetSettingsByID(0);
+            settings.overrideTileSize = true;
+            settings.tileSize = 32;
+            settings.ledgeDropHeight = 4f;
+            var bounds = new Bounds(new Vector3(0f, 2f, 0f), new Vector3(30f, 20f, 30f));
+            var data = Track(NavMeshBuilder.BuildNavMeshData(settings, sources, bounds, Vector3.zero, Quaternion.identity));
+            m_Instances.Add(NavMesh.AddNavMeshData(data));
+
+            var pathBefore = new NavMeshPath();
+            Assert.True(NavMesh.CalculatePath(new Vector3(-3f, 3f, 0f), new Vector3(3f, 0f, 0f), NavMesh.AllAreas, pathBefore));
+            Assert.Equal(NavMeshPathStatus.PathComplete, pathBefore.status);
+
+            // A preserving update clears generated links in both NavMeshData and NavWorld.
+            settings.preserveTilesOutsideBounds = true;
+            Assert.True(NavMeshBuilder.UpdateNavMeshData(data, settings, sources, bounds));
+            var pathAfter = new NavMeshPath();
+            NavMesh.CalculatePath(new Vector3(-3f, 3f, 0f), new Vector3(3f, 0f, 0f), NavMesh.AllAreas, pathAfter);
+            Assert.NotEqual(NavMeshPathStatus.PathComplete, pathAfter.status);
         }
     }
 }

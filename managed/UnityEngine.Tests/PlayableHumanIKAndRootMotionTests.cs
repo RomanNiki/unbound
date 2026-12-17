@@ -190,5 +190,65 @@ namespace UnityEngine.Tests
                 graph.Destroy();
             }
         }
+
+        [Fact]
+        public void GenericStateUnderScaledHumanoidControllerPlayableMatchesDirectHumanScale()
+        {
+            GameObject MakeTallHumanoid(out Animator anim, float boneScale)
+            {
+                var r = Track(AnimationHumanStreamTests.Humanoid(out anim));
+                var src = anim.avatar;
+                var desc = src.humanDescription;
+                var skel = desc.skeleton;
+                for (int i = 1; i < skel.Length; i++)
+                    skel[i].position *= boneScale;
+                desc.skeleton = skel;
+                // Scale the live hierarchy transforms to match the scaled skeleton T-pose.
+                foreach (var tf in r.GetComponentsInChildren<Transform>())
+                    if (tf != r.transform) tf.localPosition *= boneScale;
+                var tallAvatar = Track(AvatarBuilder.BuildHumanAvatar(r, desc));
+                anim.avatar = tallAvatar;
+                return r;
+            }
+
+            // Compare a tall humanoid (humanScale ~= 2.1) running a generic root-motion clip directly on
+            // Animator.runtimeAnimatorController vs inside AnimatorControllerPlayable.
+            var genericClip = Track(new AnimationClip { name = "GenericScaled" });
+            genericClip.SetCurve("", typeof(Transform), "localPosition.z", AnimationCurve.Linear(0f, 0f, 1f, 4f));
+
+            var ctrl = Track(new AnimatorController());
+            ctrl.AddLayer("Base");
+            ctrl.layers[0].stateMachine.AddState("Generic").motion = genericClip;
+
+            // Direct Animator control.
+            var directRoot = MakeTallHumanoid(out var directAnim, 2f);
+            directAnim.applyRootMotion = true;
+            directAnim.runtimeAnimatorController = ctrl;
+            directAnim.Update(0f);
+            directAnim.Update(0.25f);
+            float directZ = directRoot.transform.position.z;
+
+            // PlayableGraph AnimatorControllerPlayable.
+            var graphRoot = MakeTallHumanoid(out var graphAnim, 2f);
+            graphAnim.applyRootMotion = true;
+            var graph = PlayableGraph.Create("scaled-generic-ctrl");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var ctrlPlayable = AnimatorControllerPlayable.Create(graph, ctrl);
+                var output = AnimationPlayableOutput.Create(graph, "Anim", graphAnim);
+                output.SetSourcePlayable(ctrlPlayable);
+                graph.Evaluate(0f);
+                graph.Evaluate(0.25f);
+                float graphZ = graphRoot.transform.position.z;
+
+                Assert.True(graphAnim.humanScale > 1.8f, $"Expected scaled humanScale > 1.8, got {graphAnim.humanScale}");
+                Assert.Equal(directZ, graphZ, 3);
+            }
+            finally
+            {
+                graph.Destroy();
+            }
+        }
     }
 }

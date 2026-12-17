@@ -161,9 +161,10 @@ namespace UnityEngine
                     Stubs.NotImplemented("UnityEngine.Animator.playbackTime");
                     return;
                 }
-                if (!m_Initialized || m_Controller == null) return;
-                if (m_Recorder == null || m_Recorder.Mode != AnimatorRecorderMode.Playback)
+                bool inPlayback = m_Recorder != null && m_Recorder.Mode == AnimatorRecorderMode.Playback;
+                if (!inPlayback)
                 {
+                    if (!m_Initialized || m_Controller == null) return;
                     if (m_LogWarnings) Debug.LogWarning("Can't call SetPlaybackTime while not in playback mode. You must call StartPlayback before.", this);
                     return;
                 }
@@ -249,7 +250,7 @@ namespace UnityEngine
             internal int Count => m_Count;
             internal float PlaybackTime => m_PlaybackTime;
 
-            Frame At(int logicalIndex) => m_Frames[(m_Head + logicalIndex) % m_Frames.Count];
+            Frame At(int logicalIndex) => m_Frames[m_MaxFrames > 0 ? (m_Head + logicalIndex) % m_MaxFrames : logicalIndex];
 
             internal float StartTime => m_Count > 0 ? At(0).Time : NoRecordingTime;
             internal float StopTime => m_Count > 0 ? At(m_Count - 1).Time : NoRecordingTime;

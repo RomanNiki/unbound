@@ -117,9 +117,19 @@ namespace UnityEngine.Playables
 
         internal bool IsMatchFrameRateEnabled() => Data.MatchFrameRate.HasValue;
 
-        internal void EnableMatchFrameRate(FrameRate frameRate) => Data.MatchFrameRate = frameRate;
+        internal void EnableMatchFrameRate(FrameRate frameRate)
+        {
+            var data = Data;
+            data.MatchFrameRate = frameRate;
+            data.FrameAccumulator = 0.0;
+        }
 
-        internal void DisableMatchFrameRate() => Data.MatchFrameRate = null;
+        internal void DisableMatchFrameRate()
+        {
+            var data = Data;
+            data.MatchFrameRate = null;
+            data.FrameAccumulator = 0.0;
+        }
 
         internal FrameRate GetFrameRate() => Data.MatchFrameRate ?? default;
     }

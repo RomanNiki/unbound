@@ -205,13 +205,13 @@ namespace UnityEngine.Tests
                 clip.SetCurve("", typeof(Animator), "RootT.y", new AnimationCurve(new Keyframe(0f, 0.9f), new Keyframe(1f, 0.9f)));
                 clip.SetCurve("", typeof(Animator), "RootT.z", new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 0f)));
                 clip.SetCurve("", typeof(Animator), "RootQ.w", new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 1f)));
-                // Small 0.04m foot jitter between t=0 and t=0.5 (within stabilization lock threshold).
+                // Small 0.04m planted-foot jitter (body-relative y=-0.85 -> 0.05m above ground).
                 clip.SetCurve("", typeof(Animator), "LeftFootT.x", new AnimationCurve(new Keyframe(0f, -0.1f), new Keyframe(0.5f, -0.06f), new Keyframe(1f, -0.06f)));
-                clip.SetCurve("", typeof(Animator), "LeftFootT.y", new AnimationCurve(new Keyframe(0f, 0.05f), new Keyframe(1f, 0.05f)));
+                clip.SetCurve("", typeof(Animator), "LeftFootT.y", new AnimationCurve(new Keyframe(0f, -0.85f), new Keyframe(1f, -0.85f)));
                 clip.SetCurve("", typeof(Animator), "LeftFootT.z", new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(0.5f, 0.03f), new Keyframe(1f, 0.03f)));
                 clip.SetCurve("", typeof(Animator), "LeftFootQ.w", new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 1f)));
                 clip.SetCurve("", typeof(Animator), "RightFootT.x", new AnimationCurve(new Keyframe(0f, 0.1f), new Keyframe(1f, 0.1f)));
-                clip.SetCurve("", typeof(Animator), "RightFootT.y", new AnimationCurve(new Keyframe(0f, 0.05f), new Keyframe(1f, 0.05f)));
+                clip.SetCurve("", typeof(Animator), "RightFootT.y", new AnimationCurve(new Keyframe(0f, -0.85f), new Keyframe(1f, -0.85f)));
                 clip.SetCurve("", typeof(Animator), "RightFootT.z", new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 0f)));
                 clip.SetCurve("", typeof(Animator), "RightFootQ.w", new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 1f)));
                 return clip;
@@ -244,6 +244,91 @@ namespace UnityEngine.Tests
             Assert.True(unstablizedDrift > 0.01f, $"Expected control unstablized foot drift > 0.01, got {unstablizedDrift}");
             Assert.True(stabilizedDrift < unstablizedDrift * 0.25f,
                 $"Expected stabilizeFeet=true to damp foot drift ({stabilizedDrift}) well below control ({unstablizedDrift})");
+
+            // Control: a lifted/swinging foot well above the ground plane moves freely even with stabilizeFeet=true.
+            static AnimationClip MakeLiftedFootClip()
+            {
+                var clip = new AnimationClip { name = "LiftedFoot" };
+                clip.SetCurve("", typeof(Animator), "RootT.x", AnimationCurve.Linear(0f, 0f, 1f, 0f));
+                clip.SetCurve("", typeof(Animator), "RootT.y", AnimationCurve.Linear(0f, 0.9f, 1f, 0.9f));
+                clip.SetCurve("", typeof(Animator), "RootT.z", AnimationCurve.Linear(0f, 0f, 1f, 0f));
+                clip.SetCurve("", typeof(Animator), "RootQ.w", AnimationCurve.Linear(0f, 1f, 1f, 1f));
+                // Foot lifted to 0.35m above ground (body-relative y=-0.55) with a small 0.04m displacement.
+                clip.SetCurve("", typeof(Animator), "LeftFootT.x", AnimationCurve.Linear(0f, -0.1f, 0.5f, -0.06f));
+                clip.SetCurve("", typeof(Animator), "LeftFootT.y", AnimationCurve.Linear(0f, -0.55f, 1f, -0.55f));
+                clip.SetCurve("", typeof(Animator), "LeftFootT.z", AnimationCurve.Linear(0f, 0f, 0.5f, 0.03f));
+                clip.SetCurve("", typeof(Animator), "LeftFootQ.w", AnimationCurve.Linear(0f, 1f, 1f, 1f));
+                clip.SetCurve("", typeof(Animator), "RightFootT.x", AnimationCurve.Linear(0f, 0.1f, 1f, 0.1f));
+                clip.SetCurve("", typeof(Animator), "RightFootT.y", AnimationCurve.Linear(0f, -0.85f, 1f, -0.85f));
+                clip.SetCurve("", typeof(Animator), "RightFootT.z", AnimationCurve.Linear(0f, 0f, 1f, 0f));
+                clip.SetCurve("", typeof(Animator), "RightFootQ.w", AnimationCurve.Linear(0f, 1f, 1f, 1f));
+                return clip;
+            }
+
+            float MeasureLiftedDrift(bool stabilize)
+            {
+                var root = Track(AnimationHumanStreamTests.Humanoid(out var animator));
+                var clip = Track(MakeLiftedFootClip());
+                var ctrl = Track(new AnimatorController());
+                ctrl.AddLayer("Base Layer");
+                var state = ctrl.layers[0].stateMachine.AddState("Swing");
+                state.motion = clip;
+                state.iKOnFeet = true;
+                animator.stabilizeFeet = stabilize;
+                animator.runtimeAnimatorController = ctrl;
+                var leftFoot = animator.GetBoneTransform(HumanBodyBones.LeftFoot);
+
+                animator.Update(0f);
+                var p0 = leftFoot.position;
+                animator.Update(0.5f);
+                var p1 = leftFoot.position;
+                return Vector3.Distance(p0, p1);
+            }
+
+            float liftedUnstabilized = MeasureLiftedDrift(false);
+            float liftedStabilized = MeasureLiftedDrift(true);
+            Assert.True(liftedUnstabilized > 0.01f);
+            Assert.Equal(liftedUnstabilized, liftedStabilized, 3);
+        }
+
+        [Fact]
+        public void RecorderRingBufferWrapAfterLargerRecordingAndWithoutController()
+        {
+            var go = Track(new GameObject("RecorderWrap"));
+            var animator = go.AddComponent<Animator>();
+            animator.applyRootMotion = true;
+
+            // First recording: 10 frames (grows internal pool to 10 frames).
+            animator.StartRecording(10);
+            for (int i = 0; i < 10; i++)
+            {
+                go.transform.localPosition = new Vector3(i * 10f, 0f, 0f);
+                animator.Update(0.1f);
+            }
+            animator.StopRecording();
+
+            // Second recording with smaller ring capacity (3 frames) wrapping across 5 frames.
+            animator.StartRecording(3);
+            for (int i = 0; i < 5; i++)
+            {
+                go.transform.localPosition = new Vector3(100f + i, 0f, 0f);
+                animator.Update(0.1f);
+            }
+            animator.StopRecording();
+
+            // Latest 3 frames are at t = 0.2, 0.3, 0.4 with localPosition.x = 102, 103, 104.
+            Assert.Equal(0.2f, animator.recorderStartTime, 3);
+            Assert.Equal(0.4f, animator.recorderStopTime, 3);
+
+            // Scrubbing playbackTime works even when runtimeAnimatorController is null.
+            animator.StartPlayback();
+            animator.playbackTime = 0.2f;
+            Assert.Equal(102f, go.transform.localPosition.x, 2);
+            animator.playbackTime = 0.3f;
+            Assert.Equal(103f, go.transform.localPosition.x, 2);
+            animator.playbackTime = 0.4f;
+            Assert.Equal(104f, go.transform.localPosition.x, 2);
+            animator.StopPlayback();
         }
 
         [Fact]

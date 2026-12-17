@@ -45,10 +45,14 @@ namespace Unbound.Runtime.Playables
         /// <summary>It reports done itself, a frame after reaching the end (unless it loops).</summary>
         internal override bool FinishesAtDuration => false;
 
-        internal override void Prepare(PlayableNode node, in FrameData info)
+        internal override void PrepareData(PlayableNode node, in FrameData info)
         {
             // When within LeadTime before activation, preload the AudioClip so playback starts without stall.
-            if (node.LeadTime > 0f && Clip != null) Clip.EnsureLoaded();
+            if (Clip != null) Clip.EnsureLoaded();
+        }
+
+        internal override void Prepare(PlayableNode node, in FrameData info)
+        {
             // A start delay (Seek) holds the time until it has run out.
             if (StartDelay > 0 && !info.seekOccurred)
             {

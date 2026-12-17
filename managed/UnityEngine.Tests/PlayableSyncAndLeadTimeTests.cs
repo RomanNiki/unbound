@@ -1,4 +1,6 @@
 using System;
+using UnityEditor.Animations;
+using UnityEngine.Animations;
 using UnityEngine.Playables;
 using Xunit;
 
@@ -9,13 +11,21 @@ namespace UnityEngine.Tests
     {
         sealed class TrackingBehaviour : PlayableBehaviour
         {
-            public int PrepareCount;
+            public int PrepareDataCount;
+            public int PrepareFrameCount;
             public double LastTime;
             public PlayState LastEffectiveState;
 
+            public override void PrepareData(Playable playable, FrameData info)
+            {
+                PrepareDataCount++;
+                LastTime = playable.GetTime();
+                LastEffectiveState = info.effectivePlayState;
+            }
+
             public override void PrepareFrame(Playable playable, FrameData info)
             {
-                PrepareCount++;
+                PrepareFrameCount++;
                 LastTime = playable.GetTime();
                 LastEffectiveState = info.effectivePlayState;
             }
@@ -77,23 +87,52 @@ namespace UnityEngine.Tests
                 p.SetLeadTime(-0.5f);
                 Assert.Equal(0f, p.GetLeadTime());
 
-                // Paused playable at t = -0.3s with leadTime = 0: does NOT get PrepareFrame (control).
+                // Paused playable at t = -0.3s with leadTime = 0: neither PrepareData nor PrepareFrame fires (control).
                 p.Pause();
                 p.SetTime(-0.3);
                 graph.Evaluate(0.016f);
-                Assert.Equal(0, behaviour.PrepareCount);
+                Assert.Equal(0, behaviour.PrepareDataCount);
+                Assert.Equal(0, behaviour.PrepareFrameCount);
 
-                // Set leadTime = 0.5s: now t = -0.3 is within [-leadTime, 0], so PrepareFrame fires.
+                // Set leadTime = 0.5s: now t = -0.3 is within [-leadTime, 0], so PrepareData fires (NOT PrepareFrame).
                 p.SetLeadTime(0.5f);
                 Assert.Equal(0.5f, p.GetLeadTime());
                 graph.Evaluate(0.016f);
-                Assert.Equal(1, behaviour.PrepareCount);
+                Assert.Equal(1, behaviour.PrepareDataCount);
+                Assert.Equal(0, behaviour.PrepareFrameCount);
                 Assert.Equal(PlayState.Paused, behaviour.LastEffectiveState);
 
-                // Outside lead window (t = -1.0 < -0.5): does NOT fire PrepareFrame.
+                // Outside lead window (t = -1.0 < -0.5): neither fires.
                 p.SetTime(-1.0);
                 graph.Evaluate(0.016f);
-                Assert.Equal(1, behaviour.PrepareCount);
+                Assert.Equal(1, behaviour.PrepareDataCount);
+                Assert.Equal(0, behaviour.PrepareFrameCount);
+
+                // Control: a paused AnimatorControllerPlayable inside its LeadTime window does NOT step state time.
+                var go = new GameObject("LeadCtrl");
+                var animator = go.AddComponent<Animator>();
+                var clip = new AnimationClip { name = "LeadClip" };
+                clip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 5f));
+                var ctrl = new AnimatorController();
+                ctrl.AddLayer("Base");
+                ctrl.layers[0].stateMachine.AddState("Run").motion = clip;
+                try
+                {
+                    var ctrlPlayable = AnimatorControllerPlayable.Create(graph, ctrl);
+                    var animOutput = AnimationPlayableOutput.Create(graph, "Anim", animator);
+                    animOutput.SetSourcePlayable(ctrlPlayable);
+                    ctrlPlayable.Pause();
+                    ctrlPlayable.SetTime(-0.2);
+                    ctrlPlayable.SetLeadTime(0.5f);
+                    graph.Evaluate(0.25f);
+                    Assert.Equal(0f, ctrlPlayable.GetCurrentAnimatorStateInfo(0).normalizedTime, 3);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(ctrl);
+                    Object.DestroyImmediate(clip);
+                    Object.DestroyImmediate(go);
+                }
             }
             finally
             {

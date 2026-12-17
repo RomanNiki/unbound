@@ -207,9 +207,6 @@ namespace UnityEngine
         /// <summary>Whether the mask filters anything: transform entries or humanoid body parts.</summary>
         internal bool Filters => m_Elements.Count > 0 || (m_HashedElements != null && m_HashedElements.Count > 0) || MasksHumanoidParts;
 
-        internal bool hasFeetIK =>
-            m_HumanoidParts[(int)AvatarMaskBodyPart.LeftFootIK] || m_HumanoidParts[(int)AvatarMaskBodyPart.RightFootIK];
-
         /// <summary>`m_Mask`: the body parts as hex-encoded little-endian 32-bit flags.</summary>
         internal void ReadHumanoidMask(string hex)
         {

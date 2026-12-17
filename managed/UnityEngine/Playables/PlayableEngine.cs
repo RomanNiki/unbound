@@ -57,6 +57,10 @@ namespace Unbound.Runtime.Playables
         /// <summary>Called in the prepare pass for an effectively playing node, after its time moved.</summary>
         internal virtual void Prepare(PlayableNode node, in FrameData info) { }
 
+        /// <summary>Called in the prepare pass for a paused node within its <see cref="PlayableNode.LeadTime"/>
+        /// window before playback starts.</summary>
+        internal virtual void PrepareData(PlayableNode node, in FrameData info) { }
+
         /// <summary>The node changed effective play state in a traversal (Play/Pause of an engine playable).</summary>
         internal virtual void PlayStateChanged(PlayableNode node, bool playing, in FrameData info) { }
 
@@ -1044,14 +1048,19 @@ namespace Unbound.Runtime.Playables
                     n.LastPlaying = playing;
                     Call(b, playing ? Callback.Play : Callback.Pause, p, info);
                 }
-                if (playing || inLeadWindow) Call(b, Callback.Prepare, p, info);
+                if (playing) Call(b, Callback.Prepare, p, info);
+                else if (inLeadWindow) Call(b, Callback.PrepareData, p, info);
             }
             else if (playing != n.LastPlaying)
             {
                 n.LastPlaying = playing;
                 if (n.Kind != null) CallKind(n.Kind, n, playing ? KindCall.Play : KindCall.Pause, info);
             }
-            if ((playing || inLeadWindow) && n.Kind != null) CallKind(n.Kind, n, KindCall.Prepare, info);
+            if (n.Kind != null)
+            {
+                if (playing) CallKind(n.Kind, n, KindCall.Prepare, info);
+                else if (inLeadWindow) CallKind(n.Kind, n, KindCall.PrepareData, info);
+            }
         }
 
         /// <summary>The process pass of one script output, then its notifications.</summary>
@@ -1409,7 +1418,7 @@ namespace Unbound.Runtime.Playables
 
         // ------------------------------------------------------------------ callbacks
 
-        internal enum Callback { Create, GraphStart, GraphStop, Play, Pause, Prepare, Process, Destroy }
+        internal enum Callback { Create, GraphStart, GraphStop, Play, Pause, PrepareData, Prepare, Process, Destroy }
 
         /// <summary>One behaviour callback; an exception is logged and the pass goes on, as in Unity.</summary>
         internal static void Call(IPlayableBehaviour b, Callback callback, Playable p, in FrameData info, object playerData = null)
@@ -1423,6 +1432,7 @@ namespace Unbound.Runtime.Playables
                     case Callback.GraphStop: b.OnGraphStop(p); break;
                     case Callback.Play: b.OnBehaviourPlay(p, info); break;
                     case Callback.Pause: b.OnBehaviourPause(p, info); break;
+                    case Callback.PrepareData: if (b is PlayableBehaviour pb) pb.PrepareData(p, info); break;
                     case Callback.Prepare: b.PrepareFrame(p, info); break;
                     case Callback.Process: b.ProcessFrame(p, info, playerData); break;
                     case Callback.Destroy: b.OnPlayableDestroy(p); break;
@@ -1431,13 +1441,14 @@ namespace Unbound.Runtime.Playables
             catch (Exception e) { Debug.LogException(e); }
         }
 
-        enum KindCall { Play, Pause, Prepare }
+        enum KindCall { Play, Pause, PrepareData, Prepare }
 
         static void CallKind(PlayableKind kind, PlayableNode n, KindCall call, in FrameData info)
         {
             try
             {
                 if (call == KindCall.Prepare) kind.Prepare(n, info);
+                else if (call == KindCall.PrepareData) kind.PrepareData(n, info);
                 else kind.PlayStateChanged(n, call == KindCall.Play, info);
             }
             catch (Exception e) { Debug.LogException(e); }

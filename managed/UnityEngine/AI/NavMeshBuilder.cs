@@ -442,7 +442,7 @@ namespace Unbound.Runtime
             data.m_Tiles.Clear();
             data.m_HeightMeshes.Clear();
             data.m_Heightmaps.Clear();
-            data.m_Links.Clear();
+            if (!preserve) data.m_Links.Clear();
             data.m_Version++;
             if (preserve)
                 foreach (var tile in kept)

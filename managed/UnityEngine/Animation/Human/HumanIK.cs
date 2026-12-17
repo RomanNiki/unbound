@@ -167,45 +167,58 @@ namespace Unbound.Runtime.Humanoid
             if (stabilizeFeet && !firstEvaluation)
             {
                 float scale = MathF.Max(h.Scale, 1e-4f);
-                float dx = goal.X.t.x - prevFoot.t.x;
-                float dy = goal.X.t.y - prevFoot.t.y;
-                float dz = goal.X.t.z - prevFoot.t.z;
-                float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz) / scale;
-                // Smoothly lock nearly stationary planted feet within 0.1 * humanScale, releasing cleanly above 0.25 * humanScale.
-                const float LinearLockThreshold = 0.1f;
-                const float LinearReleaseThreshold = 0.25f;
-                float posWeight = dist <= LinearLockThreshold ? 1f
-                    : dist >= LinearReleaseThreshold ? 0f
-                    : 1f - (dist - LinearLockThreshold) / (LinearReleaseThreshold - LinearLockThreshold);
+                // Restrict stabilization to feet near the avatar ground plane so lifted/swinging feet move freely.
+                var up = M.QRotate(avatarX.q, new F4(0f, 1f, 0f, 0f));
+                float rootScaleY = MathF.Max(MathF.Abs(avatarX.s.y) * scale, 1e-4f);
+                float footHeight = ((goal.X.t.x - avatarX.t.x) * up.x + (goal.X.t.y - avatarX.t.y) * up.y + (goal.X.t.z - avatarX.t.z) * up.z) / rootScaleY;
+                const float GroundHeightLock = 0.12f;
+                const float GroundHeightRelease = 0.22f;
+                float groundWeight = footHeight <= GroundHeightLock ? 1f
+                    : footHeight >= GroundHeightRelease ? 0f
+                    : 1f - (footHeight - GroundHeightLock) / (GroundHeightRelease - GroundHeightLock);
 
-                float dot = goal.X.q.x * prevFoot.q.x + goal.X.q.y * prevFoot.q.y + goal.X.q.z * prevFoot.q.z + goal.X.q.w * prevFoot.q.w;
-                float sign = dot < 0f ? -1f : 1f;
-                float absDot = MathF.Min(1f, MathF.Abs(dot));
-                float angleRad = 2f * MathF.Acos(absDot);
-                const float AngularLockRad = 0.17453292f;    // 10 degrees
-                const float AngularReleaseRad = 1.74532926f; // 100 degrees
-                float rotWeight = angleRad <= AngularLockRad ? 1f
-                    : angleRad >= AngularReleaseRad ? 0f
-                    : 1f - (angleRad - AngularLockRad) / (AngularReleaseRad - AngularLockRad);
+                if (groundWeight > 0f)
+                {
+                    float dx = goal.X.t.x - prevFoot.t.x;
+                    float dy = goal.X.t.y - prevFoot.t.y;
+                    float dz = goal.X.t.z - prevFoot.t.z;
+                    float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz) / scale;
+                    // Smoothly lock small planted-foot jitter within 0.055 * humanScale, releasing cleanly by 0.15 * humanScale.
+                    const float LinearLockThreshold = 0.055f;
+                    const float LinearReleaseThreshold = 0.15f;
+                    float posWeight = groundWeight * (dist <= LinearLockThreshold ? 1f
+                        : dist >= LinearReleaseThreshold ? 0f
+                        : 1f - (dist - LinearLockThreshold) / (LinearReleaseThreshold - LinearLockThreshold));
 
-                if (posWeight > 0f)
-                {
-                    float keep = 1f - posWeight;
-                    goal.X.t = new F4(
-                        prevFoot.t.x * posWeight + goal.X.t.x * keep,
-                        prevFoot.t.y * posWeight + goal.X.t.y * keep,
-                        prevFoot.t.z * posWeight + goal.X.t.z * keep,
-                        goal.X.t.w);
-                }
-                if (rotWeight > 0f)
-                {
-                    float keep = 1f - rotWeight;
-                    float pw = rotWeight * sign;
-                    goal.X.q = M.QNormalize(new F4(
-                        goal.X.q.x * keep + prevFoot.q.x * pw,
-                        goal.X.q.y * keep + prevFoot.q.y * pw,
-                        goal.X.q.z * keep + prevFoot.q.z * pw,
-                        goal.X.q.w * keep + prevFoot.q.w * pw));
+                    float dot = goal.X.q.x * prevFoot.q.x + goal.X.q.y * prevFoot.q.y + goal.X.q.z * prevFoot.q.z + goal.X.q.w * prevFoot.q.w;
+                    float sign = dot < 0f ? -1f : 1f;
+                    float absDot = MathF.Min(1f, MathF.Abs(dot));
+                    float angleRad = 2f * MathF.Acos(absDot);
+                    const float AngularLockRad = 0.17453292f;    // 10 degrees
+                    const float AngularReleaseRad = 1.74532926f; // 100 degrees
+                    float rotWeight = groundWeight * (angleRad <= AngularLockRad ? 1f
+                        : angleRad >= AngularReleaseRad ? 0f
+                        : 1f - (angleRad - AngularLockRad) / (AngularReleaseRad - AngularLockRad));
+
+                    if (posWeight > 0f)
+                    {
+                        float keep = 1f - posWeight;
+                        goal.X.t = new F4(
+                            prevFoot.t.x * posWeight + goal.X.t.x * keep,
+                            prevFoot.t.y * posWeight + goal.X.t.y * keep,
+                            prevFoot.t.z * posWeight + goal.X.t.z * keep,
+                            goal.X.t.w);
+                    }
+                    if (rotWeight > 0f)
+                    {
+                        float keep = 1f - rotWeight;
+                        float pw = rotWeight * sign;
+                        goal.X.q = M.QNormalize(new F4(
+                            goal.X.q.x * keep + prevFoot.q.x * pw,
+                            goal.X.q.y * keep + prevFoot.q.y * pw,
+                            goal.X.q.z * keep + prevFoot.q.z * pw,
+                            goal.X.q.w * keep + prevFoot.q.w * pw));
+                    }
                 }
             }
         }

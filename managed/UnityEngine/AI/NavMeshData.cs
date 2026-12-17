@@ -113,9 +113,11 @@ namespace UnityEngine.AI
                 var td = resolver.Resolve(hm.Ref("terrainData"), typeof(TerrainData)) as TerrainData;
                 if (td == null) continue;
                 var m = hm.Get("surfaceToTerrain");
+                var surfaceToTerrain = m != null ? ReadMatrix4x4(m) : Matrix4x4.identity;
                 m_Heightmaps.Add(new NavMeshHeightmap
                 {
-                    SurfaceToTerrain = m != null ? ReadMatrix4x4(m) : Matrix4x4.identity,
+                    SurfaceToTerrain = surfaceToTerrain,
+                    TerrainToSurface = surfaceToTerrain.inverse,
                     TerrainData = td,
                     IsRotated = hm.Bool("isRotated"),
                 });
@@ -153,6 +155,7 @@ namespace Unbound.Runtime
     internal struct NavMeshHeightmap
     {
         internal Matrix4x4 SurfaceToTerrain;
+        internal Matrix4x4 TerrainToSurface;
         internal TerrainData TerrainData;
         internal bool IsRotated;
 
@@ -176,7 +179,16 @@ namespace Unbound.Runtime
                 if (!td.Solid(hx, hz)) return;
             }
             float terrainY = td.GetInterpolatedHeight(u, v);
-            float dataY = terrainY - SurfaceToTerrain.m13;
+            float dataY;
+            if (IsRotated || SurfaceToTerrain.m10 != 0f || SurfaceToTerrain.m12 != 0f || SurfaceToTerrain.m11 != 1f)
+            {
+                var inv = TerrainToSurface.m33 != 0f ? TerrainToSurface : SurfaceToTerrain.inverse;
+                dataY = inv.MultiplyPoint3x4(new Vector3(tp.x, terrainY, tp.z)).y;
+            }
+            else
+            {
+                dataY = terrainY - SurfaceToTerrain.m13;
+            }
             if (dataY <= top && dataY > best) best = dataY;
         }
     }
