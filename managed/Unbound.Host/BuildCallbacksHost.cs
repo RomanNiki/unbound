@@ -1468,13 +1468,14 @@ public static class BuildCallbacksHost
 
         // Preserve closed-generic ECS systems (e.g. `RemoveOneFrame<T>`), closed generic filters
         // (`EcsFilter<T1, ...>`, `EcsFilter<...>.Exclude<...>`), and `IEcsAutoReset<T>` component
-        // structs whenever a reflection-injected ECS framework (`Leopotam.Ecs`) is compiled in the
-        // player assemblies. Under NativeAOT `TrimMode=full`, `<TrimmerRootAssembly>` alone strips
-        // non-public field accessors and reflection constructors on closed generic instantiations
-        // over value types; emitting `[DynamicDependency(DynamicallyAccessedMemberTypes.All, ...)]`
-        // keeps both `GetFields`/`SetValue` and `Activator.CreateInstance` intact.
+        // structs whenever a reflection-injected ECS framework (`Leopotam.Ecs`) is staged in
+        // either compiled player assemblies or precompiled plugin DLLs. Under NativeAOT
+        // `TrimMode=full`, `<TrimmerRootAssembly>` alone strips non-public field accessors and
+        // reflection constructors on closed generic instantiations over value types; emitting
+        // `[DynamicDependency(DynamicallyAccessedMemberTypes.All, ...)]` keeps both
+        // `GetFields`/`SetValue` and `Activator.CreateInstance` intact.
         CollectEcsDynamicDependencies(
-            playerNonSystemDlls,
+            preservePaths,
             definedTypesByAsm,
             enumTypes,
             structTypes,
@@ -1483,10 +1484,11 @@ public static class BuildCallbacksHost
             response.DynamicDependencyTypes);
 
         // Preserve non-generic runtime model classes within the same compiled player assembly
-        // when exposed via instance fields or public instance properties of a rooted Unity
-        // `MonoBehaviour`/`ScriptableObject`, `[Preserve]`, or `[Serializable]` type (e.g. a
-        // spline component exposing a runtime polyline data class). Excludes `Unity.*` packages
-        // and precompiled plugin DLLs so trim size stays tightly bounded.
+        // when exposed via instance fields, public instance properties, or same-assembly base
+        // classes of a rooted Unity `MonoBehaviour`/`ScriptableObject`, `[Preserve]`, or
+        // `[Serializable]` type (e.g. a spline component exposing a runtime polyline data class).
+        // Skips `Assembly-CSharp*` (already full-rooted as `<TrimmerRootAssembly>`), `Unity.*`
+        // packages, and precompiled plugin DLLs so trim size stays tightly bounded.
         CollectSameAssemblyReachableFieldAndPropertyTypes(
             playerNonSystemDlls,
             definedTypesByAsm,
@@ -1572,7 +1574,7 @@ public static class BuildCallbacksHost
     }
 
     static void CollectEcsDynamicDependencies(
-        List<string> playerNonSystemDlls,
+        List<string> candidateDllPaths,
         Dictionary<string, (string CanonicalAsm, HashSet<string> Types)> definedTypesByAsm,
         HashSet<(string Assembly, string FullName)> enumTypes,
         HashSet<(string Assembly, string FullName)> structTypes,
@@ -1595,9 +1597,26 @@ public static class BuildCallbacksHost
         if (ecsCanonicalAsm == null || ecsDefinedTypes == null)
             return;
 
+        // Deduplicate non-system/non-Unity candidate DLLs (including precompiled plugin DLLs such
+        // as `Leopotam.Ecs.dll` or plugin base system libraries).
+        var scanDlls = new List<string>(candidateDllPaths.Count);
+        var seenDlls = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string dllPath in candidateDllPaths)
+        {
+            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
+                continue;
+            string fullPath = Path.GetFullPath(dllPath);
+            if (!seenDlls.Add(fullPath))
+                continue;
+            string stem = Path.GetFileNameWithoutExtension(fullPath);
+            if (IsSystemOrUnityEngineAssembly(stem))
+                continue;
+            scanDlls.Add(fullPath);
+        }
+
         // First pass: discover all interfaces/classes implementing `Leopotam.Ecs.IEcsSystem`,
-        // all `IEcsAutoReset<T>` component structs, and open `EcsFilter` field templates on any
-        // generic `IEcsSystem` definitions across compiled player assemblies.
+        // all `IEcsAutoReset<T>` component structs, and `EcsFilter` field templates across all
+        // staged non-system assemblies.
         var typeEntries = new List<(string Asm, string FullName, bool IsInterface, bool IsGeneric, string? BaseFull, List<string> Interfaces, List<OdinTypeExpr> FilterFieldExprs)>();
         var ecsInterfaces = new HashSet<string>(StringComparer.Ordinal) { "Leopotam.Ecs.IEcsSystem" };
 
@@ -1611,7 +1630,7 @@ public static class BuildCallbacksHost
             return null;
         }
 
-        foreach (string dllPath in playerNonSystemDlls)
+        foreach (string dllPath in scanDlls)
         {
             try
             {
@@ -1787,7 +1806,7 @@ public static class BuildCallbacksHost
         // Second pass: scan closed generic `TypeSpecification`s (all `EcsFilter<...>`,
         // `EcsFilter<...>.Exclude<...>`, `RemoveOneFrame<T>`, and closed generic `IEcsSystem`s)
         // and `MethodSpecification`s (`EcsSystems.OneFrame<T>()`).
-        foreach (string dllPath in playerNonSystemDlls)
+        foreach (string dllPath in scanDlls)
         {
             try
             {
@@ -1979,6 +1998,23 @@ public static class BuildCallbacksHost
                         continue;
                     var td = reader.GetTypeDefinition(tdHandle);
                     found.Clear();
+
+                    if (!td.BaseType.IsNil && td.BaseType.Kind == HandleKind.TypeDefinition)
+                    {
+                        string baseName = GetFullTypeName(reader, (TypeDefinitionHandle)td.BaseType);
+                        if (eligibleDefs.ContainsKey(baseName) && visited.Add(baseName))
+                        {
+                            queue.Enqueue(baseName);
+                            if (matched.Add((asmName, baseName)))
+                            {
+                                preservedTypes.Add(new ScannedPluginType
+                                {
+                                    Assembly = asmName,
+                                    FullName = baseName,
+                                });
+                            }
+                        }
+                    }
 
                     foreach (var fHandle in td.GetFields())
                     {

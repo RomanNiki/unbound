@@ -617,6 +617,38 @@ pub fn pack_ios_assets_with_scenes(
         ext: String,
         src_path: PathBuf,
     }
+    fn queue_shadergraph_scripted_entry(
+        guid: &str,
+        rel_str: &str,
+        path: &Path,
+        ext: &str,
+        meta_val: &unbound_yaml::Value,
+        seen_scripted_guids: &mut BTreeSet<String>,
+        pending_scripted: &mut Vec<PendingScriptedEntry>,
+    ) {
+        if !seen_scripted_guids.insert(guid.to_string()) {
+            return;
+        }
+        let script_ref = meta_val
+            .get("ScriptedImporter")
+            .and_then(|si| si.get("script"))
+            .and_then(|v| v.as_ref());
+        pending_scripted.push(PendingScriptedEntry {
+            req: ScriptedIosAssetRequest {
+                guid: guid.to_string(),
+                path: rel_str.to_string(),
+                file: path.to_string_lossy().into_owned(),
+                importer_guid: script_ref
+                    .filter(|r| !r.guid.is_zero())
+                    .map(|r| r.guid.to_string().to_ascii_lowercase())
+                    .unwrap_or_default(),
+                importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
+            },
+            resource_path: None,
+            ext: ext.to_string(),
+            src_path: path.to_path_buf(),
+        });
+    }
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
     let mut seen_scripted_guids: BTreeSet<String> = BTreeSet::new();
 
@@ -665,27 +697,15 @@ pub fn pack_ios_assets_with_scenes(
         // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
         // `generated-shaders/` before `precompile_project_shaders` runs.
         if is_shadergraph_ext(&ext) {
-            let script_ref = meta_val
-                .get("ScriptedImporter")
-                .and_then(|si| si.get("script"))
-                .and_then(|v| v.as_ref());
-            if seen_scripted_guids.insert(guid.clone()) {
-                pending_scripted.push(PendingScriptedEntry {
-                    req: ScriptedIosAssetRequest {
-                        guid: guid.clone(),
-                        path: rel_str.clone(),
-                        file: path.to_string_lossy().into_owned(),
-                        importer_guid: script_ref
-                            .filter(|r| !r.guid.is_zero())
-                            .map(|r| r.guid.to_string().to_ascii_lowercase())
-                            .unwrap_or_default(),
-                        importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
-                    },
-                    resource_path: None,
-                    ext: ext.clone(),
-                    src_path: path.clone(),
-                });
-            }
+            queue_shadergraph_scripted_entry(
+                &guid,
+                &rel_str,
+                &path,
+                &ext,
+                &meta_val,
+                &mut seen_scripted_guids,
+                &mut pending_scripted,
+            );
             if ext == "shadersubgraph" {
                 continue;
             }
@@ -936,11 +956,9 @@ pub fn pack_ios_assets_with_scenes(
             })
             .unwrap_or_default();
         if rel_str.is_empty()
-            || rel_str.split('/').any(|seg| {
-                seg.eq_ignore_ascii_case("Editor")
-                    || seg.eq_ignore_ascii_case("Tests")
-                    || seg.ends_with('~')
-            })
+            || crate::asset_discovery::has_editor_segment(&rel_str)
+            || crate::asset_discovery::has_test_segment(&rel_str, false)
+            || rel_str.split('/').any(|seg| seg.ends_with('~'))
         {
             continue;
         }
@@ -952,27 +970,15 @@ pub fn pack_ios_assets_with_scenes(
             continue;
         };
         let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str);
-        if seen_scripted_guids.insert(guid.clone()) {
-            let script_ref = meta_val
-                .get("ScriptedImporter")
-                .and_then(|si| si.get("script"))
-                .and_then(|v| v.as_ref());
-            pending_scripted.push(PendingScriptedEntry {
-                req: ScriptedIosAssetRequest {
-                    guid: guid.clone(),
-                    path: rel_str.clone(),
-                    file: sg_path.to_string_lossy().into_owned(),
-                    importer_guid: script_ref
-                        .filter(|r| !r.guid.is_zero())
-                        .map(|r| r.guid.to_string().to_ascii_lowercase())
-                        .unwrap_or_default(),
-                    importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
-                },
-                resource_path: None,
-                ext: ext.clone(),
-                src_path: sg_path.clone(),
-            });
-        }
+        queue_shadergraph_scripted_entry(
+            &guid,
+            &rel_str,
+            &sg_path,
+            &ext,
+            &meta_val,
+            &mut seen_scripted_guids,
+            &mut pending_scripted,
+        );
         if ext == "shadergraph" && !res_index.assets.contains_key(&guid) {
             res_index.assets.insert(
                 guid.clone(),
@@ -1125,25 +1131,12 @@ pub fn pack_ios_assets_with_scenes(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if ext_lower == "shadergraph" {
-            let stem = shader_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Graph");
             let text_opt = fs::read_to_string(shader_path).ok();
-            let mut prefix = String::from("Shader Graphs");
-            if let Some(ref text) = text_opt {
-                let mut de =
-                    serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
-                if let Some(Ok(first)) = de.next()
-                    && let Some(p) = first.get("m_Path").and_then(|v| v.as_str())
-                {
-                    let trimmed = p.trim().trim_matches('/');
-                    if !trimmed.is_empty() {
-                        prefix = trimmed.to_string();
-                    }
-                }
-            }
-            let name = format!("{prefix}/{stem}");
+            let name = crate::shader_precompile::declared_shadergraph_name_from_text(
+                shader_path,
+                text_opt.as_deref(),
+            )
+            .unwrap_or_else(|| "Shader Graphs/Graph".to_string());
             shader_names.insert(name.clone());
             if let Some(ref text) = text_opt {
                 let synth = synthesize_shadergraph_header(&name, text);
