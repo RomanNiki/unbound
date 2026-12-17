@@ -1888,6 +1888,49 @@ public static class BuildCallbacksHost
                 output.Add(closedRdName);
         }
 
+        static bool IsWellKnownOdinValueType(OdinDecodedType t)
+        {
+            if (t.Assembly.Equals("UnityEngine.CoreModule", StringComparison.OrdinalIgnoreCase))
+            {
+                return t.FullName is "UnityEngine.Color"
+                    or "UnityEngine.Color32"
+                    or "UnityEngine.Vector2"
+                    or "UnityEngine.Vector3"
+                    or "UnityEngine.Vector4"
+                    or "UnityEngine.Vector2Int"
+                    or "UnityEngine.Vector3Int"
+                    or "UnityEngine.Quaternion"
+                    or "UnityEngine.Rect"
+                    or "UnityEngine.RectInt"
+                    or "UnityEngine.Bounds"
+                    or "UnityEngine.BoundsInt"
+                    or "UnityEngine.Matrix4x4"
+                    or "UnityEngine.LayerMask"
+                    or "UnityEngine.Ray"
+                    or "UnityEngine.Ray2D"
+                    or "UnityEngine.Plane"
+                    or "UnityEngine.Pose"
+                    or "UnityEngine.Keyframe"
+                    or "UnityEngine.GradientColorKey"
+                    or "UnityEngine.GradientAlphaKey"
+                    or "UnityEngine.RangeInt"
+                    or "UnityEngine.Hash128"
+                    or "UnityEngine.BoneWeight"
+                    or "UnityEngine.BoneWeight1"
+                    or "UnityEngine.Touch"
+                    or "UnityEngine.RaycastHit"
+                    or "UnityEngine.RaycastHit2D";
+            }
+            if (t.Assembly.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase))
+            {
+                return t.FullName is "System.Guid"
+                    or "System.DateTime"
+                    or "System.TimeSpan"
+                    or "System.Decimal";
+            }
+            return false;
+        }
+
         // Preserve Odin PrimitiveArrayFormatter<T> for all CLR primitive types whenever Sirenix
         // defines it so Odin-serialized int[]/float[]/byte[] arrays never fail under NativeAOT.
         if (sirenixDefinedTypes.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1"))
@@ -1904,6 +1947,12 @@ public static class BuildCallbacksHost
                     $"Sirenix.Serialization.PrimitiveArrayFormatter`1[[{prim}, System.Private.CoreLib]]");
             }
         }
+        // Preserve canonical reference-type instantiations for Odin ArrayFormatter<T> and
+        // ListFormatter<T> so reference-type arrays/lists share __Canon under NativeAOT.
+        EmitIfDefined("Sirenix.Serialization.ArrayFormatter`1",
+            "Sirenix.Serialization.ArrayFormatter`1[[System.Object, System.Private.CoreLib]]");
+        EmitIfDefined("Sirenix.Serialization.ListFormatter`1",
+            "Sirenix.Serialization.ListFormatter`1[[System.Object, System.Private.CoreLib]]");
 
         var reachableTypes = new Queue<string>();
         var visitedTypes = new HashSet<string>(StringComparer.Ordinal);
@@ -1958,6 +2007,17 @@ public static class BuildCallbacksHost
             if (expr.ArrayElement != null)
             {
                 var elem = EvaluateExpr(expr.ArrayElement, typeArgs, depth);
+                if (elem != null
+                    && !elem.IsPrimitive
+                    && (elem.IsEnum
+                        || elem.IsUserStruct
+                        || IsWellKnownOdinValueType(elem)
+                        || !IsSystemOrUnityEngineAssembly(elem.Assembly)))
+                {
+                    EmitIfDefined("Sirenix.Serialization.ArrayFormatter`1",
+                        $"Sirenix.Serialization.ArrayFormatter`1[[{elem.RdSpec}]]");
+                    EmitValueTypeHelpers(elem);
+                }
                 return MakeOdinArrayType(elem);
             }
             if (expr.GenericDef != null && expr.GenericArgs != null)
@@ -1994,7 +2054,10 @@ public static class BuildCallbacksHost
                 case "System.Collections.Generic.List`1" when args.Length == 1 && args[0] != null:
                 {
                     var elem = args[0]!;
-                    if (elem.IsEnum || elem.IsUserStruct || !IsSystemOrUnityEngineAssembly(elem.Assembly))
+                    if (elem.IsEnum
+                        || elem.IsUserStruct
+                        || IsWellKnownOdinValueType(elem)
+                        || !IsSystemOrUnityEngineAssembly(elem.Assembly))
                     {
                         EmitIfDefined("Sirenix.Serialization.ListFormatter`1",
                             $"Sirenix.Serialization.ListFormatter`1[[{elem.RdSpec}]]");
@@ -2290,6 +2353,7 @@ public static class BuildCallbacksHost
                 _ => null,
             };
             if (full == null) return null;
+            bool isClrPrimitive = typeCode is not (PrimitiveTypeCode.String or PrimitiveTypeCode.Object);
             return new OdinTypeExpr
             {
                 Concrete = new OdinDecodedType
@@ -2297,7 +2361,7 @@ public static class BuildCallbacksHost
                     RdSpec = $"{full}, System.Private.CoreLib",
                     Assembly = "System.Private.CoreLib",
                     FullName = full,
-                    IsPrimitive = true,
+                    IsPrimitive = isClrPrimitive,
                 },
             };
         }

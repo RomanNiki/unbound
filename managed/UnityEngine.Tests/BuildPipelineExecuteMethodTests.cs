@@ -1101,6 +1101,7 @@ namespace UnityEngine.Tests
                         public class DictionaryFormatter<TKey, TValue> { }
                         public class KeyValuePairFormatter<TKey, TValue> { }
                         public class ListFormatter<T> { }
+                        public class ArrayFormatter<T> { }
                         public class EnumSerializer<T> { }
                         public class ComplexTypeSerializer<T> { }
                         public class ReflectionFormatter<T> { }
@@ -1126,6 +1127,8 @@ namespace UnityEngine.Tests
                         {
                             public Dictionary<ModeKind, AssetRef> Modes;
                             public List<RewardEntry> Rewards;
+                            public UnityEngine.Color[] Palette;
+                            public List<UnityEngine.Vector3> Waypoints;
                         }
                     }
                     """);
@@ -1155,6 +1158,9 @@ namespace UnityEngine.Tests
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.RewardEntry, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.ReflectionFormatter`1[[SampleGame.NestedAnchor, SampleGame.Odin]]", resp.OdinSerializerRdTypes);
                 Assert.Contains("Sirenix.Serialization.PrimitiveArrayFormatter`1[[System.Int32, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ArrayFormatter`1[[System.Object, System.Private.CoreLib]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ArrayFormatter`1[[UnityEngine.Color, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
+                Assert.Contains("Sirenix.Serialization.ListFormatter`1[[UnityEngine.Vector3, UnityEngine.CoreModule]]", resp.OdinSerializerRdTypes);
 
                 // Unity link.xml namespace/prefix wildcards expand to exact defined type names for NativeAOT.
                 var wildResp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
@@ -1249,6 +1255,7 @@ namespace UnityEngine.Tests
                         public class DictionaryFormatter<TKey, TValue> { }
                         public class KeyValuePairFormatter<TKey, TValue> { }
                         public class ListFormatter<T> { }
+                        public class ArrayFormatter<T> { }
                         public class EnumSerializer<T> { }
                         public class ComplexTypeSerializer<T> { }
                         public class ReflectionFormatter<T> { }
