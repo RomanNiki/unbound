@@ -170,6 +170,11 @@ namespace Unbound.Runtime
             GfxStream.Viewport(viewport);
             GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
                 context.NearClip, context.FarClip, context.HasClipPlanes);
+            s_GBuffer0 = gbuffer0;
+            s_GBuffer1 = gbuffer1;
+            s_GBuffer2 = gbuffer2;
+            s_GBuffer3 = lightBuffer;
+            s_GBuffer4 = gbuffer4;
             if (hdr) GfxStream.Keyword("UNITY_HDR_ON", true);
             RunEvent(camera, CameraEvent.BeforeGBuffer, light);
             GfxStream.SetTargets(gbufferTargets, depthHandle);
@@ -217,6 +222,7 @@ namespace Unbound.Runtime
             // (deferredDepth.motion.*); their moving objects keep testing against the G-buffer's
             // depth as before (which depth Unity tests them against is unmeasured).
             s_CameraDepth = sampledDepth;
+            s_CameraResolvedDepth = sampledDepth;
             s_CameraDepthBuffer = TextureHandles.Of(depth);
             RenderShadows(camera, context, width, height, deferred: true);
             GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
@@ -237,6 +243,7 @@ namespace Unbound.Runtime
             var reflectionsShading = GraphicsSettings.DeferredReflectionsDisabled ? null
                 : GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredReflections, ref s_DeferredReflections);
             var reflections = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGBHalf, 0) { sRGB = false });
+            s_CameraReflections = reflections;
             ulong reflectionsHandle = TextureHandles.Of(reflections);
             SetupCamera(reflectionsHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.SetTarget(reflectionsHandle, GfxStream.NoTexture);

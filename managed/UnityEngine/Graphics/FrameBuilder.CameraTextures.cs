@@ -114,6 +114,8 @@ namespace Unbound.Runtime
             if (depthNormalsShader == null) return;
             var texture = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_UNorm, GraphicsFormat.D24_UNorm_S8_UInt));
             texture.filterMode = FilterMode.Point;
+            s_CameraDepthNormals = texture;
+            s_CameraMotionVectors = texture;
             SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.Clear((byte)(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil), new Color(0.5f, 0.5f, 1f, 1f));
             RunEvent(camera, CameraEvent.BeforeDepthNormalsTexture, texture);
@@ -175,6 +177,7 @@ namespace Unbound.Runtime
                 s_MotionTextures[camera] = texture;
                 if (s_MotionTextures.Count > 64) PurgeMotionTextures();
             }
+            s_CameraMotionVectors = texture;
             SetupCamera(TextureHandles.Of(texture), new Rect(0, 0, width, height), CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             GfxStream.SetTarget(TextureHandles.Of(texture), GfxStream.NoTexture);
             GfxStream.Viewport(new Rect(0, 0, width, height));

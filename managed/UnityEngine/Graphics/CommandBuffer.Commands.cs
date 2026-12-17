@@ -307,9 +307,13 @@ namespace UnityEngine.Rendering
                     ((Action<Context>)cmd.Obj0)(c);
                     return;
                 case CmdKind.SetTarget:
-                    BindTarget(Resolve(m_Targets[cmd.Int0], c), cmd.Int1, cmd.Int2);
+                {
+                    var rtId = m_Targets[cmd.Int0];
+                    if (WarnMissingBuiltin(rtId, c, "SetRenderTarget")) return;
+                    BindTarget(Resolve(rtId, c), cmd.Int1, cmd.Int2);
                     c.BoundTargets = true;
                     return;
+                }
                 case CmdKind.SetTargets:
                 {
                     c.BoundTargets = true;
@@ -494,6 +498,7 @@ namespace UnityEngine.Rendering
                     var texture = cmd.Obj0 as Texture ?? (cmd.Byte0 != 0 ? Resolve(m_Targets[cmd.Int0], c) : null);
                     var mat = (Material)cmd.Obj1;
                     var dest = m_Targets[cmd.Int0 + (cmd.Byte0 != 0 ? 1 : 0)];
+                    if (WarnMissingBuiltin(dest, c, "Blit")) return;
                     int pass = cmd.Int1, sourceSlice = cmd.Int2, destSlice = cmd.Int3;
                     var scale = new Vector2(cmd.Vec.x, cmd.Vec.y);
                     var offset = new Vector2(cmd.Vec.z, cmd.Vec.w);

@@ -146,6 +146,11 @@ namespace Unbound.Runtime
         }
 
         static RenderTexture s_CameraDepth;
+        static RenderTexture s_CameraDepthNormals;
+        static RenderTexture s_CameraResolvedDepth;
+        static RenderTexture s_CameraReflections;
+        static RenderTexture s_CameraMotionVectors;
+        static RenderTexture s_GBuffer0, s_GBuffer1, s_GBuffer2, s_GBuffer3, s_GBuffer4;
         /// <summary>The depth buffer the motion vectors' moving objects test against when it is
         /// not <see cref="s_CameraDepth"/> (0: that one); a deferred camera's G-buffer depth.</summary>
         static ulong s_CameraDepthBuffer;
@@ -975,6 +980,11 @@ namespace Unbound.Runtime
             s_ShadowTemporaries.Clear();
             ClearLightShadows();
             s_CameraDepth = null;
+            s_CameraDepthNormals = null;
+            s_CameraResolvedDepth = null;
+            s_CameraReflections = null;
+            s_CameraMotionVectors = null;
+            s_GBuffer0 = s_GBuffer1 = s_GBuffer2 = s_GBuffer3 = s_GBuffer4 = null;
             s_CameraDepthBuffer = 0;
             s_ScreenShadows = false;
             s_ScreenShadowMask = null;

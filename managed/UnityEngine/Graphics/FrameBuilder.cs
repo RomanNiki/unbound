@@ -8150,7 +8150,19 @@ namespace Unbound.Runtime
             if (saved.Color != handle) GfxStream.SetTarget(handle);
             foreach (var buffer in buffers.ToArray())
             {
-                var context = CommandBuffer.Context.Rent(camera, target, screen: camera.targetTexture == null && camera.BufferTarget == null);
+                var context = CommandBuffer.Context.Rent(
+                    camera, target,
+                    screen: camera.targetTexture == null && camera.BufferTarget == null,
+                    depth: s_CameraDepth,
+                    depthNormals: s_CameraDepthNormals,
+                    resolvedDepth: s_CameraResolvedDepth,
+                    reflections: s_CameraReflections,
+                    motionVectors: s_CameraMotionVectors,
+                    gbuffer0: s_GBuffer0,
+                    gbuffer1: s_GBuffer1,
+                    gbuffer2: s_GBuffer2,
+                    gbuffer3: s_GBuffer3,
+                    gbuffer4: s_GBuffer4);
                 try { buffer.ExecuteIn(context); }
                 catch (Exception e) { Debug.LogException(e); }
                 finally { CommandBuffer.Context.Return(context); }

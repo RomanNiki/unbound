@@ -632,9 +632,10 @@ namespace UnityEngine
             bool isBound = binding.Colors == null
                 ? binding.Color == m_NativeHandle
                 : Array.IndexOf(binding.Colors, m_NativeHandle) >= 0;
+            bool isOpenGL = SystemInfo.graphicsDeviceType == GraphicsDeviceType.OpenGLCore;
             bool cameraAttachment = context.Screen && context.CameraTarget != null &&
                 binding.Color == context.CameraTarget.m_NativeHandle;
-            if (!isBound)
+            if (!isBound && isOpenGL)
             {
                 // A zero-sized camera rect makes no display resolve. A positive fractional
                 // rect can round to zero and still reads the rest of the display.
@@ -654,7 +655,7 @@ namespace UnityEngine
                 Debug.LogWarning("Resolving into layered or volume render textures is not supported.");
                 return;
             }
-            if (isBound)
+            if (isBound || !isOpenGL)
                 QueueResolve(target);
             else
             {

@@ -133,6 +133,34 @@ namespace UnityEngine.Rendering
             internal RenderTexture ModifiedShadowMap;
             internal FilterMode SavedShadowFilterMode;
 
+            internal RenderTexture Depth;
+            internal RenderTexture DepthNormals;
+            internal RenderTexture ResolvedDepth;
+            internal RenderTexture Reflections;
+            internal RenderTexture MotionVectors;
+            internal RenderTexture GBuffer0;
+            internal RenderTexture GBuffer1;
+            internal RenderTexture GBuffer2;
+            internal RenderTexture GBuffer3;
+            internal RenderTexture GBuffer4;
+
+            internal RenderTexture BuiltinTarget(BuiltinRenderTextureType type) => type switch
+            {
+                BuiltinRenderTextureType.Depth => Depth,
+                BuiltinRenderTextureType.DepthNormals => DepthNormals,
+                BuiltinRenderTextureType.ResolvedDepth => ResolvedDepth,
+                BuiltinRenderTextureType.Reflections => Reflections,
+                BuiltinRenderTextureType.MotionVectors => MotionVectors,
+                BuiltinRenderTextureType.GBuffer0 => GBuffer0,
+                BuiltinRenderTextureType.GBuffer1 => GBuffer1,
+                BuiltinRenderTextureType.GBuffer2 => GBuffer2,
+                BuiltinRenderTextureType.GBuffer3 => GBuffer3,
+                BuiltinRenderTextureType.GBuffer4 => GBuffer4,
+                BuiltinRenderTextureType.PrepassNormalsSpec => GBuffer2,
+                BuiltinRenderTextureType.PrepassLight or BuiltinRenderTextureType.PrepassLightSpec => GBuffer3,
+                _ => null,
+            };
+
             internal void ObserveMaterialDraw(Material material)
             {
                 if (MeasureImmediateMaterialDraws) material.RealizeProfilerPropertyStorage();
@@ -142,7 +170,11 @@ namespace UnityEngine.Rendering
             static readonly Stack<Context> s_Pool = new Stack<Context>();
 
             internal static Context Rent(Camera camera = null, RenderTexture cameraTarget = null, bool screen = false,
-                bool measureImmediateMaterialDraws = false, bool keepShadowSamplingMode = false)
+                bool measureImmediateMaterialDraws = false, bool keepShadowSamplingMode = false,
+                RenderTexture depth = null, RenderTexture depthNormals = null, RenderTexture resolvedDepth = null,
+                RenderTexture reflections = null, RenderTexture motionVectors = null,
+                RenderTexture gbuffer0 = null, RenderTexture gbuffer1 = null, RenderTexture gbuffer2 = null,
+                RenderTexture gbuffer3 = null, RenderTexture gbuffer4 = null)
             {
                 var ctx = s_Pool.Count > 0 ? s_Pool.Pop() : new Context();
                 ctx.Camera = camera;
@@ -153,6 +185,16 @@ namespace UnityEngine.Rendering
                 ctx.KeepShadowSamplingMode = keepShadowSamplingMode;
                 ctx.ModifiedShadowMap = null;
                 ctx.SavedShadowFilterMode = default;
+                ctx.Depth = depth;
+                ctx.DepthNormals = depthNormals;
+                ctx.ResolvedDepth = resolvedDepth;
+                ctx.Reflections = reflections;
+                ctx.MotionVectors = motionVectors;
+                ctx.GBuffer0 = gbuffer0;
+                ctx.GBuffer1 = gbuffer1;
+                ctx.GBuffer2 = gbuffer2;
+                ctx.GBuffer3 = gbuffer3;
+                ctx.GBuffer4 = gbuffer4;
                 return ctx;
             }
 
@@ -161,6 +203,16 @@ namespace UnityEngine.Rendering
                 ctx.Camera = null;
                 ctx.CameraTarget = null;
                 ctx.ModifiedShadowMap = null;
+                ctx.Depth = null;
+                ctx.DepthNormals = null;
+                ctx.ResolvedDepth = null;
+                ctx.Reflections = null;
+                ctx.MotionVectors = null;
+                ctx.GBuffer0 = null;
+                ctx.GBuffer1 = null;
+                ctx.GBuffer2 = null;
+                ctx.GBuffer3 = null;
+                ctx.GBuffer4 = null;
                 ctx.Screen = false;
                 ctx.BoundTargets = false;
                 ctx.MeasureImmediateMaterialDraws = false;
@@ -292,15 +344,56 @@ namespace UnityEngine.Rendering
             NamedTemporaries.Clear();
         }
 
+        static bool IsNamedBuiltinTarget(BuiltinRenderTextureType type) => type is
+            BuiltinRenderTextureType.DepthNormals or
+            BuiltinRenderTextureType.ResolvedDepth or
+            BuiltinRenderTextureType.Reflections or
+            BuiltinRenderTextureType.MotionVectors or
+            BuiltinRenderTextureType.GBuffer0 or
+            BuiltinRenderTextureType.GBuffer1 or
+            BuiltinRenderTextureType.GBuffer2 or
+            BuiltinRenderTextureType.GBuffer3 or
+            BuiltinRenderTextureType.GBuffer4 or
+            BuiltinRenderTextureType.GBuffer5 or
+            BuiltinRenderTextureType.GBuffer6 or
+            BuiltinRenderTextureType.GBuffer7 or
+            BuiltinRenderTextureType.PrepassNormalsSpec or
+            BuiltinRenderTextureType.PrepassLight or
+            BuiltinRenderTextureType.PrepassLightSpec;
+
+        bool WarnMissingBuiltin(in RenderTargetIdentifier id, Context context, string op)
+        {
+            if (!IsNamedBuiltinTarget(id.Type) || context.BuiltinTarget(id.Type) != null) return false;
+            var message = $"CommandBuffer: built-in render texture type {(int)id.Type} not found while executing {m_Name} ({op})";
+            if (s_NotFoundWarned.Add(message)) Debug.LogWarning(message);
+            return true;
+        }
+
         /// <summary>The texture an identifier names when the command runs (null: the screen).</summary>
         internal static Texture Resolve(in RenderTargetIdentifier id, Context context)
         {
             switch (id.Type)
             {
                 case BuiltinRenderTextureType.CameraTarget:
-                // The camera target's depth buffer: as a target it is the camera target's own.
-                case BuiltinRenderTextureType.Depth:
                     return context.CameraTarget;
+                case BuiltinRenderTextureType.Depth:
+                    return context.Depth ?? context.CameraTarget;
+                case BuiltinRenderTextureType.DepthNormals:
+                case BuiltinRenderTextureType.ResolvedDepth:
+                case BuiltinRenderTextureType.Reflections:
+                case BuiltinRenderTextureType.MotionVectors:
+                case BuiltinRenderTextureType.GBuffer0:
+                case BuiltinRenderTextureType.GBuffer1:
+                case BuiltinRenderTextureType.GBuffer2:
+                case BuiltinRenderTextureType.GBuffer3:
+                case BuiltinRenderTextureType.GBuffer4:
+                case BuiltinRenderTextureType.GBuffer5:
+                case BuiltinRenderTextureType.GBuffer6:
+                case BuiltinRenderTextureType.GBuffer7:
+                case BuiltinRenderTextureType.PrepassNormalsSpec:
+                case BuiltinRenderTextureType.PrepassLight:
+                case BuiltinRenderTextureType.PrepassLightSpec:
+                    return context.BuiltinTarget(id.Type);
                 case BuiltinRenderTextureType.CurrentActive:
                     if (RenderTexture.ActiveTarget == null && GraphicsTexture.ActiveStandalone != null)
                         Stubs.Ignored("CommandBuffer BuiltinRenderTextureType.CurrentActive with standalone GraphicsTexture",
@@ -782,7 +875,7 @@ namespace UnityEngine.Rendering
 
         public void ResolveAntiAliasedSurface(RenderTexture rt, RenderTexture target = null)
         {
-            if (!Compat.RenderingMeasured || SystemInfo.graphicsDeviceType != GraphicsDeviceType.OpenGLCore)
+            if (!Compat.RenderingMeasured || SystemInfo.graphicsDeviceType is not (GraphicsDeviceType.OpenGLCore or GraphicsDeviceType.Vulkan or GraphicsDeviceType.Metal))
             {
                 Stubs.NotImplemented("UnityEngine.Rendering.CommandBuffer.ResolveAntiAliasedSurface");
                 return;
@@ -1132,24 +1225,46 @@ namespace UnityEngine.Rendering
 
         /// <summary>A global texture from a target identifier, as Unity binds it (measured:
         /// tests/projects/rtdepth target.*): a screen camera's target, and the active target
-        /// while it is that, cannot be sampled and bind the gray default texture; so does the
-        /// built-in Depth; a ResolvedDepth that does not exist warns and leaves the global.</summary>
+        /// while it is that, cannot be sampled and bind the gray default texture; so does
+        /// BuiltinRenderTextureType.Depth when no camera depth texture exists; a built-in
+        /// attachment that does not exist warns once and leaves the global unchanged.</summary>
         void GlobalTexture(int nameID, in RenderTargetIdentifier value, RenderTextureSubElement element, Context c)
         {
             switch (value.Type)
             {
+                case BuiltinRenderTextureType.Depth:
+                    if (c.Depth != null)
+                        Shader.SetGlobalTextureElement(nameID, c.Depth, element);
+                    else
+                        Shader.SetGlobalTexture(nameID, TextureElements.Gray);
+                    return;
+                case BuiltinRenderTextureType.DepthNormals:
                 case BuiltinRenderTextureType.ResolvedDepth:
+                case BuiltinRenderTextureType.Reflections:
+                case BuiltinRenderTextureType.MotionVectors:
+                case BuiltinRenderTextureType.GBuffer0:
+                case BuiltinRenderTextureType.GBuffer1:
+                case BuiltinRenderTextureType.GBuffer2:
+                case BuiltinRenderTextureType.GBuffer3:
+                case BuiltinRenderTextureType.GBuffer4:
+                case BuiltinRenderTextureType.GBuffer5:
+                case BuiltinRenderTextureType.GBuffer6:
+                case BuiltinRenderTextureType.GBuffer7:
+                case BuiltinRenderTextureType.PrepassNormalsSpec:
+                case BuiltinRenderTextureType.PrepassLight:
+                case BuiltinRenderTextureType.PrepassLightSpec:
                 {
+                    var builtin = c.BuiltinTarget(value.Type);
+                    if (builtin != null)
+                    {
+                        Shader.SetGlobalTextureElement(nameID, builtin, element);
+                        return;
+                    }
                     // Logged once per message (measured: the same buffer at eight events warned once).
                     var message = $"CommandBuffer: built-in render texture type {(int)value.Type} not found while executing {m_Name} (SetGlobalTexture)";
                     if (s_NotFoundWarned.Add(message)) Debug.LogWarning(message);
                     return;
                 }
-                case BuiltinRenderTextureType.Depth:
-                    if (c.Camera != null && c.Camera.depthTextureMode != DepthTextureMode.None && s_WarnedDepthMode.Add(c.Camera.GetInstanceID()))
-                        Debug.LogWarning("Unbound: the built-in Depth target of a camera with a depth texture mode is unmeasured; the gray default texture is bound.");
-                    Shader.SetGlobalTexture(nameID, TextureElements.Gray);
-                    return;
                 // The screen itself (not an HDR intermediate standing before it).
                 case BuiltinRenderTextureType.CameraTarget when c.Screen && (c.CameraTarget == null || c.CameraTarget == RenderTexture.ScreenStandIn):
                     Shader.SetGlobalTexture(nameID, TextureElements.Gray);
@@ -1161,7 +1276,6 @@ namespace UnityEngine.Rendering
             Shader.SetGlobalTextureElement(nameID, Resolve(value, c), element);
         }
 
-        static readonly HashSet<int> s_WarnedDepthMode = new HashSet<int>();
         static readonly HashSet<string> s_NotFoundWarned = new HashSet<string>();
 
         public void EnableShaderKeyword(string keyword) => AddCmd(new Cmd { Kind = CmdKind.EnableGlobalKeyword, Obj0 = keyword }, 12);
