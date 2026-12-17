@@ -4,6 +4,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
+#import <objc/runtime.h>
 #import <os/log.h>
 #include <sys/utsname.h>
 #include <math.h>
@@ -61,6 +62,7 @@ NSString* const kUnityWillFinishLaunchingWithOptions = @"kUnityWillFinishLaunchi
 NSString* const kUnityDidFinishLaunchingWithOptions = @"kUnityDidFinishLaunchingWithOptions";
 
 static Class s_appControllerClass = nil;
+const char* AppControllerClassName = "UnityAppController";
 static __weak UnityAppController* s_appController = nil;
 static id<MTLDevice> s_metalDevice = nil;
 static int s_unityPaused = 0;
@@ -409,10 +411,20 @@ static void UnboundConfigureAudioSession(BOOL activate) {
 extern "C" void UnboundSetAppControllerClass(Class cls) {
     if (cls != nil) {
         s_appControllerClass = cls;
+        const char* name = class_getName(cls);
+        if (name != NULL && name[0] != '\0') {
+            AppControllerClassName = name;
+        }
     }
 }
 
 extern "C" Class UnboundGetAppControllerClass(void) {
+    if (AppControllerClassName != NULL && AppControllerClassName[0] != '\0') {
+        Class byName = objc_getClass(AppControllerClassName);
+        if (byName != nil) {
+            return byName;
+        }
+    }
     return s_appControllerClass != nil ? s_appControllerClass : [UnityAppController class];
 }
 

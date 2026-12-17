@@ -42,6 +42,7 @@ UNITY_INTERFACE_EXPORT int UnityIsPaused(void);
 UNITY_INTERFACE_EXPORT void UnityPause(int pause);
 UNITY_INTERFACE_EXPORT void UnityUpdateMuteState(int mute);
 UNITY_INTERFACE_EXPORT void UnitySetAbsoluteURL(const char* url);
+UNITY_INTERFACE_EXPORT extern const char* AppControllerClassName;
 extern BOOL _didResignActive;
 
 static inline UnityAppController* GetAppController(void) {
