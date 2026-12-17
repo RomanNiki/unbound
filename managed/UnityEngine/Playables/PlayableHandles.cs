@@ -106,9 +106,14 @@ namespace UnityEngine.Playables
             return true;
         }
 
-        /// <summary>Makes this graph evaluate with another one's time (control tracks use it); the
-        /// graphs here keep their own clocks.</summary>
-        internal void SynchronizeEvaluation(PlayableGraph playable) { }
+        /// <summary>Synchronizes this graph's evaluation clock, frame-rate matching, and frame
+        /// accumulator with <paramref name="playable"/>.</summary>
+        internal void SynchronizeEvaluation(PlayableGraph playable)
+        {
+            var dst = Data;
+            var src = PlayableGraphData.Get(playable) ?? throw new ArgumentException("The PlayableGraph is invalid.", nameof(playable));
+            dst.SynchronizeEvaluation(src);
+        }
 
         internal bool IsMatchFrameRateEnabled() => Data.MatchFrameRate.HasValue;
 
@@ -302,7 +307,15 @@ namespace UnityEngine.Playables
 
         internal double GetPreviousTime() => Node.PreviousTime;
 
-        internal void SetLeadTime(float value) => Node.LeadTime = value;
+        internal void SetLeadTime(float value)
+        {
+            if (value < 0f)
+            {
+                Debug.LogWarning(string.Format(CultureInfo.InvariantCulture, "Can't set a negative lead time ({0:F2}), value clamped to 0.0f.", value));
+                value = 0f;
+            }
+            Node.LeadTime = value;
+        }
 
         internal float GetLeadTime() => Node.LeadTime;
 

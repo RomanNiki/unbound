@@ -1094,19 +1094,10 @@ namespace Unbound.Runtime.Playables
                     GravityWeight = 0f,
                 };
             }
-            if (!allowGenericCrossfade && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator))
-                && player.GenericLocalRootMotion(out var fadeDelta, out var fadeTurn, genericBaseOnly: false)
-                && (fadeDelta != Vector3.zero || !QuaternionMath.Equal(fadeTurn, Quaternion.identity)))
-            {
-                var curT = into.BodyMotion.Delta.t;
-                var curQ = into.BodyMotion.Delta.q;
-                var combinedQ = QuaternionMath.Normalize(new Quaternion(curQ.x, curQ.y, curQ.z, curQ.w) * fadeTurn);
-                into.BodyMotion.HasMotion = true;
-                into.BodyMotion.Delta = new Unbound.Runtime.Humanoid.Trs(
-                    new Unbound.Runtime.Humanoid.F4(curT.x + fadeDelta.x, curT.y + fadeDelta.y, curT.z + fadeDelta.z, 0f),
-                    new Unbound.Runtime.Humanoid.F4(combinedQ.x, combinedQ.y, combinedQ.z, combinedQ.w),
-                    Unbound.Runtime.Humanoid.F4.One3);
-            }
+            if (!allowGenericCrossfade && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator)))
+                Stubs.Ignored("AnimatorControllerPlayable root motion of a transition between humanoid and generic states",
+                    "moves the root by the humanoid motion alone while a transition runs between a humanoid and a generic state "
+                    + "(the Editor blends both motions; not modelled, tests/projects/humanoid genericCut.fade*)");
             if (weight > 0f)
             {
                 if (player.BaseLayerIKPass) e.PlayableIK = true;

@@ -47,6 +47,8 @@ namespace Unbound.Runtime.Playables
 
         internal override void Prepare(PlayableNode node, in FrameData info)
         {
+            // When within LeadTime before activation, preload the AudioClip so playback starts without stall.
+            if (node.LeadTime > 0f && Clip != null) Clip.EnsureLoaded();
             // A start delay (Seek) holds the time until it has run out.
             if (StartDelay > 0 && !info.seekOccurred)
             {

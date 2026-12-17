@@ -228,8 +228,42 @@ namespace Unbound.Runtime.Playables
         /// <summary>Unity's frame identifiers start at 0xDEADBEF0 in every graph.</summary>
         internal ulong FrameId = 0xDEADBEF0;
         internal FrameRate? MatchFrameRate;
+        /// <summary>Fractional frame accumulator used when MatchFrameRate is enabled and synced via SynchronizeEvaluation.</summary>
+        internal double FrameAccumulator;
         /// <summary>The playable director that owns the graph (its outputs are bound by it).</summary>
         internal PlayableDirector Director;
+
+        internal void SynchronizeEvaluation(PlayableGraphData other)
+        {
+            if (other == null) return;
+            UpdateMode = other.UpdateMode;
+            if (other.MatchFrameRate.HasValue)
+            {
+                MatchFrameRate = other.MatchFrameRate;
+                FrameAccumulator = other.FrameAccumulator;
+            }
+            else
+            {
+                MatchFrameRate = null;
+                FrameAccumulator = 0.0;
+            }
+        }
+
+        /// <summary>Applies MatchFrameRate quantization to an incoming delta time when enabled.</summary>
+        internal double ApplyFrameRate(double dt)
+        {
+            if (!MatchFrameRate.HasValue) return dt;
+            double fps = MatchFrameRate.Value.rate;
+            if (fps <= 0.0 || dt <= 0.0) return dt;
+            double step = 1.0 / fps;
+            FrameAccumulator += dt;
+            double frames = Math.Floor(FrameAccumulator * fps + 1e-9);
+            if (frames < 1.0) return 0.0;
+            double quantized = frames * step;
+            FrameAccumulator -= quantized;
+            if (FrameAccumulator < 0.0) FrameAccumulator = 0.0;
+            return quantized;
+        }
 
         internal PlayableGraph ToGraph() => new PlayableGraph { m_Handle = Handle, m_Version = Version };
 
@@ -997,6 +1031,7 @@ namespace Unbound.Runtime.Playables
             n.FrameFlags = flags;
             var info = MakeInfo(n, step, v, flags, playing, o, evaluate);
             var p = n.ToPlayable();
+            bool inLeadWindow = !playing && n.LeadTime > 0f && n.State == PlayState.Paused && n.Time <= 0.0 && n.Time + n.LeadTime >= 0.0;
             if (b != null)
             {
                 if (!n.Started)
@@ -1009,14 +1044,14 @@ namespace Unbound.Runtime.Playables
                     n.LastPlaying = playing;
                     Call(b, playing ? Callback.Play : Callback.Pause, p, info);
                 }
-                if (playing) Call(b, Callback.Prepare, p, info);
+                if (playing || inLeadWindow) Call(b, Callback.Prepare, p, info);
             }
             else if (playing != n.LastPlaying)
             {
                 n.LastPlaying = playing;
                 if (n.Kind != null) CallKind(n.Kind, n, playing ? KindCall.Play : KindCall.Pause, info);
             }
-            if (playing && n.Kind != null) CallKind(n.Kind, n, KindCall.Prepare, info);
+            if ((playing || inLeadWindow) && n.Kind != null) CallKind(n.Kind, n, KindCall.Prepare, info);
         }
 
         /// <summary>The process pass of one script output, then its notifications.</summary>
@@ -1218,13 +1253,15 @@ namespace Unbound.Runtime.Playables
 
         double DeltaTime()
         {
+            double raw;
             switch (UpdateMode)
             {
-                case DirectorUpdateMode.GameTime: return AnimationSystem.AutomaticFrameDelta(UnityEngine.Time.deltaTime);
-                case DirectorUpdateMode.UnscaledGameTime: return AnimationSystem.AutomaticFrameDelta(UnityEngine.Time.unscaledDeltaTime);
-                case DirectorUpdateMode.DSPClock: return PlayableSystem.DspDelta;
+                case DirectorUpdateMode.GameTime: raw = AnimationSystem.AutomaticFrameDelta(UnityEngine.Time.deltaTime); break;
+                case DirectorUpdateMode.UnscaledGameTime: raw = AnimationSystem.AutomaticFrameDelta(UnityEngine.Time.unscaledDeltaTime); break;
+                case DirectorUpdateMode.DSPClock: raw = PlayableSystem.DspDelta; break;
                 default: return 0;
             }
+            return ApplyFrameRate(raw);
         }
 
         bool OnAutomaticClock => !Destroyed && Playing && UpdateMode != DirectorUpdateMode.Manual;
