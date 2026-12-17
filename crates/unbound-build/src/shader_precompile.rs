@@ -1447,13 +1447,17 @@ fn hash_shader_includes(hasher: &mut blake3::Hasher, roots: &[PathBuf]) {
     }
 }
 
-fn declared_shadergraph_name(path: &Path) -> Option<String> {
+pub(crate) fn declared_shadergraph_name_from_text(
+    path: &Path,
+    text: Option<&str>,
+) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let mut prefix = String::from("Shader Graphs");
-    if let Ok(text) = fs::read_to_string(path) {
+    if let Some(raw) = text {
         // Unity `.shadergraph` files begin with the serialized `GraphData` JSON object, which
-        // optionally declares `"m_Path": "Custom/Folder"`.
-        let mut de = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+        // optionally declares `"m_Path": "Custom/Folder"`. Strip any UTF-8 BOM before parsing.
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let mut de = serde_json::Deserializer::from_str(clean).into_iter::<serde_json::Value>();
         if let Some(Ok(first)) = de.next()
             && let Some(p) = first.get("m_Path").and_then(|v| v.as_str())
         {
@@ -1464,6 +1468,11 @@ fn declared_shadergraph_name(path: &Path) -> Option<String> {
         }
     }
     Some(format!("{prefix}/{stem}"))
+}
+
+fn declared_shadergraph_name(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok();
+    declared_shadergraph_name_from_text(path, text.as_deref())
 }
 
 fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {

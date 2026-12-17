@@ -1622,6 +1622,20 @@ namespace UnityEngine.Tests
                     t => t.Assembly == "SampleGame.Ecs" && t.FullName == "SampleGame.ResettableComp");
                 Assert.DoesNotContain(resp.DynamicDependencyTypes,
                     d => d.FullName.Contains("UnusedSignal", StringComparison.Ordinal));
+
+                // When Leopotam.Ecs is staged as a precompiled plugin DLL (in DllPaths),
+                // closed generic filters and OneFrame systems must still be discovered.
+                var pluginResp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string> { ecsDll },
+                    PreserveScanDllPaths = new List<string> { ecsDll, gameDll },
+                });
+                Assert.Contains(pluginResp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.RemoveOneFrame`1[[SampleGame.SampleSignal, SampleGame.Ecs]]");
+                Assert.Contains(pluginResp.DynamicDependencyTypes,
+                    d => d.Assembly == "Leopotam.Ecs"
+                        && d.FullName == "Leopotam.Ecs.EcsFilter`1+Exclude`1[[SampleGame.SampleSignal, SampleGame.Ecs],[SampleGame.SampleFlag, SampleGame.Ecs]]");
             }
             finally
             {

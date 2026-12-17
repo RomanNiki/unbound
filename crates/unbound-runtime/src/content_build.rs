@@ -390,7 +390,11 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
     let file_type = if is_serialized_asset_ext(&ext) { 2 } else { 3 };
     let mut objects = Vec::new();
     let mut references = Vec::new();
-    let mut is_scripted = false;
+    let is_scripted = !is_serialized_asset_ext(&ext)
+        && ext != "shadergraph"
+        && ext != "shadersubgraph"
+        && file.is_file()
+        && is_scripted_asset_in_db(&s.db(), &guid);
 
     if is_serialized_asset_ext(&ext) {
         if let Ok(docs) = load_yaml_or_binary_docs(s, &file) {
@@ -591,8 +595,6 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             });
         }
     } else if file.is_file() {
-        let db = s.db();
-        is_scripted = is_scripted_asset_in_db(&db, &guid);
         objects.push(InspectedObject {
             local_id: 102900000,
             class_id: 1029,
@@ -3472,6 +3474,17 @@ mod tests {
         )
         .unwrap();
 
+        // Overridden built-in extension (e.g. `.json` with `ScriptedImporter`) is also scripted.
+        let json_guid = "3e01d80fdc2155d4692276500db33fc9";
+        fs::write(assets.join("table.json"), b"{}").unwrap();
+        fs::write(
+            assets.join("table.json.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {json_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: 5b8903faabaa4d64bbf306b8787d2d67, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
         // Control: non-scripted unknown file stays isScripted=false.
         let plain_guid = "2e01d80fdc2155d4692276500db33fc9";
         fs::write(assets.join("opaque.unknownbin"), b"raw").unwrap();
@@ -3486,6 +3499,7 @@ mod tests {
             virtual_path: "Assets".to_string(),
         }]);
         assert!(is_scripted_asset_in_db(&db, mesh_guid));
+        assert!(is_scripted_asset_in_db(&db, json_guid));
         assert!(!is_scripted_asset_in_db(&db, plain_guid));
 
         let mut vert_bytes = Vec::new();

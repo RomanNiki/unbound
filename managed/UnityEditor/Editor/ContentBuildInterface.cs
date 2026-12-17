@@ -850,7 +850,7 @@ namespace UnityEditor.Build.Content
                 for (int i = 0; i < sorted.Count; i++)
                 {
                     var obj = sorted[i].Value;
-                    if (obj == null || !ObjectIsSupportedInBuild(obj))
+                    if (obj == null || !ObjectIsSupportedInBuild(obj) || !EditorYamlWriter.CanWriteScriptedObject(obj))
                         continue;
                     long localId = sorted[i].Key;
                     var type = obj.GetType();
@@ -870,15 +870,21 @@ namespace UnityEditor.Build.Content
                 }
 
                 if (objects.Count == 0)
+                {
+                    Debug.LogWarning($"Unbound: ScriptedImporter asset {guid} produced no serializable build objects; keeping fallback metadata");
                     return;
+                }
+
+                if (!EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, ObjectIsSupportedInBuild, out _, out string yaml))
+                {
+                    Debug.LogWarning($"Unbound: ScriptedImporter asset {guid} failed YAML serialization; keeping fallback metadata");
+                    return;
+                }
 
                 entry.Objects = objects;
                 entry.IsScripted = true;
-                if (EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, ObjectIsSupportedInBuild, out _, out string yaml))
-                {
-                    entry.ScriptedYaml = yaml;
-                    ExtractScriptedYamlReferences(guid, yaml, entry);
-                }
+                entry.ScriptedYaml = yaml;
+                ExtractScriptedYamlReferences(guid, yaml, entry);
             }
             catch (Exception e)
             {
@@ -889,6 +895,7 @@ namespace UnityEditor.Build.Content
         static void ExtractScriptedYamlReferences(string ownerGuid, string yaml, InspectedAssetCacheEntry entry)
         {
             if (string.IsNullOrEmpty(yaml)) return;
+            string normOwnerGuid = ownerGuid.ToLowerInvariant();
             long currentLocalId = 0;
             int pos = 0;
             while (pos < yaml.Length)
@@ -911,29 +918,41 @@ namespace UnityEditor.Build.Content
                         if (fidIdx < 0) break;
                         int close = yaml.IndexOf('}', fidIdx, lineEnd - fidIdx);
                         if (close < 0) break;
-                        int guidIdx = yaml.IndexOf("guid:", fidIdx, close - fidIdx, StringComparison.Ordinal);
-                        if (guidIdx > 0)
+
+                        int idStart = fidIdx + 7;
+                        int commaAfterId = yaml.IndexOf(',', idStart, close - idStart);
+                        int idEnd = commaAfterId > idStart ? commaAfterId : close;
+                        if (idEnd > idStart
+                            && long.TryParse(yaml.AsSpan(idStart, idEnd - idStart).Trim(), out long targetFid)
+                            && targetFid != 0)
                         {
-                            int idStart = fidIdx + 7;
-                            int idEnd = yaml.IndexOf(',', idStart, close - idStart);
-                            if (idEnd > idStart
-                                && long.TryParse(yaml.AsSpan(idStart, idEnd - idStart).Trim(), out long targetFid)
-                                && targetFid != 0)
+                            int guidIdx = yaml.IndexOf("guid:", fidIdx, close - fidIdx, StringComparison.Ordinal);
+                            string targetGuid = null;
+                            if (guidIdx > 0)
                             {
                                 int gStart = guidIdx + 5;
                                 int gEnd = yaml.IndexOf(',', gStart, close - gStart);
                                 if (gEnd < 0) gEnd = close;
-                                string targetGuid = yaml.Substring(gStart, gEnd - gStart).Trim().ToLowerInvariant();
-                                if (targetGuid.Length == 32 && !string.Equals(targetGuid, ownerGuid, StringComparison.OrdinalIgnoreCase))
+                                string parsedGuid = yaml.Substring(gStart, gEnd - gStart).Trim().ToLowerInvariant();
+                                if (parsedGuid.Length == 32)
+                                    targetGuid = parsedGuid;
+                            }
+                            else
+                            {
+                                targetGuid = normOwnerGuid;
+                            }
+
+                            if (!string.IsNullOrEmpty(targetGuid)
+                                && !(string.Equals(targetGuid, normOwnerGuid, StringComparison.OrdinalIgnoreCase)
+                                     && targetFid == currentLocalId))
+                            {
+                                if (!entry.RefsBySource.TryGetValue(currentLocalId, out var list))
                                 {
-                                    if (!entry.RefsBySource.TryGetValue(currentLocalId, out var list))
-                                    {
-                                        list = new List<(string, long)>();
-                                        entry.RefsBySource[currentLocalId] = list;
-                                    }
-                                    list.Add((targetGuid, targetFid));
-                                    entry.AllRefs.Add((targetGuid, targetFid));
+                                    list = new List<(string, long)>();
+                                    entry.RefsBySource[currentLocalId] = list;
                                 }
+                                list.Add((targetGuid, targetFid));
+                                entry.AllRefs.Add((targetGuid, targetFid));
                             }
                         }
                         search = close + 1;

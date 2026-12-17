@@ -975,6 +975,68 @@ public static class BuildCallbackCatalogMagicProbe
                 Assert.Contains("--- !u!43 &" + meshFileId, yaml);
                 Assert.Contains("ProceduralPlane", yaml);
                 Assert.Contains("_typelessdata:", yaml);
+
+                // Intra-asset sub-asset reference + unreadable-mesh filtering:
+                // main ScriptableObject references readable sibling Mesh, while unreadable Mesh is filtered out.
+                const string multiGuid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+                const long mainSoId = 11400001L;
+                const long subMeshId = 43000002L;
+                const long unreadableMeshId = 43000003L;
+                var readableSub = new Mesh { name = "ReadableSub" };
+                readableSub.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                readableSub.triangles = new[] { 0, 1, 2 };
+                readableSub.RecalculateBounds();
+                var unreadableSub = new Mesh { name = "UnreadableSub" };
+                unreadableSub.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                unreadableSub.triangles = new[] { 0, 1, 2 };
+                unreadableSub.UploadMeshData(markNoLongerReadable: true);
+                var holderSo = ScriptableObject.CreateInstance<ScriptedMeshHolderAsset>();
+                holderSo.name = "Holder";
+                holderSo.MeshRef = readableSub;
+
+                var multiLoaded = new Unbound.Runtime.LoadedFile
+                {
+                    Guid = multiGuid,
+                    Path = "Assets/Multi.custommesh",
+                    MainObject = holderSo,
+                };
+                multiLoaded.Objects[mainSoId] = holderSo;
+                multiLoaded.Objects[subMeshId] = readableSub;
+                multiLoaded.Objects[unreadableMeshId] = unreadableSub;
+
+                try
+                {
+                    Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(multiLoaded);
+                    var prevOverride2 = Unbound.Runtime.Native.CallOverride;
+                    Unbound.Runtime.Native.CallOverride = (method, req) =>
+                    {
+                        if (method == "content-build-inspect-asset" && req.Contains(multiGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return "{\"guid\":\"" + multiGuid + "\",\"fileType\":3,\"isScripted\":true,\"objects\":[" +
+                                   "{\"localId\":102900000,\"classId\":1029,\"isMain\":true,\"isRepresentation\":true}" +
+                                   "],\"references\":[]}";
+                        }
+                        return prevOverride2(method, req);
+                    };
+
+                    var multiIds = ContentBuildInterface.GetPlayerObjectIdentifiersInAsset(new GUID(multiGuid), BuildTarget.iOS);
+                    Assert.Equal(2, multiIds.Length);
+                    Assert.Contains(multiIds, id => id.localIdentifierInFile == mainSoId);
+                    Assert.Contains(multiIds, id => id.localIdentifierInFile == subMeshId);
+                    Assert.DoesNotContain(multiIds, id => id.localIdentifierInFile == unreadableMeshId);
+
+                    var mainObjId = Array.Find(multiIds, id => id.localIdentifierInFile == mainSoId);
+                    var deps = ContentBuildInterface.GetPlayerDependenciesForObject(mainObjId, BuildTarget.iOS, null);
+                    Assert.Contains(deps, d => d.guid.ToString().Equals(multiGuid, StringComparison.OrdinalIgnoreCase)
+                        && d.localIdentifierInFile == subMeshId);
+                }
+                finally
+                {
+                    Unbound.Runtime.AssetDatabaseRuntime.Invalidate(multiGuid);
+                    UnityEngine.Object.DestroyImmediate(holderSo);
+                    UnityEngine.Object.DestroyImmediate(readableSub);
+                    UnityEngine.Object.DestroyImmediate(unreadableSub);
+                }
             }
             finally
             {
@@ -985,5 +1047,10 @@ public static class BuildCallbackCatalogMagicProbe
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+    }
+
+    sealed class ScriptedMeshHolderAsset : ScriptableObject
+    {
+        public Mesh MeshRef;
     }
 }
