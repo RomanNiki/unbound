@@ -67,6 +67,8 @@ struct InspectAssetResponse {
     file_type: i32,
     objects: Vec<InspectedObject>,
     references: Vec<InspectedRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_scripted: bool,
 }
 
 fn is_serialized_asset_ext(ext: &str) -> bool {
@@ -294,6 +296,34 @@ fn parse_texture_meta_sprites(file: &Path) -> Vec<i64> {
     ids
 }
 
+fn is_scripted_asset_in_db(db: &unbound_project::AssetDb, guid: &str) -> bool {
+    Guid::parse(guid)
+        .and_then(|g| db.by_guid(g))
+        .is_some_and(|asset| {
+            asset.importer.as_deref() == Some("ScriptedImporter")
+                || asset.info.scripted_importer.is_some()
+                || asset.info.has_importer_override
+        })
+}
+
+fn parse_scripted_asset_docs(
+    guid: &str,
+    yaml: &str,
+    res_s_internal: &str,
+    res_s_buf: &mut Vec<u8>,
+) -> Result<HashMap<i64, Document>> {
+    let mut docs = unbound_yaml::parse_documents(yaml)
+        .with_context(|| format!("parsing scripted asset YAML for {guid}"))?;
+    for d in &mut docs {
+        normalize_yaml_doc_for_bundle(d, res_s_internal, res_s_buf);
+    }
+    let mut by_id = HashMap::with_capacity(docs.len());
+    for d in docs {
+        by_id.insert(d.file_id, d);
+    }
+    Ok(by_id)
+}
+
 fn resolve_asset_file(
     s: &RuntimeState,
     guid_str: &str,
@@ -348,6 +378,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             file_type: 0,
             objects: Vec::new(),
             references: Vec::new(),
+            is_scripted: false,
         })?);
     };
 
@@ -359,6 +390,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
     let file_type = if is_serialized_asset_ext(&ext) { 2 } else { 3 };
     let mut objects = Vec::new();
     let mut references = Vec::new();
+    let mut is_scripted = false;
 
     if is_serialized_asset_ext(&ext) {
         if let Ok(docs) = load_yaml_or_binary_docs(s, &file) {
@@ -559,6 +591,8 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             });
         }
     } else if file.is_file() {
+        let db = s.db();
+        is_scripted = is_scripted_asset_in_db(&db, &guid);
         objects.push(InspectedObject {
             local_id: 102900000,
             class_id: 1029,
@@ -574,6 +608,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
         file_type,
         objects,
         references,
+        is_scripted,
     })?)
 }
 
@@ -653,6 +688,8 @@ struct WriteSerializedRequest {
     bundle_info: Option<BundleInfoInput>,
     #[serde(default)]
     scripts: HashMap<String, ScriptMetaInput>,
+    #[serde(default)]
+    scripted_assets: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -1651,6 +1688,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
             file_type: 0,
             objects,
             references,
+            is_scripted: false,
         };
     };
     let Ok(file) = crate::editor_resources::builtin_file(&path) else {
@@ -1659,6 +1697,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
             file_type: 0,
             objects,
             references,
+            is_scripted: false,
         };
     };
     objects.reserve(file.objects.len());
@@ -1685,6 +1724,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
         file_type: 0,
         objects,
         references,
+        is_scripted: false,
     }
 }
 
@@ -2133,6 +2173,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
 
     // Prepare texture compression jobs in parallel across CPU cores while preserving exact
     // deterministic GUID order when appending payloads into `res_s_buf`.
+    let scripted_assets: HashMap<String, &str> = req
+        .scripted_assets
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .collect();
     let mut texture_jobs: Vec<(String, PathBuf)> = Vec::new();
     let mut resolved_non_tex: Vec<(String, PathBuf, String)> = Vec::new();
     for guid in unique_guids {
@@ -2153,6 +2198,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             if !by_id.is_empty() {
                 loaded_assets.insert(guid, by_id);
             }
+            continue;
+        }
+        if let Some(&yaml) = scripted_assets.get(&guid) {
+            let by_id = parse_scripted_asset_docs(&guid, yaml, &res_s_internal, &mut res_s_buf)?;
+            loaded_assets.insert(guid, by_id);
             continue;
         }
         let Some((_, file)) = resolve_asset_file(s, &guid, "", "") else {
@@ -3389,6 +3439,116 @@ mod tests {
                 .and_then(Value::as_str),
             Some(vert_hex.as_str())
         );
+    }
+
+    #[test]
+    fn write_serialized_file_serializes_scripted_mesh_asset_into_bundle_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_content_build_scripted_mesh_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let mesh_guid = "1e01d80fdc2155d4692276500db33fc9";
+        let mesh_fid: i64 = -8670151273213183110;
+        let scripted_file = assets.join("surface.custommesh");
+        fs::write(&scripted_file, b"").unwrap();
+        fs::write(
+            assets.join("surface.custommesh.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {mesh_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: 5b8903faabaa4d64bbf306b8787d2d67, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Control: non-scripted unknown file stays isScripted=false.
+        let plain_guid = "2e01d80fdc2155d4692276500db33fc9";
+        fs::write(assets.join("opaque.unknownbin"), b"raw").unwrap();
+        fs::write(
+            assets.join("opaque.unknownbin.meta"),
+            format!("fileFormatVersion: 2\nguid: {plain_guid}\nDefaultImporter:\n"),
+        )
+        .unwrap();
+
+        let db = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".to_string(),
+        }]);
+        assert!(is_scripted_asset_in_db(&db, mesh_guid));
+        assert!(!is_scripted_asset_in_db(&db, plain_guid));
+
+        let mut vert_bytes = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 10.0]] {
+            for f in p {
+                vert_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let vert_hex = hex_lower(&vert_bytes);
+        let scripted_yaml = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!43 &{mesh_fid}\nMesh:\n  m_ObjectHideFlags: 0\n  m_Name: proceduralSurface\n  m_IndexFormat: 0\n  m_IndexBuffer: 000001000200\n  m_VertexData:\n    serializedVersion: 3\n    m_VertexCount: 3\n    m_DataSize: {}\n    _typelessdata: {vert_hex}\n  m_StreamData:\n    offset: 0\n    size: 0\n    path: \n",
+            vert_bytes.len()
+        );
+
+        let mut res_s_buf = Vec::new();
+        let by_id = parse_scripted_asset_docs(
+            mesh_guid,
+            &scripted_yaml,
+            "CAB-scriptedmesh/CAB-scriptedmesh.resS",
+            &mut res_s_buf,
+        )
+        .unwrap();
+        assert_eq!(res_s_buf, vert_bytes);
+        let mut mesh_doc = by_id.get(&mesh_fid).cloned().expect("scripted Mesh doc");
+        mesh_doc.file_id = 100;
+
+        let written =
+            write_serialized_file("6000.0.71f1", BUILD_TARGET_IOS, &[mesh_doc], &[]).unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![
+                BundleFile {
+                    path: "CAB-scriptedmesh".to_string(),
+                    flags: NODE_SERIALIZED,
+                    data: written.bytes,
+                },
+                BundleFile {
+                    path: "CAB-scriptedmesh.resS".to_string(),
+                    flags: 0,
+                    data: res_s_buf,
+                },
+            ],
+        };
+        let (packed, crc) = bundle.write_with_compression(2, false).unwrap();
+        let archive = unbound_assets::bundle::Archive::open_slice(&packed, crc).unwrap();
+        let decoded = archive.documents("CAB-scriptedmesh").unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].class_id, 43);
+        assert_eq!(decoded[0].file_id, 100);
+        assert_eq!(
+            decoded[0].body.get("m_Name").and_then(Value::as_str),
+            Some("proceduralSurface")
+        );
+        assert_eq!(
+            decoded[0]
+                .body
+                .get("m_VertexData")
+                .and_then(|v| v.get("_typelessdata"))
+                .and_then(Value::as_str),
+            Some(vert_hex.as_str())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

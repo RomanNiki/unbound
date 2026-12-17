@@ -591,30 +591,9 @@ public static class BuildCallbacksHost
                     var file = AssetDatabaseRuntime.LoadFile(item.Guid);
                     if (file == null || file.Objects.Count == 0) continue;
 
-                    var ids = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
-                    var ordered = new List<UnityEngine.Object>();
-                    if (file.MainObject != null && UnityYamlWriter.WritesNew(file.MainObject))
-                    {
-                        foreach (var kv in file.Objects)
-                        {
-                            if (ReferenceEquals(kv.Value, file.MainObject))
-                            {
-                                ids[kv.Value] = kv.Key;
-                                ordered.Add(kv.Value);
-                                break;
-                            }
-                        }
-                    }
-                    foreach (var kv in file.Objects)
-                    {
-                        if (kv.Value == null || ids.ContainsKey(kv.Value) || !UnityYamlWriter.WritesNew(kv.Value))
-                            continue;
-                        ids[kv.Value] = kv.Key;
-                        ordered.Add(kv.Value);
-                    }
-                    if (ordered.Count == 0) continue;
+                    if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
+                        continue;
 
-                    string yaml = UnityYamlWriter.Write(ordered.ToArray(), ids);
                     string? parent = Path.GetDirectoryName(item.OutputPath);
                     if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                     File.WriteAllText(item.OutputPath, yaml, System.Text.Encoding.UTF8);
@@ -829,25 +808,7 @@ public static class BuildCallbacksHost
                     if (loaded == null || loaded.Objects.Count == 0)
                         continue;
 
-                    var ordered = new List<UnityEngine.Object>(loaded.Objects.Count);
-                    var ids = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
-                    long mainFileId = 0;
-                    foreach (var pair in loaded.Objects)
-                    {
-                        if (pair.Value == null) continue;
-                        if (pair.Value is not ScriptableObject && pair.Value is not TextAsset)
-                            continue;
-                        if (ids.TryAdd(pair.Value, pair.Key))
-                        {
-                            ordered.Add(pair.Value);
-                            if (ReferenceEquals(pair.Value, loaded.MainObject) || mainFileId == 0)
-                                mainFileId = pair.Key;
-                        }
-                    }
-                    if (ordered.Count == 0) continue;
-
-                    string yaml = UnityYamlWriter.Write(ordered.ToArray(), ids);
-                    if (!string.IsNullOrWhiteSpace(yaml))
+                    if (EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, null, out long mainFileId, out string yaml))
                     {
                         response.Assets.Add(new ImportedScriptedAssetResult
                         {
