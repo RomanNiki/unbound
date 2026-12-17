@@ -129,8 +129,29 @@ namespace Unbound.Runtime
             }
         }
 
-        static bool Inside(string path, string root) => root != null &&
-            path.StartsWith(root.TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        static readonly char[] s_DirectorySeparators =
+            System.IO.Path.DirectorySeparatorChar == System.IO.Path.AltDirectorySeparatorChar
+                ? new[] { System.IO.Path.DirectorySeparatorChar }
+                : new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar };
+
+        static StringComparison PathComparison =>
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        internal static bool Inside(string path, string root, char separator, char altSeparator, StringComparison comparison)
+        {
+            if (root == null) return false;
+            string normPath = altSeparator != separator ? path.Replace(altSeparator, separator) : path;
+            string normRoot = altSeparator != separator ? root.Replace(altSeparator, separator) : root;
+            return normPath.StartsWith(normRoot.TrimEnd(separator) + separator, comparison);
+        }
+
+        static bool Inside(string path, string root) =>
+            Inside(path, root, System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar, PathComparison);
+
+        internal static string[] SplitPathSegments(string remainder, char separator, char altSeparator) =>
+            altSeparator == separator
+                ? remainder.Split(separator, StringSplitOptions.RemoveEmptyEntries)
+                : remainder.Split(new[] { separator, altSeparator }, StringSplitOptions.RemoveEmptyEntries);
 
         // Preserve membership before resolution discards a spelling. LinkTarget sees dangling
         // links, and targets are walked again so aliases in their ancestors are checked too.
@@ -146,12 +167,15 @@ namespace Unbound.Runtime
             if (!System.IO.Path.IsPathFullyQualified(path))
                 path = System.IO.Path.Combine(Environment.CurrentDirectory, path);
             check?.Invoke(path);
-            string current = System.IO.Path.GetPathRoot(path);
-            foreach (string part in path.Substring(current.Length).Split(System.IO.Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            string rawRoot = System.IO.Path.GetPathRoot(path);
+            string current = System.IO.Path.AltDirectorySeparatorChar != System.IO.Path.DirectorySeparatorChar
+                ? rawRoot.Replace(System.IO.Path.AltDirectorySeparatorChar, System.IO.Path.DirectorySeparatorChar)
+                : rawRoot;
+            foreach (string part in path.Substring(rawRoot.Length).Split(s_DirectorySeparators, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (part == ".") continue;
                 if (part == "..")
-                    current = System.IO.Path.GetDirectoryName(current) ?? System.IO.Path.GetPathRoot(current);
+                    current = System.IO.Path.GetDirectoryName(current) ?? current;
                 else
                 {
                     current = System.IO.Path.Combine(current, part);

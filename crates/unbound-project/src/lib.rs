@@ -181,7 +181,7 @@ fn lexical(path: &Path) -> PathBuf {
 /// [`landing`] so the returned path agrees with `Project::root` and `std::env::current_dir()`.
 pub fn unbound_dir_at(project_root: &Path, asked: Option<&Path>) -> PathBuf {
     let path = match asked {
-        None => project_root.join(UNBOUND_DIR),
+        None => project_root.join("Library").join("Unbound"),
         Some(asked) => lexical(&project_root.join(asked)),
     };
     landing(&path)

@@ -476,6 +476,34 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void Mixed_separators_and_windows_case_insensitivity_match_inside_and_split_segments()
+        {
+            Assert.True(ConsoleLogPath.Inside(
+                @"C:\proj\Library/Unbound\Editor.log",
+                @"C:\proj\Library\Unbound",
+                '\\', '/', StringComparison.OrdinalIgnoreCase));
+            Assert.True(ConsoleLogPath.Inside(
+                @"c:/proj/library/unbound/Editor.log",
+                @"C:\proj\Library/Unbound",
+                '\\', '/', StringComparison.OrdinalIgnoreCase));
+            Assert.False(ConsoleLogPath.Inside(
+                @"C:\proj\Library\Unbound-sibling\Editor.log",
+                @"C:\proj\Library\Unbound",
+                '\\', '/', StringComparison.OrdinalIgnoreCase));
+            Assert.False(ConsoleLogPath.Inside(
+                @"C:\proj\Assets\sentinel.cs",
+                @"C:\proj\Library\Unbound",
+                '\\', '/', StringComparison.OrdinalIgnoreCase));
+
+            Assert.Equal(
+                new[] { "proj", "Library", "Unbound", "Editor.log" },
+                ConsoleLogPath.SplitPathSegments(@"proj\Library/Unbound\Editor.log", '\\', '/'));
+            Assert.Equal(
+                new[] { "proj", @"Library\Unbound", "Editor.log" },
+                ConsoleLogPath.SplitPathSegments(@"proj/Library\Unbound/Editor.log", '/', '/'));
+        }
+
         public void Dispose()
         {
             ConsoleLog.Reset();

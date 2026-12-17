@@ -456,10 +456,11 @@ namespace UnityEngine
         internal static bool IsDefaultUnboundDirectory(string dir)
         {
             if (string.IsNullOrEmpty(dir)) return false;
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             string trimmed = Path.TrimEndingDirectorySeparator(dir);
-            if (Path.GetFileName(trimmed) != "Unbound") return false;
+            if (!string.Equals(Path.GetFileName(trimmed), "Unbound", cmp)) return false;
             string library = Path.GetDirectoryName(trimmed);
-            return library != null && Path.GetFileName(library) == "Library";
+            return library != null && string.Equals(Path.GetFileName(library), "Library", cmp);
         }
 
         /// <summary>Extracts the project root when <paramref name="dir"/> is the default Unbound
@@ -475,17 +476,18 @@ namespace UnityEngine
 
         internal static bool SameDirectoryPath(string a, string b)
         {
-            if (string.Equals(a, b, StringComparison.Ordinal)) return true;
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.Equals(a, b, cmp)) return true;
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             string ta = Path.TrimEndingDirectorySeparator(a);
             string tb = Path.TrimEndingDirectorySeparator(b);
-            if (string.Equals(ta, tb, StringComparison.Ordinal)) return true;
+            if (string.Equals(ta, tb, cmp)) return true;
             try
             {
                 return string.Equals(
                     Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(ta)),
                     Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(tb)),
-                    StringComparison.Ordinal);
+                    cmp);
             }
             catch (Exception)
             {
@@ -500,9 +502,10 @@ namespace UnityEngine
         internal static string UnboundDirectory(string projectPath)
         {
             if (UnboundDirectoryPath.Length > 0 && SameDirectoryPath(projectPath, ProjectPath)) return UnboundDirectoryPath;
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             string trimmed = Path.TrimEndingDirectorySeparator(projectPath ?? "");
             string parent = Path.GetDirectoryName(trimmed);
-            if (parent != null && Path.GetFileName(trimmed) == ViewFolder && IsDefaultUnboundDirectory(parent)) return parent;
+            if (parent != null && string.Equals(Path.GetFileName(trimmed), ViewFolder, cmp) && IsDefaultUnboundDirectory(parent)) return parent;
             return Path.Combine(trimmed, UnboundFolder);
         }
 
