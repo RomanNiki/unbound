@@ -404,6 +404,8 @@ namespace UnityEngine.TextCore.Text
     /// <summary>Four-corner (or single / horizontal / vertical) vertex color gradient preset for
     /// TextCore &lt;gradient&gt; tags.</summary>
     [Serializable]
+    [ExcludeFromPreset]
+    [ExcludeFromObjectFactory]
     public partial class TextColorGradient : ScriptableObject
     {
         public ColorGradientMode colorMode;
