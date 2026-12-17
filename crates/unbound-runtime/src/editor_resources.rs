@@ -144,7 +144,7 @@ pub fn builtin_object(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64)
 
 /// A built-in resource file, mapped and parsed once for the process (the files are large and only
 /// a few objects are read). A file that cannot be read stays an error for the process.
-fn builtin_file(path: &Path) -> Result<&'static SerializedFile<'static>> {
+pub(crate) fn builtin_file(path: &Path) -> Result<&'static SerializedFile<'static>> {
     type Files = HashMap<PathBuf, Result<&'static SerializedFile<'static>, String>>;
     static FILES: OnceLock<Mutex<Files>> = OnceLock::new();
     let mut files = FILES

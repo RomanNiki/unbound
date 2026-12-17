@@ -145,7 +145,7 @@ pub fn documents_for_bundle(
     )
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -268,6 +268,7 @@ fn serialized_mesh_body_for_bundle(
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
         let mut any_valid = false;
+        let mut any_finite_pos = false;
         for &idx in indices {
             if wide {
                 index_bytes.extend_from_slice(&idx.to_le_bytes());
@@ -278,16 +279,24 @@ fn serialized_mesh_body_for_bundle(
                 any_valid = true;
                 min_v = min_v.min(idx);
                 max_v = max_v.max(idx);
-                for k in 0..3 {
-                    bmin[k] = bmin[k].min(p[k]);
-                    bmax[k] = bmax[k].max(p[k]);
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    any_finite_pos = true;
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(p[k]);
+                        bmax[k] = bmax[k].max(p[k]);
+                    }
                 }
             }
         }
-        let (first_vertex, sub_vert_count, center, extent) = if any_valid {
+        let (first_vertex, sub_vert_count) = if any_valid {
+            (min_v, max_v - min_v + 1)
+        } else {
+            (0, 0)
+        };
+        let (center, extent) = if any_finite_pos
+            && (0..3).all(|k| bmin[k].is_finite() && bmax[k].is_finite() && bmax[k] >= bmin[k])
+        {
             (
-                min_v,
-                max_v - min_v + 1,
                 [
                     (bmin[0] + bmax[0]) * 0.5,
                     (bmin[1] + bmax[1]) * 0.5,
@@ -300,7 +309,7 @@ fn serialized_mesh_body_for_bundle(
                 ],
             )
         } else {
-            (0, 0, [0.0; 3], [0.0; 3])
+            ([0.0; 3], [0.0; 3])
         };
         submeshes_val.push(map(vec![
             ("firstByte", scalar(first_byte)),
@@ -378,10 +387,11 @@ fn serialized_mesh_body_for_bundle(
     }
 
     let (aabb_center, aabb_extent) = if vert_count > 0
-        && mesh.bounds_min[0].is_finite()
-        && mesh.bounds_max[0].is_finite()
-        && mesh.bounds_max[0] >= mesh.bounds_min[0]
-    {
+        && (0..3).all(|k| {
+            mesh.bounds_min[k].is_finite()
+                && mesh.bounds_max[k].is_finite()
+                && mesh.bounds_max[k] >= mesh.bounds_min[k]
+        }) {
         (
             [
                 (mesh.bounds_min[0] + mesh.bounds_max[0]) * 0.5,
@@ -2995,5 +3005,88 @@ mod tests {
             .unwrap();
         assert_eq!(shape_verts.len(), 1);
         assert_eq!(shape_verts[0].get("index").and_then(Value::as_i64), Some(1));
+    }
+
+    #[test]
+    fn documents_for_bundle_guards_nan_and_inf_bounds_on_all_axes() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{FileId, ModelMesh, ModelSettings};
+        let settings = ModelSettings::read(&Value::Null);
+        let mesh = ModelMesh {
+            name: "NanMesh".to_string(),
+            file_id: FileId {
+                id: 4300000,
+                source: FileIdSource::Fixed,
+            },
+            positions: vec![
+                [f32::NAN, 0.0, 0.0],
+                [1.0, f32::INFINITY, 0.0],
+                [0.0, 1.0, f32::NAN],
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            submeshes: vec![vec![0, 1, 2]],
+            bone_weights: Vec::new(),
+            bind_poses: Vec::new(),
+            bounds_min: [0.0, f32::NAN, 0.0],
+            bounds_max: [1.0, 1.0, f32::INFINITY],
+            blend_shapes: Vec::new(),
+        };
+        let model = unbound_assets::ImportedModel {
+            name: "NanMesh".to_string(),
+            settings,
+            nodes: Vec::new(),
+            meshes: vec![mesh],
+            materials: Vec::new(),
+            clips: Vec::new(),
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let guid = unbound_yaml::Guid::parse("44444444444444444444444444444444").unwrap();
+        let db = unbound_project::AssetDb::default();
+        let mut res_s = Vec::new();
+        let docs = super::documents_for_bundle(
+            guid,
+            "Assets/NanMesh.fbx",
+            &model,
+            &db,
+            "CAB-nan/CAB-nan.resS",
+            &mut res_s,
+        );
+        let mesh_doc = docs
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .expect("mesh doc");
+        for aabb in [
+            mesh_doc.body.get("m_LocalAABB").unwrap(),
+            mesh_doc
+                .body
+                .get("m_SubMeshes")
+                .and_then(Value::as_seq)
+                .unwrap()[0]
+                .get("localAABB")
+                .unwrap(),
+        ] {
+            for field in ["m_Center", "m_Extent"] {
+                let v = aabb.get(field).unwrap();
+                for axis in ["x", "y", "z"] {
+                    let s = v.get(axis).and_then(Value::as_str).unwrap();
+                    assert_eq!(s, "0", "{field}.{axis} must be finite 0, got {s}");
+                }
+            }
+        }
     }
 }

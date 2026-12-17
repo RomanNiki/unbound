@@ -639,6 +639,48 @@ pub fn documents_with_filter(
     documents_with_object_filter(data, guid_of, |class_id, _| include_class(class_id))
 }
 
+impl<'a> SerializedFile<'a> {
+    /// Decodes objects from this already-parsed serialized file whose `(class_id, path_id)`
+    /// satisfies `include_object`, rewriting binary PPtrs into YAML `{fileID, guid, type}` maps.
+    pub fn documents_with_object_filter(
+        &self,
+        guid_of: impl Fn(&External) -> String,
+        include_object: impl Fn(i32, i64) -> bool,
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        let type_children: Vec<Vec<Vec<usize>>> = self
+            .types
+            .iter()
+            .map(|(_, nodes)| children_table(nodes))
+            .collect();
+        let ref_children: Vec<Vec<Vec<usize>>> = self
+            .ref_types
+            .iter()
+            .map(|r| children_table(&r.nodes))
+            .collect();
+        let mut docs = Vec::new();
+        for &o in &self.objects {
+            if !include_object(o.class_id, o.path_id) {
+                continue;
+            }
+            let type_name = self.types[o.type_index]
+                .1
+                .first()
+                .map(|n| n.type_name.clone())
+                .with_context(|| format!("object {} has no type tree", o.path_id))?;
+            let mut body = self.read_with_tables(o, &type_children[o.type_index], &ref_children)?;
+            yaml_references(&mut body, &self.externals, &guid_of);
+            docs.push(unbound_yaml::Document {
+                class_id: o.class_id,
+                file_id: o.path_id,
+                stripped: false,
+                type_name,
+                body,
+            });
+        }
+        Ok(docs)
+    }
+}
+
 /// Like [`documents_with`], but decodes only objects whose `(class_id, path_id)` satisfies
 /// `include_object`. Used both for header-only bundle opens and selective `LoadAsset` decoding.
 pub fn documents_with_object_filter(
@@ -646,38 +688,7 @@ pub fn documents_with_object_filter(
     guid_of: impl Fn(&External) -> String,
     include_object: impl Fn(i32, i64) -> bool,
 ) -> Result<Vec<unbound_yaml::Document>> {
-    let file = SerializedFile::parse(data)?;
-    let type_children: Vec<Vec<Vec<usize>>> = file
-        .types
-        .iter()
-        .map(|(_, nodes)| children_table(nodes))
-        .collect();
-    let ref_children: Vec<Vec<Vec<usize>>> = file
-        .ref_types
-        .iter()
-        .map(|r| children_table(&r.nodes))
-        .collect();
-    let mut docs = Vec::new();
-    for &o in &file.objects {
-        if !include_object(o.class_id, o.path_id) {
-            continue;
-        }
-        let type_name = file.types[o.type_index]
-            .1
-            .first()
-            .map(|n| n.type_name.clone())
-            .with_context(|| format!("object {} has no type tree", o.path_id))?;
-        let mut body = file.read_with_tables(o, &type_children[o.type_index], &ref_children)?;
-        yaml_references(&mut body, &file.externals, &guid_of);
-        docs.push(unbound_yaml::Document {
-            class_id: o.class_id,
-            file_id: o.path_id,
-            stripped: false,
-            type_name,
-            body,
-        });
-    }
-    Ok(docs)
+    SerializedFile::parse(data)?.documents_with_object_filter(guid_of, include_object)
 }
 
 /// References (`{m_FileID, m_PathID}`) as the YAML form writes them: `{fileID}` within the file,

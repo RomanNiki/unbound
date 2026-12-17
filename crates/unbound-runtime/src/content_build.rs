@@ -9,15 +9,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use unbound_assets::bundle::{Bundle, BundleFile, NODE_SERIALIZED};
-use unbound_assets::serialized::{
-    External, SerializedFile, documents_with_object_filter, write_serialized_file,
-};
+use unbound_assets::serialized::{External, SerializedFile, write_serialized_file};
 use unbound_yaml::{Document, Guid, Map, Value};
 
+use crate::models::hex_lower;
 use crate::state::RuntimeState;
 
 const BUILTIN_DEFAULT_GUID: &str = "0000000000000000e000000000000000";
@@ -821,17 +821,6 @@ fn normalize_yaml_doc_for_bundle(
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LUT[(b >> 4) as usize]);
-        out.push(LUT[(b & 0x0f) as usize]);
-    }
-    // SAFETY: LUT is pure ASCII.
-    unsafe { String::from_utf8_unchecked(out) }
-}
-
 fn make_pptr(file_id: i32, path_id: i64) -> Value {
     Value::Map(Map::from(vec![
         ("m_FileID".to_string(), Value::Scalar(file_id.to_string())),
@@ -1602,6 +1591,43 @@ fn builtin_external_guid(ext: &External) -> String {
     }
 }
 
+fn cached_builtin_shader_name(
+    path: &Path,
+    file: &SerializedFile<'_>,
+    path_id: i64,
+) -> Option<String> {
+    static NAMES: OnceLock<Mutex<HashMap<(PathBuf, i64), Option<String>>>> = OnceLock::new();
+    let cache = NAMES.get_or_init(Default::default);
+    let key = (path.to_path_buf(), path_id);
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+    let resolved = file.read(path_id).ok().and_then(|shader| {
+        shader
+            .get("m_ParsedForm")
+            .and_then(|p| p.get("m_Name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                shader
+                    .get("m_Name")
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+            })
+            .map(str::to_string)
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved.clone());
+    resolved
+}
+
 fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetResponse {
     let mut objects = Vec::new();
     let mut references = Vec::new();
@@ -1613,15 +1639,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
             references,
         };
     };
-    let Ok(bytes) = fs::read(&path) else {
-        return InspectAssetResponse {
-            guid: guid.to_string(),
-            file_type: 0,
-            objects,
-            references,
-        };
-    };
-    let Ok(file) = SerializedFile::parse(&bytes) else {
+    let Ok(file) = crate::editor_resources::builtin_file(&path) else {
         return InspectAssetResponse {
             guid: guid.to_string(),
             file_type: 0,
@@ -1643,9 +1661,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
     // Decode only non-shader built-in objects (Materials, Sprites, Textures, etc.) to collect
     // their internal PPtr dependencies (e.g. `Sprites-Default` -> `Sprites/Default`, `UISprite`
     // -> its Texture2D) while skipping multi-megabyte compiled shader blobs.
-    if let Ok(docs) =
-        documents_with_object_filter(&bytes, builtin_external_guid, |cid, _| cid != 48)
-    {
+    if let Ok(docs) = file.documents_with_object_filter(builtin_external_guid, |cid, _| cid != 48) {
         for doc in &docs {
             extract_pptr_refs(doc.file_id, guid, &doc.body, &mut references);
         }
@@ -1670,10 +1686,7 @@ fn load_builtin_docs(
     let Some(path) = builtin_resource_path(unity_data, guid) else {
         return out;
     };
-    let Ok(bytes) = fs::read(&path) else {
-        return out;
-    };
-    let Ok(file) = SerializedFile::parse(&bytes) else {
+    let Ok(file) = crate::editor_resources::builtin_file(&path) else {
         return out;
     };
     let mut has_non_shader = false;
@@ -1686,21 +1699,12 @@ fn load_builtin_docs(
             has_non_shader = true;
             continue;
         }
-        let Ok(shader) = file.read(object.path_id) else {
-            continue;
-        };
-        let name = shader
-            .get("m_ParsedForm")
-            .and_then(|p| p.get("m_Name"))
-            .and_then(Value::as_str)
-            .or_else(|| shader.get("m_Name").and_then(Value::as_str))
-            .unwrap_or("");
-        if !name.is_empty() {
-            out.insert(object.path_id, build_shader_doc(object.path_id, name));
+        if let Some(name) = cached_builtin_shader_name(&path, file, object.path_id) {
+            out.insert(object.path_id, build_shader_doc(object.path_id, &name));
         }
     }
     if has_non_shader
-        && let Ok(docs) = documents_with_object_filter(&bytes, builtin_external_guid, |cid, pid| {
+        && let Ok(docs) = file.documents_with_object_filter(builtin_external_guid, |cid, pid| {
             cid != 48 && needed_ids.contains(&pid)
         })
     {
