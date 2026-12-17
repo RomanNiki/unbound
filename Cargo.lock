@@ -5697,6 +5697,7 @@ version = "6.0.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "image",
  "libc",
  "png",
  "serde",

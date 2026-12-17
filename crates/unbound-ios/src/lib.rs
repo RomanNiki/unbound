@@ -894,7 +894,7 @@ pub unsafe extern "C" fn unbound_ios_decode_block_texel(
     1
 }
 
-/// Encodes Unity bottom-up RGBA8 or RGBA32F pixels (`0` PNG, `2` TGA) for `NativeApi.ImageEncode`.
+/// Encodes Unity bottom-up RGBA8 or RGBA32F pixels (`0` PNG, `1` JPG, `2` TGA) for `NativeApi.ImageEncode`.
 ///
 /// # Safety
 /// `pixels` must point to `width * height * (4 or 16)` readable bytes; `out_buf` must be writable.

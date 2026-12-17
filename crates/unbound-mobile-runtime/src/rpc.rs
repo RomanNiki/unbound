@@ -241,11 +241,11 @@ pub fn decode_block_texel(format: i32, block: &[u8], index: usize) -> Option<[f3
 
 /// Pure-Rust mobile image encoder for `NativeApi.ImageEncode`.
 ///
-/// `encoding`: `0` PNG, `2` uncompressed 32-bit TGA (`pixels` are Unity bottom-up RGBA8 or
-/// float RGBA32F). Unsupported mobile encodings (`1` JPG, `3` EXR) log a warning and return `None`.
+/// `encoding`: `0` PNG, `1` JPG, `2` uncompressed 32-bit TGA (`pixels` are Unity bottom-up RGBA8
+/// or float RGBA32F). Unsupported mobile encodings (`3` EXR) log a warning and return `None`.
 pub fn image_encode(
     encoding: i32,
-    _quality: i32,
+    quality: i32,
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -293,6 +293,25 @@ pub fn image_encode(
                 let mut writer = encoder.write_header().ok()?;
                 writer.write_image_data(&top_down).ok()?;
             }
+            Some(out)
+        }
+        1 => {
+            // JPEG expects top-row-first RGB8; Unity supplies bottom-row-first RGBA8.
+            let stride = (width as usize) * 4;
+            let mut rgb = Vec::with_capacity(pixel_count.checked_mul(3)?);
+            for row in (0..height as usize).rev() {
+                for px in rgba8[row * stride..(row + 1) * stride].chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+            }
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut out,
+                quality.clamp(1, 100) as u8,
+            );
+            encoder
+                .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+                .ok()?;
             Some(out)
         }
         2 => {
@@ -428,5 +447,33 @@ mod tests {
         assert_eq!(tga_bytes[16], 32);
         // Bottom-left pixel BGRA for red = [0, 0, 255, 255].
         assert_eq!(&tga_bytes[18..22], &[0, 0, 255, 255]);
+
+        let jpg_lo = image_encode(1, 0, &pixels, 2, 2, false).expect("JPG quality clamp low");
+        assert_eq!(&jpg_lo[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_lo[jpg_lo.len() - 2..], &[0xFF, 0xD9]);
+        let jpg_hi = image_encode(1, 150, &pixels, 2, 2, false).expect("JPG quality clamp high");
+        assert_eq!(&jpg_hi[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_hi[jpg_hi.len() - 2..], &[0xFF, 0xD9]);
+        let decoded_jpg = image::load_from_memory_with_format(&jpg_hi, image::ImageFormat::Jpeg)
+            .expect("decode JPG")
+            .to_rgb8();
+        assert_eq!(decoded_jpg.dimensions(), (2, 2));
+        // Top row must be blue-dominant (flipped from Unity bottom-up order), bottom row red-dominant.
+        let top = decoded_jpg.get_pixel(0, 0);
+        let bot = decoded_jpg.get_pixel(0, 1);
+        assert!(top[2] > 180 && top[0] < 80, "top pixel={top:?}");
+        assert!(bot[0] > 180 && bot[2] < 80, "bottom pixel={bot:?}");
+
+        // Unaligned float RGBA32F buffer (offset by 1 byte) must decode safely without UB.
+        let mut raw_float = vec![0u8; 1 + 16];
+        for (i, v) in [1.5f32, -0.5, 0.5, 1.0].iter().enumerate() {
+            raw_float[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let jpg_f = image_encode(1, 90, &raw_float[1..], 1, 1, true).expect("float JPG");
+        assert_eq!(&jpg_f[..2], &[0xFF, 0xD8]);
+
+        assert!(image_encode(1, 75, &pixels, 0, 2, false).is_none());
+        assert!(image_encode(1, 75, &pixels[..8], 2, 2, false).is_none());
+        assert!(image_encode(3, 75, &pixels, 2, 2, false).is_none());
     }
 }

@@ -8,6 +8,7 @@ description = "Shared platform-neutral mobile engine runtime (software audio mix
 [dependencies]
 ab_glyph = "0.2"
 anyhow.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2"
 png = "0.18"
 serde.workspace = true
