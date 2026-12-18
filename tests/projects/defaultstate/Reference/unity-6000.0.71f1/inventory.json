@@ -2445,6 +2445,30 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "abstract",
+      "type": "UnityEditor.IMGUI.Controls.AdvancedDropdown"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.IMGUI.Controls.AdvancedDropdownItem"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.IMGUI.Controls.AdvancedDropdownState"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.IMGUI.Controls.AdvancedDropdownWindow"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "no-public-parameterless-constructor",
       "type": "UnityEditor.IMGUI.Controls.MultiColumnHeader"
     },

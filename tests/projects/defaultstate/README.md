@@ -1,5 +1,16 @@
 # Default state of implemented API types
 
+The `AdvancedDropdown` slice adds 25 rows and 4 inventory entries for newly hand-written
+`UnityEditor.IMGUI.Controls.AdvancedDropdown` (`abstract`), `AdvancedDropdownItem`
+(`no-public-parameterless-constructor`), `AdvancedDropdownState` (`class`), and
+`AdvancedDropdownWindow` (`scriptable`, 22 rows), appended before the completion row from two
+independent Linux GPU Editor captures (`6000.0.71f1`, `e021-ad-r1` and `e021-ad-r2`) that agree
+byte for byte; every earlier row and inventory entry is unchanged, 24 of the 25 new rows match
+Unbound directly, `AdvancedDropdownWindow.rootVisualElement` is queued alongside the other
+`EditorWindow` roots, the 11 subsequent `EditorWindow.rootVisualElement` rows record their `+1`
+`rootVisualContainer` counter shift, the two text-asset identity rows record their shifted
+implementation values (`-25374` and `-25400`), and constructor stores report 0 differences.
+
 The TextCore `<gradient>` slice adds 8 rows and 1 inventory entry for newly hand-written
 `UnityEngine.TextCore.Text.TextColorGradient` (`scriptable`: `@factory`, inherited `Object`
 `hideFlags`/`name`, `colorMode` `enum:3`, and white `topLeft`/`topRight`/`bottomLeft`/`bottomRight`),
