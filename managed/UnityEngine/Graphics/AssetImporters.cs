@@ -310,6 +310,11 @@ namespace Unbound.Runtime
 
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
+        internal static string TextureImportFailureMessage(int status) =>
+            status == Native.ImportTextureGitLfsPointer
+                ? "file is an unpulled Git LFS pointer (run 'git lfs pull')"
+                : "the texture could not be imported";
+
         static LoadedFile ImportTexture(AssetDatabaseRuntime.AssetInfo info)
         {
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
@@ -317,8 +322,9 @@ namespace Unbound.Runtime
                 EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "texture", info.Guid);
             // Imported again in place: under the loaded texture's handle.
             ulong handle = AssetDatabaseRuntime.TextureImportHandle(info.Guid);
-            if (!Native.ImportTexture(handle, info.Guid, out var imported))
-                throw new InvalidOperationException("the texture could not be imported");
+            int importStatus = Native.ImportTextureStatus(handle, info.Guid, out var imported);
+            if (importStatus != 0)
+                throw new InvalidOperationException(TextureImportFailureMessage(importStatus));
             Texture made = null;
             var sprites = new List<Sprite>();
             try { return MakeTexture(info, name, handle, imported, ref made, sprites); }

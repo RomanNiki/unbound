@@ -398,6 +398,7 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             (!scripted).then(|| (asset.path.clone(), reason))
         })
         .collect();
+    let unimported_textures = collect_unimported_textures(&non_folders);
     let fields_start = Instant::now();
     let field_coverage = fields::report(
         &project,
@@ -452,6 +453,10 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             "messageAnalysisFailedAssemblies": messages.failed_assemblies,
             "unimportedSpeedTrees": messages.unimported_speed_trees,
             "unimportedModels": unimported_models
+                .iter()
+                .map(|(path, reason)| json!({"path": path, "reason": reason}))
+                .collect::<Vec<_>>(),
+            "unimportedTextures": unimported_textures
                 .iter()
                 .map(|(path, reason)| json!({"path": path, "reason": reason}))
                 .collect::<Vec<_>>(),
@@ -543,23 +548,8 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             )
         );
     }
-    if !unimported_models.is_empty() {
-        println!(
-            "\n{} model files Unbound does not import:",
-            unimported_models.len()
-        );
-        let mut reasons: Vec<&str> = unimported_models.iter().map(|(_, r)| *r).collect();
-        reasons.sort();
-        reasons.dedup();
-        for reason in reasons {
-            let files: BTreeSet<String> = unimported_models
-                .iter()
-                .filter(|(_, r)| *r == reason)
-                .map(|(path, _)| path.clone())
-                .collect();
-            println!("  {reason}: {}", some_files(&files, 3));
-        }
-    }
+    print_unimported_assets("model", &unimported_models);
+    print_unimported_assets("texture", &unimported_textures);
     println!("\nRendering limitations:");
     for limitation in RENDERING_LIMITATIONS {
         println!("  {limitation}");
@@ -600,6 +590,70 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn print_unimported_assets(kind: &str, entries: &[(String, &str)]) {
+    if entries.is_empty() {
+        return;
+    }
+    println!("\n{} {kind} files Unbound does not import:", entries.len());
+    let mut reasons: Vec<&str> = entries.iter().map(|(_, r)| *r).collect();
+    reasons.sort();
+    reasons.dedup();
+    for reason in reasons {
+        let files: BTreeSet<String> = entries
+            .iter()
+            .filter(|(_, r)| *r == reason)
+            .map(|(path, _)| path.clone())
+            .collect();
+        println!("  {reason}: {}", some_files(&files, 3));
+    }
+}
+
+/// Texture files (both `TextureImporter` and `IHVImageFormatImporter` sources) with invalid headers
+/// or unpulled Git LFS pointers, excluding special default-imported folders (`StreamingAssets`,
+/// `WebGLTemplates`, `WebPlayerTemplates`) and assets claimed by a ScriptedImporter or importer
+/// override. Header inspection runs before `.meta` reads so valid textures incur zero `.meta` I/O.
+fn collect_unimported_textures(
+    assets: &[&unbound_project::assetdb::Asset],
+) -> Vec<(String, &'static str)> {
+    const REASON_LFS: &str = "Git LFS pointer (run `git lfs pull`)";
+    const REASON_INVALID: &str = "unrecognized or empty image header";
+
+    let mut found: Vec<(String, &'static str)> = assets
+        .par_iter()
+        .filter_map(|asset| {
+            if unbound_project::assetdb::is_special_default_imported_folder(&asset.path) {
+                return None;
+            }
+            let reason = if unbound_assets::AssetKind::from_path(&asset.file)
+                == Some(unbound_assets::AssetKind::Texture)
+            {
+                match unbound_assets::texture::inspect_image_header(&asset.file) {
+                    unbound_assets::texture::ImageHeaderKind::Valid => return None,
+                    unbound_assets::texture::ImageHeaderKind::GitLfsPointer => REASON_LFS,
+                    unbound_assets::texture::ImageHeaderKind::Invalid => REASON_INVALID,
+                }
+            } else if unbound_assets::texture::ihv::is_source(&asset.file) {
+                if unbound_assets::texture::inspect_image_header(&asset.file)
+                    == unbound_assets::texture::ImageHeaderKind::GitLfsPointer
+                {
+                    REASON_LFS
+                } else if unbound_assets::texture::ihv::peek_shape(&asset.file).is_some() {
+                    return None;
+                } else {
+                    REASON_INVALID
+                }
+            } else {
+                return None;
+            };
+            let scripted = unbound_assets::meta::scripted_importer_of(&asset.file).is_some()
+                || unbound_assets::meta::importer_override_hash(&asset.file).is_some();
+            (!scripted).then(|| (asset.path.clone(), reason))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
 }
 
 /// The project's shaders (its Assets, packages and generated shaders) whose SubShader the
@@ -872,5 +926,135 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn collect_unimported_textures_flags_lfs_and_corrupt_and_skips_valid_or_scripted() {
+        let root = std::env::temp_dir().join(format!("unbound-doctor-tex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let write_meta = |path: &std::path::Path, guid: &str, body: &str| {
+            std::fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n{body}"),
+            )
+            .unwrap();
+        };
+
+        let valid = assets.join("Valid.png");
+        std::fs::write(&valid, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").unwrap();
+        write_meta(
+            &valid,
+            "40000000000000000000000000000001",
+            "TextureImporter:\n",
+        );
+
+        let lfs = assets.join("Pointer.png");
+        std::fs::write(
+            &lfs,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 123\n",
+        )
+        .unwrap();
+        write_meta(
+            &lfs,
+            "40000000000000000000000000000002",
+            "TextureImporter:\n",
+        );
+
+        let corrupt = assets.join("Corrupt.png");
+        std::fs::write(&corrupt, b"NOTAPNG").unwrap();
+        write_meta(
+            &corrupt,
+            "40000000000000000000000000000003",
+            "TextureImporter:\n",
+        );
+
+        let scripted = assets.join("Scripted.png");
+        std::fs::write(
+            &scripted,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 123\n",
+        )
+        .unwrap();
+        write_meta(
+            &scripted,
+            "40000000000000000000000000000004",
+            "ScriptedImporter:\n  script: {fileID: 11500000, guid: 99999999999999999999999999999999, type: 3}\n",
+        );
+
+        // Control: files under StreamingAssets import as DefaultAsset and are never flagged.
+        let streaming = assets.join("StreamingAssets");
+        std::fs::create_dir_all(&streaming).unwrap();
+        let streaming_png = streaming.join("Packed.png");
+        std::fs::write(&streaming_png, b"CUSTOM_PACKED_DATA").unwrap();
+        write_meta(
+            &streaming_png,
+            "40000000000000000000000000000005",
+            "DefaultImporter:\n",
+        );
+
+        // IHV (.dds): valid DDS is omitted; LFS pointer and corrupt DDS are flagged.
+        let valid_dds = assets.join("Valid.dds");
+        let mut dds_header = [0u8; 128];
+        dds_header[..4].copy_from_slice(b"DDS ");
+        dds_header[80..84].copy_from_slice(&0x40u32.to_le_bytes()); // DDPF_RGB
+        std::fs::write(&valid_dds, dds_header).unwrap();
+        write_meta(
+            &valid_dds,
+            "40000000000000000000000000000006",
+            "IHVImageFormatImporter:\n",
+        );
+
+        let lfs_dds = assets.join("Pointer.dds");
+        std::fs::write(
+            &lfs_dds,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 456\n",
+        )
+        .unwrap();
+        write_meta(
+            &lfs_dds,
+            "40000000000000000000000000000007",
+            "IHVImageFormatImporter:\n",
+        );
+
+        let corrupt_dds = assets.join("Corrupt.dds");
+        std::fs::write(&corrupt_dds, b"NOTADDS").unwrap();
+        write_meta(
+            &corrupt_dds,
+            "40000000000000000000000000000008",
+            "IHVImageFormatImporter:\n",
+        );
+
+        let db = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let non_folders: Vec<&unbound_project::assetdb::Asset> =
+            db.iter().filter(|a| !a.is_folder).collect();
+        let reported = collect_unimported_textures(&non_folders);
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    "Assets/Corrupt.dds".to_string(),
+                    "unrecognized or empty image header"
+                ),
+                (
+                    "Assets/Corrupt.png".to_string(),
+                    "unrecognized or empty image header"
+                ),
+                (
+                    "Assets/Pointer.dds".to_string(),
+                    "Git LFS pointer (run `git lfs pull`)"
+                ),
+                (
+                    "Assets/Pointer.png".to_string(),
+                    "Git LFS pointer (run `git lfs pull`)"
+                ),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

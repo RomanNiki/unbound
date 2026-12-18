@@ -108,6 +108,7 @@ namespace UnityEngine.Tests
             Native.ReleaseMesh(1);
             Native.UploadTexture(1, &texPacket);
             Assert.False(Native.ImportTexture(1, "00000000000000000000000000000000", out _));
+            Assert.Equal(1, Native.ImportTextureStatus(1, "00000000000000000000000000000000", out _));
             Native.ReleaseTexture(1);
             Native.UpdateMaterial(1, &matPacket);
             Native.ReleaseMaterial(1);
@@ -413,6 +414,17 @@ namespace UnityEngine.Tests
                 flags = GraphicsTextureDescriptorFlags.None,
             };
             _ = new GraphicsTexture(desc);
+        }
+
+        [Fact]
+        public void TextureImportFailureMessageDistinguishesGitLfsPointerStatus()
+        {
+            var lfsMessage = AssetImporters.TextureImportFailureMessage(Native.ImportTextureGitLfsPointer);
+            Assert.Contains("Git LFS pointer", lfsMessage);
+            Assert.Contains("git lfs pull", lfsMessage);
+
+            var genericMessage = AssetImporters.TextureImportFailureMessage(1);
+            Assert.Equal("the texture could not be imported", genericMessage);
         }
     }
 }

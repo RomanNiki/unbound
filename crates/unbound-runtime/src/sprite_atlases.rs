@@ -1143,7 +1143,8 @@ impl Importer for AtlasImporter<'_> {
     //    secondary page bindings; single-channel secondary textures are not packed.
     // 10: atlas entries store metadata and per-page blob keys; page textures load lazily on demand.
     // 11: atlas page blobs encode deferred mobile block format metadata for desktop rendering bypasses.
-    const VERSION: u32 = 11;
+    // 12: unreadable member textures are warned and skipped instead of aborting the whole atlas.
+    const VERSION: u32 = 12;
 
     fn is_cache_valid(&self, output: &PackedAtlas) -> bool {
         output.pages.iter().all(|page| {
@@ -1268,8 +1269,12 @@ impl Importer for AtlasImporter<'_> {
                 unique_sources.push((*guid, file.clone()));
             }
         }
-        let import_member =
-            |(guid, file): &(Guid, PathBuf)| -> Result<(Guid, std::sync::Arc<PackSourceTexture>)> {
+        let import_member = |(guid, file): &(Guid, PathBuf)| -> (
+            Guid,
+            PathBuf,
+            Result<std::sync::Arc<PackSourceTexture>>,
+        ) {
+            let result = (|| -> Result<std::sync::Arc<PackSourceTexture>> {
                 let imported = self
                     .cache
                     .get_or_import_shallow(self.textures, file, &meta_path(file))
@@ -1285,19 +1290,18 @@ impl Importer for AtlasImporter<'_> {
                 } else {
                     Vec::new()
                 };
-                Ok((
-                    *guid,
-                    std::sync::Arc::new(PackSourceTexture {
-                        name: imported.name.clone(),
-                        width: imported.width,
-                        height: imported.height,
-                        format: imported.format,
-                        sprites: imported.sprites.clone(),
-                        mip0,
-                    }),
-                ))
-            };
-        let loaded_results: Vec<Result<(Guid, std::sync::Arc<PackSourceTexture>)>> =
+                Ok(std::sync::Arc::new(PackSourceTexture {
+                    name: imported.name.clone(),
+                    width: imported.width,
+                    height: imported.height,
+                    format: imported.format,
+                    sprites: imported.sprites.clone(),
+                    mip0,
+                }))
+            })();
+            (*guid, file.clone(), result)
+        };
+        let loaded_results: Vec<(Guid, PathBuf, Result<std::sync::Arc<PackSourceTexture>>)> =
             if unique_sources.len() >= 2 {
                 use rayon::prelude::*;
                 unique_sources.par_iter().map(import_member).collect()
@@ -1306,15 +1310,40 @@ impl Importer for AtlasImporter<'_> {
             };
         let mut loaded_textures: HashMap<Guid, std::sync::Arc<PackSourceTexture>> =
             HashMap::with_capacity(unique_sources.len());
-        for res in loaded_results {
-            let (guid, tex) = res?;
-            loaded_textures.insert(guid, tex);
+        let mut first_member_error: Option<anyhow::Error> = None;
+        for (guid, file, res) in loaded_results {
+            match res {
+                Ok(tex) => {
+                    loaded_textures.insert(guid, tex);
+                }
+                Err(err) => {
+                    let label = self
+                        .db
+                        .by_guid(guid)
+                        .map(|a| a.path.clone())
+                        .unwrap_or_else(|| file.display().to_string());
+                    packed.complete = false;
+                    packed.warnings.push(format!(
+                        "atlas {}: skipping unreadable texture {label} ({err:#})",
+                        def.name
+                    ));
+                    if first_member_error.is_none() {
+                        first_member_error = Some(err);
+                    }
+                }
+            }
+        }
+        if loaded_textures.is_empty()
+            && let Some(err) = first_member_error
+        {
+            return Err(err);
         }
         let mut textures: Vec<(Guid, std::sync::Arc<PackSourceTexture>, Option<i64>)> =
             Vec::with_capacity(packable_entries.len());
         for (guid, _, sprite) in packable_entries {
-            let texture = loaded_textures[&guid].clone();
-            textures.push((guid, texture, sprite));
+            if let Some(texture) = loaded_textures.get(&guid) {
+                textures.push((guid, texture.clone(), sprite));
+            }
         }
         drop(loaded_textures);
         // The sprites, each once (O(N) deduplication by `(texture_guid, file_id)`).
@@ -2844,6 +2873,178 @@ mod tests {
             assert_eq!(loaded.height, page.height);
         }
         assert_eq!(packed.sprites.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_member_texture_warns_and_skips_instead_of_aborting_atlas() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-atlas-unreadable-member-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets = root.join("Assets");
+        let folder = assets.join("Sprites");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let write_meta = |path: &Path, guid: &str, extra: &str| {
+            std::fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n{extra}"),
+            )
+            .unwrap();
+        };
+        let sprite_meta = "TextureImporter:\n  spriteMode: 1\n  textureType: 8\n  isReadable: 1\n  mipmapEnabled: 0\n  textureCompression: 0\n";
+        let g_folder = "30303030303030303030303030303001";
+        let g_valid = "30303030303030303030303030303002";
+        let g_lfs = "30303030303030303030303030303003";
+        let g_atlas = "30303030303030303030303030303004";
+        write_meta(&folder, g_folder, "folderAsset: yes\nDefaultImporter:\n");
+
+        let valid_path = folder.join("ValidIcon.tga");
+        let lfs_path = folder.join("StubIcon.tga");
+        write_tga(&valid_path, 32, 32, [0, 200, 100, 255]);
+        write_meta(&valid_path, g_valid, sprite_meta);
+        std::fs::write(
+            &lfs_path,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 2048\n",
+        )
+        .unwrap();
+        write_meta(&lfs_path, g_lfs, sprite_meta);
+
+        let atlas_path = assets.join("MixedLate.spriteatlasv2");
+        std::fs::write(
+            &atlas_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\n\
+                 SpriteAtlasAsset:\n  m_Name:\n  serializedVersion: 2\n  m_MasterAtlas: {{fileID: 0}}\n  \
+                 m_ImporterData:\n    packables:\n    - {{fileID: 102900000, guid: {g_folder}, type: 3}}\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        write_meta(
+            &atlas_path,
+            g_atlas,
+            "SpriteAtlasImporter:\n  textureSettings:\n    maxTextureSize: 256\n    textureCompression: 0\n    generateMipMaps: 0\n  packingSettings:\n    padding: 4\n    enableRotation: 0\n    enableTightPacking: 0\n  bindAsDefault: 0\n",
+        );
+
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let cache = AssetCache::new(root.join("cache"));
+        let textures = TextureImporter::default();
+        let set = pack_all(
+            &["Assets/MixedLate.spriteatlasv2".to_string()],
+            &db,
+            &textures,
+            &cache,
+        );
+        assert!(
+            set.failed.is_empty(),
+            "atlas with one unreadable member should still pack valid sprites"
+        );
+        let packed = set
+            .atlases
+            .iter()
+            .find(|(g, _)| *g == Guid::parse(g_atlas).unwrap())
+            .map(|(_, a)| a)
+            .expect("mixed late-bound atlas should be packed");
+        assert!(!packed.include_in_build);
+        assert!(!packed.complete);
+        assert_eq!(packed.pages.len(), 1);
+        assert_eq!(packed.sprites.len(), 1);
+        assert_eq!(packed.sprites[0].name, "ValidIcon");
+        assert!(
+            packed
+                .warnings
+                .iter()
+                .any(|w| w.contains("Assets/Sprites/StubIcon.tga") && w.contains("git lfs pull")),
+            "expected actionable warning for LFS member, got: {:?}",
+            packed.warnings
+        );
+
+        // Control: once the LFS stub is replaced by real image data, both sprites pack cleanly
+        // and the atlas is complete with no warnings.
+        write_tga(&lfs_path, 32, 32, [255, 80, 0, 255]);
+        let set_fixed = pack_all(
+            &["Assets/MixedLate.spriteatlasv2".to_string()],
+            &db,
+            &textures,
+            &cache,
+        );
+        let packed_fixed = set_fixed
+            .atlases
+            .iter()
+            .find(|(g, _)| *g == Guid::parse(g_atlas).unwrap())
+            .map(|(_, a)| a)
+            .expect("fixed atlas should pack");
+        assert!(packed_fixed.complete);
+        assert!(
+            packed_fixed.warnings.is_empty(),
+            "{:?}",
+            packed_fixed.warnings
+        );
+        assert_eq!(packed_fixed.sprites.len(), 2);
+
+        // Edge case: an atlas whose every member texture is unreadable fails individually
+        // (preserving lazy failure caching) with an actionable Git LFS error.
+        let g_all_bad = "30303030303030303030303030303005";
+        let g_bad_only = "30303030303030303030303030303006";
+        let bad_only_path = assets.join("OnlyLfs.png");
+        std::fs::write(
+            &bad_only_path,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 512\n",
+        )
+        .unwrap();
+        write_meta(&bad_only_path, g_bad_only, sprite_meta);
+        let all_bad_atlas = assets.join("AllBad.spriteatlasv2");
+        std::fs::write(
+            &all_bad_atlas,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\n\
+                 SpriteAtlasAsset:\n  m_Name:\n  serializedVersion: 2\n  m_MasterAtlas: {{fileID: 0}}\n  \
+                 m_ImporterData:\n    packables:\n    - {{fileID: 2800000, guid: {g_bad_only}, type: 3}}\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        write_meta(
+            &all_bad_atlas,
+            g_all_bad,
+            "SpriteAtlasImporter:\n  textureSettings:\n    maxTextureSize: 256\n    textureCompression: 0\n    generateMipMaps: 0\n  packingSettings:\n    padding: 4\n    enableRotation: 0\n    enableTightPacking: 0\n  bindAsDefault: 0\n",
+        );
+        let db2 = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let set_all_bad = pack_all(
+            &["Assets/AllBad.spriteatlasv2".to_string()],
+            &db2,
+            &textures,
+            &cache,
+        );
+        let all_bad_guid = Guid::parse(g_all_bad).unwrap();
+        assert!(set_all_bad.failed.contains(&all_bad_guid));
+        assert!(!set_all_bad.contains(all_bad_guid));
+        let direct_err = AtlasImporter {
+            db: &db2,
+            textures: &textures,
+            cache: &cache,
+        }
+        .import(
+            &all_bad_atlas,
+            &std::fs::read(&all_bad_atlas).unwrap(),
+            &unbound_yaml::parse_value(
+                &std::fs::read_to_string(meta_path(&all_bad_atlas)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            unbound_assets::texture::is_git_lfs_pointer_error(&direct_err),
+            "expected GitLfsPointerError for all-LFS atlas, got: {direct_err:#}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -4094,3 +4094,100 @@ fn downscaled_hdr_panorama_cubemap_preserves_subtexel_peak_energy() {
         "full-size 256x256 panorama cubemap should retain HDR sun peak (max_r={max_r_256})"
     );
 }
+
+#[test]
+fn git_lfs_pointer_detection_classifies_headers_and_returns_typed_error() {
+    let dir = std::env::temp_dir().join(format!("unbound-tex-lfs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let lfs_lf = b"version https://git-lfs.github.com/spec/v1\n\
+                   oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
+                   size 12345\n";
+    let lfs_crlf = b"version https://git-lfs.github.com/spec/v1\r\n\
+                     oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\r\n\
+                     size 12345\r\n";
+    assert!(is_git_lfs_pointer(lfs_lf));
+    assert!(is_git_lfs_pointer(lfs_crlf));
+
+    // Exact 1024-byte boundary is accepted as a Git LFS v1 pointer; 1025 bytes is rejected.
+    let mut exact_max = lfs_lf.to_vec();
+    exact_max.resize(1024, b' ');
+    assert!(is_git_lfs_pointer(&exact_max));
+    let mut oversized = lfs_lf.to_vec();
+    oversized.resize(1025, b' ');
+    assert!(!is_git_lfs_pointer(&oversized));
+
+    // LF Git LFS pointer with .png extension.
+    let lfs_png = dir.join("Sprite.png");
+    std::fs::write(&lfs_png, lfs_lf).unwrap();
+    assert_eq!(
+        inspect_image_header(&lfs_png),
+        ImageHeaderKind::GitLfsPointer
+    );
+    assert!(!has_valid_image_header(&lfs_png));
+
+    // CRLF Git LFS pointer with .tga and .iff extensions must NOT pass header fallbacks.
+    let lfs_tga = dir.join("Icon.tga");
+    std::fs::write(&lfs_tga, lfs_crlf).unwrap();
+    assert_eq!(
+        inspect_image_header(&lfs_tga),
+        ImageHeaderKind::GitLfsPointer
+    );
+    assert!(!has_valid_image_header(&lfs_tga));
+    let lfs_iff = dir.join("Legacy.iff");
+    std::fs::write(&lfs_iff, lfs_lf).unwrap();
+    assert_eq!(
+        inspect_image_header(&lfs_iff),
+        ImageHeaderKind::GitLfsPointer
+    );
+    assert!(!has_valid_image_header(&lfs_iff));
+
+    // IHV texture (.dds) with an unpulled Git LFS pointer also returns GitLfsPointerError.
+    let lfs_dds = dir.join("Packed.dds");
+    std::fs::write(&lfs_dds, lfs_lf).unwrap();
+    let dds_err = TextureImporter::default()
+        .import(&lfs_dds, lfs_lf, &unbound_yaml::Value::Null)
+        .unwrap_err();
+    assert!(
+        is_git_lfs_pointer_error(&dds_err),
+        "expected GitLfsPointerError for IHV .dds LFS pointer, got: {dds_err:#}"
+    );
+
+    // Control: corrupt non-LFS PNG classifies as Invalid, not GitLfsPointer.
+    let corrupt_png = dir.join("Corrupt.png");
+    std::fs::write(&corrupt_png, b"NOTAPNG!").unwrap();
+    assert_eq!(inspect_image_header(&corrupt_png), ImageHeaderKind::Invalid);
+
+    // Control: real PNG classifies as Valid and imports cleanly.
+    let valid_bytes = png(4, 4, |_, _| [255, 128, 64, 255]);
+    let valid_png = dir.join("Valid.png");
+    std::fs::write(&valid_png, &valid_bytes).unwrap();
+    assert_eq!(inspect_image_header(&valid_png), ImageHeaderKind::Valid);
+    assert!(has_valid_image_header(&valid_png));
+
+    let importer = TextureImporter::default();
+    let meta = unbound_yaml::Value::Null;
+
+    let lfs_err = importer.import(&lfs_png, lfs_lf, &meta).unwrap_err();
+    assert!(
+        is_git_lfs_pointer_error(&lfs_err),
+        "expected GitLfsPointerError in chain, got: {lfs_err:#}"
+    );
+    assert!(
+        format!("{lfs_err:#}").contains("git lfs pull"),
+        "expected actionable LFS message, got: {lfs_err:#}"
+    );
+
+    // Control: non-LFS corrupt bytes fail with a normal decode error, not GitLfsPointerError.
+    let corrupt_err = importer
+        .import(&corrupt_png, b"NOTAPNG!", &meta)
+        .unwrap_err();
+    assert!(!is_git_lfs_pointer_error(&corrupt_err));
+
+    // Control: real PNG succeeds.
+    let ok = importer.import(&valid_png, &valid_bytes, &meta).unwrap();
+    assert_eq!((ok.width, ok.height), (4, 4));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

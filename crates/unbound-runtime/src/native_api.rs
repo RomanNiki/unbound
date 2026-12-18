@@ -2165,6 +2165,9 @@ extern "C" fn upload_texture(handle: u64, texture: *const TexturePacket) {
     })
 }
 
+/// Status code returned by [`import_texture`] when the source file is an unpulled Git LFS pointer.
+const IMPORT_TEXTURE_GIT_LFS_POINTER: i32 = 2;
+
 extern "C" fn import_texture(
     handle: u64,
     guid: *const u8,
@@ -2183,7 +2186,11 @@ extern "C" fn import_texture(
             }
             Err(error) => {
                 tracing::warn!("importing texture {guid}: {error:#}");
-                1
+                if unbound_assets::texture::is_git_lfs_pointer_error(&error) {
+                    IMPORT_TEXTURE_GIT_LFS_POINTER
+                } else {
+                    1
+                }
             }
         }
     })

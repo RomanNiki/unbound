@@ -1113,17 +1113,24 @@ namespace Unbound.Runtime
             fn(handle, texture);
         }
 
-        internal static bool ImportTexture(ulong handle, string guid, out ImportedTextureInfo info)
+        /// <summary>Status returned by <see cref="ImportTextureStatus"/> when the source texture file
+        /// is an unpulled Git LFS pointer stub.</summary>
+        internal const int ImportTextureGitLfsPointer = 2;
+
+        internal static int ImportTextureStatus(ulong handle, string guid, out ImportedTextureInfo info)
         {
             info = default;
             var fn = s_Api.ImportTexture;
-            if (!s_Ready || fn == null) return false;
+            if (!s_Ready || fn == null) return 1;
             GfxStream.FlushForTexture(handle);
             var bytes = Encoding.UTF8.GetBytes(guid);
             fixed (byte* p = bytes)
             fixed (ImportedTextureInfo* i = &info)
-                return fn(handle, p, bytes.Length, i) == 0;
+                return fn(handle, p, bytes.Length, i);
         }
+
+        internal static bool ImportTexture(ulong handle, string guid, out ImportedTextureInfo info) =>
+            ImportTextureStatus(handle, guid, out info) == 0;
 
         /// <summary>Imports a script's RGBA8 texels (rows bottom-up) with the request's settings
         /// under its <c>generated:</c> key and uploads them to the handle; throws with the native

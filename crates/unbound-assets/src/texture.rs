@@ -37,21 +37,76 @@ pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tga", "bmp", "gif", "psd", "tif", "tiff", "hdr", "exr",
 ];
 
-/// Lightweight header check for image files imported by `TextureImporter`: reads at most 18 bytes
-/// to detect empty or invalid magic headers without decoding pixels (invalid source images import
-/// as `DefaultAsset` in Unity 6000.0.71f1, tests/projects/maintypeunloaded `Corrupt.png`). Any
-/// recognized image container magic is accepted regardless of file extension (matching `decode`,
-/// which sniffs content first for e.g. JPEGs saved with a `.png` extension).
-pub fn has_valid_image_header(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
+/// Prefix of every Git LFS v1 pointer file (`https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md`).
+pub const GIT_LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1";
+
+/// Maximum byte length of a Git LFS v1 pointer file per the Git LFS specification.
+const GIT_LFS_POINTER_MAX_BYTES: u64 = 1024;
+
+/// Header read size covering [`GIT_LFS_POINTER_PREFIX`] plus `\r\n` (44 bytes) and the 18-byte TGA
+/// header check.
+const IMAGE_HEADER_PROBE_BYTES: usize = 44;
+
+/// Classification of an image file's header without decoding pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageHeaderKind {
+    /// Recognized image container magic (or valid-length TGA / IFF / PICT header).
+    Valid,
+    /// Unpulled Git LFS v1 pointer stub (`version https://git-lfs.github.com/spec/v1`).
+    GitLfsPointer,
+    /// Empty, unreadable, or unrecognized image header.
+    Invalid,
+}
+
+/// Typed error returned when a texture source file is an unpulled Git LFS v1 pointer stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitLfsPointerError;
+
+impl std::fmt::Display for GitLfsPointerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file is an unpulled Git LFS pointer (run `git lfs pull`)")
+    }
+}
+
+impl std::error::Error for GitLfsPointerError {}
+
+fn has_git_lfs_pointer_header(head: &[u8], file_len: u64) -> bool {
+    if file_len > GIT_LFS_POINTER_MAX_BYTES {
+        return false;
+    }
+    let Some(rest) = head.strip_prefix(GIT_LFS_POINTER_PREFIX) else {
         return false;
     };
-    let mut buf = [0u8; 18];
+    rest.starts_with(b"\n") || rest.starts_with(b"\r\n")
+}
+
+/// Returns `true` when `bytes` is a Git LFS v1 pointer stub rather than image data.
+pub fn is_git_lfs_pointer(bytes: &[u8]) -> bool {
+    has_git_lfs_pointer_header(bytes, bytes.len() as u64)
+}
+
+/// Returns `true` when `err` (or any source in its chain) is [`GitLfsPointerError`].
+pub fn is_git_lfs_pointer_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<GitLfsPointerError>())
+}
+
+/// Lightweight header inspection for image files imported by `TextureImporter`: opens `path` once,
+/// reads at most 44 bytes, and classifies valid image headers, unpulled Git LFS v1 pointer stubs,
+/// and empty/unrecognized headers without decoding pixels. Invalid source images import as
+/// `DefaultAsset` in Unity 6000.0.71f1 (`tests/projects/maintypeunloaded` `Corrupt.png`). Any
+/// recognized image container magic is accepted regardless of file extension (matching `decode`,
+/// which sniffs content first for e.g. JPEGs saved with a `.png` extension).
+pub fn inspect_image_header(path: &Path) -> ImageHeaderKind {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return ImageHeaderKind::Invalid;
+    };
+    let file_len = file.metadata().map_or(u64::MAX, |m| m.len());
+    let mut buf = [0u8; IMAGE_HEADER_PROBE_BYTES];
     let mut n = 0;
     while n < buf.len() {
         let Ok(read) = file.read(&mut buf[n..]) else {
-            return false;
+            return ImageHeaderKind::Invalid;
         };
         if read == 0 {
             break;
@@ -59,11 +114,14 @@ pub fn has_valid_image_header(path: &Path) -> bool {
         n += read;
     }
     if n == 0 {
-        return false;
+        return ImageHeaderKind::Invalid;
     }
     let head = &buf[..n];
+    if has_git_lfs_pointer_header(head, file_len) {
+        return ImageHeaderKind::GitLfsPointer;
+    }
     if has_recognized_image_magic(head) {
-        return true;
+        return ImageHeaderKind::Valid;
     }
     let ext = path
         .extension()
@@ -71,10 +129,16 @@ pub fn has_valid_image_header(path: &Path) -> bool {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     match ext.as_str() {
-        "tga" => n >= 18,
-        "iff" | "pict" => true,
-        _ => false,
+        "tga" if n >= 18 => ImageHeaderKind::Valid,
+        "iff" | "pict" => ImageHeaderKind::Valid,
+        _ => ImageHeaderKind::Invalid,
     }
+}
+
+/// Lightweight header check for image files imported by `TextureImporter`: returns `true` when
+/// [`inspect_image_header`] classifies `path` as [`ImageHeaderKind::Valid`].
+pub fn has_valid_image_header(path: &Path) -> bool {
+    inspect_image_header(path) == ImageHeaderKind::Valid
 }
 
 fn has_recognized_image_magic(head: &[u8]) -> bool {
@@ -2462,6 +2526,9 @@ impl Importer for TextureImporter {
         meta: &Value,
         hydrate: bool,
     ) -> Result<ImportedTexture> {
+        if is_git_lfs_pointer(bytes) {
+            return Err(GitLfsPointerError.into());
+        }
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).
         if ihv::is_source(source) {
             return ihv::import(source, bytes, meta);
@@ -3825,6 +3892,9 @@ fn png_with_gamma(image: image::DynamicImage, exponent: f64) -> Vec<u8> {
 /// Decodes an image file; `remove_matte` applies to Photoshop files ([`psd::decode`]),
 /// `png_gamma` to PNG files ([`png_gamma_exponent`]).
 fn decode(source: &Path, bytes: &[u8], remove_matte: bool, png_gamma: bool) -> Result<Image> {
+    if is_git_lfs_pointer(bytes) {
+        return Err(GitLfsPointerError.into());
+    }
     let ext = source
         .extension()
         .and_then(|e| e.to_str())
