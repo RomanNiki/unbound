@@ -127,17 +127,31 @@ static class GenericRecursionCycleBreaker
 
         var (trampolineInterface, trampolineImpl, instanceField) = EnsureTrampolineTypes(module);
         int methodIndex = trampolineInterface.Methods.Count;
+        var relocatedImplMethods = new List<MethodDefinition>(candidates.Count);
+        var affectedOwnerTypes = new HashSet<TypeDefinition>();
 
         foreach (var origMethod in candidates)
         {
-            RelocateMethodToTrampoline(
+            for (var t = origMethod.DeclaringType; t != null; t = t.DeclaringType)
+                affectedOwnerTypes.Add(t);
+
+            var implMethod = RelocateMethodToTrampoline(
                 origMethod,
                 module,
                 trampolineInterface,
                 trampolineImpl,
                 instanceField,
                 methodIndex++);
+            relocatedImplMethods.Add(implMethod);
         }
+
+        // NativeAOT's `ILCompiler.Dataflow.CompilerGeneratedState.TypeCache` scans every
+        // compiler-generated nested type (`<>c__DisplayClass...`, `<...>d__...`) of a type and
+        // expects its constructing `newobj` to still live in a method of that enclosing type.
+        // When a relocated method was the sole constructor of such nested closure/state-machine
+        // types, strip `[CompilerGenerated]` and rename them out of the `<...>` pattern so
+        // `ilc` treats them as ordinary helper types rather than orphaned compiler state.
+        DemarkOrphanedCompilerGeneratedClosures(module, affectedOwnerTypes, candidateSet, relocatedImplMethods);
 
         using var output = new MemoryStream();
         AccessChecks.Write(assembly, output);
@@ -512,16 +526,17 @@ static class GenericRecursionCycleBreaker
                     if (!IsTypeAccessibleOrLocal(fr.DeclaringType, module))
                         return false;
                     var resolvedField = TryResolveField(fr);
-                    if (resolvedField != null)
+                    if (resolvedField == null)
+                        return false;
+                    if (!IsTypeAccessibleOrLocal(fr.FieldType, module))
+                        return false;
+                    if (resolvedField.IsInitOnly
+                        && (code == Code.Stfld || code == Code.Stsfld || code == Code.Ldflda || code == Code.Ldsflda))
                     {
-                        if (resolvedField.IsInitOnly
-                            && (code == Code.Stfld || code == Code.Stsfld || code == Code.Ldflda || code == Code.Ldsflda))
-                        {
-                            return false;
-                        }
-                        if (!ReferenceEquals(resolvedField.Module, module) && !IsExternalMemberAccessible(resolvedField))
-                            return false;
+                        return false;
                     }
+                    if (!ReferenceEquals(resolvedField.Module, module) && !IsExternalMemberAccessible(resolvedField))
+                        return false;
                     break;
                 }
                 case MethodReference mr:
@@ -529,17 +544,25 @@ static class GenericRecursionCycleBreaker
                     if (!IsMethodReferenceAccessibleOrLocal(mr, module))
                         return false;
                     var resolvedMethod = TryResolveMethod(mr);
-                    if (resolvedMethod != null)
+                    if (resolvedMethod == null)
+                        return false;
+                    if (code == Code.Call && resolvedMethod.HasThis && resolvedMethod.IsVirtual
+                        && !resolvedMethod.DeclaringType.IsValueType
+                        && !ReferenceEquals(resolvedMethod.DeclaringType, declaringType))
                     {
-                        if (code == Code.Call && resolvedMethod.HasThis && resolvedMethod.IsVirtual
-                            && !resolvedMethod.DeclaringType.IsValueType
-                            && !ReferenceEquals(resolvedMethod.DeclaringType, declaringType))
-                        {
-                            // Non-virtual call to a virtual base method (`base.Foo()`).
+                        // Non-virtual call to a virtual base method (`base.Foo()`).
+                        return false;
+                    }
+                    if (ReferenceEquals(resolvedMethod.Module, module))
+                    {
+                        // Do not widen a local `protected virtual` or `private protected virtual`
+                        // method because same-assembly overrides would retain narrower visibility.
+                        if (resolvedMethod.IsVirtual && (resolvedMethod.IsFamily || resolvedMethod.IsFamilyAndAssembly))
                             return false;
-                        }
-                        if (!ReferenceEquals(resolvedMethod.Module, module) && !IsExternalMemberAccessible(resolvedMethod))
-                            return false;
+                    }
+                    else if (!IsExternalMemberAccessible(resolvedMethod))
+                    {
+                        return false;
                     }
                     break;
                 }
@@ -595,9 +618,19 @@ static class GenericRecursionCycleBreaker
             foreach (var ga in gim.GenericArguments)
                 if (!IsTypeAccessibleOrLocal(ga, module))
                     return false;
-            return IsTypeAccessibleOrLocal(gim.ElementMethod.DeclaringType, module);
+            return IsMethodReferenceAccessibleOrLocal(gim.ElementMethod, module);
         }
-        return IsTypeAccessibleOrLocal(mr.DeclaringType, module);
+        if (!IsTypeAccessibleOrLocal(mr.DeclaringType, module))
+            return false;
+        if (!IsTypeAccessibleOrLocal(mr.ReturnType, module))
+            return false;
+        if (mr.HasParameters)
+        {
+            foreach (var p in mr.Parameters)
+                if (!IsTypeAccessibleOrLocal(p.ParameterType, module))
+                    return false;
+        }
+        return true;
     }
 
     static bool IsTypeAccessibleOrLocal(TypeReference? tr, ModuleDefinition module)
@@ -612,6 +645,11 @@ static class GenericRecursionCycleBreaker
                 if (!IsTypeAccessibleOrLocal(ga, module))
                     return false;
             return IsTypeAccessibleOrLocal(git.ElementType, module);
+        }
+        if (tr is IModifierType mod)
+        {
+            return IsTypeAccessibleOrLocal(mod.ModifierType, module)
+                && IsTypeAccessibleOrLocal(mod.ElementType, module);
         }
         if (tr is FunctionPointerType fpt)
         {
@@ -629,14 +667,17 @@ static class GenericRecursionCycleBreaker
             return true;
 
         var resolved = TryResolveType(tr);
-        if (resolved == null || ReferenceEquals(resolved.Module, module))
+        if (resolved == null)
+            return false;
+        if (ReferenceEquals(resolved.Module, module))
             return true;
 
         for (var cur = resolved; cur != null; cur = cur.DeclaringType)
         {
             if (cur.IsNested)
             {
-                if (cur.IsNestedPrivate || cur.IsNestedFamily || cur.IsNestedFamilyAndAssembly)
+                if (cur.IsNestedPrivate || cur.IsNestedFamily
+                    || cur.IsNestedFamilyAndAssembly || cur.IsNestedFamilyOrAssembly)
                     return false;
             }
         }
@@ -644,10 +685,10 @@ static class GenericRecursionCycleBreaker
     }
 
     static bool IsExternalMemberAccessible(MethodDefinition md) =>
-        !(md.IsPrivate || md.IsFamily || md.IsFamilyAndAssembly);
+        !(md.IsPrivate || md.IsFamily || md.IsFamilyAndAssembly || md.IsFamilyOrAssembly);
 
     static bool IsExternalMemberAccessible(FieldDefinition fd) =>
-        !(fd.IsPrivate || fd.IsFamily || fd.IsFamilyAndAssembly);
+        !(fd.IsPrivate || fd.IsFamily || fd.IsFamilyAndAssembly || fd.IsFamilyOrAssembly);
 
     static TypeDefinition? TryResolveType(TypeReference tr)
     {
@@ -729,7 +770,7 @@ static class GenericRecursionCycleBreaker
         return (iface, impl, instanceField);
     }
 
-    static void RelocateMethodToTrampoline(
+    static MethodDefinition RelocateMethodToTrampoline(
         MethodDefinition origMethod,
         ModuleDefinition module,
         TypeDefinition trampolineInterface,
@@ -873,6 +914,233 @@ static class GenericRecursionCycleBreaker
         }
         il.Emit(OpCodes.Callvirt, callTarget);
         il.Emit(OpCodes.Ret);
+        return implMethod;
+    }
+
+    static void DemarkOrphanedCompilerGeneratedClosures(
+        ModuleDefinition module,
+        HashSet<TypeDefinition> affectedOwnerTypes,
+        HashSet<MethodDefinition> relocatedOrigMethods,
+        List<MethodDefinition> relocatedImplMethods)
+    {
+        // Collect all nested compiler-generated types under affected enclosing types.
+        var candidateClosures = new HashSet<TypeDefinition>();
+        foreach (var owner in affectedOwnerTypes)
+            CollectCompilerGeneratedNestedTypes(owner, candidateClosures);
+        if (candidateClosures.Count == 0)
+            return;
+
+        // 1. Find closures transitively reachable from relocated trampoline bodies.
+        var reachableFromRelocated = new HashSet<TypeDefinition>();
+        var queue = new Queue<TypeDefinition>();
+        foreach (var implMethod in relocatedImplMethods)
+            CollectReferencedLocalTypesInMethod(implMethod, module, candidateClosures, reachableFromRelocated, queue);
+        while (queue.Count > 0)
+        {
+            var closure = queue.Dequeue();
+            CollectReferencedLocalTypesInType(closure, module, candidateClosures, relocatedOrigMethods, reachableFromRelocated, queue);
+        }
+
+        if (reachableFromRelocated.Count == 0)
+            return;
+
+        // 2. Find closures still reachable from ANY non-relocated member of their enclosing type
+        //    (e.g. shared `<>c` cached-delegate classes or closures belonging to other methods).
+        var stillUsedByOwner = new HashSet<TypeDefinition>();
+        var ownerQueue = new Queue<TypeDefinition>();
+        foreach (var owner in affectedOwnerTypes)
+        {
+            if (candidateClosures.Contains(owner))
+                continue;
+            CollectReferencedLocalTypesInType(owner, module, candidateClosures, relocatedOrigMethods, stillUsedByOwner, ownerQueue);
+        }
+        while (ownerQueue.Count > 0)
+        {
+            var closure = ownerQueue.Dequeue();
+            CollectReferencedLocalTypesInType(closure, module, candidateClosures, relocatedOrigMethods, stillUsedByOwner, ownerQueue);
+        }
+
+        // 3. De-mark every closure exclusively owned by relocated methods.
+        int closureIndex = 0;
+        foreach (var cgType in reachableFromRelocated)
+        {
+            if (stillUsedByOwner.Contains(cgType))
+                continue;
+
+            string suffix = "";
+            int tick = cgType.Name.IndexOf('`');
+            if (tick >= 0)
+                suffix = cgType.Name.Substring(tick);
+            cgType.Name = $"__UnboundCycleClosure_{closureIndex++}{suffix}";
+
+            if (cgType.HasCustomAttributes)
+            {
+                for (int i = cgType.CustomAttributes.Count - 1; i >= 0; i--)
+                {
+                    if (cgType.CustomAttributes[i].AttributeType.FullName == "System.Runtime.CompilerServices.CompilerGeneratedAttribute")
+                        cgType.CustomAttributes.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    static void CollectCompilerGeneratedNestedTypes(TypeDefinition owner, HashSet<TypeDefinition> closures)
+    {
+        if (!owner.HasNestedTypes)
+            return;
+        foreach (var nt in owner.NestedTypes)
+        {
+            if (IsCompilerGeneratedNestedType(nt))
+                closures.Add(nt);
+            CollectCompilerGeneratedNestedTypes(nt, closures);
+        }
+    }
+
+    static bool IsCompilerGeneratedNestedType(TypeDefinition td)
+    {
+        if (!td.IsNested)
+            return false;
+        if (td.Name.IndexOf('<') >= 0)
+            return true;
+        if (td.HasCustomAttributes)
+        {
+            foreach (var attr in td.CustomAttributes)
+            {
+                if (attr.AttributeType.FullName == "System.Runtime.CompilerServices.CompilerGeneratedAttribute")
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    static void CollectReferencedLocalTypesInType(
+        TypeDefinition td,
+        ModuleDefinition module,
+        HashSet<TypeDefinition> targetSet,
+        HashSet<MethodDefinition> skipMethods,
+        HashSet<TypeDefinition> visited,
+        Queue<TypeDefinition> queue)
+    {
+        if (td.HasFields)
+        {
+            foreach (var f in td.Fields)
+                CollectReferencedLocalTypes(f.FieldType, module, targetSet, visited, queue);
+        }
+        if (td.HasMethods)
+        {
+            foreach (var m in td.Methods)
+            {
+                if (skipMethods.Contains(m))
+                    continue;
+                CollectReferencedLocalTypesInMethod(m, module, targetSet, visited, queue);
+            }
+        }
+        if (td.HasNestedTypes)
+        {
+            foreach (var nt in td.NestedTypes)
+            {
+                if (targetSet.Contains(nt))
+                    continue;
+                CollectReferencedLocalTypesInType(nt, module, targetSet, skipMethods, visited, queue);
+            }
+        }
+    }
+
+    static void CollectReferencedLocalTypesInMethod(
+        MethodDefinition m,
+        ModuleDefinition module,
+        HashSet<TypeDefinition> targetSet,
+        HashSet<TypeDefinition> visited,
+        Queue<TypeDefinition> queue)
+    {
+        CollectReferencedLocalTypes(m.ReturnType, module, targetSet, visited, queue);
+        if (m.HasParameters)
+        {
+            foreach (var p in m.Parameters)
+                CollectReferencedLocalTypes(p.ParameterType, module, targetSet, visited, queue);
+        }
+        if (!m.HasBody)
+            return;
+        var body = m.Body;
+        if (body.HasVariables)
+        {
+            foreach (var v in body.Variables)
+                CollectReferencedLocalTypes(v.VariableType, module, targetSet, visited, queue);
+        }
+        if (body.HasExceptionHandlers)
+        {
+            foreach (var eh in body.ExceptionHandlers)
+                CollectReferencedLocalTypes(eh.CatchType, module, targetSet, visited, queue);
+        }
+        foreach (var instr in body.Instructions)
+        {
+            switch (instr.Operand)
+            {
+                case TypeReference tr:
+                    CollectReferencedLocalTypes(tr, module, targetSet, visited, queue);
+                    break;
+                case MethodReference mr:
+                    if (mr is GenericInstanceMethod gim)
+                    {
+                        foreach (var ga in gim.GenericArguments)
+                            CollectReferencedLocalTypes(ga, module, targetSet, visited, queue);
+                        CollectReferencedLocalTypes(gim.ElementMethod.DeclaringType, module, targetSet, visited, queue);
+                    }
+                    else
+                    {
+                        CollectReferencedLocalTypes(mr.DeclaringType, module, targetSet, visited, queue);
+                    }
+                    break;
+                case FieldReference fr:
+                    CollectReferencedLocalTypes(fr.DeclaringType, module, targetSet, visited, queue);
+                    break;
+                case CallSite cs:
+                    CollectReferencedLocalTypes(cs.ReturnType, module, targetSet, visited, queue);
+                    if (cs.HasParameters)
+                    {
+                        foreach (var p in cs.Parameters)
+                            CollectReferencedLocalTypes(p.ParameterType, module, targetSet, visited, queue);
+                    }
+                    break;
+            }
+        }
+    }
+
+    static void CollectReferencedLocalTypes(
+        TypeReference? tr,
+        ModuleDefinition module,
+        HashSet<TypeDefinition> targetSet,
+        HashSet<TypeDefinition> visited,
+        Queue<TypeDefinition> queue)
+    {
+        if (tr == null)
+            return;
+        switch (tr)
+        {
+            case GenericInstanceType git:
+                CollectReferencedLocalTypes(git.ElementType, module, targetSet, visited, queue);
+                foreach (var ga in git.GenericArguments)
+                    CollectReferencedLocalTypes(ga, module, targetSet, visited, queue);
+                break;
+            case FunctionPointerType fpt:
+                CollectReferencedLocalTypes(fpt.ReturnType, module, targetSet, visited, queue);
+                if (fpt.HasParameters)
+                {
+                    foreach (var p in fpt.Parameters)
+                        CollectReferencedLocalTypes(p.ParameterType, module, targetSet, visited, queue);
+                }
+                break;
+            case TypeSpecification spec:
+                CollectReferencedLocalTypes(spec.ElementType, module, targetSet, visited, queue);
+                break;
+            default:
+                if (ReferenceEquals(tr.Scope, module) && TryResolveType(tr) is { } td
+                    && targetSet.Contains(td) && visited.Add(td))
+                {
+                    queue.Enqueue(td);
+                }
+                break;
+        }
     }
 
     static void AddCombinedGenericParameters(
@@ -1069,6 +1337,12 @@ static class GenericRecursionCycleBreaker
                 return ReferenceEquals(newElem, pin.ElementType) ? pin : new PinnedType(newElem);
             }
 
+            case SentinelType sent:
+            {
+                var newElem = RemapType(sent.ElementType, targetMethod, typeGenCount);
+                return ReferenceEquals(newElem, sent.ElementType) ? sent : new SentinelType(newElem);
+            }
+
             case RequiredModifierType req:
             {
                 var newElem = RemapType(req.ElementType, targetMethod, typeGenCount);
@@ -1252,6 +1526,41 @@ static class GenericRecursionCycleBreaker
                 var ne = RebindMethodOwnerGenericParams(pt.ElementType, oldOwner, newOwner);
                 return ReferenceEquals(ne, pt.ElementType) ? pt : new PointerType(ne);
             }
+            case PinnedType pin:
+            {
+                var ne = RebindMethodOwnerGenericParams(pin.ElementType, oldOwner, newOwner);
+                return ReferenceEquals(ne, pin.ElementType) ? pin : new PinnedType(ne);
+            }
+            case SentinelType sent:
+            {
+                var ne = RebindMethodOwnerGenericParams(sent.ElementType, oldOwner, newOwner);
+                return ReferenceEquals(ne, sent.ElementType) ? sent : new SentinelType(ne);
+            }
+            case FunctionPointerType fpt:
+            {
+                var newRet = RebindMethodOwnerGenericParams(fpt.ReturnType, oldOwner, newOwner);
+                bool changed = !ReferenceEquals(newRet, fpt.ReturnType);
+                var newParams = new List<ParameterDefinition>(fpt.Parameters.Count);
+                foreach (var p in fpt.Parameters)
+                {
+                    var np = RebindMethodOwnerGenericParams(p.ParameterType, oldOwner, newOwner);
+                    if (!ReferenceEquals(np, p.ParameterType))
+                        changed = true;
+                    newParams.Add(new ParameterDefinition(p.Name, p.Attributes, np));
+                }
+                if (!changed)
+                    return fpt;
+                var copy = new FunctionPointerType
+                {
+                    ReturnType = newRet,
+                    HasThis = fpt.HasThis,
+                    ExplicitThis = fpt.ExplicitThis,
+                    CallingConvention = fpt.CallingConvention,
+                };
+                foreach (var p in newParams)
+                    copy.Parameters.Add(p);
+                return copy;
+            }
             case RequiredModifierType req:
             {
                 var ne = RebindMethodOwnerGenericParams(req.ElementType, oldOwner, newOwner);
@@ -1352,6 +1661,12 @@ static class GenericRecursionCycleBreaker
             PromoteTypeReference(git.ElementType, module);
             return;
         }
+        if (tr is IModifierType mod)
+        {
+            PromoteTypeReference(mod.ModifierType, module);
+            PromoteTypeReference(mod.ElementType, module);
+            return;
+        }
         if (tr is FunctionPointerType fpt)
         {
             PromoteTypeReference(fpt.ReturnType, module);
@@ -1404,6 +1719,12 @@ static class GenericRecursionCycleBreaker
         }
 
         PromoteTypeReference(mr.DeclaringType, module);
+        PromoteTypeReference(mr.ReturnType, module);
+        if (mr.HasParameters)
+        {
+            foreach (var p in mr.Parameters)
+                PromoteTypeReference(p.ParameterType, module);
+        }
         var elemDecl = mr.DeclaringType?.GetElementType();
         if (elemDecl == null || !ReferenceEquals(elemDecl.Scope, module))
             return;
@@ -1414,12 +1735,12 @@ static class GenericRecursionCycleBreaker
 
         PromoteTypeDefinitionChain(md.DeclaringType);
         var access = md.Attributes & MethodAttributes.MemberAccessMask;
-        if (access == MethodAttributes.Private || access == MethodAttributes.FamANDAssem)
+        if (access == MethodAttributes.Private || (!md.IsVirtual && access == MethodAttributes.FamANDAssem))
         {
             md.Attributes = (md.Attributes & ~MethodAttributes.MemberAccessMask)
                 | MethodAttributes.Assembly;
         }
-        else if (access == MethodAttributes.Family)
+        else if (!md.IsVirtual && access == MethodAttributes.Family)
         {
             md.Attributes = (md.Attributes & ~MethodAttributes.MemberAccessMask)
                 | MethodAttributes.FamORAssem;
@@ -1429,6 +1750,7 @@ static class GenericRecursionCycleBreaker
     static void PromoteFieldReference(FieldReference fr, ModuleDefinition module)
     {
         PromoteTypeReference(fr.DeclaringType, module);
+        PromoteTypeReference(fr.FieldType, module);
         var elemDecl = fr.DeclaringType?.GetElementType();
         if (elemDecl == null || !ReferenceEquals(elemDecl.Scope, module))
             return;
