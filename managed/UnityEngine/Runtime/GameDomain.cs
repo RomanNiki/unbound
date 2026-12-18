@@ -822,6 +822,18 @@ namespace Unbound.Runtime
             return false;
         }
 
+        static IReadOnlyList<string> s_AndroidApkFacadeNames;
+        static Func<string, byte[]> s_AndroidApkFacadeLoader;
+
+        /// <summary>Configures on-demand APK byte loading for Unity module facades on Android so
+        /// cold boot skips extracting ~65 facade DLLs to flash and loads only referenced modules.</summary>
+        internal static void ConfigureAndroidFacadeLoader(IReadOnlyList<string> facadeNames, Func<string, byte[]> loader)
+        {
+            s_AndroidApkFacadeNames = facadeNames;
+            s_AndroidApkFacadeLoader = loader;
+            s_FacadeContext?.SetAndroidApkFacadeLoader(facadeNames, loader);
+        }
+
         internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
         {
             var swLoad = ProjectInfo.IsAndroidPlayer ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -842,12 +854,17 @@ namespace Unbound.Runtime
             if (s_FacadeContext == null)
             {
                 s_FacadeContext = new FacadeLoadContext(facadeDir);
+                if (s_AndroidApkFacadeLoader != null)
+                    s_FacadeContext.SetAndroidApkFacadeLoader(s_AndroidApkFacadeNames, s_AndroidApkFacadeLoader);
                 if (!ProjectInfo.IsAndroidPlayer)
                     LoadModuleFacades(facadeDir);
             }
-            else if (!string.IsNullOrEmpty(facadeDir))
+            else
             {
-                s_FacadeContext.SetFacadeDir(facadeDir);
+                if (!string.IsNullOrEmpty(facadeDir))
+                    s_FacadeContext.SetFacadeDir(facadeDir);
+                if (s_AndroidApkFacadeLoader != null)
+                    s_FacadeContext.SetAndroidApkFacadeLoader(s_AndroidApkFacadeNames, s_AndroidApkFacadeLoader);
             }
             s_Context = null;
             long msFacades = swLoad?.ElapsedMilliseconds ?? 0;
@@ -931,35 +948,43 @@ namespace Unbound.Runtime
                 }
             }
 
-            string layoutHash = ComputeLayoutHash(loadable, identityByAssembly, currentResolved);
-            var activeLoadablePaths = new HashSet<string>(loadable.Count, StringComparer.Ordinal);
-            foreach (var a in loadable)
-                if (currentResolved.TryGetValue(a, out var activeRes) && !string.IsNullOrEmpty(activeRes.FullPath))
-                    activeLoadablePaths.Add(activeRes.FullPath);
+            bool needLayoutHash = canReusePool || manifest != null || !ProjectInfo.IsAndroidPlayer;
+            string layoutHash = needLayoutHash ? ComputeLayoutHash(loadable, identityByAssembly, currentResolved) : "";
+            HashSet<string> activeLoadablePaths = null;
+            if (canReusePool || manifest != null)
+            {
+                activeLoadablePaths = new HashSet<string>(loadable.Count, StringComparer.Ordinal);
+                foreach (var a in loadable)
+                    if (currentResolved.TryGetValue(a, out var activeRes) && !string.IsNullOrEmpty(activeRes.FullPath))
+                        activeLoadablePaths.Add(activeRes.FullPath);
+            }
             bool memoryLayoutMatches = canReusePool && string.Equals(s_LastLoadLayoutHash, layoutHash, StringComparison.Ordinal);
             if (manifest != null && !string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal))
             {
                 manifest.Dirty = true;
             }
             bool diskLayoutMatches = manifest != null && string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal);
-            foreach (var a in loadable)
+            if (activeLoadablePaths != null)
             {
-                if (!currentResolved.TryGetValue(a, out var res)) continue;
-                if (reusedFromMemory.TryGetValue(a, out var mem)
-                    && TryApplyMemoryResolvedEntry(a, mem, memoryLayoutMatches, activeLoadablePaths, res))
-                    continue;
-                if (manifest != null && manifestCandidates.TryGetValue(a, out var entry) && entry.HasAdaptedInfo)
+                foreach (var a in loadable)
                 {
-                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
-                    manifest.Dirty = true;
-                }
-                else if (manifest != null && reusedFromMemory.ContainsKey(a)
-                    && manifest.Entries.TryGetValue(res.FullPath, out var fallbackEntry) && fallbackEntry.HasAdaptedInfo
-                    && fallbackEntry.Length == res.Length && fallbackEntry.LastWriteTicks == res.LastWriteTicks
-                    && manifest.IsStampSafe(res.LastWriteTicks))
-                {
-                    if (TryApplyManifestAdaptedEntry(a, fallbackEntry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
-                    manifest.Dirty = true;
+                    if (!currentResolved.TryGetValue(a, out var res)) continue;
+                    if (reusedFromMemory.TryGetValue(a, out var mem)
+                        && TryApplyMemoryResolvedEntry(a, mem, memoryLayoutMatches, activeLoadablePaths, res))
+                        continue;
+                    if (manifest != null && manifestCandidates.TryGetValue(a, out var entry) && entry.HasAdaptedInfo)
+                    {
+                        if (TryApplyManifestAdaptedEntry(a, entry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
+                        manifest.Dirty = true;
+                    }
+                    else if (manifest != null && reusedFromMemory.ContainsKey(a)
+                        && manifest.Entries.TryGetValue(res.FullPath, out var fallbackEntry) && fallbackEntry.HasAdaptedInfo
+                        && fallbackEntry.Length == res.Length && fallbackEntry.LastWriteTicks == res.LastWriteTicks
+                        && manifest.IsStampSafe(res.LastWriteTicks))
+                    {
+                        if (TryApplyManifestAdaptedEntry(a, fallbackEntry, manifest, diskLayoutMatches, activeLoadablePaths, res)) continue;
+                        manifest.Dirty = true;
+                    }
                 }
             }
 
@@ -987,10 +1012,14 @@ namespace Unbound.Runtime
             s_PrebakedPluginTypes.Clear();
             s_LegacyScripts.Clear();
             s_GuidByScript.Clear();
-            TypeResolver.ClearCache();
-            SerializationRules.ClearCache();
-            ScriptMessages.ClearCache();
-            Physics2DWorld.ClearCaches();
+            // Skip triggering static constructors for empty runtime caches on first boot.
+            if (s_Generation > 1)
+            {
+                TypeResolver.ClearCache();
+                SerializationRules.ClearCache();
+                ScriptMessages.ClearCache();
+                Physics2DWorld.ClearCaches();
+            }
             long msIdentity = swLoad?.ElapsedMilliseconds ?? 0;
             var contentEntries = new SortedDictionary<string, string>(StringComparer.Ordinal);
             bool lazyScriptIndexing = ProjectInfo.IsAndroidPlayer;
@@ -1039,7 +1068,7 @@ namespace Unbound.Runtime
             s_LastLoadFilterVersion = effectiveFilterKey;
             s_LastLoadUnboundDir = adaptedDir;
             s_LastLoadLayoutHash = layoutHash;
-            s_AllAssembliesContentHash = ComputeAllAssembliesHash(contentEntries);
+            s_AllAssembliesContentHash = ProjectInfo.IsAndroidPlayer ? "" : ComputeAllAssembliesHash(contentEntries);
             if (manifest != null)
             {
                 UpdateAndSaveManifest(manifest, adaptedDir, layoutHash, assemblies, currentResolved);
@@ -2106,6 +2135,7 @@ namespace Unbound.Runtime
         {
             string m_FacadeDir;
             HashSet<string> m_FacadeNames;
+            Func<string, byte[]> m_ApkFacadeLoader;
             static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
             /// <summary>Framework assemblies .NET ships only as a thin compatibility facade: the game
             /// gets Mono's full one, which is what it was compiled against.</summary>
@@ -2120,6 +2150,8 @@ namespace Unbound.Runtime
             internal void SetFacadeDir(string facadeDir)
             {
                 m_FacadeDir = facadeDir;
+                if (m_ApkFacadeLoader != null && m_FacadeNames != null)
+                    return;
                 if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
                 {
                     var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2130,6 +2162,21 @@ namespace Unbound.Runtime
                 else
                 {
                     m_FacadeNames = null;
+                }
+            }
+
+            internal void SetAndroidApkFacadeLoader(IReadOnlyList<string> facadeNames, Func<string, byte[]> loader)
+            {
+                m_ApkFacadeLoader = loader;
+                if (facadeNames != null && facadeNames.Count > 0)
+                {
+                    var names = new HashSet<string>(facadeNames.Count, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < facadeNames.Count; i++)
+                    {
+                        var n = facadeNames[i];
+                        if (!string.IsNullOrEmpty(n)) names.Add(n);
+                    }
+                    m_FacadeNames = names;
                 }
             }
 
@@ -2168,6 +2215,15 @@ namespace Unbound.Runtime
                 if (EditorHooks.Current.EditorAssembly is { } editorAsm && name == editorAsm.GetName().Name) return editorAsm;
                 if (GeneratedAssemblies.TryGetValue(name, out var generate))
                     return LoadGeneratedAssembly(name, generate);
+                if (m_ApkFacadeLoader != null && (m_FacadeNames == null || m_FacadeNames.Contains(name)))
+                {
+                    var apkBytes = m_ApkFacadeLoader(name);
+                    if (apkBytes != null && apkBytes.Length > 0)
+                    {
+                        using var ms = new MemoryStream(apkBytes, writable: false);
+                        return LoadFromStream(ms);
+                    }
+                }
                 if (m_FacadeDir != null)
                 {
                     var facade = Path.Combine(m_FacadeDir, name + ".dll");

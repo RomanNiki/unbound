@@ -2634,9 +2634,199 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 1;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 2;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
+
+/// Core .NET 10 BCL + Unbound host assemblies extracted upfront before `coreclr_initialize`.
+/// All other BCL DLLs (~132 assemblies, ~44 MB raw) stay inside the APK on cold boot and are
+/// extracted on demand via `unbound_android_ensure_managed_dll` the first time CoreCLR resolves
+/// them through `AssemblyLoadContext.Default.Resolving`.
+pub(crate) fn is_upfront_managed_dll(pack_path: &str) -> bool {
+    let fname = std::path::Path::new(pack_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(pack_path);
+    matches!(
+        fname,
+        "System.Private.CoreLib.dll"
+            | "Unbound.AndroidHost.dll"
+            | "UnityEngine.CoreModule.dll"
+            | "mscorlib.dll"
+            | "netstandard.dll"
+            | "System.Runtime.dll"
+            | "System.Runtime.InteropServices.dll"
+            | "System.Runtime.Loader.dll"
+            | "System.Runtime.Extensions.dll"
+            | "System.Runtime.Numerics.dll"
+            | "System.Runtime.CompilerServices.Unsafe.dll"
+            | "System.Collections.dll"
+            | "System.Collections.Concurrent.dll"
+            | "System.Collections.NonGeneric.dll"
+            | "System.Collections.Specialized.dll"
+            | "System.Linq.dll"
+            | "System.Memory.dll"
+            | "System.Buffers.dll"
+            | "System.ObjectModel.dll"
+            | "System.Private.Uri.dll"
+            | "System.Threading.dll"
+            | "System.Threading.Thread.dll"
+            | "System.Threading.ThreadPool.dll"
+            | "System.Threading.Tasks.dll"
+            | "System.IO.dll"
+            | "System.IO.FileSystem.dll"
+            | "System.IO.FileSystem.Primitives.dll"
+            | "System.Text.Encoding.dll"
+            | "System.Text.Encoding.Extensions.dll"
+            | "System.Text.RegularExpressions.dll"
+            | "System.Diagnostics.Debug.dll"
+            | "System.Diagnostics.Process.dll"
+            | "System.Diagnostics.StackTrace.dll"
+            | "System.Diagnostics.Tracing.dll"
+            | "System.Console.dll"
+            | "System.Numerics.Vectors.dll"
+            | "System.ComponentModel.Primitives.dll"
+            | "System.Reflection.dll"
+            | "System.Reflection.Primitives.dll"
+            | "System.Reflection.Extensions.dll"
+            | "System.Globalization.dll"
+            | "System.Resources.ResourceManager.dll"
+    )
+}
+
+#[derive(Default)]
+struct LazyDllRegistry {
+    data_dir: PathBuf,
+    managed_by_lower: HashMap<String, String>,
+    facades_by_lower: HashMap<String, String>,
+}
+
+static LAZY_DLLS: OnceLock<Mutex<LazyDllRegistry>> = OnceLock::new();
+
+fn lazy_dlls() -> &'static Mutex<LazyDllRegistry> {
+    LAZY_DLLS.get_or_init(|| Mutex::new(LazyDllRegistry::default()))
+}
+
+pub(crate) fn register_lazy_dll_tables(data_dir: PathBuf, manifest: &AndroidPackManifest) {
+    let mut reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
+    reg.data_dir = data_dir;
+    reg.managed_by_lower.clear();
+    reg.facades_by_lower.clear();
+    for rel in &manifest.managed_assemblies {
+        if let Some(stem) = std::path::Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            reg.managed_by_lower
+                .insert(stem.to_ascii_lowercase(), rel.clone());
+        }
+    }
+    for rel in &manifest.managed_facades {
+        if let Some(stem) = std::path::Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            reg.facades_by_lower
+                .insert(stem.to_ascii_lowercase(), rel.clone());
+        }
+    }
+}
+
+/// Ensures a lazily-deferred managed BCL assembly (`<name>.dll`) is extracted onto disk under
+/// `<data_dir>/managed/` and returns its full UTF-8 path in `out_buf`. Returns `1` on success,
+/// `0` if the assembly is not part of the packed BCL payload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_ensure_managed_dll(
+    name: *const u8,
+    name_len: i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_buf = NativeBuffer::empty();
+    }
+    if name.is_null() || name_len <= 0 {
+        return 0;
+    }
+    let key =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name, name_len as usize) })
+            .trim_end_matches(".dll")
+            .to_ascii_lowercase();
+    let (data_dir, rel) = {
+        let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rel) = reg.managed_by_lower.get(&key).cloned() else {
+            return 0;
+        };
+        (reg.data_dir.clone(), rel)
+    };
+    let dst = data_dir.join(&rel);
+    if !dst.is_file() {
+        #[cfg(target_os = "android")]
+        {
+            let Some(app) = ANDROID_APP_HANDLE.get() else {
+                return 0;
+            };
+            let asset_key = format!("unbound/{rel}");
+            match crate::asset_pack::extract_android_asset_to_file(app, &asset_key, &dst) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(err) => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: lazy BCL extract failed for {asset_key}: {err:#}"
+                    ));
+                    return 0;
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        return 0;
+    }
+    let path_str = dst.to_string_lossy().into_owned();
+    unsafe {
+        *out_buf = NativeBuffer::from_vec(path_str.into_bytes());
+    }
+    1
+}
+
+/// Reads a Unity module facade DLL (`facades/<name>.dll`) directly from the APK into memory
+/// without writing it to `/data`. Returns `1` on success, `0` if not found.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_read_facade_dll(
+    name: *const u8,
+    name_len: i32,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_buf = NativeBuffer::empty();
+    }
+    if name.is_null() || name_len <= 0 {
+        return 0;
+    }
+    let key =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name, name_len as usize) })
+            .trim_end_matches(".dll")
+            .to_ascii_lowercase();
+    let (data_dir, rel) = {
+        let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rel) = reg.facades_by_lower.get(&key).cloned() else {
+            return 0;
+        };
+        (reg.data_dir.clone(), rel)
+    };
+    let local = data_dir.join(&rel);
+    let Some(bytes) = read_asset_bytes(&rel, &local) else {
+        return 0;
+    };
+    unsafe {
+        *out_buf = NativeBuffer::from_vec(bytes);
+    }
+    1
+}
 
 struct BootBinWriter {
     buf: Vec<u8>,
@@ -2882,6 +3072,18 @@ pub(crate) fn encode_boot_config_binary(
         w.write_str(&init.method_name);
     }
 
+    // Available Unity module facade assembly stems (loaded lazily from APK memory without disk
+    // extraction on Android).
+    let facade_names: Vec<&str> = manifest
+        .managed_facades
+        .iter()
+        .filter_map(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str()))
+        .collect();
+    w.write_len(facade_names.len());
+    for name in facade_names {
+        w.write_str(name);
+    }
+
     w.buf
 }
 
@@ -2910,7 +3112,6 @@ mod android_coreclr {
     use super::*;
     use anyhow::{Context, Result, bail};
     use libloading::Library;
-    use serde::Serialize;
     use std::ffi::{CStr, CString, c_char, c_int, c_uint};
     use std::fs;
     use std::path::Path;
@@ -3177,7 +3378,7 @@ mod android_coreclr {
     /// Pre-booted CoreCLR + `GameDomain.Load` state produced on a background thread during
     /// `android_main` so extraction, CoreCLR init, and managed assembly loading overlap with
     /// `wgpu` Vulkan/GLES3 device initialization and precompiled shader loading.
-    pub(crate) struct AndroidManagedPreboot {
+    pub struct AndroidManagedPreboot {
         lib: Library,
         host_handle: *mut c_void,
         domain_id: c_uint,
@@ -3211,7 +3412,7 @@ mod android_coreclr {
 
         let stamp_path = data_dir.join(".build_stamp");
         let expected_stamp = format!(
-            "v3:{}:{}:{}:{}",
+            "v4:{}:{}:{}:{}",
             manifest.build_id,
             manifest.managed_assemblies.len(),
             manifest.managed_facades.len(),
@@ -3239,16 +3440,18 @@ mod android_coreclr {
 
             // Longest-processing-time (LPT) scheduling: place the multi-megabyte R2R assemblies
             // first so worker threads finish balanced instead of stalling on UnityEngine.CoreModule
-            // at the tail.
+            // at the tail. Non-core BCL DLLs (~132 files, ~44 MB) and module facades (~65 files)
+            // are deferred and extracted/loaded lazily on first demand.
             let mut upfront_large: Vec<&str> = Vec::new();
             let mut upfront: Vec<&str> = Vec::new();
             let mut deferred = 0usize;
             for p in &manifest.managed_assemblies {
+                if !super::is_upfront_managed_dll(p) {
+                    deferred += 1;
+                    continue;
+                }
                 if p.ends_with("UnityEngine.CoreModule.dll")
                     || p.ends_with("System.Private.CoreLib.dll")
-                    || p.ends_with("System.Private.Xml.dll")
-                    || p.ends_with("System.Linq.Expressions.dll")
-                    || p.ends_with("System.Data.Common.dll")
                 {
                     upfront_large.push(p.as_str());
                 } else {
@@ -3257,9 +3460,8 @@ mod android_coreclr {
             }
             upfront_large.extend(upfront);
             let mut upfront = upfront_large;
-            for p in &manifest.managed_facades {
-                upfront.push(p.as_str());
-            }
+            // Facade DLLs are loaded directly from APK memory via `unbound_android_read_facade_dll`.
+            deferred += manifest.managed_facades.len();
             for a in &manifest.game_assemblies {
                 upfront.push(a.pack_path.as_str());
             }
@@ -3352,6 +3554,7 @@ mod android_coreclr {
         }
 
         let t_reg = std::time::Instant::now();
+        super::register_lazy_dll_tables(data_dir.clone(), manifest);
         register_extracted_assets(data_dir.clone(), manifest);
         crate::android_log_info(&format!(
             "Unbound: registered {} indexed assets in {}ms",
@@ -5161,5 +5364,62 @@ InputManager:
             START_PLAYER_VERSION
         );
         assert!(String::from_utf8_lossy(&start_bytes).contains("TestGPU"));
+    }
+
+    #[test]
+    fn upfront_bcl_filter_and_lazy_dll_registry() {
+        assert!(is_upfront_managed_dll("managed/System.Private.CoreLib.dll"));
+        assert!(is_upfront_managed_dll("managed/UnityEngine.CoreModule.dll"));
+        assert!(is_upfront_managed_dll("managed/Unbound.AndroidHost.dll"));
+        assert!(is_upfront_managed_dll("managed/System.Runtime.dll"));
+        // Large cold BCL assemblies stay deferred until first reference.
+        assert!(!is_upfront_managed_dll("managed/System.Private.Xml.dll"));
+        assert!(!is_upfront_managed_dll("managed/System.Data.Common.dll"));
+        assert!(!is_upfront_managed_dll(
+            "managed/Microsoft.VisualBasic.Core.dll"
+        ));
+        assert!(!is_upfront_managed_dll("managed/System.Text.Json.dll"));
+
+        let tmp =
+            std::env::temp_dir().join(format!("unbound_lazy_dll_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("managed")).unwrap();
+        std::fs::create_dir_all(tmp.join("facades")).unwrap();
+        std::fs::write(tmp.join("managed/System.Private.Xml.dll"), b"XMLDLL").unwrap();
+        std::fs::write(tmp.join("facades/UnityEngine.PhysicsModule.dll"), b"FACADE").unwrap();
+
+        let manifest = AndroidPackManifest {
+            managed_assemblies: vec!["managed/System.Private.Xml.dll".into()],
+            managed_facades: vec!["facades/UnityEngine.PhysicsModule.dll".into()],
+            ..AndroidPackManifest::default()
+        };
+        register_lazy_dll_tables(tmp.clone(), &manifest);
+
+        let mut out = NativeBuffer::empty();
+        let name = b"System.Private.Xml";
+        let ok = unsafe {
+            unbound_android_ensure_managed_dll(name.as_ptr(), name.len() as i32, &mut out)
+        };
+        assert_eq!(ok, 1);
+        let path = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(out.data, out.length as usize))
+                .unwrap()
+                .to_string()
+        };
+        unsafe { unbound_android_free_buffer(out) };
+        assert!(path.ends_with("managed/System.Private.Xml.dll"));
+
+        let mut f_out = NativeBuffer::empty();
+        let fname = b"UnityEngine.PhysicsModule";
+        let fok = unsafe {
+            unbound_android_read_facade_dll(fname.as_ptr(), fname.len() as i32, &mut f_out)
+        };
+        assert_eq!(fok, 1);
+        let fbytes =
+            unsafe { std::slice::from_raw_parts(f_out.data, f_out.length as usize).to_vec() };
+        unsafe { unbound_android_free_buffer(f_out) };
+        assert_eq!(fbytes, b"FACADE");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -54,6 +54,7 @@ internal sealed class AndroidBootConfig
     public Dictionary<string, string> ShaderHeaders { get; set; } = new(StringComparer.Ordinal);
     public bool HasRuntimeInitializerManifest { get; set; }
     public List<(string AssemblyName, string TypeFullName, string MethodName)> RuntimeInitializers { get; set; } = new();
+    public List<string> FacadeNames { get; set; } = new();
 }
 
 internal sealed class AndroidStartPlayerConfig
@@ -210,6 +211,8 @@ public static unsafe class AndroidEntry
     static int s_LastBackButtonLeavesApp = -1;
     static bool s_Prepared;
     static bool s_Initialized;
+    static bool s_LazyBclHooked;
+    static readonly object s_LazyBclLock = new();
     static AndroidBootConfig? s_PreparedConfig;
     static int s_PreparedAssemblyCount;
     static string s_PrepareTimingSummary = "";
@@ -332,6 +335,12 @@ public static unsafe class AndroidEntry
 
     [DllImport(Lib, EntryPoint = "unbound_android_resolve_native_library", CallingConvention = CallingConvention.Cdecl)]
     static extern IntPtr NativeResolveNativeLibrary(byte* name, int length);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_ensure_managed_dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeEnsureManagedDll(byte* name, int length, NativeBuffer* outBuf);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_read_facade_dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeReadFacadeDll(byte* name, int length, NativeBuffer* outBuf);
 
     [DllImport(Lib, EntryPoint = "unbound_android_jobs_api", CallingConvention = CallingConvention.Cdecl)]
     static extern void* NativeJobsApi();
@@ -771,6 +780,7 @@ public static unsafe class AndroidEntry
                 WorldApi = &WorldApiTrampoline,
             };
             Native.Initialize(&api);
+            EnsureLazyBclResolverInstalled();
 
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
             AndroidBootConfig cfg;
@@ -902,6 +912,8 @@ public static unsafe class AndroidEntry
 
             string facadeDir = Directory.Exists(cfg.FacadeDir) ? cfg.FacadeDir : cfg.ManagedDir;
             Unbound.MonoTypeNames.FacadeDir = facadeDir;
+            if (cfg.FacadeNames.Count > 0)
+                GameDomain.ConfigureAndroidFacadeLoader(cfg.FacadeNames, ReadFacadeDllBytes);
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
             long msDomain = swTotal.ElapsedMilliseconds;
@@ -1383,6 +1395,79 @@ public static unsafe class AndroidEntry
         }
     }
 
+    static void EnsureLazyBclResolverInstalled()
+    {
+        if (s_LazyBclHooked) return;
+        s_LazyBclHooked = true;
+        System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += ResolveLazyBclAssembly;
+    }
+
+    static System.Reflection.Assembly? ResolveLazyBclAssembly(
+        System.Runtime.Loader.AssemblyLoadContext context,
+        System.Reflection.AssemblyName name)
+    {
+        var simple = name?.Name;
+        if (string.IsNullOrEmpty(simple)) return null;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(simple);
+        NativeBuffer outBuf = default;
+        int ok;
+        lock (s_LazyBclLock)
+        {
+            fixed (byte* p = nameBytes)
+                ok = NativeEnsureManagedDll(p, nameBytes.Length, &outBuf);
+        }
+        if (ok == 0 || outBuf.Data == null || outBuf.Length <= 0)
+        {
+            if (outBuf.Data != null) NativeFreeBuffer(outBuf);
+            return null;
+        }
+        string extractedPath;
+        try
+        {
+            extractedPath = Encoding.UTF8.GetString(outBuf.Data, checked((int)outBuf.Length));
+        }
+        finally
+        {
+            NativeFreeBuffer(outBuf);
+        }
+        if (string.IsNullOrEmpty(extractedPath) || !File.Exists(extractedPath))
+            return null;
+        try
+        {
+            return context.LoadFromAssemblyPath(extractedPath);
+        }
+        catch (Exception e)
+        {
+            LogError($"Unbound.AndroidHost: lazy BCL load failed for {simple} ({extractedPath}): {e.Message}");
+            return null;
+        }
+    }
+
+    static byte[]? ReadFacadeDllBytes(string simpleName)
+    {
+        if (string.IsNullOrEmpty(simpleName)) return null;
+        byte[] nameBytes = Encoding.UTF8.GetBytes(simpleName);
+        NativeBuffer outBuf = default;
+        int ok;
+        fixed (byte* p = nameBytes)
+            ok = NativeReadFacadeDll(p, nameBytes.Length, &outBuf);
+        if (ok == 0 || outBuf.Data == null || outBuf.Length <= 0)
+        {
+            if (outBuf.Data != null) NativeFreeBuffer(outBuf);
+            return null;
+        }
+        try
+        {
+            var result = new byte[checked((int)outBuf.Length)];
+            new ReadOnlySpan<byte>(outBuf.Data, result.Length).CopyTo(result);
+            return result;
+        }
+        finally
+        {
+            NativeFreeBuffer(outBuf);
+        }
+    }
+
     static IntPtr ResolveGameNativeLibrary(string libraryName, System.Reflection.Assembly assembly, DllImportSearchPath? searchPath)
     {
         if (string.IsNullOrEmpty(libraryName)) return IntPtr.Zero;
@@ -1455,7 +1540,7 @@ public static unsafe class AndroidEntry
             throw new InvalidDataException("Invalid Android binary boot config magic");
         var r = new BootBinReader(data.Slice(4));
         uint version = r.ReadU32();
-        if (version != 1)
+        if (version != 1 && version != 2)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1652,6 +1737,16 @@ public static unsafe class AndroidEntry
             cfg.RuntimeInitializers.Capacity = riCount;
             for (int i = 0; i < riCount; i++)
                 cfg.RuntimeInitializers.Add((r.ReadStr(), r.ReadStr(), r.ReadStr()));
+        }
+        if (version >= 2)
+        {
+            int facadeCount = r.ReadLen();
+            if (facadeCount > 0)
+            {
+                cfg.FacadeNames.Capacity = facadeCount;
+                for (int i = 0; i < facadeCount; i++)
+                    cfg.FacadeNames.Add(r.ReadStr());
+            }
         }
         return cfg;
     }
