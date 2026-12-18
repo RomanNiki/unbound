@@ -1046,6 +1046,7 @@ namespace Unbound.Runtime
 
         /// <summary>From the frame's rendering until its end-of-frame callbacks and screenshot
         /// are done: reads of the screen outside it read another framebuffer in the Editor.</summary>
+        [ThreadStatic]
         internal static bool InDrawingFrame;
 
         /// <summary>Cameras rendering now (built-in cameras, a pipeline's render loop and render

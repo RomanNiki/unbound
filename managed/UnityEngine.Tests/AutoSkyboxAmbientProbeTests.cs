@@ -13,7 +13,7 @@ namespace Unbound.Tests
     /// <summary>Verifies automatic skybox ambient probe scheduling for scenes without
     /// LightingDataAsset (legacy <c>m_GIWorkflowMode: 0</c> with a <c>LightingSettings</c>
     /// asset or <c>m_BakeOnSceneLoad: 1</c>) and its negative controls.</summary>
-    [Collection("Engine")]
+    [Collection("RenderSettings state")]
     public class AutoSkyboxAmbientProbeTests : IDisposable
     {
         readonly ColorSpace m_PrevColorSpace;

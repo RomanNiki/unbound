@@ -182,6 +182,7 @@ namespace UnityEngine
         /// <summary>True while <see cref="RenderSky"/> is capturing a skybox face so lighting
         /// global reads during capture cannot re-entrantly launch a nested sky capture on the same
         /// <see cref="s_SkyCamera"/>.</summary>
+        [ThreadStatic]
         internal static bool InSkyRender;
         /// <summary>The capture's targets by size: the ambient probe's and realtime GI's.</summary>
         static readonly Dictionary<int, RenderTexture> s_SkyTargets = new Dictionary<int, RenderTexture>();
