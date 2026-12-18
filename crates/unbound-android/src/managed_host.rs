@@ -2629,6 +2629,282 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // Android CoreCLR (libcoreclr.so) host implementation
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// Compact binary wire format for Android boot configs (`UBC1` / `UBS1`)
+// -----------------------------------------------------------------------------
+
+pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 1;
+pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
+pub(crate) const START_PLAYER_VERSION: u32 = 1;
+
+struct BootBinWriter {
+    buf: Vec<u8>,
+}
+
+impl BootBinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_len(&mut self, len: usize) {
+        self.write_u32(u32::try_from(len).expect("boot config sequence exceeds u32::MAX"));
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_len(s.len());
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.write_bool(true);
+                self.write_str(v);
+            }
+            None => self.write_bool(false),
+        }
+    }
+}
+
+pub(crate) fn encode_boot_config_binary(
+    data_dir: &std::path::Path,
+    managed_dir: &std::path::Path,
+    facade_dir: &std::path::Path,
+    manifest: &AndroidPackManifest,
+    operating_system: &str,
+    device_model: &str,
+    builtins: &serde_json::Value,
+    features: &[&str],
+    input_axes: &[BootInputAxisJson],
+) -> Vec<u8> {
+    let mut w = BootBinWriter::with_capacity(256 * 1024);
+    w.buf.extend_from_slice(BOOT_CONFIG_MAGIC);
+    w.write_u32(BOOT_CONFIG_VERSION);
+
+    w.write_str(&data_dir.to_string_lossy());
+    w.write_str(&managed_dir.to_string_lossy());
+    w.write_str(&facade_dir.to_string_lossy());
+    w.write_str(&manifest.product_name);
+    w.write_str(&manifest.company_name);
+    w.write_str(&manifest.package_name);
+    w.write_str(&manifest.version_name);
+    w.write_str(&manifest.unity_version);
+    w.write_str(operating_system);
+    w.write_str(device_model);
+    let first_scene = manifest
+        .scenes
+        .first()
+        .map(|s| s.unity_path.as_str())
+        .unwrap_or("");
+    w.write_str(first_scene);
+
+    w.write_f32(manifest.fixed_delta_time);
+    w.write_f32(manifest.maximum_delta_time);
+    w.write_f32(manifest.time_scale);
+    w.write_i32(manifest.color_space);
+    w.write_i32(manifest.transparency_sort_mode);
+    for c in manifest.transparency_sort_axis {
+        w.write_f32(c);
+    }
+    for h in manifest.tier_use_hdr {
+        w.write_bool(h);
+    }
+
+    w.write_len(manifest.tags.len());
+    for t in &manifest.tags {
+        w.write_str(t);
+    }
+    w.write_len(manifest.layers.len());
+    for l in &manifest.layers {
+        w.write_str(l);
+    }
+    w.write_len(manifest.sorting_layers.len());
+    for sl in &manifest.sorting_layers {
+        w.write_str(&sl.name);
+        w.write_i32(sl.id);
+        w.write_bool(sl.locked);
+    }
+    w.write_len(manifest.scenes.len());
+    for s in &manifest.scenes {
+        w.write_str(&s.unity_path);
+        w.write_str(&s.pack_path);
+    }
+
+    w.write_len(manifest.game_assemblies.len());
+    for a in &manifest.game_assemblies {
+        w.write_str(&a.name);
+        w.write_str(&data_dir.join(&a.pack_path).to_string_lossy());
+        w.write_opt_str(a.plugin_guid.as_deref());
+        let has_id = a.identity_name.is_some();
+        w.write_bool(has_id);
+        w.write_str(a.identity_name.as_deref().unwrap_or(""));
+        w.write_str(a.identity_version.as_deref().unwrap_or(""));
+        w.write_bool(a.is_reference_assembly);
+        w.write_len(a.scripts.len());
+        for sc in &a.scripts {
+            w.write_str(&sc.file_name);
+            w.write_opt_str(sc.class_name.as_deref());
+            w.write_str(&sc.guid);
+            w.write_opt_str(sc.namespace.as_deref());
+            w.write_i32(sc.execution_order);
+        }
+        w.write_bool(a.has_prebaked_plugin_scripts);
+        w.write_len(a.plugin_scripts.len());
+        for ps in &a.plugin_scripts {
+            w.write_i64(ps.file_id);
+            w.write_str(&ps.type_full_name);
+            let flags = u8::from(ps.is_script_class)
+                | (u8::from(ps.is_plugin_asset) << 1)
+                | (u8::from(ps.is_nested) << 2);
+            w.write_u8(flags);
+        }
+    }
+
+    w.write_len(manifest.preloaded_assets.len());
+    for p in &manifest.preloaded_assets {
+        w.write_str(&p.guid);
+        w.write_i64(p.file_id);
+    }
+
+    // Built-in resource tables (`extra` and `default`).
+    if let Some(root_map) = builtins.as_object() {
+        let mut tables: Vec<(&str, Vec<(i64, i32, &str, &str)>)> = Vec::new();
+        for (kind, val) in root_map {
+            let Some(entries_map) = val.as_object() else {
+                continue;
+            };
+            let mut rows = Vec::with_capacity(entries_map.len());
+            for (id_str, item) in entries_map {
+                let Ok(file_id) = id_str.parse::<i64>() else {
+                    continue;
+                };
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let class_id = obj.get("class").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                rows.push((file_id, class_id, name, path));
+            }
+            tables.push((kind.as_str(), rows));
+        }
+        w.write_len(tables.len());
+        for (kind, rows) in tables {
+            w.write_str(kind);
+            w.write_len(rows.len());
+            for (file_id, class_id, name, path) in rows {
+                w.write_i64(file_id);
+                w.write_i32(class_id);
+                w.write_str(name);
+                w.write_str(path);
+            }
+        }
+    } else {
+        w.write_len(0);
+    }
+
+    w.write_bool(true); // has_features
+    w.write_len(features.len());
+    for f in features {
+        w.write_str(f);
+    }
+
+    w.write_len(input_axes.len());
+    for ax in input_axes {
+        w.write_str(&ax.name);
+        w.write_str(&ax.negative);
+        w.write_str(&ax.positive);
+        w.write_str(&ax.alt_negative);
+        w.write_str(&ax.alt_positive);
+        w.write_f32(ax.gravity);
+        w.write_f32(ax.dead);
+        w.write_f32(ax.sensitivity);
+        w.write_bool(ax.snap);
+        w.write_bool(ax.invert);
+        w.write_i32(ax.kind);
+        w.write_i32(ax.axis);
+        w.write_i32(ax.joy_num);
+    }
+
+    let shader_guids: Vec<(String, &str)> = manifest
+        .asset_index
+        .iter()
+        .filter_map(|e| {
+            e.shader_name
+                .as_deref()
+                .map(|sn| (e.guid.to_ascii_lowercase(), sn))
+        })
+        .collect();
+    w.write_len(shader_guids.len());
+    for (guid, name) in &shader_guids {
+        w.write_str(guid);
+        w.write_str(name);
+    }
+
+    w.write_len(manifest.shader_headers.len());
+    for (name, hdr) in &manifest.shader_headers {
+        w.write_str(name);
+        w.write_str(hdr);
+    }
+
+    w.write_bool(manifest.has_runtime_initializer_manifest);
+    w.write_len(manifest.runtime_initializers.len());
+    for init in &manifest.runtime_initializers {
+        w.write_str(&init.assembly_name);
+        w.write_str(&init.type_full_name);
+        w.write_str(&init.method_name);
+    }
+
+    w.buf
+}
+
+pub(crate) fn encode_start_player_config_binary(
+    gpu: &AndroidGpuIdentity,
+    screen_width: u32,
+    screen_height: u32,
+) -> Vec<u8> {
+    let mut w = BootBinWriter::with_capacity(256);
+    w.buf.extend_from_slice(START_PLAYER_MAGIC);
+    w.write_u32(START_PLAYER_VERSION);
+    w.write_str(gpu.device_type);
+    w.write_str(&gpu.name);
+    w.write_str(&gpu.vendor);
+    w.write_str(&gpu.version);
+    w.write_i32(gpu.vendor_id);
+    w.write_i32(gpu.device_id);
+    w.write_u32(gpu.memory_mb);
+    w.write_i32(screen_width.max(1) as i32);
+    w.write_i32(screen_height.max(1) as i32);
+    w.buf
+}
+
 #[cfg(target_os = "android")]
 mod android_coreclr {
     use super::*;
@@ -2672,7 +2948,8 @@ mod android_coreclr {
 
     #[derive(Clone, Copy)]
     struct RegisteredHostCallbacks {
-        init: ManagedInitFn,
+        prepare: ManagedInitFn,
+        start: ManagedInitFn,
         tick: ManagedTickFn,
         deliver_message: ManagedDeliverMessageFn,
         shutdown: ManagedShutdownFn,
@@ -2682,7 +2959,8 @@ mod android_coreclr {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn unbound_android_register_host_callbacks(
-        init: ManagedInitFn,
+        prepare: ManagedInitFn,
+        start: ManagedInitFn,
         tick: ManagedTickFn,
         deliver_message: ManagedDeliverMessageFn,
         shutdown: ManagedShutdownFn,
@@ -2690,97 +2968,13 @@ mod android_coreclr {
         let cell = REGISTERED_CALLBACKS.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cell.lock() {
             *guard = Some(RegisteredHostCallbacks {
-                init,
+                prepare,
+                start,
                 tick,
                 deliver_message,
                 shutdown,
             });
         }
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootConfigJson<'a> {
-        data_dir: String,
-        managed_dir: String,
-        facade_dir: String,
-        product_name: &'a str,
-        company_name: &'a str,
-        package_name: &'a str,
-        version_name: &'a str,
-        unity_version: &'a str,
-        graphics_device: &'a str,
-        graphics_device_name: &'a str,
-        graphics_device_vendor: &'a str,
-        graphics_device_version: &'a str,
-        graphics_device_vendor_id: i32,
-        graphics_device_id: i32,
-        graphics_device_memory_mb: u32,
-        operating_system: String,
-        device_model: String,
-        first_scene: String,
-        screen_width: i32,
-        screen_height: i32,
-        build_scenes: Vec<BootSceneJson<'a>>,
-        assemblies: Vec<BootAssemblyJson<'a>>,
-        preloaded_assets: Vec<BootPreloadedAssetJson<'a>>,
-        tags: &'a [String],
-        layers: &'a [String],
-        sorting_layers: Vec<BootSortingLayerJson<'a>>,
-        fixed_delta_time: f32,
-        maximum_delta_time: f32,
-        time_scale: f32,
-        color_space: i32,
-        transparency_sort_mode: i32,
-        transparency_sort_axis: [f32; 3],
-        tier_use_hdr: [bool; 3],
-        builtins: serde_json::Value,
-        features: Vec<&'static str>,
-        input_axes: Vec<super::BootInputAxisJson>,
-        shader_guids: std::collections::BTreeMap<String, String>,
-        shader_headers: &'a std::collections::BTreeMap<String, String>,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootSortingLayerJson<'a> {
-        name: &'a str,
-        id: i32,
-        locked: bool,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootPreloadedAssetJson<'a> {
-        guid: &'a str,
-        file_id: i64,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootSceneJson<'a> {
-        path: &'a str,
-        pack_path: &'a str,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootAssemblyJson<'a> {
-        name: &'a str,
-        dll: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        plugin_guid: Option<&'a str>,
-        scripts: Vec<BootScriptJson<'a>>,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct BootScriptJson<'a> {
-        file_name: &'a str,
-        class_name: Option<&'a str>,
-        guid: &'a str,
-        namespace: Option<&'a str>,
-        execution_order: i32,
     }
 
     /// Reads an Android system property via Bionic's `__system_property_get`.
@@ -2980,14 +3174,30 @@ mod android_coreclr {
         None
     }
 
-    /// Starts extracting the APK's upfront payload (BCL/UnityEngine/game DLLs and ProjectSettings)
-    /// on a background thread so extraction overlaps with `AndroidUnifiedRenderer::new` GPU and
-    /// shader bundle initialization during cold launch.
-    pub(crate) fn spawn_payload_extract(
+    /// Pre-booted CoreCLR + `GameDomain.Load` state produced on a background thread during
+    /// `android_main` so extraction, CoreCLR init, and managed assembly loading overlap with
+    /// `wgpu` Vulkan/GLES3 device initialization and precompiled shader loading.
+    pub(crate) struct AndroidManagedPreboot {
+        lib: Library,
+        host_handle: *mut c_void,
+        domain_id: c_uint,
+        shutdown_coreclr: Option<CoreClrShutdownFn>,
+        callbacks: RegisteredHostCallbacks,
+    }
+
+    // SAFETY: `AndroidManagedPreboot` owns the CoreCLR host handle and function pointers and is
+    // moved once across the JoinHandle boundary to the `android_main` thread before any gameplay
+    // or UI callbacks execute.
+    unsafe impl Send for AndroidManagedPreboot {}
+
+    /// Spawns background APK payload extraction, native library preloading, CoreCLR initialization,
+    /// and `AndroidEntry.PrepareDomain` (`GameDomain.Load` + pre-baked initializer seeding) so
+    /// cold boot overlaps with GPU surface initialization.
+    pub(crate) fn spawn_managed_preboot(
         app: AndroidApp,
         manifest: AndroidPackManifest,
-    ) -> std::thread::JoinHandle<Result<PathBuf>> {
-        std::thread::spawn(move || extract_apk_payload(&app, &manifest))
+    ) -> std::thread::JoinHandle<Result<AndroidManagedPreboot>> {
+        std::thread::spawn(move || preboot_managed_host(&app, &manifest))
     }
 
     fn extract_apk_payload(app: &AndroidApp, manifest: &AndroidPackManifest) -> Result<PathBuf> {
@@ -3001,7 +3211,7 @@ mod android_coreclr {
 
         let stamp_path = data_dir.join(".build_stamp");
         let expected_stamp = format!(
-            "v2:{}:{}:{}:{}",
+            "v3:{}:{}:{}:{}",
             manifest.build_id,
             manifest.managed_assemblies.len(),
             manifest.managed_facades.len(),
@@ -3027,11 +3237,26 @@ mod android_coreclr {
                 }
             }
 
+            // Longest-processing-time (LPT) scheduling: place the multi-megabyte R2R assemblies
+            // first so worker threads finish balanced instead of stalling on UnityEngine.CoreModule
+            // at the tail.
+            let mut upfront_large: Vec<&str> = Vec::new();
             let mut upfront: Vec<&str> = Vec::new();
             let mut deferred = 0usize;
             for p in &manifest.managed_assemblies {
-                upfront.push(p.as_str());
+                if p.ends_with("UnityEngine.CoreModule.dll")
+                    || p.ends_with("System.Private.CoreLib.dll")
+                    || p.ends_with("System.Private.Xml.dll")
+                    || p.ends_with("System.Linq.Expressions.dll")
+                    || p.ends_with("System.Data.Common.dll")
+                {
+                    upfront_large.push(p.as_str());
+                } else {
+                    upfront.push(p.as_str());
+                }
             }
+            upfront_large.extend(upfront);
+            let mut upfront = upfront_large;
             for p in &manifest.managed_facades {
                 upfront.push(p.as_str());
             }
@@ -3062,7 +3287,7 @@ mod android_coreclr {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(2)
-                .clamp(1, 4);
+                .clamp(2, 4);
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let extracted_count = std::sync::atomic::AtomicUsize::new(0);
             let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
@@ -3083,7 +3308,7 @@ mod android_coreclr {
                             let rel = files_ref[i];
                             let asset_key = format!("unbound/{rel}");
                             let dst = data_ref.join(rel);
-                            match crate::asset_pack::extract_android_asset_to_file(
+                            match crate::asset_pack::extract_android_asset_direct(
                                 app_ref, &asset_key, &dst,
                             ) {
                                 Ok(true) => {
@@ -3136,6 +3361,279 @@ mod android_coreclr {
         Ok(data_dir)
     }
 
+    fn preboot_managed_host(
+        app: &AndroidApp,
+        manifest: &AndroidPackManifest,
+    ) -> Result<AndroidManagedPreboot> {
+        prepare_thread();
+        configure_android_tls_certs();
+        unsafe {
+            libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
+            // Compile hot methods containing loops directly to Tier-1 optimized code on first
+            // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
+            libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
+        }
+
+        // Start APK payload extraction while preloading native shared libraries (`libcoreclr.so`,
+        // `libunbound_physx.so`, OpenSSL).
+        let extract_handle = {
+            let app_clone = app.clone();
+            let manifest_clone = manifest.clone();
+            std::thread::spawn(move || extract_apk_payload(&app_clone, &manifest_clone))
+        };
+
+        let native_dir = detect_native_lib_dir()
+            .map(|p| {
+                let _ = NATIVE_LIB_DIR.set(p.clone());
+                p.to_string_lossy().into_owned()
+            })
+            .unwrap_or_default();
+        let has_extracted_coreclr =
+            !native_dir.is_empty() && Path::new(&native_dir).join("libcoreclr.so").is_file();
+        let is_coreclr = if has_extracted_coreclr {
+            Path::new(&native_dir).join("libclrjit.so").is_file()
+        } else {
+            cfg!(target_pointer_width = "64")
+        };
+        if !is_coreclr {
+            configure_mono_explicit_null_checks();
+        }
+        preload_android_openssl(&native_dir);
+        preload_android_physx(&native_dir);
+        let native_search = if native_dir.is_empty() {
+            "/system/lib64:/vendor/lib64".to_string()
+        } else {
+            format!("{native_dir}:/system/lib64:/vendor/lib64")
+        };
+
+        let coreclr_path = if has_extracted_coreclr {
+            Path::new(&native_dir)
+                .join("libcoreclr.so")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "libcoreclr.so".to_string()
+        };
+
+        // SAFETY: Loading libcoreclr.so packaged alongside libunbound.so in the APK's native lib dir.
+        let lib = unsafe { Library::new(&coreclr_path) }
+            .with_context(|| format!("dlopen({coreclr_path}) failed"))?;
+
+        let init_coreclr: CoreClrInitializeFn = unsafe { *lib.get(b"coreclr_initialize\0")? };
+        let create_delegate: CoreClrCreateDelegateFn =
+            unsafe { *lib.get(b"coreclr_create_delegate\0")? };
+        let shutdown_coreclr: Option<CoreClrShutdownFn> = unsafe {
+            lib.get::<CoreClrShutdownFn>(b"coreclr_shutdown\0")
+                .ok()
+                .map(|s| *s)
+        };
+
+        let data_dir = match extract_handle.join() {
+            Ok(res) => res?,
+            Err(_) => extract_apk_payload(app, manifest)?,
+        };
+        let runtime_span = unbound_graphics::stage_profile::StageSpan::begin();
+        let managed_dir = data_dir.join("managed");
+        let facade_dir = data_dir.join("facades");
+
+        let cache_dir = data_dir.join("cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
+            unsafe {
+                libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
+            }
+        }
+
+        let corelib = managed_dir.join("System.Private.CoreLib.dll");
+        if !corelib.is_file() {
+            bail!(
+                "managed runtime payload missing System.Private.CoreLib.dll in {}",
+                managed_dir.display()
+            );
+        }
+
+        let mut tpa_paths: Vec<String> = Vec::new();
+        tpa_paths.push(corelib.to_string_lossy().into_owned());
+        let mut other_dlls: Vec<PathBuf> = fs::read_dir(&managed_dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("dll")
+                    && p.file_name().and_then(|n| n.to_str()) != Some("System.Private.CoreLib.dll")
+            })
+            .collect();
+        other_dlls.sort();
+        for p in other_dlls {
+            tpa_paths.push(p.to_string_lossy().into_owned());
+        }
+        let tpa_str = tpa_paths.join(":");
+
+        crate::android_log_info(&format!(
+            "Unbound: loading {} runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
+            if is_coreclr { "CoreCLR" } else { "MonoVM" },
+            tpa_paths.len()
+        ));
+
+        let exe_path = CString::new(
+            managed_dir
+                .join("Unbound.AndroidHost.dll")
+                .to_string_lossy()
+                .as_ref(),
+        )?;
+        let domain_name = CString::new("UnboundAndroid")?;
+        let managed_dir_str = managed_dir.to_string_lossy().into_owned();
+
+        let keys_c = [
+            CString::new("TRUSTED_PLATFORM_ASSEMBLIES")?,
+            CString::new("APP_PATHS")?,
+            CString::new("APP_NI_PATHS")?,
+            CString::new("NATIVE_DLL_SEARCH_DIRECTORIES")?,
+            CString::new("System.Globalization.Invariant")?,
+            CString::new("System.Globalization.PredefinedCulturesOnly")?,
+            // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
+            // release unused GC segments back to Android OS (`RetainVM=false`), and use
+            // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
+            // triggering Gen2 compaction storms during allocation-heavy scene loads.
+            CString::new("System.GC.Server")?,
+            CString::new("System.GC.RetainVM")?,
+            CString::new("System.GC.ConserveMemory")?,
+            CString::new("System.GC.HeapCount")?,
+        ];
+        let vals_c = [
+            CString::new(tpa_str)?,
+            CString::new(managed_dir_str.as_str())?,
+            CString::new(managed_dir_str.as_str())?,
+            CString::new(native_search)?,
+            CString::new("true")?,
+            CString::new("false")?,
+            CString::new("false")?,
+            CString::new("false")?,
+            CString::new("5")?,
+            CString::new("1")?,
+        ];
+        let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
+        let val_ptrs: Vec<*const c_char> = vals_c.iter().map(|s| s.as_ptr()).collect();
+
+        let mut host_handle: *mut c_void = std::ptr::null_mut();
+        let mut domain_id: c_uint = 0;
+        let hr = unsafe {
+            init_coreclr(
+                exe_path.as_ptr(),
+                domain_name.as_ptr(),
+                key_ptrs.len() as c_int,
+                key_ptrs.as_ptr(),
+                val_ptrs.as_ptr(),
+                &mut host_handle,
+                &mut domain_id,
+            )
+        };
+        if hr != 0 {
+            bail!("coreclr_initialize failed with HRESULT 0x{hr:08x}");
+        }
+        crate::android_log_info(&format!(
+            "Unbound: CoreCLR initialized (domain_id={domain_id})"
+        ));
+        if is_coreclr {
+            let guard = super::CoreClrSignalGuard::capture_default();
+            let active = guard.active_count();
+            let segv_addr = guard.handler_addr(libc::SIGSEGV).unwrap_or(0);
+            let segv_mod = super::describe_symbol_module(segv_addr);
+            let _ = super::CORECLR_SIGNAL_GUARD.set(Mutex::new(guard));
+            crate::android_log_info(&format!(
+                "Unbound: armed CoreCLR signal guard (active={active}, SIGSEGV=0x{segv_addr:x} {segv_mod})"
+            ));
+        }
+
+        let asm_name = CString::new("Unbound.AndroidHost")?;
+        let type_name = CString::new("Unbound.AndroidHost.AndroidEntry")?;
+        let method_name = CString::new("RegisterCallbacks")?;
+        let mut register_ptr: *mut c_void = std::ptr::null_mut();
+        let del_hr = unsafe {
+            create_delegate(
+                host_handle,
+                domain_id,
+                asm_name.as_ptr(),
+                type_name.as_ptr(),
+                method_name.as_ptr(),
+                &mut register_ptr,
+            )
+        };
+        if del_hr != 0 || register_ptr.is_null() {
+            bail!(
+                "coreclr_create_delegate(Unbound.AndroidHost.AndroidEntry.RegisterCallbacks) failed: hr=0x{del_hr:08x}"
+            );
+        }
+        let t_del = std::time::Instant::now();
+        let register_fn: ManagedRegisterCallbacksFn = unsafe { std::mem::transmute(register_ptr) };
+        let reg_status = unsafe { register_fn() };
+        super::restore_coreclr_signals_if_preempted();
+        if reg_status != 0 {
+            bail!("Unbound.AndroidHost.AndroidEntry.RegisterCallbacks returned {reg_status}");
+        }
+        crate::android_log_info(&format!(
+            "Unbound: RegisterCallbacks completed in {}ms",
+            t_del.elapsed().as_millis()
+        ));
+        runtime_span.finish("runtime_init");
+
+        let callbacks = REGISTERED_CALLBACKS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| *g)
+            .context("Unbound.AndroidHost.RegisterCallbacks did not register host callbacks")?;
+
+        let parsed_ver = manifest
+            .unity_version
+            .parse::<unbound_compat::UnityVersion>()
+            .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
+        let measured_eac = unbound_compat::TextureCompressionRules::for_version(parsed_ver)
+            .measured_runtime_encoder;
+        super::MEASURED_RUNTIME_ENCODER.store(measured_eac, Ordering::Relaxed);
+
+        let t_cfg = std::time::Instant::now();
+        let os_str = android_operating_system_string();
+        let dev_model = android_device_model_string();
+        let builtins = super::builtin_resources_for_version(&manifest.unity_version);
+        let features = super::compat_features_for_version(&manifest.unity_version);
+        let input_axes = super::load_input_axes(&data_dir, &manifest.unity_version);
+        let cfg_bytes = super::encode_boot_config_binary(
+            &data_dir,
+            &managed_dir,
+            &facade_dir,
+            manifest,
+            &os_str,
+            &dev_model,
+            &builtins,
+            &features,
+            &input_axes,
+        );
+        crate::android_log_info(&format!(
+            "Unbound: BootConfig binary encoded ({} bytes) in {}ms",
+            cfg_bytes.len(),
+            t_cfg.elapsed().as_millis()
+        ));
+
+        let t_prep = std::time::Instant::now();
+        let prep_status =
+            unsafe { (callbacks.prepare)(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
+        super::restore_coreclr_signals_if_preempted();
+        crate::android_log_info(&format!(
+            "Unbound: AndroidEntry.PrepareDomain returned status={prep_status} in {}ms",
+            t_prep.elapsed().as_millis()
+        ));
+        if prep_status != 0 {
+            bail!("Unbound.AndroidHost.AndroidEntry.PrepareDomain returned status {prep_status}");
+        }
+
+        Ok(AndroidManagedPreboot {
+            lib,
+            host_handle,
+            domain_id,
+            shutdown_coreclr,
+            callbacks,
+        })
+    }
+
     pub struct AndroidManagedHost {
         _lib: Library,
         host_handle: *mut c_void,
@@ -3153,364 +3651,48 @@ mod android_coreclr {
             gpu: &AndroidGpuIdentity,
             screen_width: u32,
             screen_height: u32,
-            prefetched_extract: Option<std::thread::JoinHandle<Result<PathBuf>>>,
+            prefetched_managed: Option<std::thread::JoinHandle<Result<AndroidManagedPreboot>>>,
         ) -> Result<Self> {
-            let runtime_span = unbound_graphics::stage_profile::StageSpan::begin();
             prepare_thread();
             crate::jni_bridge::ensure_looper_prepared();
-            configure_android_tls_certs();
-            unsafe {
-                libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
-                // Compile hot methods containing loops directly to Tier-1 optimized code on first
-                // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
-                libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
-            }
-
-            // Preload native shared libraries (OpenSSL, PhysX, CoreCLR) while the background
-            // APK payload extraction finishes, since native `.so` files live in `native_dir`.
-            let native_dir = detect_native_lib_dir()
-                .map(|p| {
-                    let _ = NATIVE_LIB_DIR.set(p.clone());
-                    p.to_string_lossy().into_owned()
-                })
-                .unwrap_or_default();
-            let has_extracted_coreclr =
-                !native_dir.is_empty() && Path::new(&native_dir).join("libcoreclr.so").is_file();
-            let is_coreclr = if has_extracted_coreclr {
-                Path::new(&native_dir).join("libclrjit.so").is_file()
-            } else {
-                // With extractNativeLibs="false", .so files live inside the APK rather than
-                // native_dir; 64-bit Android ABIs ship CoreCLR and 32-bit ABIs ship MonoVM.
-                cfg!(target_pointer_width = "64")
-            };
-            if !is_coreclr {
-                configure_mono_explicit_null_checks();
-            }
-            preload_android_openssl(&native_dir);
-            preload_android_physx(&native_dir);
-            let native_search = if native_dir.is_empty() {
-                "/system/lib64:/vendor/lib64".to_string()
-            } else {
-                format!("{native_dir}:/system/lib64:/vendor/lib64")
-            };
-
-            let coreclr_path = if has_extracted_coreclr {
-                Path::new(&native_dir)
-                    .join("libcoreclr.so")
-                    .to_string_lossy()
-                    .into_owned()
-            } else {
-                "libcoreclr.so".to_string()
-            };
-
-            // SAFETY: Loading libcoreclr.so packaged alongside libunbound.so in the APK's native lib dir.
-            let lib = unsafe { Library::new(&coreclr_path) }
-                .with_context(|| format!("dlopen({coreclr_path}) failed"))?;
-
-            let init_coreclr: CoreClrInitializeFn = unsafe { *lib.get(b"coreclr_initialize\0")? };
-            let create_delegate: CoreClrCreateDelegateFn =
-                unsafe { *lib.get(b"coreclr_create_delegate\0")? };
-            let shutdown_coreclr: Option<CoreClrShutdownFn> = unsafe {
-                lib.get::<CoreClrShutdownFn>(b"coreclr_shutdown\0")
-                    .ok()
-                    .map(|s| *s)
-            };
-
-            let data_dir = match prefetched_extract {
+            let t_join = std::time::Instant::now();
+            let preboot = match prefetched_managed {
                 Some(handle) => match handle.join() {
                     Ok(res) => res?,
-                    Err(_) => extract_apk_payload(app, manifest)?,
+                    Err(_) => preboot_managed_host(app, manifest)?,
                 },
-                None => extract_apk_payload(app, manifest)?,
+                None => preboot_managed_host(app, manifest)?,
             };
-            let managed_dir = data_dir.join("managed");
-            let facade_dir = data_dir.join("facades");
-
-            let cache_dir = data_dir.join("cache");
-            let _ = fs::create_dir_all(&cache_dir);
-            if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
-                unsafe {
-                    libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
-                }
-            }
-
-            let corelib = managed_dir.join("System.Private.CoreLib.dll");
-            if !corelib.is_file() {
-                bail!(
-                    "managed runtime payload missing System.Private.CoreLib.dll in {}",
-                    managed_dir.display()
-                );
-            }
-
-            let mut tpa_paths: Vec<String> = Vec::new();
-            tpa_paths.push(corelib.to_string_lossy().into_owned());
-            let mut other_dlls: Vec<PathBuf> = fs::read_dir(&managed_dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension().and_then(|e| e.to_str()) == Some("dll")
-                        && p.file_name().and_then(|n| n.to_str())
-                            != Some("System.Private.CoreLib.dll")
-                })
-                .collect();
-            other_dlls.sort();
-            for p in other_dlls {
-                tpa_paths.push(p.to_string_lossy().into_owned());
-            }
-            let tpa_str = tpa_paths.join(":");
-
             crate::android_log_info(&format!(
-                "Unbound: loading {} runtime from {coreclr_path} (TPA={} DLLs, native_dir={native_dir})",
-                if is_coreclr { "CoreCLR" } else { "MonoVM" },
-                tpa_paths.len()
+                "Unbound: joined managed preboot in {}ms",
+                t_join.elapsed().as_millis()
             ));
 
-            let exe_path = CString::new(
-                managed_dir
-                    .join("Unbound.AndroidHost.dll")
-                    .to_string_lossy()
-                    .as_ref(),
-            )?;
-            let domain_name = CString::new("UnboundAndroid")?;
-            let managed_dir_str = managed_dir.to_string_lossy().into_owned();
-
-            let keys_c = [
-                CString::new("TRUSTED_PLATFORM_ASSEMBLIES")?,
-                CString::new("APP_PATHS")?,
-                CString::new("APP_NI_PATHS")?,
-                CString::new("NATIVE_DLL_SEARCH_DIRECTORIES")?,
-                CString::new("System.Globalization.Invariant")?,
-                CString::new("System.Globalization.PredefinedCulturesOnly")?,
-                // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
-                // release unused GC segments back to Android OS (`RetainVM=false`), and use
-                // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
-                // triggering Gen2 compaction storms during allocation-heavy scene loads.
-                CString::new("System.GC.Server")?,
-                CString::new("System.GC.RetainVM")?,
-                CString::new("System.GC.ConserveMemory")?,
-                CString::new("System.GC.HeapCount")?,
-            ];
-            let vals_c = [
-                CString::new(tpa_str)?,
-                CString::new(managed_dir_str.as_str())?,
-                CString::new(managed_dir_str.as_str())?,
-                CString::new(native_search)?,
-                CString::new("true")?,
-                CString::new("false")?,
-                CString::new("false")?,
-                CString::new("false")?,
-                CString::new("5")?,
-                CString::new("1")?,
-            ];
-            let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
-            let val_ptrs: Vec<*const c_char> = vals_c.iter().map(|s| s.as_ptr()).collect();
-
-            let mut host_handle: *mut c_void = std::ptr::null_mut();
-            let mut domain_id: c_uint = 0;
-            let hr = unsafe {
-                init_coreclr(
-                    exe_path.as_ptr(),
-                    domain_name.as_ptr(),
-                    key_ptrs.len() as c_int,
-                    key_ptrs.as_ptr(),
-                    val_ptrs.as_ptr(),
-                    &mut host_handle,
-                    &mut domain_id,
-                )
-            };
-            if hr != 0 {
-                bail!("coreclr_initialize failed with HRESULT 0x{hr:08x}");
-            }
-            crate::android_log_info(&format!(
-                "Unbound: CoreCLR initialized (domain_id={domain_id})"
-            ));
-            if is_coreclr {
-                let guard = super::CoreClrSignalGuard::capture_default();
-                let active = guard.active_count();
-                let segv_addr = guard.handler_addr(libc::SIGSEGV).unwrap_or(0);
-                let segv_mod = super::describe_symbol_module(segv_addr);
-                let _ = super::CORECLR_SIGNAL_GUARD.set(Mutex::new(guard));
-                crate::android_log_info(&format!(
-                    "Unbound: armed CoreCLR signal guard (active={active}, SIGSEGV=0x{segv_addr:x} {segv_mod})"
-                ));
-            }
-
-            // Use `coreclr_create_delegate` rather than `coreclr_execute_assembly`: in .NET's
-            // MonoVM Android runtime, returning from `coreclr_execute_assembly` marks the runtime
-            // as shutting down, causing subsequent `new Thread().Start()` calls to exit the caller
-            // thread via `pthread_exit`.
-            let asm_name = CString::new("Unbound.AndroidHost")?;
-            let type_name = CString::new("Unbound.AndroidHost.AndroidEntry")?;
-            let method_name = CString::new("RegisterCallbacks")?;
-            let mut register_ptr: *mut c_void = std::ptr::null_mut();
-            let del_hr = unsafe {
-                create_delegate(
-                    host_handle,
-                    domain_id,
-                    asm_name.as_ptr(),
-                    type_name.as_ptr(),
-                    method_name.as_ptr(),
-                    &mut register_ptr,
-                )
-            };
-            if del_hr != 0 || register_ptr.is_null() {
-                bail!(
-                    "coreclr_create_delegate(Unbound.AndroidHost.AndroidEntry.RegisterCallbacks) failed: hr=0x{del_hr:08x}"
-                );
-            }
-            let t_del = std::time::Instant::now();
-            let register_fn: ManagedRegisterCallbacksFn =
-                unsafe { std::mem::transmute(register_ptr) };
-            let reg_status = unsafe { register_fn() };
-            super::restore_coreclr_signals_if_preempted();
-            if reg_status != 0 {
-                bail!("Unbound.AndroidHost.AndroidEntry.RegisterCallbacks returned {reg_status}");
-            }
-            crate::android_log_info(&format!(
-                "Unbound: RegisterCallbacks completed in {}ms",
-                t_del.elapsed().as_millis()
-            ));
-            runtime_span.finish("runtime_init");
-
-            let callbacks = REGISTERED_CALLBACKS
-                .get()
-                .and_then(|m| m.lock().ok())
-                .and_then(|g| *g)
-                .context("Unbound.AndroidHost.Main did not register host callbacks")?;
-            let init_fn = callbacks.init;
-            let tick_fn = callbacks.tick;
-            let deliver_message_fn = callbacks.deliver_message;
-            let shutdown_fn = callbacks.shutdown;
-
-            let first_scene = manifest
-                .scenes
-                .first()
-                .map(|s| s.unity_path.clone())
-                .unwrap_or_default();
-
-            let parsed_ver = manifest
-                .unity_version
-                .parse::<unbound_compat::UnityVersion>()
-                .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
-            let measured_eac = unbound_compat::TextureCompressionRules::for_version(parsed_ver)
-                .measured_runtime_encoder;
-            super::MEASURED_RUNTIME_ENCODER.store(measured_eac, Ordering::Relaxed);
             set_android_display_size(screen_width.max(1) as i32, screen_height.max(1) as i32);
-            let cfg = BootConfigJson {
-                data_dir: data_dir.to_string_lossy().into_owned(),
-                managed_dir: managed_dir.to_string_lossy().into_owned(),
-                facade_dir: facade_dir.to_string_lossy().into_owned(),
-                product_name: &manifest.product_name,
-                company_name: &manifest.company_name,
-                package_name: &manifest.package_name,
-                version_name: &manifest.version_name,
-                unity_version: &manifest.unity_version,
-                graphics_device: gpu.device_type,
-                graphics_device_name: &gpu.name,
-                graphics_device_vendor: &gpu.vendor,
-                graphics_device_version: &gpu.version,
-                graphics_device_vendor_id: gpu.vendor_id,
-                graphics_device_id: gpu.device_id,
-                graphics_device_memory_mb: gpu.memory_mb,
-                operating_system: android_operating_system_string(),
-                device_model: android_device_model_string(),
-                first_scene,
-                screen_width: screen_width.max(1) as i32,
-                screen_height: screen_height.max(1) as i32,
-                build_scenes: manifest
-                    .scenes
-                    .iter()
-                    .map(|s| BootSceneJson {
-                        path: &s.unity_path,
-                        pack_path: &s.pack_path,
-                    })
-                    .collect(),
-                assemblies: manifest
-                    .game_assemblies
-                    .iter()
-                    .map(|a| BootAssemblyJson {
-                        name: &a.name,
-                        dll: data_dir.join(&a.pack_path).to_string_lossy().into_owned(),
-                        plugin_guid: a.plugin_guid.as_deref(),
-                        scripts: a
-                            .scripts
-                            .iter()
-                            .map(|sc| BootScriptJson {
-                                file_name: &sc.file_name,
-                                class_name: sc.class_name.as_deref(),
-                                guid: &sc.guid,
-                                namespace: sc.namespace.as_deref(),
-                                execution_order: sc.execution_order,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-                preloaded_assets: manifest
-                    .preloaded_assets
-                    .iter()
-                    .map(|p| BootPreloadedAssetJson {
-                        guid: &p.guid,
-                        file_id: p.file_id,
-                    })
-                    .collect(),
-                tags: &manifest.tags,
-                layers: &manifest.layers,
-                sorting_layers: manifest
-                    .sorting_layers
-                    .iter()
-                    .map(|l| BootSortingLayerJson {
-                        name: &l.name,
-                        id: l.id,
-                        locked: l.locked,
-                    })
-                    .collect(),
-                fixed_delta_time: manifest.fixed_delta_time,
-                maximum_delta_time: manifest.maximum_delta_time,
-                time_scale: manifest.time_scale,
-                color_space: manifest.color_space,
-                transparency_sort_mode: manifest.transparency_sort_mode,
-                transparency_sort_axis: manifest.transparency_sort_axis,
-                tier_use_hdr: manifest.tier_use_hdr,
-                builtins: super::builtin_resources_for_version(&manifest.unity_version),
-                features: super::compat_features_for_version(&manifest.unity_version),
-                input_axes: super::load_input_axes(&data_dir, &manifest.unity_version),
-                shader_guids: manifest
-                    .asset_index
-                    .iter()
-                    .filter_map(|e| {
-                        e.shader_name
-                            .as_ref()
-                            .map(|name| (e.guid.to_ascii_lowercase(), name.clone()))
-                    })
-                    .collect(),
-                shader_headers: &manifest.shader_headers,
+            let start_bytes =
+                super::encode_start_player_config_binary(gpu, screen_width, screen_height);
+            super::restore_coreclr_signals_if_preempted();
+            let t_start = std::time::Instant::now();
+            let status = unsafe {
+                (preboot.callbacks.start)(start_bytes.as_ptr(), start_bytes.len() as i32)
             };
-            let t_cfg = std::time::Instant::now();
-            let cfg_bytes = serde_json::to_vec(&cfg)?;
-            crate::android_log_info(&format!(
-                "Unbound: BootConfigJson serialized ({} bytes) in {}ms",
-                cfg_bytes.len(),
-                t_cfg.elapsed().as_millis()
-            ));
-            let t_init = std::time::Instant::now();
-            let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
             super::restore_coreclr_signals_if_preempted();
             crate::android_log_info(&format!(
-                "Unbound: AndroidEntry.Initialize returned status={status} in {}ms",
-                t_init.elapsed().as_millis()
+                "Unbound: AndroidEntry.StartPlayer returned status={status} in {}ms",
+                t_start.elapsed().as_millis()
             ));
             if status != 0 {
-                bail!("Unbound.AndroidHost.AndroidEntry.Initialize returned status {status}");
+                bail!("Unbound.AndroidHost.AndroidEntry.StartPlayer returned status {status}");
             }
 
             Ok(Self {
-                _lib: lib,
-                host_handle,
-                domain_id,
-                shutdown_coreclr,
-                tick_fn,
-                deliver_message_fn,
-                shutdown_fn,
+                _lib: preboot.lib,
+                host_handle: preboot.host_handle,
+                domain_id: preboot.domain_id,
+                shutdown_coreclr: preboot.shutdown_coreclr,
+                tick_fn: preboot.callbacks.tick,
+                deliver_message_fn: preboot.callbacks.deliver_message,
+                shutdown_fn: preboot.callbacks.shutdown,
             })
         }
 
@@ -3546,9 +3728,9 @@ mod android_coreclr {
 }
 
 #[cfg(target_os = "android")]
-pub use android_coreclr::AndroidManagedHost;
+pub(crate) use android_coreclr::spawn_managed_preboot;
 #[cfg(target_os = "android")]
-pub(crate) use android_coreclr::spawn_payload_extract;
+pub use android_coreclr::{AndroidManagedHost, AndroidManagedPreboot};
 
 #[cfg(test)]
 mod tests {
@@ -4854,5 +5036,130 @@ InputManager:
         assert_eq!(rc_decl, 0);
         let decl: serde_json::Value = serde_json::from_str(&decl_str).unwrap();
         assert!(decl.get("found").is_some());
+    }
+
+    #[test]
+    fn binary_boot_config_and_start_player_wire_encoding() {
+        use crate::asset_pack::{
+            PackedAssemblyEntry, PackedPluginScript, PackedPreloadedAsset,
+            PackedRuntimeInitializer, PackedSceneEntry, PackedScriptEntry, PackedSortingLayer,
+        };
+        let mut manifest = AndroidPackManifest {
+            format_version: 3,
+            build_id: "b1".into(),
+            product_name: "TestApp".into(),
+            company_name: "TestCo".into(),
+            package_name: "com.test.app".into(),
+            version_name: "1.2.3".into(),
+            unity_version: "6000.0.71f1".into(),
+            scenes: vec![PackedSceneEntry {
+                build_index: 0,
+                unity_path: "Assets/Main.unity".into(),
+                pack_path: "scenes/0.unity".into(),
+            }],
+            game_assemblies: vec![PackedAssemblyEntry {
+                name: "TestPlugin".into(),
+                pack_path: "game/TestPlugin.dll".into(),
+                plugin_guid: Some("0123456789abcdef0123456789abcdef".into()),
+                scripts: vec![PackedScriptEntry {
+                    file_name: "Foo".into(),
+                    class_name: Some("Foo".into()),
+                    guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    namespace: Some("Game.Core".into()),
+                    execution_order: -50,
+                }],
+                identity_name: Some("TestPlugin".into()),
+                identity_version: Some("2.0.0.0".into()),
+                is_reference_assembly: false,
+                has_prebaked_plugin_scripts: true,
+                plugin_scripts: vec![PackedPluginScript {
+                    file_id: 11500042,
+                    type_full_name: "Game.Core.PluginMono".into(),
+                    is_script_class: true,
+                    is_plugin_asset: true,
+                    is_nested: false,
+                }],
+            }],
+            preloaded_assets: vec![PackedPreloadedAsset {
+                guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                file_id: 11400000,
+            }],
+            tags: vec!["Untagged".into()],
+            layers: vec!["Default".into()],
+            sorting_layers: vec![PackedSortingLayer {
+                name: "Default".into(),
+                id: 0,
+                locked: false,
+            }],
+            has_runtime_initializer_manifest: true,
+            runtime_initializers: vec![PackedRuntimeInitializer {
+                assembly_name: "TestPlugin".into(),
+                type_full_name: "Game.Core.Bootstrap".into(),
+                method_name: "Init".into(),
+            }],
+            ..AndroidPackManifest::default()
+        };
+        manifest
+            .shader_headers
+            .insert("Custom/Unlit".into(), "Shader \"Custom/Unlit\" {}".into());
+
+        let builtins = serde_json::json!({
+            "extra": {
+                "10754": { "class": 21, "name": "Sprites-Default", "path": "Sprites-Default.mat" }
+            }
+        });
+        let axes = vec![BootInputAxisJson {
+            name: "Horizontal".into(),
+            negative: "left".into(),
+            positive: "right".into(),
+            alt_negative: "a".into(),
+            alt_positive: "d".into(),
+            gravity: 3.0,
+            dead: 0.001,
+            sensitivity: 3.0,
+            snap: true,
+            invert: false,
+            kind: 0,
+            axis: 0,
+            joy_num: 0,
+        }];
+        let bytes = encode_boot_config_binary(
+            std::path::Path::new("/data/unbound"),
+            std::path::Path::new("/data/unbound/managed"),
+            std::path::Path::new("/data/unbound/facades"),
+            &manifest,
+            "Android OS 15",
+            "TestDevice",
+            &builtins,
+            &["ImplicitUguiReferences"],
+            &axes,
+        );
+        assert_eq!(&bytes[..4], BOOT_CONFIG_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            BOOT_CONFIG_VERSION
+        );
+        // Verify pre-baked runtime initializer & plugin script names made it into the binary stream.
+        let as_lossy = String::from_utf8_lossy(&bytes);
+        assert!(as_lossy.contains("Game.Core.PluginMono"));
+        assert!(as_lossy.contains("Game.Core.Bootstrap"));
+        assert!(as_lossy.contains("Sprites-Default"));
+
+        let gpu = AndroidGpuIdentity {
+            device_type: "Vulkan",
+            name: "TestGPU".into(),
+            vendor: "Qualcomm".into(),
+            version: "1.3".into(),
+            vendor_id: 0x5143,
+            device_id: 42,
+            memory_mb: 2048,
+        };
+        let start_bytes = encode_start_player_config_binary(&gpu, 1080, 2400);
+        assert_eq!(&start_bytes[..4], START_PLAYER_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(start_bytes[4..8].try_into().unwrap()),
+            START_PLAYER_VERSION
+        );
+        assert!(String::from_utf8_lossy(&start_bytes).contains("TestGPU"));
     }
 }

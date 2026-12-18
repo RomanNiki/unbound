@@ -43,6 +43,14 @@ namespace Unbound.Runtime
         internal string ResponseFile;
         /// <summary>The defines of the response file, for an assembly definition's assembly (null without one).</summary>
         internal string[] ResponseFileDefines;
+        /// <summary>Pre-baked assembly identity and plugin script table populated by mobile builds
+        /// so cold boot skips PE re-reads and eager <c>Assembly.GetTypes()</c> reflection scans.</summary>
+        internal bool HasPrebakedIdentity;
+        internal string IdentityName;
+        internal string IdentityVersion;
+        internal bool PrebakedIsReferenceAssembly;
+        internal bool HasPrebakedPluginScripts;
+        internal List<(long FileId, string TypeFullName, bool IsScriptClass, bool IsPluginAsset, bool IsNested)> PrebakedPluginScripts;
     }
 
     /// <summary>
@@ -444,6 +452,11 @@ namespace Unbound.Runtime
         /// <summary>The classes a plugin DLL has script sub-assets for, by the DLL's GUID.</summary>
         static readonly Dictionary<string, List<(long FileId, Type Class)>> s_PluginScriptAssets = new Dictionary<string, List<(long, Type)>>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<Type, (string Guid, long FileId)> s_PluginScriptLocations = new Dictionary<Type, (string, long)>();
+        static readonly Dictionary<string, (Assembly Assembly, GameAssembly Info, string ClassName, string Namespace, string FileName)> s_PendingSourceScriptsByGuid = new Dictionary<string, (Assembly, GameAssembly, string, string, string)>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<Assembly, GameAssembly> s_PendingSourceAssemblies = new Dictionary<Assembly, GameAssembly>();
+        static readonly Dictionary<string, (Assembly Assembly, GameAssembly Info)> s_PendingPluginByGuid = new Dictionary<string, (Assembly, GameAssembly)>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<Assembly, List<(string Guid, GameAssembly Info)>> s_PendingPluginByAssembly = new Dictionary<Assembly, List<(string, GameAssembly)>>();
+        static readonly Dictionary<(string Guid, long FileId), (Assembly Assembly, string TypeFullName, bool IsNested)> s_PrebakedPluginTypes = new Dictionary<(string, long), (Assembly, string, bool)>();
         static int s_Generation;
         static string s_AllAssembliesContentHash = "";
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_AssemblyContentHashes = new();
@@ -811,6 +824,7 @@ namespace Unbound.Runtime
 
         internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
         {
+            var swLoad = ProjectInfo.IsAndroidPlayer ? System.Diagnostics.Stopwatch.StartNew() : null;
             var adaptedDir = ProjectInfo.UnboundPath("AdaptedAssemblies");
             var effectiveFilterKey = AdaptedManifest.EffectiveFilterKey();
             bool canReusePool = s_LastLoadResolved != null
@@ -828,13 +842,15 @@ namespace Unbound.Runtime
             if (s_FacadeContext == null)
             {
                 s_FacadeContext = new FacadeLoadContext(facadeDir);
-                LoadModuleFacades(facadeDir);
+                if (!ProjectInfo.IsAndroidPlayer)
+                    LoadModuleFacades(facadeDir);
             }
             else if (!string.IsNullOrEmpty(facadeDir))
             {
                 s_FacadeContext.SetFacadeDir(facadeDir);
             }
             s_Context = null;
+            long msFacades = swLoad?.ElapsedMilliseconds ?? 0;
 
             bool useManifest = !ProjectInfo.IsAndroidPlayer && !string.IsNullOrEmpty(adaptedDir);
             var manifest = useManifest
@@ -877,6 +893,13 @@ namespace Unbound.Runtime
                 {
                     identity = ParseManifestIdentity(diskEntry);
                     isReference = diskEntry.IsReference;
+                }
+                else if (a.HasPrebakedIdentity)
+                {
+                    identity = ParsePrebakedIdentity(a);
+                    isReference = a.PrebakedIsReferenceAssembly
+                        && IsRuntimeProvidedReferenceAssemblyByName(identity?.Name ?? a.Name, s_FacadeContext);
+                    if (manifest != null && hasStat) manifest.Dirty = true;
                 }
                 else
                 {
@@ -957,13 +980,20 @@ namespace Unbound.Runtime
             s_PluginScripts.Clear();
             s_PluginScriptAssets.Clear();
             s_PluginScriptLocations.Clear();
+            s_PendingSourceScriptsByGuid.Clear();
+            s_PendingSourceAssemblies.Clear();
+            s_PendingPluginByGuid.Clear();
+            s_PendingPluginByAssembly.Clear();
+            s_PrebakedPluginTypes.Clear();
             s_LegacyScripts.Clear();
             s_GuidByScript.Clear();
             TypeResolver.ClearCache();
             SerializationRules.ClearCache();
             ScriptMessages.ClearCache();
             Physics2DWorld.ClearCaches();
+            long msIdentity = swLoad?.ElapsedMilliseconds ?? 0;
             var contentEntries = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            bool lazyScriptIndexing = ProjectInfo.IsAndroidPlayer;
             foreach (var a in assemblies)
             {
                 if (skippedReferences.Contains(a)) continue;
@@ -996,8 +1026,12 @@ namespace Unbound.Runtime
                         contentEntries[identityName] = fallback;
                     }
                 }
-                IndexScripts(assembly, a);
+                if (lazyScriptIndexing)
+                    RegisterLazyScripts(assembly, a);
+                else
+                    IndexScripts(assembly, a);
             }
+            long msAssemblies = swLoad?.ElapsedMilliseconds ?? 0;
             var resolvedByPath = new Dictionary<string, ResolvedAssemblyCache>(currentResolved.Count, StringComparer.Ordinal);
             foreach (var res in currentResolved.Values)
                 if (!string.IsNullOrEmpty(res.FullPath)) resolvedByPath[res.FullPath] = res;
@@ -1011,6 +1045,20 @@ namespace Unbound.Runtime
                 UpdateAndSaveManifest(manifest, adaptedDir, layoutHash, assemblies, currentResolved);
             }
             ApplyExecutionOrders();
+            if (swLoad != null)
+            {
+                long msDone = swLoad.ElapsedMilliseconds;
+                Native.Log(0, $"Unbound: GameDomain.Load count={s_Assemblies.Count} facades={msFacades}ms id={msIdentity - msFacades}ms load={msAssemblies - msIdentity}ms orders={msDone - msAssemblies}ms total={msDone}ms");
+            }
+        }
+
+        static AssemblyName ParsePrebakedIdentity(GameAssembly a)
+        {
+            if (string.IsNullOrEmpty(a.IdentityName)) return null;
+            var name = new AssemblyName(a.IdentityName);
+            if (!string.IsNullOrEmpty(a.IdentityVersion) && Version.TryParse(a.IdentityVersion, out var v))
+                name.Version = v;
+            return name;
         }
 
         static AssemblyName ParseManifestIdentity(AdaptedManifestEntry entry)
@@ -1296,6 +1344,11 @@ namespace Unbound.Runtime
         {
             if (a == null || !PeImage.IsReferenceAssembly(a.Dll)) return false;
             var identityName = knownIdentity?.Name ?? GameLoadContext.IdentityName(a);
+            return IsRuntimeProvidedReferenceAssemblyByName(identityName, facades);
+        }
+
+        static bool IsRuntimeProvidedReferenceAssemblyByName(string identityName, FacadeLoadContext facades)
+        {
             if (string.IsNullOrEmpty(identityName)) return false;
             if (facades != null && facades.Handles(identityName)) return true;
             if (!string.IsNullOrEmpty(FrameworkDir))
@@ -1331,6 +1384,11 @@ namespace Unbound.Runtime
             s_PluginScripts.Clear();
             s_PluginScriptAssets.Clear();
             s_PluginScriptLocations.Clear();
+            s_PendingSourceScriptsByGuid.Clear();
+            s_PendingSourceAssemblies.Clear();
+            s_PendingPluginByGuid.Clear();
+            s_PendingPluginByAssembly.Clear();
+            s_PrebakedPluginTypes.Clear();
             s_LegacyScripts.Clear();
             s_GuidByScript.Clear();
             TypeResolver.ClearCache();
@@ -1532,6 +1590,91 @@ namespace Unbound.Runtime
             }
         }
 
+        static void RegisterLazyScripts(Assembly assembly, GameAssembly info)
+        {
+            if (info.PluginGuid != null)
+            {
+                var guid = info.PluginGuid.ToLowerInvariant();
+                s_PendingPluginByGuid[guid] = (assembly, info);
+                if (!s_PendingPluginByAssembly.TryGetValue(assembly, out var list))
+                    s_PendingPluginByAssembly[assembly] = list = new List<(string, GameAssembly)>(1);
+                list.Add((guid, info));
+                if (info.HasPrebakedPluginScripts && info.PrebakedPluginScripts != null)
+                {
+                    for (int i = 0; i < info.PrebakedPluginScripts.Count; i++)
+                    {
+                        var ps = info.PrebakedPluginScripts[i];
+                        if (!ps.IsScriptClass || string.IsNullOrEmpty(ps.TypeFullName)) continue;
+                        var key = (guid, ps.FileId);
+                        if (ps.IsNested && s_PrebakedPluginTypes.TryGetValue(key, out var existing) && !existing.IsNested)
+                            continue;
+                        s_PrebakedPluginTypes[key] = (assembly, ps.TypeFullName, ps.IsNested);
+                    }
+                }
+                return;
+            }
+            if (info.Scripts == null || info.Scripts.Count == 0)
+                return;
+            s_PendingSourceAssemblies[assembly] = info;
+            for (int i = 0; i < info.Scripts.Count; i++)
+            {
+                var (className, guid, ns, fileName) = info.Scripts[i];
+                if (!string.IsNullOrEmpty(guid))
+                    s_PendingSourceScriptsByGuid[guid] = (assembly, info, className, ns, fileName);
+            }
+        }
+
+        static void MaterializePendingSourceAssembly(Assembly assembly)
+        {
+            if (assembly == null || !s_PendingSourceAssemblies.Remove(assembly, out var info))
+                return;
+            IndexScripts(assembly, info);
+        }
+
+        static void MaterializePendingPluginAssembly(string normalizedGuid)
+        {
+            if (string.IsNullOrEmpty(normalizedGuid) || !s_PendingPluginByGuid.Remove(normalizedGuid, out var entry))
+                return;
+            IndexScripts(entry.Assembly, entry.Info);
+        }
+
+        static void MaterializePendingPluginAssembliesFor(Assembly assembly)
+        {
+            if (assembly == null || !s_PendingPluginByAssembly.Remove(assembly, out var entries))
+                return;
+            for (int i = 0; i < entries.Count; i++)
+                MaterializePendingPluginAssembly(entries[i].Guid);
+        }
+
+        static Type ResolvePendingSourceScript(string guid)
+        {
+            if (!s_PendingSourceScriptsByGuid.TryGetValue(guid, out var pending))
+                return null;
+            if (!string.IsNullOrEmpty(pending.ClassName))
+            {
+                string fullName = string.IsNullOrEmpty(pending.Namespace)
+                    ? pending.ClassName
+                    : pending.Namespace + "." + pending.ClassName;
+                try
+                {
+                    var direct = pending.Assembly.GetType(fullName, throwOnError: false, ignoreCase: false);
+                    if (direct != null && !direct.IsNested && !direct.IsGenericTypeDefinition)
+                    {
+                        s_ScriptsByGuid[guid] = direct;
+                        if (string.Equals(pending.FileName, direct.Name, StringComparison.Ordinal))
+                            s_GuidByScript[direct] = guid;
+                        return direct;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Fall through to full assembly script indexing.
+                }
+            }
+            MaterializePendingSourceAssembly(pending.Assembly);
+            return s_ScriptsByGuid.TryGetValue(guid, out var resolved) ? resolved : null;
+        }
+
         static void IndexScripts(Assembly assembly, GameAssembly info)
         {
             if (info.PluginGuid == null && (info.Scripts == null || info.Scripts.Count == 0))
@@ -1646,16 +1789,38 @@ namespace Unbound.Runtime
 
         /// <summary>The classes a loaded plugin DLL has script sub-assets for, with their file IDs;
         /// null for a DLL the game domain did not load.</summary>
-        internal static IReadOnlyList<(long FileId, Type Class)> PluginScriptAssets(string pluginGuid) =>
-            pluginGuid != null && s_PluginScriptAssets.TryGetValue(pluginGuid, out var assets) ? assets : null;
+        internal static IReadOnlyList<(long FileId, Type Class)> PluginScriptAssets(string pluginGuid)
+        {
+            if (pluginGuid == null) return null;
+            if (s_PluginScriptAssets.TryGetValue(pluginGuid, out var assets)) return assets;
+            var norm = pluginGuid.ToLowerInvariant();
+            if (s_PendingPluginByGuid.ContainsKey(norm))
+            {
+                MaterializePendingPluginAssembly(norm);
+                return s_PluginScriptAssets.TryGetValue(norm, out assets) ? assets : null;
+            }
+            return null;
+        }
 
         /// <summary>The plugin DLL and file ID of a class's script sub-asset, when a plugin declares it.</summary>
         internal static bool TryGetPluginScriptLocation(Type type, out string guid, out long fileId)
         {
-            if (type != null && s_PluginScriptLocations.TryGetValue(type, out var location))
+            if (type != null)
             {
-                (guid, fileId) = location;
-                return true;
+                if (s_PluginScriptLocations.TryGetValue(type, out var location))
+                {
+                    (guid, fileId) = location;
+                    return true;
+                }
+                if (s_PendingPluginByAssembly.ContainsKey(type.Assembly))
+                {
+                    MaterializePendingPluginAssembliesFor(type.Assembly);
+                    if (s_PluginScriptLocations.TryGetValue(type, out location))
+                    {
+                        (guid, fileId) = location;
+                        return true;
+                    }
+                }
             }
             guid = null;
             fileId = 0;
@@ -1788,9 +1953,37 @@ namespace Unbound.Runtime
         internal static Type ResolveScript(string guid, long fileId)
         {
             if (guid == null) return null;
-            if (fileId == 11500000 && s_ScriptsByGuid.TryGetValue(guid, out var type)) return type;
-            if (s_PluginScripts.TryGetValue((guid.ToLowerInvariant(), fileId), out type)) return type;
+            if (fileId == 11500000)
+            {
+                if (s_ScriptsByGuid.TryGetValue(guid, out var srcType)) return srcType;
+                if (ResolvePendingSourceScript(guid) is { } lazySrc) return lazySrc;
+            }
+            var normGuid = guid.ToLowerInvariant();
+            if (s_PluginScripts.TryGetValue((normGuid, fileId), out var type)) return type;
+            if (s_PrebakedPluginTypes.TryGetValue((normGuid, fileId), out var prebaked))
+            {
+                try
+                {
+                    var direct = prebaked.Assembly.GetType(prebaked.TypeFullName, throwOnError: false, ignoreCase: false);
+                    if (direct != null && IsScriptClass(direct))
+                    {
+                        s_PluginScripts[(normGuid, fileId)] = direct;
+                        return direct;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Base type unavailable; leave uncached.
+                }
+            }
+            if (s_PendingPluginByGuid.TryGetValue(normGuid, out var pendingPlugin)
+                && !pendingPlugin.Info.HasPrebakedPluginScripts)
+            {
+                MaterializePendingPluginAssembly(normGuid);
+                if (s_PluginScripts.TryGetValue((normGuid, fileId), out type)) return type;
+            }
             if (s_ScriptsByGuid.TryGetValue(guid, out type)) return type;
+            if (fileId != 11500000 && ResolvePendingSourceScript(guid) is { } lazyAny) return lazyAny;
             return ResolveLegacy(guid, fileId) ?? EngineScripts.Resolve(guid, fileId);
         }
 
@@ -1850,12 +2043,24 @@ namespace Unbound.Runtime
             Lifecycle.RefreshRegistrations();
         }
 
-        internal static string GuidOfScript(Type type) => s_GuidByScript.TryGetValue(type, out var guid) ? guid : null;
+        internal static string GuidOfScript(Type type)
+        {
+            if (type == null) return null;
+            if (s_GuidByScript.TryGetValue(type, out var guid)) return guid;
+            if (s_PendingSourceAssemblies.ContainsKey(type.Assembly))
+            {
+                MaterializePendingSourceAssembly(type.Assembly);
+                return s_GuidByScript.TryGetValue(type, out guid) ? guid : null;
+            }
+            return null;
+        }
 
         /// <summary>Every script file standing for <paramref name="type"/> (a class of several
         /// files of its name has one each), lowercase GUIDs.</summary>
         internal static List<string> ScriptGuidsOf(Type type)
         {
+            if (type != null && s_PendingSourceAssemblies.ContainsKey(type.Assembly))
+                MaterializePendingSourceAssembly(type.Assembly);
             var guids = new List<string>();
             foreach (var (guid, scripted) in s_ScriptsByGuid)
                 if (scripted == type) guids.Add(guid.ToLowerInvariant());
@@ -1878,9 +2083,21 @@ namespace Unbound.Runtime
 
         internal static long PluginScriptFileId(string ns, string name)
         {
-            var text = "s\0\0\0" + (ns ?? "") + name;
-            var hash = Md4.Hash(Encoding.UTF8.GetBytes(text));
-            return BitConverter.ToInt32(hash, 0);
+            string nsPart = ns ?? "";
+            string namePart = name ?? "";
+            int maxBytes = 4 + Encoding.UTF8.GetMaxByteCount(nsPart.Length + namePart.Length);
+            byte[] rented = null;
+            Span<byte> buf = maxBytes <= 256 ? stackalloc byte[maxBytes] : (rented = new byte[maxBytes]);
+            buf[0] = (byte)'s';
+            buf[1] = 0;
+            buf[2] = 0;
+            buf[3] = 0;
+            int n1 = Encoding.UTF8.GetBytes(nsPart, buf.Slice(4));
+            int n2 = Encoding.UTF8.GetBytes(namePart, buf.Slice(4 + n1));
+            Span<byte> hash = stackalloc byte[16];
+            Md4.HashInto(buf.Slice(0, 4 + n1 + n2), hash);
+            _ = rented;
+            return System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(hash);
         }
 
         /// <summary>Permanent non-collectible context holding Unity's module facades, generated
@@ -1888,6 +2105,7 @@ namespace Unbound.Runtime
         internal sealed class FacadeLoadContext : AssemblyLoadContext
         {
             string m_FacadeDir;
+            HashSet<string> m_FacadeNames;
             static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
             /// <summary>Framework assemblies .NET ships only as a thin compatibility facade: the game
             /// gets Mono's full one, which is what it was compiled against.</summary>
@@ -1895,17 +2113,32 @@ namespace Unbound.Runtime
 
             internal FacadeLoadContext(string facadeDir) : base("Unbound.Facades", isCollectible: false)
             {
-                m_FacadeDir = facadeDir;
+                SetFacadeDir(facadeDir);
                 Resolving += ResolveFrameworkAssembly;
             }
 
-            internal void SetFacadeDir(string facadeDir) => m_FacadeDir = facadeDir;
+            internal void SetFacadeDir(string facadeDir)
+            {
+                m_FacadeDir = facadeDir;
+                if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
+                {
+                    var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var file in Directory.EnumerateFiles(facadeDir, "*.dll"))
+                        names.Add(Path.GetFileNameWithoutExtension(file));
+                    m_FacadeNames = names;
+                }
+                else
+                {
+                    m_FacadeNames = null;
+                }
+            }
 
             internal bool Handles(string name)
             {
                 if (string.IsNullOrEmpty(name)) return false;
                 if (GeneratedAssemblies.ContainsKey(name)) return true;
-                if (m_FacadeDir != null && File.Exists(Path.Combine(m_FacadeDir, name + ".dll"))) return true;
+                if (m_FacadeNames != null && m_FacadeNames.Contains(name)) return true;
+                if (m_FacadeDir != null && m_FacadeNames == null && File.Exists(Path.Combine(m_FacadeDir, name + ".dll"))) return true;
                 if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir)
                     && File.Exists(Path.Combine(FrameworkDir, name + ".dll"))) return true;
                 return false;
@@ -2165,9 +2398,10 @@ namespace Unbound.Runtime
                 if (ProjectInfo.IsAndroidPlayer && ImageFilter == null)
                 {
                     Assembly direct;
+                    bool noPdb = string.IsNullOrEmpty(game.Pdb);
                     try
                     {
-                        direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb);
+                        direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb, pdbPreResolved: noPdb, out _);
                     }
                     catch (Exception ex) when (ex is BadImageFormatException or FileLoadException)
                     {
@@ -2176,7 +2410,7 @@ namespace Unbound.Runtime
                         if (ReferenceEquals(portable, raw)) throw;
                         using var ms = new MemoryStream(portable, writable: false);
                         direct = LoadFromStreamWithPdb(this, ms, Path.GetFullPath(game.Dll), game.Pdb,
-                            pdbPreResolved: false, out _);
+                            pdbPreResolved: noPdb, out _);
                     }
                     if (ShownFileOf(game, game.Dll) is string shownDirect) Show(direct, shownDirect);
                     return direct;
@@ -2557,52 +2791,64 @@ namespace Unbound.Runtime
     /// <summary>MD4 (RFC 1320), which Unity uses for script file ids of DLL classes.</summary>
     internal static class Md4
     {
+        static readonly int[] s_Shift1 = { 3, 7, 11, 19 };
+        static readonly int[] s_Shift2 = { 3, 5, 9, 13 };
+        static readonly int[] s_Order2 = { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
+        static readonly int[] s_Shift3 = { 3, 9, 11, 15 };
+        static readonly int[] s_Order3 = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
+
         internal static byte[] Hash(byte[] input)
+        {
+            var result = new byte[16];
+            HashInto(input, result);
+            return result;
+        }
+
+        internal static void HashInto(ReadOnlySpan<byte> input, Span<byte> output)
         {
             uint a = 0x67452301, b = 0xefcdab89, c = 0x98badcfe, d = 0x10325476;
             long bitLength = (long)input.Length * 8;
             int paddedLength = ((input.Length + 8) / 64 + 1) * 64;
-            var message = new byte[paddedLength];
-            Array.Copy(input, message, input.Length);
+            byte[] rented = null;
+            Span<byte> message = paddedLength <= 512
+                ? stackalloc byte[paddedLength]
+                : (rented = new byte[paddedLength]);
+            message.Clear();
+            input.CopyTo(message);
             message[input.Length] = 0x80;
             for (int i = 0; i < 8; i++) message[paddedLength - 8 + i] = (byte)(bitLength >> (8 * i));
-            var x = new uint[16];
+            Span<uint> x = stackalloc uint[16];
             for (int block = 0; block < paddedLength; block += 64)
             {
-                for (int i = 0; i < 16; i++) x[i] = BitConverter.ToUInt32(message, block + i * 4);
+                for (int i = 0; i < 16; i++)
+                    x[i] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(message.Slice(block + i * 4, 4));
                 uint aa = a, bb = b, cc = c, dd = d;
                 static uint F(uint x1, uint y, uint z) => (x1 & y) | (~x1 & z);
                 static uint G(uint x1, uint y, uint z) => (x1 & y) | (x1 & z) | (y & z);
                 static uint H(uint x1, uint y, uint z) => x1 ^ y ^ z;
                 static uint Rot(uint v, int s) => (v << s) | (v >> (32 - s));
-                int[] s1 = { 3, 7, 11, 19 };
                 for (int i = 0; i < 16; i++)
                 {
                     uint t = a + F(b, c, d) + x[i];
-                    a = d; d = c; c = b; b = Rot(t, s1[i % 4]);
+                    a = d; d = c; c = b; b = Rot(t, s_Shift1[i & 3]);
                 }
-                int[] s2 = { 3, 5, 9, 13 };
-                int[] order2 = { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 };
                 for (int i = 0; i < 16; i++)
                 {
-                    uint t = a + G(b, c, d) + x[order2[i]] + 0x5a827999;
-                    a = d; d = c; c = b; b = Rot(t, s2[i % 4]);
+                    uint t = a + G(b, c, d) + x[s_Order2[i]] + 0x5a827999;
+                    a = d; d = c; c = b; b = Rot(t, s_Shift2[i & 3]);
                 }
-                int[] s3 = { 3, 9, 11, 15 };
-                int[] order3 = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
                 for (int i = 0; i < 16; i++)
                 {
-                    uint t = a + H(b, c, d) + x[order3[i]] + 0x6ed9eba1;
-                    a = d; d = c; c = b; b = Rot(t, s3[i % 4]);
+                    uint t = a + H(b, c, d) + x[s_Order3[i]] + 0x6ed9eba1;
+                    a = d; d = c; c = b; b = Rot(t, s_Shift3[i & 3]);
                 }
                 a += aa; b += bb; c += cc; d += dd;
             }
-            var result = new byte[16];
-            BitConverter.GetBytes(a).CopyTo(result, 0);
-            BitConverter.GetBytes(b).CopyTo(result, 4);
-            BitConverter.GetBytes(c).CopyTo(result, 8);
-            BitConverter.GetBytes(d).CopyTo(result, 12);
-            return result;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(output.Slice(0, 4), a);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(output.Slice(4, 4), b);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(output.Slice(8, 4), c);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(output.Slice(12, 4), d);
+            _ = rented;
         }
     }
 }

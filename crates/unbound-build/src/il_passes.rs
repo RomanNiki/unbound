@@ -9,7 +9,45 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Pre-baked plugin script metadata discovered from ECMA-335 metadata at build time.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePluginScriptMetadata {
+    pub file_id: i64,
+    pub type_full_name: String,
+    #[serde(default)]
+    pub is_script_class: bool,
+    #[serde(default)]
+    pub is_plugin_asset: bool,
+    #[serde(default)]
+    pub is_nested: bool,
+}
+
+/// Pre-baked per-assembly identity and plugin script table discovered at build time.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileAssemblyBootMetadata {
+    #[serde(default)]
+    pub identity_name: String,
+    #[serde(default)]
+    pub identity_version: String,
+    #[serde(default)]
+    pub is_reference_assembly: bool,
+    #[serde(default)]
+    pub plugin_scripts: Vec<MobilePluginScriptMetadata>,
+}
+
+/// Pre-baked `[RuntimeInitializeOnLoadMethod]` candidate discovered from ECMA-335 metadata.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileRuntimeInitMethodMetadata {
+    pub assembly_file_name: String,
+    pub type_full_name: String,
+    pub method_name: String,
+}
 
 /// Summary returned by `Unbound.Host`'s `rewrite-mobile-assemblies` pass pipeline.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -20,6 +58,12 @@ pub struct MobileIlRewriteReport {
     pub passes_executed: Vec<String>,
     #[serde(default)]
     pub engine_math_dll: Option<String>,
+    #[serde(default)]
+    pub has_boot_metadata: bool,
+    #[serde(default)]
+    pub assembly_metadata: BTreeMap<String, MobileAssemblyBootMetadata>,
+    #[serde(default)]
+    pub runtime_init_methods: Vec<MobileRuntimeInitMethodMetadata>,
 }
 
 /// Expected ordered list of all 11 Cecil IL passes executed on mobile assemblies.

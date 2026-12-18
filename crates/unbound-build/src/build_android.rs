@@ -532,6 +532,31 @@ struct PackManifest {
     tier_use_hdr: [bool; 3],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shader_headers: BTreeMap<String, String>,
+    /// True when `runtime_initializers` was pre-baked at build time from ECMA-335 metadata so
+    /// Android can skip full-domain reflection scanning on cold boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_runtime_initializer_manifest: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runtime_initializers: Vec<PackedRuntimeInitializer>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedRuntimeInitializer {
+    assembly_name: String,
+    type_full_name: String,
+    method_name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedPluginScript {
+    file_id: i64,
+    type_full_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_script_class: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_plugin_asset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_nested: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -614,6 +639,16 @@ struct PackedAssembly {
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_guid: Option<String>,
     scripts: Vec<PackedScript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_reference_assembly: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_prebaked_plugin_scripts: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugin_scripts: Vec<PackedPluginScript>,
 }
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -861,63 +896,124 @@ pub(crate) fn build_android_with_runtime(
 
     // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR)
     //    and pack UnityEngine module facades.
-    let (game_assemblies, managed_facades) = if args.skip_scripts {
-        (Vec::new(), Vec::new())
-    } else {
-        let (mut assemblies, facades, facade_cache_dir, plugin_dll_names) =
-            compile_android_scripts_and_facades(
-                &project,
-                args.release,
-                &args.extra_scripting_defines,
-                &unbound_assets.join("game"),
-                &unbound_assets.join("facades"),
-                &mut managed_runtime,
-            )?;
-        if let Ok(rt) = managed_runtime.get_or_init() {
-            let mut search_dirs = vec![
-                unbound_assets.join("facades"),
-                unbound_assets.join("managed"),
-            ];
-            if let Some(ref fdir) = facade_cache_dir {
-                search_dirs.push(fdir.clone());
-            }
-            let report = crate::il_passes::rewrite_mobile_assemblies(
-                rt,
-                "Android",
-                &unbound_assets.join("game"),
-                facade_cache_dir.as_deref(),
-                &project.version.to_string(),
-                &search_dirs,
-                &plugin_dll_names,
-            )?;
-            if let Some(engine_math_file) = report.engine_math_dll {
-                let name = engine_math_file.trim_end_matches(".dll").to_string();
-                if !assemblies.iter().any(|a| a.name == name) {
-                    assemblies.push(PackedAssembly {
-                        name,
-                        pack_path: format!("game/{engine_math_file}"),
-                        plugin_guid: None,
-                        scripts: Vec::new(),
-                    });
+    let (game_assemblies, managed_facades, has_runtime_initializer_manifest, runtime_initializers) =
+        if args.skip_scripts {
+            (Vec::new(), Vec::new(), true, Vec::new())
+        } else {
+            let (mut assemblies, facades, facade_cache_dir, plugin_dll_names) =
+                compile_android_scripts_and_facades(
+                    &project,
+                    args.release,
+                    &args.extra_scripting_defines,
+                    &unbound_assets.join("game"),
+                    &unbound_assets.join("facades"),
+                    &mut managed_runtime,
+                )?;
+            let mut has_boot_meta = false;
+            let mut packed_runtime_inits = Vec::new();
+            if let Ok(rt) = managed_runtime.get_or_init() {
+                let mut search_dirs = vec![
+                    unbound_assets.join("facades"),
+                    unbound_assets.join("managed"),
+                ];
+                if let Some(ref fdir) = facade_cache_dir {
+                    search_dirs.push(fdir.clone());
+                }
+                let report = crate::il_passes::rewrite_mobile_assemblies(
+                    rt,
+                    "Android",
+                    &unbound_assets.join("game"),
+                    facade_cache_dir.as_deref(),
+                    &project.version.to_string(),
+                    &search_dirs,
+                    &plugin_dll_names,
+                )?;
+                if let Some(engine_math_file) = report.engine_math_dll {
+                    let name = engine_math_file.trim_end_matches(".dll").to_string();
+                    if !assemblies.iter().any(|a| a.name == name) {
+                        assemblies.push(PackedAssembly {
+                            name,
+                            pack_path: format!("game/{engine_math_file}"),
+                            plugin_guid: None,
+                            scripts: Vec::new(),
+                            identity_name: None,
+                            identity_version: None,
+                            is_reference_assembly: false,
+                            has_prebaked_plugin_scripts: false,
+                            plugin_scripts: Vec::new(),
+                        });
+                    }
+                }
+                if report.has_boot_metadata {
+                    has_boot_meta = true;
+                    let mut meta_by_lower: std::collections::HashMap<
+                        String,
+                        &crate::il_passes::MobileAssemblyBootMetadata,
+                    > = std::collections::HashMap::with_capacity(report.assembly_metadata.len());
+                    for (fname, meta) in &report.assembly_metadata {
+                        meta_by_lower.insert(fname.to_ascii_lowercase(), meta);
+                    }
+                    for asm in &mut assemblies {
+                        let fname = Path::new(&asm.pack_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if let Some(meta) = meta_by_lower.get(&fname.to_ascii_lowercase()) {
+                            if !meta.identity_name.is_empty() {
+                                asm.identity_name = Some(meta.identity_name.clone());
+                            }
+                            if !meta.identity_version.is_empty() {
+                                asm.identity_version = Some(meta.identity_version.clone());
+                            }
+                            asm.is_reference_assembly = meta.is_reference_assembly;
+                            if asm.plugin_guid.is_some() {
+                                asm.has_prebaked_plugin_scripts = true;
+                                asm.plugin_scripts = meta
+                                    .plugin_scripts
+                                    .iter()
+                                    .map(|ps| PackedPluginScript {
+                                        file_id: ps.file_id,
+                                        type_full_name: ps.type_full_name.clone(),
+                                        is_script_class: ps.is_script_class,
+                                        is_plugin_asset: ps.is_plugin_asset,
+                                        is_nested: ps.is_nested,
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                    for init in &report.runtime_init_methods {
+                        let asm_name = meta_by_lower
+                            .get(&init.assembly_file_name.to_ascii_lowercase())
+                            .filter(|m| !m.identity_name.is_empty())
+                            .map(|m| m.identity_name.clone())
+                            .unwrap_or_else(|| {
+                                init.assembly_file_name.trim_end_matches(".dll").to_string()
+                            });
+                        packed_runtime_inits.push(PackedRuntimeInitializer {
+                            assembly_name: asm_name,
+                            type_full_name: init.type_full_name.clone(),
+                            method_name: init.method_name.clone(),
+                        });
+                    }
                 }
             }
-        }
-        if abis.iter().any(|a| a.uses_coreclr()) {
-            let single_abi_machine = match abis.as_slice() {
-                [AndroidAbi::Arm64V8a] => Some(0xAA64),
-                [AndroidAbi::X86_64] => Some(0x8664),
-                _ => None,
-            };
-            let normalized_dlls =
-                normalize_staged_game_dlls(&unbound_assets.join("game"), single_abi_machine)?;
-            if normalized_dlls > 0 {
-                eprintln!(
-                    "unbound build android: normalized PE headers on {normalized_dlls} IL-only game/plugin assembly(ies) for 64-bit CoreCLR"
-                );
+            if abis.iter().any(|a| a.uses_coreclr()) {
+                let single_abi_machine = match abis.as_slice() {
+                    [AndroidAbi::Arm64V8a] => Some(0xAA64),
+                    [AndroidAbi::X86_64] => Some(0x8664),
+                    _ => None,
+                };
+                let normalized_dlls =
+                    normalize_staged_game_dlls(&unbound_assets.join("game"), single_abi_machine)?;
+                if normalized_dlls > 0 {
+                    eprintln!(
+                        "unbound build android: normalized PE headers on {normalized_dlls} IL-only game/plugin assembly(ies) for 64-bit CoreCLR"
+                    );
+                }
             }
-        }
-        (assemblies, facades)
-    };
+            (assemblies, facades, has_boot_meta, packed_runtime_inits)
+        };
 
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
     //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
@@ -1058,7 +1154,7 @@ pub(crate) fn build_android_with_runtime(
             .unwrap_or(0)
     );
     let manifest = PackManifest {
-        format_version: 2,
+        format_version: 3,
         build_id,
         product_name: product_name.clone(),
         company_name: company_name.clone(),
@@ -1114,10 +1210,12 @@ pub(crate) fn build_android_with_runtime(
                 .hdr,
         ],
         shader_headers,
+        has_runtime_initializer_manifest,
+        runtime_initializers,
     };
     fs::write(
         unbound_assets.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
+        serde_json::to_vec(&manifest)?,
     )?;
 
     // 5. Stage base resources (`strings.xml`) and Java compatibility layer (`com.unity3d.player.*`
@@ -2646,6 +2744,11 @@ fn compile_android_scripts_and_facades(
                         pack_path: format!("game/{file_name}"),
                         plugin_guid: None,
                         scripts,
+                        identity_name: None,
+                        identity_version: None,
+                        is_reference_assembly: false,
+                        has_prebaked_plugin_scripts: false,
+                        plugin_scripts: Vec::new(),
                     });
                 }
             }
@@ -2698,6 +2801,11 @@ fn compile_android_scripts_and_facades(
                 pack_path: format!("game/{name_str}"),
                 plugin_guid,
                 scripts: Vec::new(),
+                identity_name: None,
+                identity_version: None,
+                is_reference_assembly: false,
+                has_prebaked_plugin_scripts: false,
+                plugin_scripts: Vec::new(),
             });
         }
     }

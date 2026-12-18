@@ -136,7 +136,7 @@ pub(crate) fn android_log_error(msg: &str) {
 mod app_loop {
     use crate::asset_pack::{AndroidPackManifest, load_android_manifest};
     use crate::jni_bridge;
-    use crate::managed_host::AndroidManagedHost;
+    use crate::managed_host::{AndroidManagedHost, AndroidManagedPreboot};
     use crate::plugins;
     use crate::unified_render::AndroidUnifiedRenderer;
     use std::sync::Arc;
@@ -152,7 +152,8 @@ mod app_loop {
     struct UnboundAndroidApp {
         android_app: AndroidApp,
         manifest: AndroidPackManifest,
-        prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+        prefetched_managed: Option<std::thread::JoinHandle<anyhow::Result<AndroidManagedPreboot>>>,
+        prefetched_audio: Option<std::thread::JoinHandle<()>>,
         prefetched_shaders: Option<std::thread::JoinHandle<()>>,
         window: Option<Arc<Window>>,
         renderer: Option<AndroidUnifiedRenderer>,
@@ -171,13 +172,17 @@ mod app_loop {
         fn new(
             android_app: AndroidApp,
             manifest: AndroidPackManifest,
-            prefetched_extract: Option<std::thread::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+            prefetched_managed: Option<
+                std::thread::JoinHandle<anyhow::Result<AndroidManagedPreboot>>,
+            >,
+            prefetched_audio: Option<std::thread::JoinHandle<()>>,
             prefetched_shaders: Option<std::thread::JoinHandle<()>>,
         ) -> Self {
             Self {
                 android_app,
                 manifest,
-                prefetched_extract,
+                prefetched_managed,
+                prefetched_audio,
                 prefetched_shaders,
                 window: None,
                 renderer: None,
@@ -286,7 +291,11 @@ mod app_loop {
                     }
                     if !self.managed_attempted && !self.manifest.managed_assemblies.is_empty() {
                         self.managed_attempted = true;
-                        crate::audio::init_device();
+                        if let Some(audio_handle) = self.prefetched_audio.take() {
+                            let _ = audio_handle.join();
+                        } else {
+                            crate::audio::init_device();
+                        }
                         let (w, h) = renderer.surface_size();
                         match AndroidManagedHost::start(
                             &self.android_app,
@@ -294,7 +303,7 @@ mod app_loop {
                             renderer.gpu_identity(),
                             w,
                             h,
-                            self.prefetched_extract.take(),
+                            self.prefetched_managed.take(),
                         ) {
                             Ok(host) => {
                                 crate::android_log_info("Unbound: managed runtime booted");
@@ -568,8 +577,10 @@ mod app_loop {
             manifest.native_plugins.len(),
         ));
 
-        let prefetched_extract = (!manifest.managed_assemblies.is_empty())
-            .then(|| crate::managed_host::spawn_payload_extract(app.clone(), manifest.clone()));
+        let prefetched_managed = (!manifest.managed_assemblies.is_empty())
+            .then(|| crate::managed_host::spawn_managed_preboot(app.clone(), manifest.clone()));
+        let prefetched_audio = (!manifest.managed_assemblies.is_empty())
+            .then(|| std::thread::spawn(crate::audio::init_device));
         let prefetched_shaders = (!crate::unified_render::precompiled_shaders_loaded())
             .then(|| crate::unified_render::spawn_precompiled_shader_load(app.clone()));
         let app_clone = app.clone();
@@ -583,8 +594,13 @@ mod app_loop {
             }
         };
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut handler =
-            UnboundAndroidApp::new(app_clone, manifest, prefetched_extract, prefetched_shaders);
+        let mut handler = UnboundAndroidApp::new(
+            app_clone,
+            manifest,
+            prefetched_managed,
+            prefetched_audio,
+            prefetched_shaders,
+        );
         if let Err(err) = event_loop.run_app(&mut handler) {
             crate::android_log_error(&format!("Unbound: Android event loop error: {err}"));
         }

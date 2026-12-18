@@ -71,6 +71,12 @@ pub struct AndroidPackManifest {
     /// Compact ShaderLab pass/queue headers keyed by declared shader name (matching iOS `resources.json`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shader_headers: BTreeMap<String, String>,
+    /// True when `runtime_initializers` was pre-baked at build time from ECMA-335 metadata.
+    #[serde(default)]
+    pub has_runtime_initializer_manifest: bool,
+    /// Pre-baked `[RuntimeInitializeOnLoadMethod]` candidates across staged game/plugin DLLs.
+    #[serde(default)]
+    pub runtime_initializers: Vec<PackedRuntimeInitializer>,
 }
 
 fn default_fixed_delta_time() -> f32 {
@@ -168,6 +174,25 @@ pub struct PackedSceneEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedRuntimeInitializer {
+    pub assembly_name: String,
+    pub type_full_name: String,
+    pub method_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedPluginScript {
+    pub file_id: i64,
+    pub type_full_name: String,
+    #[serde(default)]
+    pub is_script_class: bool,
+    #[serde(default)]
+    pub is_plugin_asset: bool,
+    #[serde(default)]
+    pub is_nested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackedAssemblyEntry {
     pub name: String,
     pub pack_path: String,
@@ -175,6 +200,16 @@ pub struct PackedAssemblyEntry {
     pub plugin_guid: Option<String>,
     #[serde(default)]
     pub scripts: Vec<PackedScriptEntry>,
+    #[serde(default)]
+    pub identity_name: Option<String>,
+    #[serde(default)]
+    pub identity_version: Option<String>,
+    #[serde(default)]
+    pub is_reference_assembly: bool,
+    #[serde(default)]
+    pub has_prebaked_plugin_scripts: bool,
+    #[serde(default)]
+    pub plugin_scripts: Vec<PackedPluginScript>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,7 +227,7 @@ pub struct PackedScriptEntry {
 impl Default for AndroidPackManifest {
     fn default() -> Self {
         Self {
-            format_version: 2,
+            format_version: 3,
             build_id: String::new(),
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
@@ -223,6 +258,8 @@ impl Default for AndroidPackManifest {
             transparency_sort_axis: default_transparency_sort_axis(),
             tier_use_hdr: [false; 3],
             shader_headers: BTreeMap::new(),
+            has_runtime_initializer_manifest: false,
+            runtime_initializers: Vec::new(),
         }
     }
 }
@@ -306,6 +343,41 @@ pub fn extract_android_asset_to_file(
     Ok(true)
 }
 
+/// Fast direct extraction for initial bulk payload unpacking where `.build_stamp` is written last
+/// to provide whole-payload atomicity. Assumes parent directories were pre-created and avoids
+/// per-file `.tmp` + `rename` metadata syscalls.
+#[cfg(target_os = "android")]
+pub fn extract_android_asset_direct(
+    app: &winit::platform::android::activity::AndroidApp,
+    asset_path: &str,
+    dst: &Path,
+) -> anyhow::Result<bool> {
+    use std::ffi::CString;
+    let Ok(c_path) = CString::new(asset_path) else {
+        return Ok(false);
+    };
+    let Some(mut asset) = app.asset_manager().open(&c_path) else {
+        return Ok(false);
+    };
+    let len = asset.length();
+    if len <= 4 * 1024 * 1024
+        && let Ok(slice) = asset.buffer()
+    {
+        std::fs::write(dst, slice)?;
+        return Ok(true);
+    }
+    let mut out = std::fs::File::create(dst)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut asset, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut out, &buf[..n])?;
+    }
+    Ok(true)
+}
+
 /// Loads `assets/unbound/manifest.json` from the APK, falling back to defaults if absent.
 #[cfg(target_os = "android")]
 pub fn load_android_manifest(
@@ -356,6 +428,17 @@ mod tests {
                     namespace: None,
                     execution_order: -100,
                 }],
+                identity_name: Some("Assembly-CSharp".into()),
+                identity_version: Some("0.0.0.0".into()),
+                is_reference_assembly: false,
+                has_prebaked_plugin_scripts: false,
+                plugin_scripts: Vec::new(),
+            }],
+            has_runtime_initializer_manifest: true,
+            runtime_initializers: vec![PackedRuntimeInitializer {
+                assembly_name: "Assembly-CSharp".into(),
+                type_full_name: "Spinner".into(),
+                method_name: "Init".into(),
             }],
             native_plugins: vec!["libcustom.so".into()],
             preloaded_assets: vec![PackedPreloadedAsset {

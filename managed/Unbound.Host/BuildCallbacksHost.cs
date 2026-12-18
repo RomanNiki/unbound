@@ -172,11 +172,38 @@ internal sealed class RewriteMobileAssembliesRequest
     public List<string> PluginDllNames { get; set; } = new();
 }
 
+internal sealed class MobilePluginScriptMetadata
+{
+    public long FileId { get; set; }
+    public string TypeFullName { get; set; } = "";
+    public bool IsScriptClass { get; set; }
+    public bool IsPluginAsset { get; set; }
+    public bool IsNested { get; set; }
+}
+
+internal sealed class MobileAssemblyBootMetadata
+{
+    public string IdentityName { get; set; } = "";
+    public string IdentityVersion { get; set; } = "";
+    public bool IsReferenceAssembly { get; set; }
+    public List<MobilePluginScriptMetadata> PluginScripts { get; set; } = new();
+}
+
+internal sealed class MobileRuntimeInitMethodMetadata
+{
+    public string AssemblyFileName { get; set; } = "";
+    public string TypeFullName { get; set; } = "";
+    public string MethodName { get; set; } = "";
+}
+
 internal sealed class RewriteMobileAssembliesResponse
 {
     public int Rewritten { get; set; }
     public List<string> PassesExecuted { get; set; } = new();
     public string? EngineMathDll { get; set; }
+    public bool HasBootMetadata { get; set; }
+    public Dictionary<string, MobileAssemblyBootMetadata> AssemblyMetadata { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<MobileRuntimeInitMethodMetadata> RuntimeInitMethods { get; set; } = new();
 }
 
 public static class BuildCallbacksHost
@@ -731,6 +758,8 @@ public static class BuildCallbacksHost
                 File.WriteAllBytes(engineMathPath, WideFloats.EngineMathImage());
                 response.EngineMathDll = engineMathFileName;
             }
+
+            ScanMobileBootMetadata(request.Directory, pluginSet, response);
         }
         finally
         {
@@ -740,6 +769,326 @@ public static class BuildCallbacksHost
 
         response.Rewritten = rewritten;
         return response;
+    }
+
+    static void ScanMobileBootMetadata(
+        string directory,
+        HashSet<string> pluginSet,
+        RewriteMobileAssembliesResponse response)
+    {
+        var unityObjectTypes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "UnityEngine.Object",
+            "UnityEngine.Component",
+            "UnityEngine.Behaviour",
+            "UnityEngine.MonoBehaviour",
+            "UnityEngine.ScriptableObject",
+            "UnityEngine.StateMachineBehaviour",
+        };
+        var pluginAssetTypes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "UnityEngine.MonoBehaviour",
+            "UnityEngine.ScriptableObject",
+            "UnityEngine.StateMachineBehaviour",
+        };
+        var runtimeInitAttrTypes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "UnityEngine.RuntimeInitializeOnLoadMethodAttribute",
+        };
+
+        // Seed all engine-defined UnityEngine.Object / MonoBehaviour / ScriptableObject /
+        // RuntimeInitializeOnLoadMethodAttribute subclasses directly from our UnityEngine assembly
+        // so cross-assembly inheritance (e.g. RenderPipelineAsset, TileBase, VolumeComponent) is
+        // resolved completely without hardcoding class names.
+        foreach (var t in GameDomain.SafeTypes(typeof(UnityEngine.Object).Assembly))
+        {
+            if (t == null || string.IsNullOrEmpty(t.FullName)) continue;
+            if (typeof(UnityEngine.Object).IsAssignableFrom(t))
+                unityObjectTypes.Add(t.FullName);
+            if (typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(t)
+                || typeof(UnityEngine.ScriptableObject).IsAssignableFrom(t))
+                pluginAssetTypes.Add(t.FullName);
+            if (typeof(UnityEngine.RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(t))
+                runtimeInitAttrTypes.Add(t.FullName);
+        }
+
+        var dllFiles = Directory.EnumerateFiles(directory, "*.dll", SearchOption.TopDirectoryOnly)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var parsedTypes = new List<(
+            string FileName,
+            string ClrFullName,
+            string Namespace,
+            string SimpleName,
+            string? BaseClrFullName,
+            bool IsAbstract,
+            bool IsInterface,
+            bool IsNested,
+            bool IsGenericDef,
+            bool FromPlugin)>();
+
+        foreach (string dllPath in dllFiles)
+        {
+            string fileName = Path.GetFileName(dllPath);
+            bool fromPlugin = pluginSet.Contains(fileName);
+            try
+            {
+                using var fs = File.OpenRead(dllPath);
+                using var pe = new PEReader(fs);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                var meta = new MobileAssemblyBootMetadata();
+                if (reader.IsAssembly)
+                {
+                    var asmDef = reader.GetAssemblyDefinition();
+                    meta.IdentityName = reader.GetString(asmDef.Name);
+                    meta.IdentityVersion = asmDef.Version?.ToString() ?? "";
+                    foreach (var attrHandle in asmDef.GetCustomAttributes())
+                    {
+                        GetCustomAttributeNameAndNamespace(reader, attrHandle, out string? ans, out string? aname);
+                        if (ans == "System.Runtime.CompilerServices" && aname == "ReferenceAssemblyAttribute")
+                        {
+                            meta.IsReferenceAssembly = true;
+                            break;
+                        }
+                    }
+                }
+                else
+                {
+                    meta.IdentityName = Path.GetFileNameWithoutExtension(fileName);
+                }
+                response.AssemblyMetadata[fileName] = meta;
+
+                foreach (var handle in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(handle);
+                    string simpleName = reader.GetString(td.Name);
+                    if (simpleName == "<Module>") continue;
+                    string clrFullName = GetClrFullTypeName(reader, handle);
+                    if (string.IsNullOrEmpty(clrFullName)) continue;
+                    string? baseClr = td.BaseType.IsNil ? null : ResolveClrBaseTypeName(reader, td.BaseType);
+                    bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0;
+                    bool isInterface = (td.Attributes & TypeAttributes.Interface) != 0;
+                    bool isNested = !td.GetDeclaringType().IsNil;
+                    bool isGenericDef = HasAnyGenericParameters(reader, handle);
+                    string ns = reader.GetString(td.Namespace);
+                    parsedTypes.Add((fileName, clrFullName, ns, simpleName, baseClr, isAbstract, isInterface, isNested, isGenericDef, fromPlugin));
+                }
+            }
+            catch
+            {
+                // Skip non-CLI or unreadable DLLs; runtime falls back dynamically if needed.
+            }
+        }
+
+        // Fixed-point inheritance closure across all staged assemblies.
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (int i = 0; i < parsedTypes.Count; i++)
+            {
+                var item = parsedTypes[i];
+                if (string.IsNullOrEmpty(item.BaseClrFullName)) continue;
+                if (unityObjectTypes.Contains(item.BaseClrFullName) && unityObjectTypes.Add(item.ClrFullName))
+                    changed = true;
+                if (pluginAssetTypes.Contains(item.BaseClrFullName) && pluginAssetTypes.Add(item.ClrFullName))
+                    changed = true;
+                if (runtimeInitAttrTypes.Contains(item.BaseClrFullName) && runtimeInitAttrTypes.Add(item.ClrFullName))
+                    changed = true;
+            }
+        }
+
+        // Populate pre-baked plugin script entries.
+        for (int i = 0; i < parsedTypes.Count; i++)
+        {
+            var item = parsedTypes[i];
+            if (!item.FromPlugin) continue;
+            bool isAsset = pluginAssetTypes.Contains(item.ClrFullName);
+            bool isScript = !item.IsAbstract && !item.IsInterface && !item.IsGenericDef
+                && unityObjectTypes.Contains(item.ClrFullName);
+            if (!isAsset && !isScript) continue;
+            if (!response.AssemblyMetadata.TryGetValue(item.FileName, out var meta)) continue;
+            long fileId = GameDomain.PluginScriptFileId(item.IsNested ? "" : item.Namespace, item.SimpleName);
+            meta.PluginScripts.Add(new MobilePluginScriptMetadata
+            {
+                FileId = fileId,
+                TypeFullName = item.ClrFullName,
+                IsScriptClass = isScript,
+                IsPluginAsset = isAsset,
+                IsNested = item.IsNested,
+            });
+        }
+
+        // Pass 2: collect all static parameterless non-generic methods carrying
+        // [RuntimeInitializeOnLoadMethod] (or any subclass of it).
+        foreach (string dllPath in dllFiles)
+        {
+            string fileName = Path.GetFileName(dllPath);
+            if (response.AssemblyMetadata.TryGetValue(fileName, out var asmMeta) && asmMeta.IsReferenceAssembly)
+                continue;
+            try
+            {
+                using var fs = File.OpenRead(dllPath);
+                using var pe = new PEReader(fs);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                foreach (var th in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(th);
+                    if ((td.Attributes & TypeAttributes.Interface) != 0) continue;
+                    string rawName = reader.GetString(td.Name);
+                    if (rawName == "<Module>") continue;
+                    string? baseClr = td.BaseType.IsNil ? null : ResolveClrBaseTypeName(reader, td.BaseType);
+                    if (baseClr is "System.Enum" or "System.MulticastDelegate" or "System.Delegate")
+                        continue;
+                    if (HasAnyGenericParameters(reader, th)) continue;
+
+                    string? cachedTypeFullName = null;
+                    foreach (var mh in td.GetMethods())
+                    {
+                        var md = reader.GetMethodDefinition(mh);
+                        var attrs = md.Attributes;
+                        if ((attrs & MethodAttributes.Static) == 0) continue;
+                        if ((attrs & (MethodAttributes.Abstract | MethodAttributes.SpecialName)) != 0) continue;
+                        if (md.GetGenericParameters().Count > 0) continue;
+                        var customAttrs = md.GetCustomAttributes();
+                        if (customAttrs.Count == 0) continue;
+
+                        bool hasRuntimeInit = false;
+                        foreach (var cah in customAttrs)
+                        {
+                            string? attrFull = GetCustomAttributeClrFullName(reader, cah);
+                            if (attrFull != null && runtimeInitAttrTypes.Contains(attrFull))
+                            {
+                                hasRuntimeInit = true;
+                                break;
+                            }
+                        }
+                        if (!hasRuntimeInit) continue;
+                        if (!IsParameterlessMethodSignature(reader, md.Signature)) continue;
+
+                        cachedTypeFullName ??= GetClrFullTypeName(reader, th);
+                        response.RuntimeInitMethods.Add(new MobileRuntimeInitMethodMetadata
+                        {
+                            AssemblyFileName = fileName,
+                            TypeFullName = cachedTypeFullName,
+                            MethodName = reader.GetString(md.Name),
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // Skip unreadable DLLs; runtime falls back cleanly if needed.
+            }
+        }
+
+        response.HasBootMetadata = true;
+    }
+
+    static bool HasAnyGenericParameters(MetadataReader reader, TypeDefinitionHandle handle)
+    {
+        var current = handle;
+        while (!current.IsNil)
+        {
+            var td = reader.GetTypeDefinition(current);
+            if (td.GetGenericParameters().Count > 0)
+                return true;
+            current = td.GetDeclaringType();
+        }
+        return false;
+    }
+
+    static bool IsParameterlessMethodSignature(MetadataReader reader, BlobHandle sigHandle)
+    {
+        try
+        {
+            var blob = reader.GetBlobReader(sigHandle);
+            if (blob.RemainingBytes < 2) return false;
+            byte header = blob.ReadByte();
+            // Generic method signature (0x10) prefixes a compressed generic parameter count.
+            if ((header & 0x10) != 0)
+                _ = blob.ReadCompressedInteger();
+            int paramCount = blob.ReadCompressedInteger();
+            return paramCount == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static string GetClrFullTypeName(MetadataReader reader, TypeDefinitionHandle handle)
+    {
+        var td = reader.GetTypeDefinition(handle);
+        string name = reader.GetString(td.Name);
+        var declaring = td.GetDeclaringType();
+        if (!declaring.IsNil)
+            return $"{GetClrFullTypeName(reader, declaring)}+{name}";
+        string ns = reader.GetString(td.Namespace);
+        return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+    }
+
+    static string GetClrFullTypeRefName(MetadataReader reader, TypeReferenceHandle handle)
+    {
+        var tr = reader.GetTypeReference(handle);
+        string name = reader.GetString(tr.Name);
+        if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            return $"{GetClrFullTypeRefName(reader, (TypeReferenceHandle)tr.ResolutionScope)}+{name}";
+        string ns = reader.GetString(tr.Namespace);
+        return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+    }
+
+    static string? ResolveClrBaseTypeName(MetadataReader reader, EntityHandle baseType)
+    {
+        if (baseType.Kind == HandleKind.TypeReference)
+            return GetClrFullTypeRefName(reader, (TypeReferenceHandle)baseType);
+        if (baseType.Kind == HandleKind.TypeDefinition)
+            return GetClrFullTypeName(reader, (TypeDefinitionHandle)baseType);
+        if (baseType.Kind == HandleKind.TypeSpecification)
+        {
+            try
+            {
+                var ts = reader.GetTypeSpecification((TypeSpecificationHandle)baseType);
+                var blob = reader.GetBlobReader(ts.Signature);
+                if (blob.RemainingBytes < 3) return null;
+                if (blob.ReadSignatureTypeCode() != SignatureTypeCode.GenericTypeInstance)
+                    return null;
+                byte kind = blob.ReadByte();
+                if (kind != 0x12 && kind != 0x11)
+                    return null;
+                var genericDef = blob.ReadTypeHandle();
+                if (genericDef.Kind == HandleKind.TypeReference || genericDef.Kind == HandleKind.TypeDefinition)
+                    return ResolveClrBaseTypeName(reader, genericDef);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    static string? GetCustomAttributeClrFullName(MetadataReader reader, CustomAttributeHandle handle)
+    {
+        var ctor = reader.GetCustomAttribute(handle).Constructor;
+        if (ctor.Kind == HandleKind.MemberReference)
+        {
+            var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
+            if (parent.Kind == HandleKind.TypeReference)
+                return GetClrFullTypeRefName(reader, (TypeReferenceHandle)parent);
+            if (parent.Kind == HandleKind.TypeDefinition)
+                return GetClrFullTypeName(reader, (TypeDefinitionHandle)parent);
+        }
+        else if (ctor.Kind == HandleKind.MethodDefinition)
+        {
+            var decl = reader.GetMethodDefinition((MethodDefinitionHandle)ctor).GetDeclaringType();
+            if (!decl.IsNil)
+                return GetClrFullTypeName(reader, decl);
+        }
+        return null;
     }
 
     static bool ReferencesAssembly(byte[] image, string targetAssemblyName)

@@ -1794,6 +1794,87 @@ namespace Unbound.Runtime
             s_CachedAssemblyCount = assemblyCount;
         }
 
+        /// <summary>Seeds `[RuntimeInitializeOnLoadMethod]` methods from a build-time pre-baked
+        /// candidate manifest without scanning every type/method across all loaded assemblies.
+        /// Preserves exact `GameDomain.Assemblies()` ordering and attribute reflection semantics;
+        /// if new assemblies are loaded later (`assemblies.Count != s_CachedAssemblyCount`),
+        /// <see cref="GetOrCollect"/> automatically falls back to the full dynamic scan.</summary>
+        internal static void SeedFromPrebakedManifest(
+            IReadOnlyList<(string AssemblyName, string TypeFullName, string MethodName)> candidates)
+        {
+            var assemblies = GameDomain.Assemblies();
+            int gen = GameDomain.Generation;
+            int count = assemblies.Count;
+            var byLoadType = new Dictionary<RuntimeInitializeLoadType, List<MethodInfo>>();
+            if (candidates != null && candidates.Count > 0 && count > 0)
+            {
+                var byAsmName = new Dictionary<string, List<(string TypeFullName, string MethodName)>>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var c = candidates[i];
+                    if (string.IsNullOrEmpty(c.AssemblyName) || string.IsNullOrEmpty(c.TypeFullName) || string.IsNullOrEmpty(c.MethodName))
+                        continue;
+                    if (!byAsmName.TryGetValue(c.AssemblyName, out var list))
+                        byAsmName[c.AssemblyName] = list = new List<(string, string)>();
+                    list.Add((c.TypeFullName, c.MethodName));
+                }
+
+                var seenMethods = new HashSet<MethodInfo>();
+                for (int ai = 0; ai < assemblies.Count; ai++)
+                {
+                    var assembly = assemblies[ai];
+                    var asmName = assembly?.GetName().Name;
+                    if (string.IsNullOrEmpty(asmName) || !byAsmName.TryGetValue(asmName, out var entries))
+                        continue;
+                    for (int ei = 0; ei < entries.Count; ei++)
+                    {
+                        var (typeFullName, methodName) = entries[ei];
+                        Type type;
+                        try { type = assembly.GetType(typeFullName, throwOnError: false, ignoreCase: false); }
+                        catch (Exception) { continue; }
+                        if (type == null || type.IsInterface || type.IsEnum || typeof(MulticastDelegate).IsAssignableFrom(type))
+                            continue;
+                        MethodInfo[] methods;
+                        try
+                        {
+                            methods = type.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                        }
+                        catch (Exception)
+                        {
+                            continue;
+                        }
+                        for (int mi = 0; mi < methods.Length; mi++)
+                        {
+                            var method = methods[mi];
+                            if (!string.Equals(method.Name, methodName, StringComparison.Ordinal))
+                                continue;
+                            if (method.IsAbstract || method.IsSpecialName)
+                                continue;
+                            try
+                            {
+                                if (method.ContainsGenericParameters || method.GetParameters().Length != 0)
+                                    continue;
+                            }
+                            catch (Exception)
+                            {
+                                continue;
+                            }
+                            if (!seenMethods.Add(method))
+                                continue;
+                            RuntimeInitializeOnLoadMethodAttribute attribute;
+                            try { attribute = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>(); }
+                            catch (Exception) { continue; }
+                            if (attribute == null) continue;
+                            if (!byLoadType.TryGetValue(attribute.loadType, out var list))
+                                byLoadType[attribute.loadType] = list = new List<MethodInfo>();
+                            list.Add(method);
+                        }
+                    }
+                }
+            }
+            SeedFromDomainScan(gen, count, byLoadType);
+        }
+
         internal static void ClearDomainCaches()
         {
             s_CachedGeneration = -1;
