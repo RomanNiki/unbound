@@ -802,6 +802,7 @@ namespace UnityEngine
             w.Vector3("m_Pivot", m_Pivot);
             w.Vector3("m_Flip", m_Flip);
             w.Bool("m_EnableGPUInstancing", m_EnableGPUInstancing);
+            w.Bool("m_ApplyActiveColorSpace", m_ApplyActiveColorSpace);
             w.Bool("m_AllowRoll", m_AllowRoll);
             w.Bool("m_FreeformStretching", m_FreeformStretching);
             w.Bool("m_RotateWithStretchDirection", m_RotateWithStretchDirection);
@@ -843,6 +844,7 @@ namespace UnityEngine
             m_Flip = body.Vector3("m_Flip");
             m_MaskInteraction = (SpriteMaskInteraction)body.Int("m_MaskInteraction");
             m_EnableGPUInstancing = body.Bool("m_EnableGPUInstancing", true);
+            m_ApplyActiveColorSpace = body.Bool("m_ApplyActiveColorSpace", true);
             m_AllowRoll = body.Bool("m_AllowRoll", true);
             m_FreeformStretching = body.Bool("m_FreeformStretching");
             m_RotateWithStretchDirection = body.Bool("m_RotateWithStretchDirection", true);
@@ -917,6 +919,7 @@ namespace UnityEngine
             m_Flip = s.m_Flip;
             m_MaskInteraction = s.m_MaskInteraction;
             m_EnableGPUInstancing = s.m_EnableGPUInstancing;
+            m_ApplyActiveColorSpace = s.m_ApplyActiveColorSpace;
             m_AllowRoll = s.m_AllowRoll;
             m_FreeformStretching = s.m_FreeformStretching;
             m_RotateWithStretchDirection = s.m_RotateWithStretchDirection;

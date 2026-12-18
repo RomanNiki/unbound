@@ -229,7 +229,7 @@ namespace UnityEngine
                 var sheet = ps.m_TextureSheet;
                 uint flags = 0;
                 if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.BuildFlagMeasured;
-                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.BuildFlagLinear;
+                if (r.m_ApplyActiveColorSpace && QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.BuildFlagLinear;
                 if (baking) flags |= ParticleMeshNative.BuildFlagBaking | ParticleMeshNative.BuildFlagWriteBakeMeta;
                 bool hierarchyLocal = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
                     && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local;
@@ -417,7 +417,7 @@ namespace UnityEngine
 
                 uint flags = 0;
                 if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.TrailFlagMeasured;
-                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
+                if ((r == null || r.m_ApplyActiveColorSpace) && QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
                 if (T.worldSpace) flags |= ParticleMeshNative.TrailFlagWorldSpace;
                 if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World) flags |= ParticleMeshNative.TrailFlagSimWorld;
                 if (T.sizeAffectsWidth) flags |= ParticleMeshNative.TrailFlagSizeAffectsWidth;

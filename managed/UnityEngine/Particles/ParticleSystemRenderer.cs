@@ -35,6 +35,7 @@ namespace UnityEngine
         Vector3 m_Flip;
         SpriteMaskInteraction m_MaskInteraction;
         bool m_EnableGPUInstancing = true;
+        internal bool m_ApplyActiveColorSpace = true;
         bool m_AllowRoll = true;
         bool m_FreeformStretching;
         bool m_RotateWithStretchDirection = true;
