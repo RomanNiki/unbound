@@ -73,7 +73,7 @@ public static class MobileProbe
                     PluginDllNames = new List<string>(),
                 });
 
-                Assert.Equal(10, resp.PassesExecuted.Count);
+                Assert.Equal(11, resp.PassesExecuted.Count);
                 Assert.Equal(
                     new[]
                     {
@@ -87,6 +87,7 @@ public static class MobileProbe
                         "LifetimeChecks",
                         "MissingImplementations",
                         "GenericInterfaceDelegates",
+                        "GenericRecursionCycleBreaker",
                     },
                     resp.PassesExecuted);
                 Assert.True(resp.Rewritten >= 1, "expected MobileProbeGame.dll to be rewritten");
@@ -173,7 +174,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(10, defaultResp.PassesExecuted.Count);
+                Assert.Equal(11, defaultResp.PassesExecuted.Count);
                 Assert.True(defaultResp.Rewritten >= 1);
                 Assert.Null(defaultResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(defaultDir, "Unbound.EngineMath.dll")));
@@ -192,7 +193,7 @@ public static class MobileProbe
                     Platform = "Android",
                     SearchDirectories = new List<string>(),
                 });
-                Assert.Equal(10, controlResp.PassesExecuted.Count);
+                Assert.Equal(11, controlResp.PassesExecuted.Count);
                 Assert.Null(controlResp.EngineMathDll);
                 Assert.False(File.Exists(Path.Combine(controlDir, "Unbound.EngineMath.dll")));
             }
@@ -398,6 +399,179 @@ public static class Harness
                 var asm = ctx.LoadFromStream(new MemoryStream(repaired));
                 var result = (int)asm.GetType("Harness")!.GetMethod("Run")!.Invoke(null, null)!;
                 Assert.Equal(2, result);
+            });
+        }
+
+        [Fact]
+        public void GenericRecursionCycleBreaker_RelocatesDirectMutualAndStructCyclesAndPreservesSemantics()
+        {
+            const string src = @"
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+public interface IChain<T>
+{
+    T Value { get; }
+}
+
+public class Chain<T> : IChain<T>
+{
+    private readonly T _value;
+    public T Value => _value;
+
+    private Chain(T value) => _value = value;
+    public static Chain<T> Resolved(T value) => new Chain<T>(value);
+
+    // Direct self-expanding static method with closure, private ctor/helper, and 4+ arguments.
+    public static IChain<IEnumerable<T>> Combine(IEnumerable<IChain<T>> items, int a, int b, int c)
+    {
+        var arr = items.ToArray();
+        if (arr.Length == 0)
+            return Chain<IEnumerable<T>>.Resolved(Enumerable.Empty<T>());
+        var list = new List<T>(arr.Length);
+        int extra = a + b + c;
+        Action<IChain<T>> collect = item =>
+        {
+            if (extra >= 0)
+                list.Add(item.Value);
+        };
+        foreach (var item in arr)
+            collect(item);
+        return CreateWrapped(list);
+    }
+
+    private static Chain<IEnumerable<T>> CreateWrapped(IEnumerable<T> items) => new Chain<IEnumerable<T>>(items);
+
+    // Direct self-expanding instance method on a reference type.
+    public Chain<T[]> WrapAsArray() => new Chain<T[]>(new[] { _value });
+
+    // Non-expanding method: must NOT be rewritten.
+    public Chain<T> Identity() => new Chain<T>(_value);
+}
+
+public struct ValueBox<T>
+{
+    public T Item;
+    public int Calls;
+
+    // Direct self-expanding instance method on a generic struct (mutates `this` via ref __this).
+    public ValueBox<T[]> SnapshotAndBump()
+    {
+        Calls++;
+        return new ValueBox<T[]> { Item = new[] { Item }, Calls = Calls };
+    }
+}
+
+// Mutual 2-type expanding cycle: MutualA<T> -> MutualB<List<T>> -> MutualA<U>.
+public class MutualA<T>
+{
+    public T Data;
+    public MutualB<List<T>> WrapInB() => new MutualB<List<T>> { Payload = new List<T> { Data } };
+}
+
+public class MutualB<U>
+{
+    public U Payload;
+    public MutualA<U> UnwrapToA() => new MutualA<U> { Data = Payload };
+}
+
+// Constrained generic type with generic method.
+public class ConstrainedBox<T> where T : class, new()
+{
+    public static ConstrainedBox<List<T>> CreateWithExtra<TExtra>(TExtra extra, out string tag)
+    {
+        tag = typeof(T).Name + "":"" + extra;
+        return new ConstrainedBox<List<T>>();
+    }
+}
+
+public static class CycleHarness
+{
+    public static string Run()
+    {
+        var empty = Chain<string>.Combine(Array.Empty<IChain<string>>(), 1, 2, 3);
+        var combined = Chain<string>.Combine(new IChain<string>[] { Chain<string>.Resolved(""a""), Chain<string>.Resolved(""b"") }, 1, 2, 3);
+        var wrapped = Chain<int>.Resolved(42).WrapAsArray();
+        var id = Chain<int>.Resolved(7).Identity();
+
+        var vb = new ValueBox<int> { Item = 9, Calls = 1 };
+        var snap = vb.SnapshotAndBump();
+
+        var ma = new MutualA<string> { Data = ""hi"" };
+        var back = ma.WrapInB().UnwrapToA();
+
+        var cb = ConstrainedBox<object>.CreateWithExtra(99, out string tag);
+        return $""{empty.Value.Count()}|{string.Join("","", combined.Value)}|{wrapped.Value[0]}|{id.Value}|{vb.Calls}|{snap.Item[0]}|{back.Data[0]}|{cb != null}|{tag}"";
+    }
+}
+";
+            byte[] original = BuildDll("GenericCycleTest", src);
+            byte[] repaired = GenericRecursionCycleBreaker.Repair(original);
+            Assert.NotSame(original, repaired);
+
+            // Idempotence: running again on repaired image returns exact same reference.
+            Assert.Same(repaired, GenericRecursionCycleBreaker.Repair(repaired));
+
+            // Controls: clean generic type without expanding cycles and non-cycling wrapper stay untouched.
+            const string cleanSrc = @"
+using System.Collections.Generic;
+public class PlainBox<T>
+{
+    public T Value;
+    public PlainBox<T> Copy() => new PlainBox<T> { Value = Value };
+    public List<T[]> OneWay() => new List<T[]> { new[] { Value } };
+}
+";
+            byte[] clean = BuildDll("CleanGenericNoCycle", cleanSrc);
+            Assert.Same(clean, GenericRecursionCycleBreaker.Repair(clean));
+
+            using (var mod = ModuleDefinition.ReadModule(new MemoryStream(repaired)))
+            {
+                var iface = mod.GetType(GenericRecursionCycleBreaker.TrampolineInterfaceName);
+                var impl = mod.GetType(GenericRecursionCycleBreaker.TrampolineImplName);
+                Assert.NotNull(iface);
+                Assert.NotNull(impl);
+                Assert.True(iface!.IsInterface);
+                Assert.True(impl!.IsSealed);
+
+                // Chain<T>.Combine, CreateWrapped, WrapAsArray should be forwarding stubs via callvirt to trampoline.
+                var chain = mod.GetType("Chain`1")!;
+                foreach (string mName in new[] { "Combine", "CreateWrapped", "WrapAsArray" })
+                {
+                    var m = chain.Methods.Single(x => x.Name == mName);
+                    Assert.Contains(m.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Callvirt
+                        && i.Operand is MethodReference mr
+                        && mr.DeclaringType.Name == GenericRecursionCycleBreaker.TrampolineInterfaceName);
+                    Assert.Empty(m.Body.Variables);
+                }
+
+                // Chain<T>.Identity is non-expanding and must NOT be routed through the trampoline.
+                var identity = chain.Methods.Single(x => x.Name == "Identity");
+                Assert.DoesNotContain(identity.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Callvirt
+                    && i.Operand is MethodReference mr
+                    && mr.DeclaringType.Name == GenericRecursionCycleBreaker.TrampolineInterfaceName);
+
+                // ValueBox<T>.SnapshotAndBump should be routed through the trampoline with ref ValueBox<T>.
+                var valueBox = mod.GetType("ValueBox`1")!;
+                var snapMethod = valueBox.Methods.Single(x => x.Name == "SnapshotAndBump");
+                Assert.Contains(snapMethod.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Callvirt
+                    && i.Operand is MethodReference mr
+                    && mr.DeclaringType.Name == GenericRecursionCycleBreaker.TrampolineInterfaceName);
+
+                // MutualA<T>.WrapInB should be routed through the trampoline.
+                var mutualA = mod.GetType("MutualA`1")!;
+                var wrapInB = mutualA.Methods.Single(x => x.Name == "WrapInB");
+                Assert.Contains(wrapInB.Body.Instructions, i => i.OpCode.Code == Mono.Cecil.Cil.Code.Callvirt
+                    && i.Operand is MethodReference mr
+                    && mr.DeclaringType.Name == GenericRecursionCycleBreaker.TrampolineInterfaceName);
+            }
+
+            UnityEngine.Tests.CollectibleContexts.Use("GenericCycleRun", ctx =>
+            {
+                var asm = ctx.LoadFromStream(new MemoryStream(repaired));
+                var result = (string)asm.GetType("CycleHarness")!.GetMethod("Run")!.Invoke(null, null)!;
+                Assert.Equal("0|a,b|42|7|2|9|hi|True|Object:99", result);
             });
         }
 

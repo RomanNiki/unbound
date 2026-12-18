@@ -614,12 +614,13 @@ public static class BuildCallbacksHost
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 
-    /// <summary>Applies all 9 desktop Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
+    /// <summary>Applies all 11 desktop/mobile Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
     /// <see cref="GenericConstraints.Relax"/>,
     /// <see cref="AccessChecks.Relax"/>, <see cref="NativeCallbacks.KeepAlive"/>,
     /// <see cref="FrameworkShims.RedirectForPlayer"/>, <see cref="NumberFormatShims.TryRedirectForPlayer"/>,
-    /// <see cref="WideFloats.TryWiden"/>, <see cref="LifetimeChecks.TryInstrument"/>, and
-    /// <see cref="MissingImplementations.Repair"/>) to staged Android and iOS game/plugin assemblies
+    /// <see cref="WideFloats.TryWiden"/>, <see cref="LifetimeChecks.TryInstrument"/>,
+    /// <see cref="MissingImplementations.Repair"/>, <see cref="GenericInterfaceDelegates.Repair"/>, and
+    /// <see cref="GenericRecursionCycleBreaker.Repair"/>) to staged Android and iOS game/plugin assemblies
     /// at build time so standalone mobile builds match desktop IL semantics without shipping Cecil
     /// on device.</summary>
     internal static RewriteMobileAssembliesResponse RewriteMobileAssemblies(RewriteMobileAssembliesRequest request)
@@ -654,6 +655,7 @@ public static class BuildCallbacksHost
                 "LifetimeChecks",
                 "MissingImplementations",
                 "GenericInterfaceDelegates",
+                "GenericRecursionCycleBreaker",
             });
 
             var pluginSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -706,6 +708,7 @@ public static class BuildCallbacksHost
                     if (pluginSet.Contains(fileName))
                         updated = MissingImplementations.Repair(updated);
                     updated = GenericInterfaceDelegates.Repair(updated);
+                    updated = GenericRecursionCycleBreaker.Repair(updated);
 
                     if (!ReferenceEquals(updated, original))
                     {
