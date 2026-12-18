@@ -586,11 +586,15 @@ namespace Unbound.Runtime.Profiling
         internal const byte BucketAudio = 5;
         internal const byte BucketUi = 6;
         internal const byte BucketWait = 7;
+        internal const byte BucketParticles = 8;
+        internal const byte BucketSkinning = 9;
 
         static volatile bool s_DetailedTimingEnabled;
-        static readonly long[] s_CurrentBucketTicks = new long[8];
-        internal static float LastScriptsMs, LastPhysicsMs, LastRenderingMs, LastAnimationMs, LastAudioMs, LastUiMs, LastWaitMs;
+        static readonly long[] s_CurrentBucketTicks = new long[10];
+        internal static float LastScriptsMs, LastPhysicsMs, LastRenderingMs, LastAnimationMs, LastAudioMs, LastUiMs, LastWaitMs, LastParticlesMs, LastSkinningMs;
         internal static long LastGcAllocBytes => s_AllocatedInLastFrame;
+        internal static bool DetailedTimingActive => s_DetailedTimingEnabled || StageProfile.IsEnabled;
+
         internal static bool DetailedTimingEnabled
         {
             get => s_DetailedTimingEnabled;
@@ -600,7 +604,7 @@ namespace Unbound.Runtime.Profiling
                 if (!value)
                 {
                     Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
-                    LastScriptsMs = LastPhysicsMs = LastRenderingMs = LastAnimationMs = LastAudioMs = LastUiMs = LastWaitMs = 0f;
+                    LastScriptsMs = LastPhysicsMs = LastRenderingMs = LastAnimationMs = LastAudioMs = LastUiMs = LastWaitMs = LastParticlesMs = LastSkinningMs = 0f;
                 }
             }
         }
@@ -608,7 +612,7 @@ namespace Unbound.Runtime.Profiling
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static void AddBucketTicks(byte bucket, long ticks)
         {
-            if (ticks > 0 && bucket < 8)
+            if (ticks > 0 && bucket < 10)
                 s_CurrentBucketTicks[bucket] += ticks;
         }
 
@@ -624,8 +628,11 @@ namespace Unbound.Runtime.Profiling
                 return BucketAudio;
             if (name.Contains("Canvas", StringComparison.Ordinal) || name.Contains("UIElements", StringComparison.Ordinal))
                 return BucketUi;
-            if (name.Contains("Render", StringComparison.Ordinal) || name.Contains("Particle", StringComparison.Ordinal)
-                || name.Contains("VFX", StringComparison.Ordinal) || name.Contains("SkinnedMesh", StringComparison.Ordinal)
+            if (name.Contains("Particle", StringComparison.Ordinal) || name.Contains("VFX", StringComparison.Ordinal))
+                return BucketParticles;
+            if (name.Contains("SkinnedMesh", StringComparison.Ordinal))
+                return BucketSkinning;
+            if (name.Contains("Render", StringComparison.Ordinal)
                 || name.Contains("Enlighten", StringComparison.Ordinal) || name.Contains("LightProbe", StringComparison.Ordinal))
                 return BucketRendering;
             if (name.Contains("Script", StringComparison.Ordinal) || name.Contains("Behaviour", StringComparison.Ordinal)
@@ -688,7 +695,7 @@ namespace Unbound.Runtime.Profiling
             long allocated = GC.GetTotalAllocatedBytes();
             s_AllocatedInLastFrame = allocated - s_AllocatedAtFrameStart;
             s_AllocatedAtFrameStart = allocated;
-            if (s_DetailedTimingEnabled)
+            if (DetailedTimingActive)
             {
                 double ticksToMs = 1000.0 / Stopwatch.Frequency;
                 LastScriptsMs = (float)(s_CurrentBucketTicks[BucketScripts] * ticksToMs);
@@ -698,6 +705,9 @@ namespace Unbound.Runtime.Profiling
                 LastAudioMs = (float)(s_CurrentBucketTicks[BucketAudio] * ticksToMs);
                 LastUiMs = (float)(s_CurrentBucketTicks[BucketUi] * ticksToMs);
                 LastWaitMs = (float)(s_CurrentBucketTicks[BucketWait] * ticksToMs);
+                LastParticlesMs = (float)(s_CurrentBucketTicks[BucketParticles] * ticksToMs);
+                LastSkinningMs = (float)(s_CurrentBucketTicks[BucketSkinning] * ticksToMs);
+                LastRenderingMs += LastParticlesMs + LastSkinningMs;
                 Array.Clear(s_CurrentBucketTicks, 0, s_CurrentBucketTicks.Length);
             }
             var recorders = Interlocked.Exchange(ref s_EndFrameScratch, null) ?? Array.Empty<Recorder>();

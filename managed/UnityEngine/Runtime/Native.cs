@@ -583,7 +583,12 @@ namespace Unbound.Runtime
         internal static void SubmitCommands(byte* commands, long length)
         {
             var fn = s_Api.SubmitCommands;
-            if (s_Ready && length > 0 && fn != null) fn(commands, length);
+            if (s_Ready && length > 0 && fn != null)
+            {
+                long t0 = StageProfile.BeginTimestamp();
+                fn(commands, length);
+                if (t0 != 0L) StageProfile.AddNativeSubmitTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+            }
         }
 
         internal const uint SubmitFlagHasPipelineTag = 1u << 0;
@@ -600,11 +605,18 @@ namespace Unbound.Runtime
             var fnEx = s_Api.SubmitCommandsEx;
             if (fnEx != null)
             {
+                long t0 = StageProfile.BeginTimestamp();
                 fnEx(commands, length, endFrames, flags);
+                if (t0 != 0L) StageProfile.AddNativeSubmitTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0);
                 return;
             }
             var fn = s_Api.SubmitCommands;
-            if (fn != null) fn(commands, length);
+            if (fn != null)
+            {
+                long t0 = StageProfile.BeginTimestamp();
+                fn(commands, length);
+                if (t0 != 0L) StageProfile.AddNativeSubmitTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+            }
         }
 
         /// <summary>The pixels of a rectangle of a texture (0: the screen) after every command so far:
@@ -926,7 +938,9 @@ namespace Unbound.Runtime
             var fn = s_Api.UploadMesh;
             if (!s_Ready || fn == null) return;
             GfxStream.FlushForMesh(handle);
+            long t0 = StageProfile.BeginTimestamp();
             fn(handle, mesh);
+            if (t0 != 0L) StageProfile.AddMeshUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0, deformNative: false);
         }
 
         internal const int MeshPacketDeformedNative = -2;
@@ -945,7 +959,9 @@ namespace Unbound.Runtime
                 IndexCount = unchecked((int)(uint)(skinOutputId >> 32)),
                 SubmeshCount = MeshPacketDeformedNative,
             };
+            long t0 = StageProfile.BeginTimestamp();
             fn(handle, &packet);
+            if (t0 != 0L) StageProfile.AddMeshUploadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0, deformNative: true);
         }
 
         internal static bool HasUploadParticleMeshNative => s_Ready && s_Api.UploadMesh != null;

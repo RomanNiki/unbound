@@ -2202,8 +2202,21 @@ namespace UnityEngine
         [ThreadStatic] internal static uint[] s_UploadIndices;
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
 
-        internal bool HasGraphicsBufferSync =>
-            m_GraphicsVertexBuffers != null || m_GraphicsSources != null || m_GraphicsBindingDirty;
+        internal bool HasGraphicsBufferSync
+        {
+            get
+            {
+                if (m_GraphicsVertexBuffers != null || m_GraphicsBindingDirty) return true;
+                if (m_GraphicsSources == null) return false;
+                for (int i = 0; i < m_GraphicsSources.Length; i++)
+                {
+                    ref readonly var link = ref m_GraphicsSources[i];
+                    if (link.Active || (link.Mesh != null && link.Mesh.m_GraphicsVertexBuffers != null))
+                        return true;
+                }
+                return false;
+            }
+        }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal ulong SyncFast() =>
@@ -2213,7 +2226,7 @@ namespace UnityEngine
         /// <summary>Sends the mesh to the renderer when it changed; returns its handle.</summary>
         internal unsafe ulong Sync()
         {
-            if (!m_Dirty && m_Handle != 0 && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty)
+            if (!m_Dirty && m_Handle != 0 && !HasGraphicsBufferSync)
                 return m_Handle;
             if (m_DeferredModel)
             {

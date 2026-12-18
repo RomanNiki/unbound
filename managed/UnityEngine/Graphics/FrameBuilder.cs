@@ -1620,6 +1620,7 @@ namespace Unbound.Runtime
                 return rt != 0 ? rt : a.depth.CompareTo(b.depth);
             });
             // A scriptable pipeline renders the cameras itself; else the built-in one does.
+            long tPipe = StageProfile.BeginTimestamp();
             bool srp = RenderPipelineCameras(cameras);
             if (srp) s_CameraCount += cameras.Count;
             else
@@ -1629,6 +1630,7 @@ namespace Unbound.Runtime
                 s_StackNeeds.Clear();
                 s_SingleSampleStacks.Clear();
             }
+            if (tPipe != 0L) StageProfile.AddRenderPipelineTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPipe, srp);
 
             // Overlay canvases: a pixel-space camera over the whole screen, drawn last (unless the
             // pipeline draws them).
@@ -1787,6 +1789,7 @@ namespace Unbound.Runtime
 
                 if (ui)
                 {
+                    long tOv = StageProfile.BeginTimestamp();
                     s_Items.Clear();
                     foreach (var source in Sources)
                     {
@@ -1794,6 +1797,7 @@ namespace Unbound.Runtime
                         try { source.CollectOverlayDraws(s_Items); }
                         catch (Exception e) { Debug.LogException(e); }
                     }
+                    if (tOv != 0L) StageProfile.AddOverlayCollectTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tOv);
                     var panels = OverlayPanels;
                     if (Unbound.Runtime.Trace.RenderOn && Time.frameCount % 60 == 1)
                         Unbound.Runtime.Trace.Render($"overlay canvases for {(camera != null ? camera.name : "the screen")} ({subset}): {s_Items.Count} draws");
@@ -1814,10 +1818,12 @@ namespace Unbound.Runtime
                             EmitOverlayItems(panels, intoTarget);
                         }
                     }
+                    if (tOv != 0L) StageProfile.AddOverlayTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tOv);
                 }
 
                 if (lowLevel && GuiDispatch.HasBehaviours)
                 {
+                    long tGui = StageProfile.BeginTimestamp();
                     if (camera != null)
                     {
                         var saved = GfxStream.Current;
@@ -1834,6 +1840,7 @@ namespace Unbound.Runtime
                         try { GuiDispatch.RunAndEmit(); }
                         catch (Exception e) { Debug.LogException(e); }
                     }
+                    if (tGui != 0L) StageProfile.AddImguiTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tGui);
                 }
                 else if (lowLevel)
                 {
@@ -3234,10 +3241,15 @@ namespace Unbound.Runtime
             };
         }
 
-        static int UploadSpriteBatchScratch(int runLen) =>
-            Native.BuildAndUploadSpriteBatch(
+        static int UploadSpriteBatchScratch(int runLen)
+        {
+            long t0 = StageProfile.BeginTimestamp();
+            int n = Native.BuildAndUploadSpriteBatch(
                 s_SpriteBatchItems.AsSpan(0, runLen),
                 s_SpriteBatchChunks.AsSpan(0, runLen));
+            if (t0 != 0L) StageProfile.AddOverlaySpriteBatchTicks(System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+            return n;
+        }
 
         static DrawItem MakeMergedSpriteDrawItem(in DrawItem head, in Native.NativeSpriteBatchChunk chunk, bool bakeColor, bool mirrored)
         {
@@ -7404,6 +7416,21 @@ namespace Unbound.Runtime
             return context;
         }
 
+        static readonly List<SkinnedMeshRenderer> s_BuiltinSkinBatch = new List<SkinnedMeshRenderer>();
+
+        static void FlushBuiltinSkinBatch()
+        {
+            try
+            {
+                if (s_BuiltinSkinBatch.Count >= 2)
+                    SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_BuiltinSkinBatch));
+            }
+            finally
+            {
+                s_BuiltinSkinBatch.Clear();
+            }
+        }
+
         internal static void CollectCameraItems(CameraContext context)
         {
             using var suspendFilter = SuspendListFilter();
@@ -7427,6 +7454,17 @@ namespace Unbound.Runtime
                 bool skippedAnyParticle = false;
                 if (!skipParticles)
                     ParticleSystemRenderer.PrepareBatchNative(context, visBuf, visCount);
+                if (SkinningNative.HasBatch && visCount >= 2)
+                {
+                    s_BuiltinSkinBatch.Clear();
+                    for (int i = 0; i < visCount; i++)
+                    {
+                        var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                        if (r is SkinnedMeshRenderer smr && !smr.m_Destroyed && smr.NeedsSkinForCurrentPass)
+                            s_BuiltinSkinBatch.Add(smr);
+                    }
+                    FlushBuiltinSkinBatch();
+                }
                 for (int i = 0; i < visCount; i++)
                 {
                     uint entry = visBuf[i];

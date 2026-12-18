@@ -278,6 +278,8 @@ namespace Unbound.Runtime
                 var go = c.m_GameObject;
                 if (go is not null) go.m_Components.Remove(c);
                 c.m_Destroyed = true;
+                if (c is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+                else if (c is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
                 ObjectDispatch.Destroyed(c);
                 c.OnEngineDestroy();
                 ObjectRegistry.Unregister(c);

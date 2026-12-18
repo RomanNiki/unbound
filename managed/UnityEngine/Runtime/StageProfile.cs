@@ -22,6 +22,220 @@ namespace Unbound.Runtime
         static bool s_Enabled = s_DefaultEnabled;
         static Action<string> s_TestSink;
 
+        // Per-window frame breakdown accumulators (only updated when s_Enabled is true).
+        static int s_FrameWindowCount;
+        static long s_WindowTickTicks;
+        static long s_WindowNativeSubmitTicks;
+        static long s_CurrentFrameNativeSubmitTicks;
+        static long s_WindowSrpTicks;
+        static long s_WindowCamTicks;
+        static long s_WindowOverlayTicks;
+        static long s_WindowOverlayCollectTicks;
+        static long s_WindowOverlaySpriteBatchTicks;
+        static long s_WindowImguiTicks;
+        static long s_WindowMeshUpTicks;
+        static long s_WindowDeformUpTicks;
+        static long s_WindowCanvasPrepTicks;
+        static long s_CurSrpTicks;
+        static long s_CurCamTicks;
+        static long s_CurOverlayTicks;
+        static long s_CurOverlayCollectTicks;
+        static long s_CurOverlaySpriteBatchTicks;
+        static long s_CurImguiTicks;
+        static long s_CurMeshUpTicks;
+        static long s_CurDeformUpTicks;
+        static long s_CurCanvasPrepTicks;
+        static double s_WindowScriptsMs;
+        static double s_WindowPhysicsMs;
+        static double s_WindowRenderMs;
+        static double s_WindowAnimMs;
+        static double s_WindowAudioMs;
+        static double s_WindowUiMs;
+        static double s_WindowWaitMs;
+        static double s_WindowParticlesMs;
+        static double s_WindowSkinningMs;
+        static long s_WindowGcAllocBytes;
+        static long s_WindowDraws;
+        static long s_WindowSetPasses;
+        static long s_WindowTris;
+        static int s_LastGc0;
+        static int s_LastGc1;
+        static int s_LastGc2;
+        static bool s_GcBaselineSet;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddNativeSubmitTicks(long ticks)
+        {
+            if (ticks > 0) s_CurrentFrameNativeSubmitTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddRenderPipelineTicks(long ticks, bool srp)
+        {
+            if (ticks <= 0) return;
+            if (srp) s_CurSrpTicks += ticks;
+            else s_CurCamTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddOverlayTicks(long ticks)
+        {
+            if (ticks > 0) s_CurOverlayTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddOverlayCollectTicks(long ticks)
+        {
+            if (ticks > 0) s_CurOverlayCollectTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddOverlaySpriteBatchTicks(long ticks)
+        {
+            if (ticks > 0) s_CurOverlaySpriteBatchTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddImguiTicks(long ticks)
+        {
+            if (ticks > 0) s_CurImguiTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddMeshUploadTicks(long ticks, bool deformNative)
+        {
+            if (ticks <= 0) return;
+            if (deformNative) s_CurDeformUpTicks += ticks;
+            else s_CurMeshUpTicks += ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddCanvasPrepTicks(long ticks)
+        {
+            if (ticks > 0) s_CurCanvasPrepTicks += ticks;
+        }
+
+        internal static void RecordFrameEnd(long tickTicks)
+        {
+            if (!s_Enabled) return;
+            if (!s_GcBaselineSet)
+            {
+                s_LastGc0 = GC.CollectionCount(0);
+                s_LastGc1 = GC.CollectionCount(1);
+                s_LastGc2 = GC.CollectionCount(2);
+                s_GcBaselineSet = true;
+            }
+            s_FrameWindowCount++;
+            s_WindowTickTicks += tickTicks;
+            s_WindowNativeSubmitTicks += s_CurrentFrameNativeSubmitTicks;
+            s_CurrentFrameNativeSubmitTicks = 0;
+            s_WindowSrpTicks += s_CurSrpTicks;
+            s_CurSrpTicks = 0;
+            s_WindowCamTicks += s_CurCamTicks;
+            s_CurCamTicks = 0;
+            s_WindowOverlayTicks += s_CurOverlayTicks;
+            s_CurOverlayTicks = 0;
+            s_WindowOverlayCollectTicks += s_CurOverlayCollectTicks;
+            s_CurOverlayCollectTicks = 0;
+            s_WindowOverlaySpriteBatchTicks += s_CurOverlaySpriteBatchTicks;
+            s_CurOverlaySpriteBatchTicks = 0;
+            s_WindowImguiTicks += s_CurImguiTicks;
+            s_CurImguiTicks = 0;
+            s_WindowMeshUpTicks += s_CurMeshUpTicks;
+            s_CurMeshUpTicks = 0;
+            s_WindowDeformUpTicks += s_CurDeformUpTicks;
+            s_CurDeformUpTicks = 0;
+            s_WindowCanvasPrepTicks += s_CurCanvasPrepTicks;
+            s_CurCanvasPrepTicks = 0;
+            s_WindowScriptsMs += Profiling.ProfilerCore.LastScriptsMs;
+            s_WindowPhysicsMs += Profiling.ProfilerCore.LastPhysicsMs;
+            s_WindowRenderMs += Profiling.ProfilerCore.LastRenderingMs;
+            s_WindowAnimMs += Profiling.ProfilerCore.LastAnimationMs;
+            s_WindowAudioMs += Profiling.ProfilerCore.LastAudioMs;
+            s_WindowUiMs += Profiling.ProfilerCore.LastUiMs;
+            s_WindowWaitMs += Profiling.ProfilerCore.LastWaitMs;
+            s_WindowParticlesMs += Profiling.ProfilerCore.LastParticlesMs;
+            s_WindowSkinningMs += Profiling.ProfilerCore.LastSkinningMs;
+            s_WindowGcAllocBytes += Profiling.ProfilerCore.LastGcAllocBytes;
+            s_WindowDraws += Profiling.RenderStats.LastDraws;
+            s_WindowSetPasses += Profiling.RenderStats.LastSetPasses;
+            s_WindowTris += Profiling.RenderStats.LastTriangles;
+
+            double totalMs = s_WindowTickTicks * s_TicksToMs;
+            if (s_FrameWindowCount < 60 && (s_FrameWindowCount < 15 || totalMs < 2000.0))
+                return;
+
+            double n = s_FrameWindowCount;
+            double avgTickMs = totalMs / n;
+            double avgScripts = s_WindowScriptsMs / n;
+            double avgPhysics = s_WindowPhysicsMs / n;
+            double avgRenderTotal = s_WindowRenderMs / n;
+            double avgPart = s_WindowParticlesMs / n;
+            double avgSkin = s_WindowSkinningMs / n;
+            double avgNativeSub = (s_WindowNativeSubmitTicks * s_TicksToMs) / n;
+            double avgRenderCs = Math.Max(0.0, avgRenderTotal - avgPart - avgSkin - avgNativeSub);
+            double avgAnim = s_WindowAnimMs / n;
+            double avgUi = s_WindowUiMs / n;
+            double avgAudio = s_WindowAudioMs / n;
+            double avgWait = s_WindowWaitMs / n;
+            double avgOther = Math.Max(0.0, avgTickMs - (avgScripts + avgPhysics + avgRenderTotal + avgAnim + avgUi + avgAudio + avgWait));
+            double avgGcKb = (s_WindowGcAllocBytes / 1024.0) / n;
+            double avgDraws = s_WindowDraws / n;
+            double avgSetPass = s_WindowSetPasses / n;
+            double avgTris = s_WindowTris / n;
+            int gc0 = GC.CollectionCount(0);
+            int gc1 = GC.CollectionCount(1);
+            int gc2 = GC.CollectionCount(2);
+            int dGc0 = gc0 - s_LastGc0;
+            int dGc1 = gc1 - s_LastGc1;
+            int dGc2 = gc2 - s_LastGc2;
+            s_LastGc0 = gc0;
+            s_LastGc1 = gc1;
+            s_LastGc2 = gc2;
+
+            double avgSrp = (s_WindowSrpTicks * s_TicksToMs) / n;
+            double avgCam = (s_WindowCamTicks * s_TicksToMs) / n;
+            double avgOv = (s_WindowOverlayTicks * s_TicksToMs) / n;
+            double avgOvCol = (s_WindowOverlayCollectTicks * s_TicksToMs) / n;
+            double avgOvSb = (s_WindowOverlaySpriteBatchTicks * s_TicksToMs) / n;
+            double avgGui = (s_WindowImguiTicks * s_TicksToMs) / n;
+            double avgMup = (s_WindowMeshUpTicks * s_TicksToMs) / n;
+            double avgDup = (s_WindowDeformUpTicks * s_TicksToMs) / n;
+            double avgCprep = (s_WindowCanvasPrepTicks * s_TicksToMs) / n;
+
+            string extra = string.Create(
+                CultureInfo.InvariantCulture,
+                $"frames={s_FrameWindowCount} scripts_ms={avgScripts:F2} physics_ms={avgPhysics:F2} anim_ms={avgAnim:F2} part_ms={avgPart:F2} skin_ms={avgSkin:F2} ui_ms={avgUi:F2} audio_ms={avgAudio:F2} render_cs_ms={avgRenderCs:F2} render_rs_ms={avgNativeSub:F2} other_ms={avgOther:F2} srp_ms={avgSrp:F2} cam_ms={avgCam:F2} ov_ms={avgOv:F2} ov_col_ms={avgOvCol:F2} ov_sb_ms={avgOvSb:F2} gui_ms={avgGui:F2} mup_ms={avgMup:F2} dup_ms={avgDup:F2} cprep_ms={avgCprep:F2} gc_kb={avgGcKb:F1} gc0={dGc0} gc1={dGc1} gc2={dGc2} draws={avgDraws:F0} setpass={avgSetPass:F0} tris={avgTris:F0}");
+
+            s_FrameWindowCount = 0;
+            s_WindowTickTicks = 0;
+            s_WindowNativeSubmitTicks = 0;
+            s_WindowSrpTicks = 0;
+            s_WindowCamTicks = 0;
+            s_WindowOverlayTicks = 0;
+            s_WindowOverlayCollectTicks = 0;
+            s_WindowOverlaySpriteBatchTicks = 0;
+            s_WindowImguiTicks = 0;
+            s_WindowMeshUpTicks = 0;
+            s_WindowDeformUpTicks = 0;
+            s_WindowCanvasPrepTicks = 0;
+            s_WindowScriptsMs = 0;
+            s_WindowPhysicsMs = 0;
+            s_WindowRenderMs = 0;
+            s_WindowAnimMs = 0;
+            s_WindowAudioMs = 0;
+            s_WindowUiMs = 0;
+            s_WindowWaitMs = 0;
+            s_WindowParticlesMs = 0;
+            s_WindowSkinningMs = 0;
+            s_WindowGcAllocBytes = 0;
+            s_WindowDraws = 0;
+            s_WindowSetPasses = 0;
+            s_WindowTris = 0;
+
+            EmitLine("frame_perf", LocalElapsedMs(), avgTickMs, extra);
+        }
+
         /// <summary>Whether stage profiling is active for this run.</summary>
         internal static bool IsEnabled
         {

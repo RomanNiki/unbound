@@ -398,10 +398,14 @@ namespace Unbound.Runtime
             // Explicit Camera.Render calls remain synchronous at their caller's current point.
             if (Compat.RenderingAfterPublicLoop)
             {
+                bool timed = Profiling.ProfilerCore.DetailedTimingActive;
+                long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 FrameTimings.BeginRendering();
                 try { s_FrameRendering?.Invoke(); }
                 catch (Exception e) { Debug.LogException(e); }
                 FrameTimings.EndRendering();
+                if (timed)
+                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
             }
             // In the measured Editor, these coroutine resumes follow every public loop leaf.
             // They still see the previous rendered-frame count (destroyphases, coreapis).
@@ -848,6 +852,8 @@ namespace Unbound.Runtime
         internal static unsafe void Tick(FrameInput* input)
         {
             if (!s_Booted) return;
+            bool stagePerf = StageProfile.IsEnabled;
+            long stageTickStart = stagePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             FrameTimings.BeginFrame();
             if ((input->QuitRequested != 0 || System.Threading.Volatile.Read(ref s_SignalQuit) != 0) && Application.Internal_WantsToQuit())
                 s_QuitRequested = true;
@@ -923,6 +929,8 @@ namespace Unbound.Runtime
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
             Profiling.ProfilerCore.EndFrame();
+            if (stagePerf)
+                StageProfile.RecordFrameEnd(System.Diagnostics.Stopwatch.GetTimestamp() - stageTickStart);
             bool paced = input->Paced != 0;
             uint editorFlags = input->EditorFlags;
             Trace.Memory();
@@ -998,7 +1006,7 @@ namespace Unbound.Runtime
             MainThreadContext.Instance.RunPending();
             if (!Application.IsPlayingRuntime)
             {
-                bool timed = Profiling.ProfilerCore.DetailedTimingEnabled;
+                bool timed = Profiling.ProfilerCore.DetailedTimingActive;
                 long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 RunEditModeScriptUpdate();
                 EditorHooks.Current.RunEditorCallbacksNow();
@@ -1193,7 +1201,7 @@ namespace Unbound.Runtime
         static void RunCompiledNodes(in CompiledPhase phase, int planEngineVersion, int planKeyVersion)
         {
             var nodes = phase.Nodes;
-            bool timed = Profiling.ProfilerCore.DetailedTimingEnabled;
+            bool timed = Profiling.ProfilerCore.DetailedTimingActive;
             for (int i = 0; i < nodes.Length; i++)
             {
                 ref readonly var node = ref nodes[i];

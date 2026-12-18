@@ -509,6 +509,17 @@ namespace Unbound.Runtime
                                 var r = snapNew[i];
                                 if (r) r.DeliverVisibleFromNative(frameCount);
                             }
+                            if (SkinningNative.HasBatch && snapVis.Count >= 2)
+                            {
+                                s_BuiltinSkinBatch.Clear();
+                                for (int i = 0; i < snapVis.Count; i++)
+                                {
+                                    var r = snapVis[i].Item1;
+                                    if (r is SkinnedMeshRenderer smr && !smr.m_Destroyed && smr.NeedsSkinForCurrentPass)
+                                        s_BuiltinSkinBatch.Add(smr);
+                                }
+                                FlushBuiltinSkinBatch();
+                            }
                             for (int i = 0; i < snapVis.Count; i++)
                             {
                                 var (r, seen) = snapVis[i];
@@ -526,6 +537,18 @@ namespace Unbound.Runtime
                     }
                     else
                     {
+                        if (SkinningNative.HasBatch && visCount >= 2)
+                        {
+                            s_BuiltinSkinBatch.Clear();
+                            for (int i = 0; i < visCount; i++)
+                            {
+                                var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                                if (r is SkinnedMeshRenderer smr && !smr.m_Destroyed && smr.NeedsSkinForCurrentPass
+                                    && BakedLighting.CastsRealtimeShadow(light, smr))
+                                    s_BuiltinSkinBatch.Add(smr);
+                            }
+                            FlushBuiltinSkinBatch();
+                        }
                         for (int i = 0; i < visCount; i++)
                         {
                             uint entry = visBuf[i];

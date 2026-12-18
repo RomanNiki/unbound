@@ -655,7 +655,9 @@ namespace Unbound.Runtime
             var model = root.ToWorld;
             var localToWorld = t.localToWorldMatrix;
             var canvasFromRenderer = root.FromWorld * localToWorld;
+            long tPrep = StageProfile.BeginTimestamp();
             var preparedMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
+            if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
             ulong mesh = preparedMesh.Sync();
             ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
             int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
