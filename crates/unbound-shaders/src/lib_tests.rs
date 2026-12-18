@@ -5643,7 +5643,11 @@ fn project_root_relative_includes_precedence_containment_and_cache_invalidation(
 
     // Sibling project-root folder `Modules/Sub/Inc.cginc`
     let mod_inc = mod_dir.join("Inc.cginc");
-    std::fs::write(&mod_inc, "float4 _FromModulesA;\n#define MOD_COLOR _FromModulesA\n").unwrap();
+    std::fs::write(
+        &mod_inc,
+        "float4 _FromModulesA;\n#define MOD_COLOR _FromModulesA\n",
+    )
+    .unwrap();
 
     // Outside project root (must never be reachable via `..` traversal)
     let outside_inc = base.join("Outside.cginc");
@@ -5651,8 +5655,11 @@ fn project_root_relative_includes_precedence_containment_and_cache_invalidation(
 
     // Precedence fixtures matching Unity 6000.0.71f1:
     // 1. Including file dir > shader file dir > project root
-    std::fs::write(project.join("Same.cginc"), "float4 _SameRoot;\n#define SAME_VAL _SameRoot\n")
-        .unwrap();
+    std::fs::write(
+        project.join("Same.cginc"),
+        "float4 _SameRoot;\n#define SAME_VAL _SameRoot\n",
+    )
+    .unwrap();
     std::fs::write(
         main_dir.join("Same.cginc"),
         "float4 _SameShader;\n#define SAME_VAL _SameShader\n",
@@ -5663,7 +5670,11 @@ fn project_root_relative_includes_precedence_containment_and_cache_invalidation(
         "float4 _SameIncluding;\n#define SAME_VAL _SameIncluding\n",
     )
     .unwrap();
-    std::fs::write(sub_dir.join("IncludeSame.cginc"), "#include \"Same.cginc\"\n").unwrap();
+    std::fs::write(
+        sub_dir.join("IncludeSame.cginc"),
+        "#include \"Same.cginc\"\n",
+    )
+    .unwrap();
 
     // 2. Shader file dir > project root when absent in including file dir
     std::fs::write(
@@ -5874,7 +5885,11 @@ float4 frag() : SV_Target { return SAME_VAL + RVS_VAL + PKG_VAL + RCG_VAL; }
         "empty parent dir from bare filename must not probe process CWD"
     );
     assert_eq!(
-        join_relative_checked(Path::new("Assets/Main"), "../../../Outside.cginc", &rel_includes),
+        join_relative_checked(
+            Path::new("Assets/Main"),
+            "../../../Outside.cginc",
+            &rel_includes
+        ),
         None,
         "relative `.` project root must still block `..` escapes"
     );
@@ -5940,5 +5955,99 @@ float4 frag() : SV_Target {
     assert!(
         compiled.uniforms.iter().any(|u| u.name == "_Scale"),
         "struct field f.Length = _Scale must stay live and not be rewritten"
+    );
+}
+
+#[test]
+fn uniform_const_declarations_strip_const_without_touching_static_or_local_consts() {
+    let source = r#"
+uniform const sampler2D _MainTex;
+const uniform float4x4 _RootViewMatrix;
+cbuffer Params {
+    uniform const float _Rate;
+    const uniform float4 _Tint;
+}
+static const float kScale = 2.0;
+const float3 kAxis = float3(0, 1, 0);
+float4 frag(float2 uv : TEXCOORD0) : SV_Target {
+    const float localScale = kScale * _Rate;
+    return tex2D(_MainTex, uv) * _Tint * localScale;
+}
+"#;
+    let toks = scopes::tokens(source);
+    let rewritten = strip_uniform_const_with_tokens(source, &toks)
+        .expect("uniform const declarations must be rewritten");
+    assert!(!rewritten.contains("uniform const"));
+    assert!(!rewritten.contains("const uniform"));
+    // Controls: static const, non-uniform global const, and function-local const are preserved.
+    assert!(rewritten.contains("static const float kScale = 2.0;"));
+    assert!(rewritten.contains("const float3 kAxis = float3(0, 1, 0);"));
+    assert!(rewritten.contains("const float localScale = kScale * _Rate;"));
+    // Idempotent once rewritten.
+    let toks2 = scopes::tokens(&rewritten);
+    assert!(strip_uniform_const_with_tokens(&rewritten, &toks2).is_none());
+}
+
+#[test]
+fn uniform_const_sampler_and_matrix_compile_end_to_end_and_stay_bound() {
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let prog = Program {
+        file: PathBuf::from("UniformConst.shader"),
+        source: r#"
+#pragma vertex vert
+#pragma fragment frag
+
+uniform const sampler2D _DetailTex;
+const uniform sampler2D _TransitionTex;
+uniform const float4x4 _RootViewMatrix;
+uniform const float _DetailIntensity;
+
+struct appdata { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+struct v2f { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 wpos : TEXCOORD1; };
+
+v2f vert(appdata v) {
+    v2f o;
+    o.pos = v.pos;
+    o.uv = v.uv;
+    o.wpos = v.pos;
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target {
+    float2 uvEffect = saturate(mul(_RootViewMatrix, i.wpos)).xy;
+    float4 d = tex2D(_DetailTex, uvEffect);
+    float4 t = tex2D(_TransitionTex, i.uv);
+    return lerp(t, d, _DetailIntensity);
+}
+"#
+        .into(),
+        cg: false,
+        light_mode: None,
+    };
+
+    let compiled = compiler
+        .compile(&prog, &[], true)
+        .expect("shader with uniform const sampler2D and matrix uniforms must compile");
+    assert!(
+        compiled.textures.iter().any(|t| t == "_DetailTex"),
+        "_DetailTex must remain bound as a texture"
+    );
+    assert!(
+        compiled.textures.iter().any(|t| t == "_TransitionTex"),
+        "_TransitionTex must remain bound as a texture"
+    );
+    assert!(
+        compiled
+            .uniforms
+            .iter()
+            .any(|u| u.name == "_RootViewMatrix"),
+        "_RootViewMatrix must remain bound in uniforms"
+    );
+    assert!(
+        compiled
+            .uniforms
+            .iter()
+            .any(|u| u.name == "_DetailIntensity"),
+        "_DetailIntensity must remain bound in uniforms"
     );
 }

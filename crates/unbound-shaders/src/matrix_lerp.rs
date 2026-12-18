@@ -38,6 +38,50 @@ fn is_builtin_matrix_type_word(word: &str) -> bool {
     len >= 3 && bytes[len - 3] >= b'2' && bytes[len - 1] >= b'2'
 }
 
+/// Componentwise HLSL intrinsics whose result is matrix-typed if and only if at least one argument
+/// is matrix-typed. Our HLSL preamble defines matrix-only overloads for intrinsics like `abs`
+/// (since glslang's built-in `abs` covers scalars/vectors), so consulting `self.functions` alone
+/// would otherwise misclassify scalar calls like `abs(scale)` as returning a matrix.
+fn is_componentwise_intrinsic(word: &str) -> bool {
+    matches!(
+        word,
+        "abs"
+            | "sign"
+            | "floor"
+            | "ceil"
+            | "round"
+            | "trunc"
+            | "frac"
+            | "saturate"
+            | "sqrt"
+            | "rsqrt"
+            | "rcp"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "exp"
+            | "exp2"
+            | "log"
+            | "log2"
+            | "radians"
+            | "degrees"
+            | "min"
+            | "max"
+            | "clamp"
+            | "step"
+            | "smoothstep"
+            | "fmod"
+            | "pow"
+            | "mad"
+    )
+}
+
 /// Whether `word` is an HLSL numeric literal (integer/float/hex/bool) — provably non-matrix.
 fn is_numeric_or_bool_literal(word: &str) -> bool {
     matches!(word, "true" | "false") || word.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
@@ -519,6 +563,16 @@ impl<'a> ScopeState<'a> {
                 }
                 return VarType::NonMatrix;
             }
+            if is_componentwise_intrinsic(callee) {
+                let args = split_args(source, toks, start + 1, end - 1);
+                if args
+                    .iter()
+                    .any(|&(a, b)| self.expr_type(source, toks, a, b) == VarType::Matrix)
+                {
+                    return VarType::Matrix;
+                }
+                return VarType::NonMatrix;
+            }
             if let Some(&ret) = self.functions.get(callee) {
                 return ret.as_var_type();
             }
@@ -573,6 +627,13 @@ impl<'a> ScopeState<'a> {
             let callee = text(source, &toks[start]);
             if self.expr_type(source, toks, start, end) == VarType::Matrix {
                 return false;
+            }
+            if is_componentwise_intrinsic(callee) {
+                let args = split_args(source, toks, start + 1, end - 1);
+                return !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|&(a, b)| self.expr_is_known_non_matrix(source, toks, a, b));
             }
             if is_supported_float_scalar(callee)
                 || matches!(
@@ -1410,5 +1471,62 @@ float4 frag(float4 p : SV_POSITION) : SV_Target {
             assert!(!compiled.vertex.is_empty(), "{label} vertex empty");
             assert!(!compiled.fragment.is_empty(), "{label} fragment empty");
         }
+    }
+
+    #[test]
+    fn componentwise_intrinsic_scalar_call_not_misclassified_as_matrix_despite_preamble_overload() {
+        // Preamble defines matrix-only overloads like `float4x4 abs(float4x4 m)`. A scalar call
+        // `abs(scale)` inside `lerp(...)` must stay scalar, while `abs(matA)` inside `lerp(...)`
+        // must still rewrite to `unbound_mat_lerp`.
+        let scalar_src = r#"
+float4x4 abs(float4x4 m) { return m; }
+float _PerspectiveFilter;
+float vert_scale(float scale, float dotVal) {
+    return lerp(abs(scale) * (1.0 - _PerspectiveFilter), scale, abs(dotVal));
+}
+"#;
+        assert!(
+            matches!(matrix_lerp_cow(scalar_src), Cow::Borrowed(_)),
+            "scalar lerp(abs(scale), ...) must not be rewritten to unbound_mat_lerp"
+        );
+
+        // Control: matrix argument to `abs(...)` inside `lerp(...)` MUST rewrite.
+        let matrix_src = r#"
+float4x4 abs(float4x4 m) { return m; }
+float4x4 blend_abs(float4x4 a, float4x4 b, float t) {
+    return lerp(abs(a), b, t);
+}
+"#;
+        let rewritten = matrix_lerp_cow(matrix_src);
+        assert!(
+            rewritten.contains("unbound_mat_lerp(abs(a), b, t)"),
+            "matrix lerp(abs(a), b, t) must rewrite to unbound_mat_lerp: {rewritten}"
+        );
+
+        // End-to-end compilation with full preamble (which defines matrix `abs` overloads).
+        let mut compiler = crate::ShaderCompiler::new(crate::Settings::default()).unwrap();
+        let prog = crate::Program {
+            file: std::path::PathBuf::from("ScalarAbsLerp.shader"),
+            source: r#"
+#pragma vertex vert
+#pragma fragment frag
+uniform float4x4 _RootViewMatrix;
+float _PerspectiveFilter;
+float4 vert(float4 p : POSITION) : SV_Position {
+    float scale = length(p.xyz);
+    float s = lerp(abs(scale) * (1.0 - _PerspectiveFilter), scale, saturate(p.x));
+    return mul(_RootViewMatrix, p) * s;
+}
+float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+"#
+            .into(),
+            cg: false,
+            light_mode: None,
+        };
+        let compiled = compiler
+            .compile(&prog, &[], true)
+            .expect("scalar lerp(abs(scale), ...) alongside matrix uniforms must compile");
+        assert!(!compiled.vertex.is_empty());
+        assert!(!compiled.fragment.is_empty());
     }
 }

@@ -2146,6 +2146,14 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
             text = Cow::Owned(next);
             toks = None;
         }
+        if text.contains("uniform") {
+            let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+            if let Some(next) = strip_uniform_const_with_tokens(&text, t) {
+                text = Cow::Owned(next);
+                toks = None;
+                must_rewrite = true;
+            }
+        }
     }
     if text.contains("StructuredBuffer") {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
@@ -2261,6 +2269,127 @@ fn plain_returns(source: &str) -> String {
     }
     let toks = scopes::tokens(source);
     plain_returns_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
+}
+
+/// Drops redundant `const` qualifiers from top-level (or `cbuffer`/`tbuffer`) `uniform const` /
+/// `const uniform` shader parameter declarations. FXC accepts `uniform const` (including on
+/// `sampler2D` and matrix uniforms) as an ordinary read-only uniform parameter, whereas glslang
+/// tries to implicitly zero-initialize `const` globals without initializers — failing with
+/// `'initializer list' : cannot implicitly initialize opaque members` on `sampler2D_f` structs
+/// and risking constant-folding scalar/vector/matrix uniforms instead of binding them in `$Globals`.
+fn strip_uniform_const_with_tokens(source: &str, toks: &[scopes::Token]) -> Option<String> {
+    use scopes::{Kind, edit, matching, text};
+    let is_decl_qualifier = |w: &str| {
+        matches!(
+            w,
+            "uniform"
+                | "const"
+                | "extern"
+                | "volatile"
+                | "precise"
+                | "globallycoherent"
+                | "row_major"
+                | "column_major"
+                | "nointerpolation"
+                | "linear"
+                | "centroid"
+                | "noperspective"
+                | "sample"
+                | "snorm"
+                | "unorm"
+        )
+    };
+
+    let mut removed = Vec::new();
+    let mut k = 0usize;
+    let mut stmt_start = true;
+    let mut in_cbuffer = false;
+    while k < toks.len() {
+        let t = &toks[k];
+        if t.depth == 0 {
+            in_cbuffer = false;
+        }
+        if t.depth == 0 && t.kind == Kind::Word && matches!(text(source, t), "cbuffer" | "tbuffer")
+        {
+            // Advance to `{` of this cbuffer/tbuffer and scan its depth-1 member declarations.
+            while k < toks.len()
+                && !(toks[k].depth == 0
+                    && toks[k].kind == Kind::Punct
+                    && text(source, &toks[k]) == "{")
+            {
+                if toks[k].kind == Kind::Punct && text(source, &toks[k]) == ";" {
+                    break;
+                }
+                k += 1;
+            }
+            if k < toks.len() && toks[k].kind == Kind::Punct && text(source, &toks[k]) == "{" {
+                in_cbuffer = true;
+                stmt_start = true;
+                k += 1;
+                continue;
+            }
+        }
+        let at_decl_scope = t.depth == 0 || (t.depth == 1 && in_cbuffer);
+        if !at_decl_scope {
+            stmt_start = false;
+            k += 1;
+            continue;
+        }
+        if t.kind == Kind::Punct {
+            let p = text(source, t);
+            if p == "[" && stmt_start {
+                if let Some(close) = matching(source, toks, k) {
+                    k = close + 1;
+                    continue;
+                }
+            }
+            if p == "{" {
+                if let Some(close) = matching(source, toks, k) {
+                    k = close + 1;
+                    stmt_start = true;
+                    continue;
+                }
+            }
+            stmt_start = matches!(p, ";" | "}");
+            k += 1;
+            continue;
+        }
+        if stmt_start && t.kind == Kind::Word && is_decl_qualifier(text(source, t)) {
+            let mut j = k;
+            let mut saw_uniform = false;
+            let mut saw_static = false;
+            let mut const_spans = Vec::new();
+            while j < toks.len() && toks[j].kind == Kind::Word {
+                let w = text(source, &toks[j]);
+                if w == "static" {
+                    saw_static = true;
+                    j += 1;
+                    continue;
+                }
+                if !is_decl_qualifier(w) {
+                    break;
+                }
+                if w == "uniform" {
+                    saw_uniform = true;
+                } else if w == "const" {
+                    const_spans.push(toks[j].start..toks[j].end);
+                }
+                j += 1;
+            }
+            if saw_uniform && !saw_static && !const_spans.is_empty() {
+                removed.extend(const_spans);
+            }
+            stmt_start = false;
+            k = j;
+            continue;
+        }
+        stmt_start = false;
+        k += 1;
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    Some(edit(source, removed, Vec::new()))
 }
 
 /// Float literals with the `h` suffix (`1.0h`) written as plain float literals. FXC reads them as
