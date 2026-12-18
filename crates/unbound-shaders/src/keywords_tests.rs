@@ -625,6 +625,39 @@ fn measured_surface_options_match_editor_keywords_and_passes() {
     assert!(!kws_noinst.iter().any(|k| k == "INSTANCING_ON"));
     assert!(kws_noinst.iter().any(|k| k == "UNITY_HDR_ON"));
 
+    let (passes_nosm, kws_nosm) = run(&["noshadowmask"]);
+    assert_eq!(passes_nosm, 4);
+    assert!(!kws_nosm.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(kws_nosm.iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(kws_nosm.iter().any(|k| k == "LIGHTMAP_ON"));
+    assert!(kws_nosm.iter().any(|k| k == "LIGHTMAP_SHADOW_MIXING"));
+    assert!(kws_nosm.iter().any(|k| k == "UNITY_HDR_ON"));
+
+    let (passes_nosm_full, kws_nosm_full) = run(&["noshadowmask", "fullforwardshadows"]);
+    assert_eq!(passes_nosm_full, 4);
+    assert!(!kws_nosm_full.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(kws_nosm_full.iter().any(|k| k == "SHADOWS_DEPTH"));
+    assert!(kws_nosm_full.iter().any(|k| k == "SHADOWS_SOFT"));
+    assert!(kws_nosm_full.iter().any(|k| k == "SHADOWS_CUBE"));
+
+    let (passes_nosm_exdef, kws_nosm_exdef) = run(&["noshadowmask", "exclude_path:deferred"]);
+    assert_eq!(passes_nosm_exdef, 3);
+    assert!(!kws_nosm_exdef.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(!kws_nosm_exdef.iter().any(|k| k == "UNITY_HDR_ON"));
+
+    let mut prepass_nosm = Space::shader();
+    prepass_nosm
+        .add_program(&pragmas("#pragma multi_compile_prepassfinal noshadowmask"))
+        .unwrap();
+    let prepass_nosm_names: Vec<&str> = prepass_nosm
+        .keywords
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert!(!prepass_nosm_names.contains(&"SHADOWS_SHADOWMASK"));
+    assert!(prepass_nosm_names.contains(&"UNITY_HDR_ON"));
+    assert!(prepass_nosm_names.contains(&"DIRLIGHTMAP_COMBINED"));
+
     // Custom lighting model without Lighting<Model>_Deferred omits Deferred and UNITY_HDR_ON,
     // while one with Lighting<Model>_Deferred keeps both.
     let mut no_def = Space::shader();
@@ -659,7 +692,6 @@ fn unmeasured_surface_options_and_lightpass_order_are_rejected() {
             .is_err()
     );
     for option in [
-        "noshadowmask",
         "dithercrossfade",
         "alpha:premul",
         "dualforward",

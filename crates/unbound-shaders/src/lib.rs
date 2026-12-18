@@ -69,7 +69,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 107;
+pub const FORMAT_VERSION: u32 = 108;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -693,7 +693,9 @@ impl Pragmas {
                         ));
                         p.keyword_sets.push((words(&["SHADOWS_SOFT"]), true));
                         // A mixed light's shadow mask (UnityShadowLibrary.cginc's table).
-                        p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                        if !rest.iter().any(|w| w == "noshadowmask") {
+                            p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
+                        }
                         p.keyword_sets
                             .push((words(&["LIGHTMAP_SHADOW_MIXING"]), true));
                     }

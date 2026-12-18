@@ -50,12 +50,16 @@ public class UitkProbe : MonoBehaviour
         "Probe/SurfNoLppv",
         "Probe/SurfNoAmbient",
         "Probe/SurfNoInstancing",
+        "Probe/SurfNoShadowMask",
+        "Probe/SurfNoShadowMaskFullShadows",
+        "Probe/SurfNoShadowMaskExcludeDeferred",
         "Probe/SurfCustomModel",
         "Probe/FwdbaseNoDirLightmap",
         "Probe/FwdbaseFullShadows",
         "Probe/FwdbaseNoLightmap",
         "Probe/FwdbaseNoShadowMask",
         "Probe/PrepassNoDirLightmap",
+        "Probe/PrepassNoShadowMask",
     };
 
     IEnumerator Start()
@@ -229,8 +233,9 @@ public class UitkProbe : MonoBehaviour
         // 8. alpha:blend control: 50% alpha red over blue background.
         RecordColor("render.alphablend", Sample("Probe/SurfAlphaBlend", new Color(1f, 0f, 0f, 0.5f)));
 
-        // 9. nolightmap rendering sanity control.
+        // 9. nolightmap & noshadowmask rendering sanity controls.
         RecordColor("render.nolightmap", Sample("Probe/SurfNoLightmap", new Color(1f, 1f, 1f, 1f)));
+        RecordColor("render.noshadowmask", Sample("Probe/SurfNoShadowMask", new Color(1f, 1f, 1f, 1f)));
     }
 
     void RecordColor(string prefix, Color c)

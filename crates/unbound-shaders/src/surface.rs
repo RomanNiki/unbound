@@ -82,6 +82,7 @@ pub(crate) struct Surface {
     half_as_view: bool,
     full_forward_shadows: bool,
     shadows: bool,
+    shadowmask: bool,
     dir_lightmap: bool,
     lightmap: bool,
     dyn_lightmap: bool,
@@ -110,6 +111,7 @@ impl Surface {
             half_as_view: false,
             full_forward_shadows: false,
             shadows: true,
+            shadowmask: true,
             dir_lightmap: true,
             lightmap: true,
             dyn_lightmap: true,
@@ -152,6 +154,7 @@ impl Surface {
                 ("halfasview", None) => s.half_as_view = true,
                 ("fullforwardshadows", None) => s.full_forward_shadows = true,
                 ("noshadow", None) => s.shadows = false,
+                ("noshadowmask", None) => s.shadowmask = false,
                 ("nodirlightmap", None) => s.dir_lightmap = false,
                 ("nolightmap", None) => {
                     s.lightmap = false;
@@ -231,6 +234,8 @@ impl Surface {
                 let mut pragma = String::from("#pragma multi_compile_prepassfinal");
                 if !self.lightmap {
                     pragma.push_str(" nolightmap noshadowmask");
+                } else if !self.shadowmask {
+                    pragma.push_str(" noshadowmask");
                 }
                 if !self.dyn_lightmap {
                     pragma.push_str(" nodynlightmap");
@@ -246,7 +251,11 @@ impl Surface {
             PassKind::MotionVectors => {}
             PassKind::ForwardAdd => {
                 if self.full_forward_shadows && self.alpha == Alpha::Opaque && self.shadows {
-                    line("#pragma multi_compile_fwdadd_fullshadows");
+                    let mut pragma = String::from("#pragma multi_compile_fwdadd_fullshadows");
+                    if !self.shadowmask || !self.lightmap {
+                        pragma.push_str(" noshadowmask");
+                    }
+                    line(&pragma);
                 } else {
                     line("#pragma multi_compile_fwdadd");
                 }
@@ -262,6 +271,8 @@ impl Surface {
                 }
                 if !self.lightmap {
                     pragma.push_str(" nolightmap noshadowmask");
+                } else if !self.shadowmask {
+                    pragma.push_str(" noshadowmask");
                 }
                 if !self.dyn_lightmap {
                     pragma.push_str(" nodynlightmap");
@@ -2031,6 +2042,30 @@ void flat (Input IN, inout SurfaceOutput o) { o.Albedo = o.Normal; }
         assert!(no_lm.head(false, PassKind::ForwardBase).contains(
             "#pragma multi_compile_fwdbase nolightmap noshadowmask nodynlightmap nodirlightmap\n"
         ));
+
+        // Control: noshadowmask omits SHADOWS_SHADOWMASK from ForwardBase, Deferred, and
+        // fullforwardshadows ForwardAdd while keeping lightmaps and screen-space shadows.
+        let no_sm = Surface::parse(&words("surf Lambert noshadowmask fullforwardshadows")).unwrap();
+        assert!(
+            no_sm
+                .head(false, PassKind::ForwardBase)
+                .contains("#pragma multi_compile_fwdbase noshadowmask\n")
+        );
+        assert!(
+            no_sm
+                .head(false, PassKind::Deferred)
+                .contains("#pragma multi_compile_prepassfinal noshadowmask\n")
+        );
+        assert!(
+            no_sm
+                .head(false, PassKind::ForwardAdd)
+                .contains("#pragma multi_compile_fwdadd_fullshadows noshadowmask\n")
+        );
+        assert!(
+            !with_lm
+                .head(false, PassKind::ForwardBase)
+                .contains("noshadowmask")
+        );
 
         // 1-arg vertex modifier with arbitrary function name and appdata_base + custom alphatest.
         let one_arg_code = format!(

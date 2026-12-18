@@ -230,6 +230,7 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
                 for option in rest {
                     match option.as_str() {
                         "nodirlightmap" => d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED"),
+                        "noshadowmask" => d.keywords.retain(|k| k != "SHADOWS_SHADOWMASK"),
                         _ => bail!("multi_compile_prepassfinal option `{option}` is not measured"),
                     }
                 }
@@ -423,7 +424,7 @@ impl Space {
         let no_lightmap = has("nolightmap");
         let no_dyn_lightmap = has("nodynlightmap") || no_lightmap;
         let no_dir_lightmap = has("nodirlightmap") || no_lightmap;
-        let no_shadowmask = no_shadow || no_lightmap;
+        let no_shadowmask = no_shadow || no_lightmap || has("noshadowmask");
         let builtins = |instancing: bool, fog: bool| {
             let mut d = Vec::new();
             if instancing && !has("noinstancing") {
@@ -546,6 +547,7 @@ pub fn is_measured_surface_option(option: &str) -> bool {
             | "exclude_path:deferred"
             | "exclude_path:prepass"
             | "noshadow"
+            | "noshadowmask"
             | "nometa"
             | "nolppv"
             | "noambient"
