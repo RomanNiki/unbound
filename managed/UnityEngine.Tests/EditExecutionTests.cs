@@ -218,6 +218,7 @@ namespace UnityEngine.Tests
             finally
             {
                 if (go != null) Object.DestroyImmediate(go);
+                SceneRegistry.ResetToUntitled();
                 EditorSession.RunQueuedEditModeUpdate();
                 SceneLoader.DocumentReader = prevReader;
                 ProjectInfo.ProjectPath = prevProjectPath;
@@ -232,9 +233,11 @@ namespace UnityEngine.Tests
         {
             bool playing = EditorSession.IsPlaying;
             bool interactive = EditorSession.InteractiveEditMode;
+            bool prevEffects = Unbound.Editor.EditModeView.EffectsEnabled;
             bool prevAlwaysRefresh = Unbound.Editor.EditModeView.ShowAnimatedMaterials;
             EditorSession.IsPlaying = false;
             EditorSession.InteractiveEditMode = true;
+            Unbound.Editor.EditModeView.EffectsEnabled = true;
             GameObject go = null;
             try
             {
@@ -263,6 +266,7 @@ namespace UnityEngine.Tests
             {
                 if (go != null) Object.DestroyImmediate(go);
                 Unbound.Editor.EditModeView.ShowAnimatedMaterials = prevAlwaysRefresh;
+                Unbound.Editor.EditModeView.EffectsEnabled = prevEffects;
                 EditorSession.RunQueuedEditModeUpdate();
                 EditorSession.InteractiveEditMode = interactive;
                 EditorSession.IsPlaying = playing;
