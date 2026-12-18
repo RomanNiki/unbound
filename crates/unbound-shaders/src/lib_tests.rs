@@ -5865,3 +5865,54 @@ float4 frag() : SV_Target { return SAME_VAL + RVS_VAL + PKG_VAL + RCG_VAL; }
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn hlsl_array_length_compiles_end_to_end_and_preserves_struct_field_length() {
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let prog = Program {
+        file: PathBuf::from("ArrayLength.shader"),
+        source: r#"
+#pragma vertex vert
+#pragma fragment frag
+#define N_MACRO 4
+
+static const float2 kOffsets[8] = {
+    float2(1, 0), float2(2, 0), float2(3, 0), float2(4, 0),
+    float2(5, 0), float2(6, 0), float2(7, 0), float2(8, 0)
+};
+static const float kInferred[] = { 1.0, 2.0, 3.0 };
+static const float kMacro[N_MACRO] = { 1.0, 2.0, 3.0, 4.0 };
+static const float k2D[2][3] = { { 1.0, 2.0, 3.0 }, { 4.0, 5.0, 6.0 } };
+
+struct Foo {
+    float Length;
+};
+
+float _Scale;
+
+float4 vert(float4 p : POSITION) : SV_Position { return p; }
+float4 frag() : SV_Target {
+    float localArr[5] = { 1.0, 2.0, 3.0, 4.0, 5.0 };
+    Foo f;
+    f.Length = _Scale;
+    float s = 0.0;
+    for (int i = 0; i < kOffsets.Length; i++) {
+        s += kOffsets[i].x;
+    }
+    s += kInferred.Length + kMacro.Length + localArr.Length + k2D.Length + k2D[0].Length;
+    s += f.Length;
+    return float4(s, 0.0, 0.0, 1.0);
+}
+"#
+        .into(),
+        cg: false,
+        light_mode: None,
+    };
+
+    let compiled = compiler
+        .compile(&prog, &[], true)
+        .expect("shader using fixed-size array .Length and struct Foo.Length must compile");
+    assert!(
+        compiled.uniforms.iter().any(|u| u.name == "_Scale"),
+        "struct field f.Length = _Scale must stay live and not be rewritten"
+    );
+}

@@ -2124,6 +2124,14 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
         }
     }
     must_rewrite |= scopes::flatten_scopes_with_tokens(&mut text, &mut toks);
+    if array_length::array_length_may_apply(&text) {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = array_length::array_length_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+            must_rewrite = true;
+        }
+    }
     if text.contains("struct") {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
         if let Some(next) = opaque_members::opaque_members_with_tokens(&text, t) {
