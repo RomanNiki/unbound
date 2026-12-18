@@ -121,17 +121,20 @@ namespace Unbound.Editor
     /// </summary>
     internal static class EditorGuiStream
     {
-        sealed class RecordingFrame
+        internal sealed class RecordingFrame
         {
             internal readonly List<GuiStreamCommand> Commands = new List<GuiStreamCommand>(32);
             internal readonly Dictionary<string, GuiStreamEvent> Events = new Dictionary<string, GuiStreamEvent>(StringComparer.Ordinal);
             internal readonly HashSet<ulong> PublishedTextureHandles = new HashSet<ulong>();
             internal readonly Stack<bool> HorizontalIsToolbar = new Stack<bool>();
+            internal readonly Stack<bool> VerticalIsBox = new Stack<bool>();
             internal int NextControlIndex;
             internal bool GuiChanged;
             internal bool OwnsGuiSession;
             internal bool HasPositionedCommands;
             internal bool SkipAutoCanvasWrap;
+            internal int ExplicitRectDepth;
+            internal Rect? LastPositionedRect;
 
             // Saved ambient IMGUI / EditorGUI state restored when the frame ends.
             internal Event PrevEvent;
@@ -145,6 +148,9 @@ namespace Unbound.Editor
             internal bool PrevWideMode;
             internal float PrevLabelWidth;
             internal float PrevFieldWidth;
+            internal float PrevViewWidth;
+            internal float PrevStreamViewWidth;
+            internal float PrevLayoutCursorY;
             internal GUILayoutUtility.OuterLayout PrevOuterLayout;
         }
 
@@ -158,7 +164,46 @@ namespace Unbound.Editor
         {
             s_CurrentWindowWidth = width;
             s_CurrentWindowHeight = height;
+            Unbound.Runtime.EditorGuiStream.CurrentViewWidth = width;
         }
+
+        internal static float CurrentViewWidth =>
+            s_CurrentWindowWidth >= 64f ? s_CurrentWindowWidth : 340f;
+
+        internal static bool ShouldUseExplicitRect(Rect position)
+        {
+            var f = s_Current;
+            if (f == null) return false;
+            if (!float.IsFinite(position.x) || !float.IsFinite(position.y)
+                || !float.IsFinite(position.width) || !float.IsFinite(position.height)
+                || position.width <= 0.5f || position.height <= 0.5f)
+                return false;
+            if (f.ExplicitRectDepth > 0) return true;
+            if (f.LastPositionedRect.HasValue)
+            {
+                var r = UnclipRect(position);
+                if (f.LastPositionedRect.Value.Overlaps(r))
+                    return true;
+            }
+            return false;
+        }
+
+        internal readonly struct ExplicitRectToken : IDisposable
+        {
+            readonly RecordingFrame m_Frame;
+            internal ExplicitRectToken(RecordingFrame frame)
+            {
+                m_Frame = frame;
+                if (frame != null) frame.ExplicitRectDepth++;
+            }
+            public void Dispose()
+            {
+                if (m_Frame != null && m_Frame.ExplicitRectDepth > 0)
+                    m_Frame.ExplicitRectDepth--;
+            }
+        }
+
+        internal static ExplicitRectToken ExplicitRectScope() => new ExplicitRectToken(s_Current);
 
         static void SyncRuntimeFlags()
         {
@@ -254,6 +299,9 @@ namespace Unbound.Editor
                 PrevWideMode = EditorGUIUtility.wideMode,
                 PrevLabelWidth = EditorGUIUtility.labelWidth,
                 PrevFieldWidth = EditorGUIUtility.fieldWidth,
+                PrevViewWidth = EditorGUIUtility.s_CurrentViewWidth,
+                PrevStreamViewWidth = Unbound.Runtime.EditorGuiStream.CurrentViewWidth,
+                PrevLayoutCursorY = Unbound.Runtime.EditorGuiStream.LayoutCursorY,
                 PrevOuterLayout = GUILayoutUtility.SaveOuter(),
                 OwnsGuiSession = s_Current == null,
             };
@@ -285,9 +333,12 @@ namespace Unbound.Editor
                 GUI.changed = false;
                 EditorGUI.indentLevel = 0;
                 EditorGUI.showMixedValue = false;
-                EditorGUIUtility.wideMode = true;
+                EditorGUIUtility.wideMode = CurrentViewWidth > 330f;
                 EditorGUIUtility.labelWidth = 0f;
                 EditorGUIUtility.fieldWidth = 0f;
+                EditorGUIUtility.currentViewWidth = CurrentViewWidth;
+                Unbound.Runtime.EditorGuiStream.CurrentViewWidth = CurrentViewWidth;
+                Unbound.Runtime.EditorGuiStream.LayoutCursorY = 0f;
             }
             catch
             {
@@ -312,6 +363,9 @@ namespace Unbound.Editor
             EditorGUIUtility.wideMode = frame.PrevWideMode;
             EditorGUIUtility.labelWidth = frame.PrevLabelWidth;
             EditorGUIUtility.fieldWidth = frame.PrevFieldWidth;
+            EditorGUIUtility.s_CurrentViewWidth = frame.PrevViewWidth;
+            Unbound.Runtime.EditorGuiStream.CurrentViewWidth = frame.PrevStreamViewWidth;
+            Unbound.Runtime.EditorGuiStream.LayoutCursorY = frame.PrevLayoutCursorY;
         }
 
         internal static List<GuiStreamCommand> End(out bool guiChanged, bool hadException = false)
@@ -407,7 +461,30 @@ namespace Unbound.Editor
 
         internal static void Emit(GuiStreamCommand cmd)
         {
-            s_Current?.Commands.Add(cmd);
+            var f = s_Current;
+            if (f == null || cmd == null) return;
+            f.Commands.Add(cmd);
+            if (cmd.Rect.HasValue)
+            {
+                var r = cmd.Rect.Value;
+                if (f.LastPositionedRect.HasValue)
+                {
+                    var prev = f.LastPositionedRect.Value;
+                    float x0 = MathF.Min(prev.xMin, r.xMin);
+                    float y0 = MathF.Min(prev.yMin, r.yMin);
+                    float x1 = MathF.Max(prev.xMax, r.xMax);
+                    float y1 = MathF.Max(prev.yMax, r.yMax);
+                    f.LastPositionedRect = new Rect(x0, y0, x1 - x0, y1 - y0);
+                }
+                else
+                {
+                    f.LastPositionedRect = r;
+                }
+            }
+            else if (cmd.Kind != "clip_begin" && cmd.Kind != "clip_end")
+            {
+                f.LastPositionedRect = null;
+            }
         }
 
         internal static void MarkChanged()
@@ -466,7 +543,17 @@ namespace Unbound.Editor
             });
         }
 
-        internal static void RecordHelpBox(string message, MessageType type)
+        static Rect? ResolveExplicitRect(Rect? position)
+        {
+            if (position.HasValue && ShouldUseExplicitRect(position.Value))
+            {
+                MarkHasPositioned();
+                return UnclipRect(position.Value);
+            }
+            return null;
+        }
+
+        internal static void RecordHelpBox(string message, MessageType type, Rect? position = null)
         {
             string msgType = type switch
             {
@@ -480,6 +567,7 @@ namespace Unbound.Editor
                 Kind = "help_box",
                 Text = message ?? "",
                 MessageType = msgType,
+                Rect = ResolveExplicitRect(position),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
             });
@@ -542,8 +630,79 @@ namespace Unbound.Editor
 
         internal static void RecordEndPopupCard() => EmitLayoutMarker("popup_card_end");
 
-        internal static void RecordBeginVertical() => EmitLayoutMarker("vertical_begin");
-        internal static void RecordEndVertical() => EmitLayoutMarker("vertical_end");
+        /// <summary>Records an embedded IMGUI block (such as an IMGUIContainer inside UI Toolkit)
+        /// sharing the active frame's deterministic control IDs and events, while wrapping any
+        /// explicit-rect runs emitted inside that block into local canvases.</summary>
+        internal static void RecordNestedImGuiBlock(float width, float height, Action drawAction)
+        {
+            var outer = s_Current;
+            if (outer == null || drawAction == null) return;
+            float prevWinW = s_CurrentWindowWidth;
+            float prevWinH = s_CurrentWindowHeight;
+            float prevViewW = EditorGUIUtility.s_CurrentViewWidth;
+            float prevStreamW = Unbound.Runtime.EditorGuiStream.CurrentViewWidth;
+            float prevCursorY = Unbound.Runtime.EditorGuiStream.LayoutCursorY;
+            bool prevHasPos = outer.HasPositionedCommands;
+            int prevExplicit = outer.ExplicitRectDepth;
+            var prevLastPos = outer.LastPositionedRect;
+            int startIdx = outer.Commands.Count;
+
+            float effW = float.IsFinite(width) && width >= 48f ? width : CurrentViewWidth;
+            float effH = float.IsFinite(height) && height >= 16f ? height : 200f;
+            s_CurrentWindowWidth = effW;
+            s_CurrentWindowHeight = effH;
+            EditorGUIUtility.currentViewWidth = effW;
+            Unbound.Runtime.EditorGuiStream.CurrentViewWidth = effW;
+            Unbound.Runtime.EditorGuiStream.LayoutCursorY = 0f;
+            outer.HasPositionedCommands = false;
+            outer.ExplicitRectDepth = 0;
+            outer.LastPositionedRect = null;
+
+            try
+            {
+                drawAction();
+            }
+            catch (Exception ex) when (GUIUtility.IsExitGUIException(ex))
+            {
+            }
+            finally
+            {
+                bool nestedHasPos = outer.HasPositionedCommands;
+                s_CurrentWindowWidth = prevWinW;
+                s_CurrentWindowHeight = prevWinH;
+                EditorGUIUtility.s_CurrentViewWidth = prevViewW;
+                Unbound.Runtime.EditorGuiStream.CurrentViewWidth = prevStreamW;
+                Unbound.Runtime.EditorGuiStream.LayoutCursorY = prevCursorY;
+                outer.HasPositionedCommands = prevHasPos;
+                outer.ExplicitRectDepth = prevExplicit;
+                outer.LastPositionedRect = prevLastPos;
+
+                if (nestedHasPos && outer.Commands.Count > startIdx)
+                {
+                    var slice = outer.Commands.GetRange(startIdx, outer.Commands.Count - startIdx);
+                    outer.Commands.RemoveRange(startIdx, outer.Commands.Count - startIdx);
+                    var wrapped = WrapPositionedRunsInCanvases(slice);
+                    outer.Commands.AddRange(wrapped);
+                }
+            }
+        }
+
+        internal static void RecordBeginVertical(GUIStyle style = null)
+        {
+            bool isBox = style != null
+                && !string.IsNullOrEmpty(style.name)
+                && (style.name.IndexOf("box", StringComparison.OrdinalIgnoreCase) >= 0
+                    || style.name.IndexOf("helpbox", StringComparison.OrdinalIgnoreCase) >= 0);
+            s_Current?.VerticalIsBox.Push(isBox);
+            EmitLayoutMarker(isBox ? "box_begin" : "vertical_begin");
+        }
+
+        internal static void RecordEndVertical()
+        {
+            bool isBox = s_Current != null && s_Current.VerticalIsBox.Count > 0
+                && s_Current.VerticalIsBox.Pop();
+            EmitLayoutMarker(isBox ? "box_end" : "vertical_end");
+        }
         internal static void RecordBeginScrollView() => EmitLayoutMarker("scroll_begin");
         internal static void RecordEndScrollView() => EmitLayoutMarker("scroll_end");
 
@@ -976,17 +1135,15 @@ namespace Unbound.Editor
                 case "polyline":
                 case "clip_begin":
                 case "clip_end":
+                case "mesh":
                     return true;
-                case "texture":
-                case "label":
-                case "button":
-                case "toggle":
-                case "toolbar_button":
-                case "dropdown_button":
-                case "toolbar_toggle":
-                    return c.Rect.HasValue;
-                default:
+                case "canvas_begin":
+                case "canvas_end":
+                case "imgui_substream_begin":
+                case "imgui_substream_end":
                     return false;
+                default:
+                    return c.Rect.HasValue;
             }
         }
 
@@ -1172,6 +1329,7 @@ namespace Unbound.Editor
 
         internal static void RecordBeginDisabled(bool disabled)
         {
+            if (s_Current != null && s_Current.ExplicitRectDepth > 0) return;
             Emit(new GuiStreamCommand
             {
                 Id = NextId(),
@@ -1182,7 +1340,11 @@ namespace Unbound.Editor
             });
         }
 
-        internal static void RecordEndDisabled() => EmitLayoutMarker("disabled_end");
+        internal static void RecordEndDisabled()
+        {
+            if (s_Current != null && s_Current.ExplicitRectDepth > 0) return;
+            EmitLayoutMarker("disabled_end");
+        }
 
         static void EmitLayoutMarker(string kind)
         {
@@ -1222,12 +1384,13 @@ namespace Unbound.Editor
             return false;
         }
 
-        internal static bool RecordToggle(GUIContent label, bool value)
+        internal static bool RecordToggle(GUIContent label, bool value, Rect? position = null)
         {
             var icon = PublishIcon(label?.image);
             string text = LabelText(label);
             string tip = LabelTooltip(label);
-            if (icon != null)
+            var rect = ResolveExplicitRect(position);
+            if (icon != null || rect.HasValue)
             {
                 string id = NextId();
                 if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadBool(ev.Value, out bool next))
@@ -1239,9 +1402,10 @@ namespace Unbound.Editor
                 {
                     Id = id,
                     Kind = "toggle",
-                    Label = "",
-                    Text = text,
+                    Label = rect.HasValue ? text : "",
+                    Text = icon != null ? text : "",
                     Tooltip = tip,
+                    Rect = rect,
                     Texture = icon,
                     Value = JsonValue.Create(value),
                     Enabled = GUI.enabled,
@@ -1250,6 +1414,29 @@ namespace Unbound.Editor
                 return value;
             }
             return RecordToggle(text, value, tip);
+        }
+
+        internal static bool RecordToggleLeft(GUIContent label, bool value, Rect? position = null)
+        {
+            string id = NextId();
+            if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadBool(ev.Value, out bool next))
+            {
+                value = next;
+                MarkChanged();
+            }
+            Emit(new GuiStreamCommand
+            {
+                Id = id,
+                Kind = "toggle",
+                Label = "",
+                Text = LabelText(label),
+                Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
+                Value = JsonValue.Create(value),
+                Enabled = GUI.enabled,
+                Indent = EditorGUI.indentLevel,
+            });
+            return value;
         }
 
         internal static bool RecordToggle(string label, bool value, string tooltip = "")
@@ -1273,10 +1460,10 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static int RecordInt(GUIContent label, int value) =>
-            RecordInt(LabelText(label), value, LabelTooltip(label));
+        internal static int RecordInt(GUIContent label, int value, Rect? position = null) =>
+            RecordInt(LabelText(label), value, LabelTooltip(label), position);
 
-        internal static int RecordInt(string label, int value, string tooltip = "")
+        internal static int RecordInt(string label, int value, string tooltip = "", Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadInt(ev.Value, out int next))
@@ -1290,6 +1477,7 @@ namespace Unbound.Editor
                 Kind = "int",
                 Label = label ?? "",
                 Tooltip = tooltip ?? "",
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(value),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1297,7 +1485,7 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static long RecordLong(GUIContent label, long value)
+        internal static long RecordLong(GUIContent label, long value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadLong(ev.Value, out long next))
@@ -1311,6 +1499,7 @@ namespace Unbound.Editor
                 Kind = "int",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(value),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1318,10 +1507,10 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static float RecordFloat(GUIContent label, float value) =>
-            RecordFloat(LabelText(label), value, LabelTooltip(label));
+        internal static float RecordFloat(GUIContent label, float value, Rect? position = null) =>
+            RecordFloat(LabelText(label), value, LabelTooltip(label), position);
 
-        internal static float RecordFloat(string label, float value, string tooltip = "")
+        internal static float RecordFloat(string label, float value, string tooltip = "", Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadFloat(ev.Value, out float next))
@@ -1335,6 +1524,7 @@ namespace Unbound.Editor
                 Kind = "float",
                 Label = label ?? "",
                 Tooltip = tooltip ?? "",
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(SanitizeFloat(value)),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1342,7 +1532,7 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static double RecordDouble(GUIContent label, double value)
+        internal static double RecordDouble(GUIContent label, double value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadDouble(ev.Value, out double next))
@@ -1356,6 +1546,7 @@ namespace Unbound.Editor
                 Kind = "float",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(SanitizeDouble(value)),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1363,10 +1554,10 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static float RecordSlider(GUIContent label, float value, float leftValue, float rightValue) =>
-            RecordSlider(LabelText(label), value, leftValue, rightValue, LabelTooltip(label));
+        internal static float RecordSlider(GUIContent label, float value, float leftValue, float rightValue, Rect? position = null) =>
+            RecordSlider(LabelText(label), value, leftValue, rightValue, LabelTooltip(label), position);
 
-        internal static float RecordSlider(string label, float value, float leftValue, float rightValue, string tooltip = "")
+        internal static float RecordSlider(string label, float value, float leftValue, float rightValue, string tooltip = "", Rect? position = null)
         {
             string id = NextId();
             float lo = Mathf.Min(leftValue, rightValue);
@@ -1382,6 +1573,7 @@ namespace Unbound.Editor
                 Kind = "slider",
                 Label = label ?? "",
                 Tooltip = tooltip ?? "",
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(SanitizeFloat(value)),
                 Min = SanitizeDouble(lo),
                 Max = SanitizeDouble(hi),
@@ -1391,10 +1583,10 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static int RecordIntSlider(GUIContent label, int value, int leftValue, int rightValue) =>
-            RecordIntSlider(LabelText(label), value, leftValue, rightValue, LabelTooltip(label));
+        internal static int RecordIntSlider(GUIContent label, int value, int leftValue, int rightValue, Rect? position = null) =>
+            RecordIntSlider(LabelText(label), value, leftValue, rightValue, LabelTooltip(label), position);
 
-        internal static int RecordIntSlider(string label, int value, int leftValue, int rightValue, string tooltip = "")
+        internal static int RecordIntSlider(string label, int value, int leftValue, int rightValue, string tooltip = "", Rect? position = null)
         {
             string id = NextId();
             int lo = Math.Min(leftValue, rightValue);
@@ -1410,6 +1602,7 @@ namespace Unbound.Editor
                 Kind = "int_slider",
                 Label = label ?? "",
                 Tooltip = tooltip ?? "",
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(value),
                 Min = lo,
                 Max = hi,
@@ -1419,10 +1612,42 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static string RecordText(GUIContent label, string value, bool multiline = false) =>
-            RecordText(LabelText(label), value, multiline, LabelTooltip(label));
+        internal static void RecordMinMaxSlider(GUIContent label, ref float minValue, ref float maxValue, float minLimit, float maxLimit, Rect? position = null)
+        {
+            string id = NextId();
+            float lo = Mathf.Min(minLimit, maxLimit);
+            float hi = Mathf.Max(minLimit, maxLimit);
+            if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadVector2(ev.Value, out var next))
+            {
+                float nMin = Mathf.Clamp(next.x, lo, hi);
+                float nMax = Mathf.Clamp(Mathf.Max(nMin, next.y), lo, hi);
+                minValue = nMin;
+                maxValue = nMax;
+                MarkChanged();
+            }
+            Emit(new GuiStreamCommand
+            {
+                Id = id,
+                Kind = "min_max_slider",
+                Label = LabelText(label),
+                Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
+                Value = new JsonObject
+                {
+                    ["x"] = SanitizeFloat(minValue),
+                    ["y"] = SanitizeFloat(maxValue),
+                },
+                Min = SanitizeDouble(lo),
+                Max = SanitizeDouble(hi),
+                Enabled = GUI.enabled,
+                Indent = EditorGUI.indentLevel,
+            });
+        }
 
-        internal static string RecordText(string label, string value, bool multiline = false, string tooltip = "")
+        internal static string RecordText(GUIContent label, string value, bool multiline = false, Rect? position = null) =>
+            RecordText(LabelText(label), value, multiline, LabelTooltip(label), position);
+
+        internal static string RecordText(string label, string value, bool multiline = false, string tooltip = "", Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadString(ev.Value, out string next))
@@ -1436,6 +1661,7 @@ namespace Unbound.Editor
                 Kind = multiline ? "text_area" : "text",
                 Label = label ?? "",
                 Tooltip = tooltip ?? "",
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(value ?? ""),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1443,7 +1669,7 @@ namespace Unbound.Editor
             return value ?? "";
         }
 
-        internal static Vector2 RecordVector2(GUIContent label, Vector2 value)
+        internal static Vector2 RecordVector2(GUIContent label, Vector2 value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadVector2(ev.Value, out var next))
@@ -1457,6 +1683,7 @@ namespace Unbound.Editor
                 Kind = "vector2",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = new JsonObject { ["x"] = SanitizeFloat(value.x), ["y"] = SanitizeFloat(value.y) },
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
@@ -1464,7 +1691,7 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static Vector3 RecordVector3(GUIContent label, Vector3 value)
+        internal static Vector3 RecordVector3(GUIContent label, Vector3 value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadVector3(ev.Value, out var next))
@@ -1478,6 +1705,7 @@ namespace Unbound.Editor
                 Kind = "vector3",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = new JsonObject
                 {
                     ["x"] = SanitizeFloat(value.x),
@@ -1490,7 +1718,7 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static Vector4 RecordVector4(GUIContent label, Vector4 value)
+        internal static Vector4 RecordVector4(GUIContent label, Vector4 value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadVector4(ev.Value, out var next))
@@ -1504,6 +1732,7 @@ namespace Unbound.Editor
                 Kind = "vector4",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = new JsonObject
                 {
                     ["x"] = SanitizeFloat(value.x),
@@ -1517,7 +1746,7 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static Color RecordColor(GUIContent label, Color value)
+        internal static Color RecordColor(GUIContent label, Color value, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev) && TryReadColor(ev.Value, out var next))
@@ -1531,6 +1760,7 @@ namespace Unbound.Editor
                 Kind = "color",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = new JsonObject
                 {
                     ["r"] = SanitizeFloat(value.r),
@@ -1544,7 +1774,38 @@ namespace Unbound.Editor
             return value;
         }
 
-        internal static int RecordPopup(GUIContent label, int selectedIndex, string[] options, bool isEnum = false)
+        internal static void RecordCurve(GUIContent label, AnimationCurve curve, Color color, Rect? position = null)
+        {
+            Emit(new GuiStreamCommand
+            {
+                Id = NextId(),
+                Kind = "curve",
+                Label = LabelText(label),
+                Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
+                Color = color.a > 0.01f ? color : new Color(0.35f, 0.88f, 0.48f, 1f),
+                Points = EditorUitkHost.SampleCurvePoints(curve),
+                Enabled = GUI.enabled,
+                Indent = EditorGUI.indentLevel,
+            });
+        }
+
+        internal static void RecordGradient(GUIContent label, Gradient gradient, Rect? position = null)
+        {
+            Emit(new GuiStreamCommand
+            {
+                Id = NextId(),
+                Kind = "gradient",
+                Label = LabelText(label),
+                Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
+                Value = EditorUitkHost.SampleGradientStops(gradient),
+                Enabled = GUI.enabled,
+                Indent = EditorGUI.indentLevel,
+            });
+        }
+
+        internal static int RecordPopup(GUIContent label, int selectedIndex, string[] options, bool isEnum = false, Rect? position = null)
         {
             string id = NextId();
             options ??= Array.Empty<string>();
@@ -1562,6 +1823,7 @@ namespace Unbound.Editor
                 Kind = isEnum ? "enum_popup" : "popup",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(selectedIndex),
                 Options = options,
                 Enabled = GUI.enabled,
@@ -1570,15 +1832,15 @@ namespace Unbound.Editor
             return selectedIndex;
         }
 
-        internal static int RecordPopup(GUIContent label, int selectedIndex, GUIContent[] options, bool isEnum = false)
+        internal static int RecordPopup(GUIContent label, int selectedIndex, GUIContent[] options, bool isEnum = false, Rect? position = null)
         {
             var names = new string[options?.Length ?? 0];
             for (int i = 0; i < names.Length; i++)
                 names[i] = options[i]?.text ?? "";
-            return RecordPopup(label, selectedIndex, names, isEnum);
+            return RecordPopup(label, selectedIndex, names, isEnum, position);
         }
 
-        internal static int RecordMask(GUIContent label, int mask, string[] options)
+        internal static int RecordMask(GUIContent label, int mask, string[] options, Rect? position = null)
         {
             string id = NextId();
             options ??= Array.Empty<string>();
@@ -1593,6 +1855,7 @@ namespace Unbound.Editor
                 Kind = "mask",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = JsonValue.Create(mask),
                 Options = options,
                 Enabled = GUI.enabled,
@@ -1601,7 +1864,7 @@ namespace Unbound.Editor
             return mask;
         }
 
-        internal static Object RecordObjectField(GUIContent label, Object obj, Type objType)
+        internal static Object RecordObjectField(GUIContent label, Object obj, Type objType, Rect? position = null)
         {
             string id = NextId();
             if (GUI.enabled && TryConsumeEvent(id, out var ev))
@@ -1643,6 +1906,7 @@ namespace Unbound.Editor
                 Kind = "object_field",
                 Label = LabelText(label),
                 Tooltip = LabelTooltip(label),
+                Rect = ResolveExplicitRect(position),
                 Value = valObj,
                 ObjectType = objType?.Name ?? "Object",
                 Enabled = GUI.enabled,
@@ -1651,8 +1915,47 @@ namespace Unbound.Editor
             return obj;
         }
 
-        internal static bool RecordFoldout(GUIContent label, bool foldout, bool isHeaderGroup)
+        internal static bool RecordFoldout(GUIContent label, bool foldout, bool isHeaderGroup, Rect? position = null)
         {
+            string id = NextId();
+            if (TryConsumeEvent(id, out var ev) && TryReadBool(ev.Value, out bool next))
+            {
+                foldout = next;
+                MarkChanged();
+            }
+            var rect = ResolveExplicitRect(position);
+            Emit(new GuiStreamCommand
+            {
+                Id = id,
+                Kind = rect.HasValue && !isHeaderGroup ? "foldout" : "foldout_begin",
+                Label = LabelText(label),
+                Tooltip = LabelTooltip(label),
+                Rect = rect,
+                Value = JsonValue.Create(foldout),
+                Enabled = GUI.enabled,
+                Indent = EditorGUI.indentLevel,
+            });
+            if (!isHeaderGroup && !rect.HasValue)
+                EmitLayoutMarker("foldout_end");
+            return foldout;
+        }
+
+        internal static bool RecordInspectorTitlebar(bool foldout, Object[] targetObjs, bool expandable)
+        {
+            string title = "";
+            if (targetObjs != null && targetObjs.Length > 0 && targetObjs[0] != null)
+            {
+                var t = targetObjs[0];
+                string typeName = ObjectNames.NicifyVariableName(t.GetType().Name);
+                title = !string.IsNullOrEmpty(t.name) && !string.Equals(t.name, t.GetType().Name, StringComparison.OrdinalIgnoreCase)
+                    ? $"{t.name} ({typeName})"
+                    : typeName;
+            }
+            if (!expandable)
+            {
+                RecordHeader(title);
+                return true;
+            }
             string id = NextId();
             if (TryConsumeEvent(id, out var ev) && TryReadBool(ev.Value, out bool next))
             {
@@ -1663,16 +1966,13 @@ namespace Unbound.Editor
             {
                 Id = id,
                 Kind = "foldout_begin",
-                Label = LabelText(label),
-                Tooltip = LabelTooltip(label),
+                Label = title,
+                Bold = true,
                 Value = JsonValue.Create(foldout),
                 Enabled = GUI.enabled,
                 Indent = EditorGUI.indentLevel,
             });
-            // Non-header EditorGUI.Foldout has no matching EndFoldout call in IMGUI,
-            // so close immediately to avoid swallowing subsequent sibling controls when collapsed.
-            if (!isHeaderGroup)
-                EmitLayoutMarker("foldout_end");
+            EmitLayoutMarker("foldout_end");
             return foldout;
         }
 

@@ -172,6 +172,23 @@ namespace UnityEngine.Tests
             }
         }
 
+        static GuiStreamCommand FindLabeledControl(List<GuiStreamCommand> cmds, string kind, string label)
+        {
+            for (int i = 0; i < cmds.Count; i++)
+            {
+                var c = cmds[i];
+                if (c.Kind == kind && c.Label == label)
+                    return c;
+                if (c.Kind == "label" && c.Text == label && i + 1 < cmds.Count && cmds[i + 1].Kind == kind)
+                {
+                    if (c.Rect.HasValue && cmds[i + 1].Rect.HasValue)
+                        Assert.False(c.Rect.Value.Overlaps(cmds[i + 1].Rect.Value));
+                    return cmds[i + 1];
+                }
+            }
+            return null;
+        }
+
         [Fact]
         public void RecordVisualElementCanvasEmitsPainter2dMeshesRoundedBordersClipsAndBoundControls()
         {
@@ -215,7 +232,7 @@ namespace UnityEngine.Tests
                 Assert.Contains(cmds, c => c.Kind == "toolbar_toggle" && c.Text == "Grid");
                 Assert.Contains(cmds, c => c.Kind == "popup" && c.Text == "Presets" && c.Options != null && c.Options.Length == 1);
                 Assert.Contains(cmds, c => c.Kind == "foldout" && c.Label == "Settings");
-                Assert.Contains(cmds, c => c.Kind == "slider" && c.Label == "Roughness");
+                Assert.NotNull(FindLabeledControl(cmds, "slider", "Roughness"));
                 Assert.Contains(cmds, c => c.Kind == "imgui_substream_begin");
                 Assert.True(win.ImguiDraws >= 1);
             }
@@ -245,7 +262,7 @@ namespace UnityEngine.Tests
 
                 var buildBtn = initial.Find(c => c.Kind == "toolbar_button" && c.Text == "Build");
                 var presetMenu = initial.Find(c => c.Kind == "popup" && c.Text == "Presets");
-                var intensityField = initial.Find(c => c.Kind == "float" && c.Label == "Intensity");
+                var intensityField = FindLabeledControl(initial, "float", "Intensity");
                 Assert.NotNull(buildBtn);
                 Assert.NotNull(presetMenu);
                 Assert.NotNull(intensityField);
@@ -374,7 +391,7 @@ namespace UnityEngine.Tests
 
                 Assert.True(changed);
                 Assert.True(win.ParamsFoldout.value);
-                Assert.Contains(expanded, c => c.Kind == "float" && c.Label == "Intensity");
+                Assert.NotNull(FindLabeledControl(expanded, "float", "Intensity"));
             }
             finally
             {

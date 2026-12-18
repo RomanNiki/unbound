@@ -109,7 +109,7 @@ namespace UnityEditor
             {
                 string[] tags = InternalEditorUtility.tags;
                 int idx = Array.IndexOf(tags, tag);
-                int next = EditorGuiStream.RecordPopup(label, idx >= 0 ? idx : 0, tags, isEnum: false);
+                int next = EditorGuiStream.RecordPopup(label, idx >= 0 ? idx : 0, tags, isEnum: false, position);
                 return (next >= 0 && next < tags.Length) ? tags[next] : tag;
             }
             int id = GUIUtility.GetControlID(s_TagFieldHash, FocusType.Keyboard, position);
@@ -164,7 +164,7 @@ namespace UnityEditor
                         ids.Add(i);
                     }
                 }
-                int next = EditorGuiStream.RecordPopup(label, curIdx, names.ToArray(), isEnum: false);
+                int next = EditorGuiStream.RecordPopup(label, curIdx, names.ToArray(), isEnum: false, position);
                 return (next >= 0 && next < ids.Count) ? ids[next] : layer;
             }
             int id = GUIUtility.GetControlID(s_TagFieldHash, FocusType.Keyboard, position);
@@ -252,7 +252,7 @@ namespace UnityEditor
         internal static int MaskFieldInternal(Rect position, GUIContent label, int mask, string[] displayedOptions, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordMask(label, mask, displayedOptions);
+                return EditorGuiStream.RecordMask(label, mask, displayedOptions, position);
             var id = GUIUtility.GetControlID(s_MaskField, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
             return MaskFieldGUI.DoMaskField(position, id, mask, displayedOptions, style);
@@ -261,7 +261,7 @@ namespace UnityEditor
         internal static int MaskFieldInternal(Rect position, int mask, string[] displayedOptions, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordMask(null, mask, displayedOptions);
+                return EditorGuiStream.RecordMask(null, mask, displayedOptions, position);
             var id = GUIUtility.GetControlID(s_MaskField, FocusType.Keyboard, position);
             return MaskFieldGUI.DoMaskField(IndentedRect(position), id, mask, displayedOptions, style);
         }
@@ -316,7 +316,7 @@ namespace UnityEditor
                 throw new NotSupportedException(string.Format("Unsupported enum base type for {0}", enumType.Name));
 
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordMask(label, enumValue, enumData.displayNames);
+                return EditorGuiStream.RecordMask(label, enumValue, enumData.displayNames, position);
 
             var id = GUIUtility.GetControlID(s_EnumFlagsField, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
@@ -392,7 +392,7 @@ namespace UnityEditor
         static int EnumPopupIndex(Rect position, GUIContent label, int selected, GUIContent[] options, Func<int, bool> checkEnabled, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordPopup(label, selected, options, isEnum: true);
+                return EditorGuiStream.RecordPopup(label, selected, options, isEnum: true, position);
             int id = GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position);
             if (label != null) position = PrefixLabel(position, id, label);
             return DoPopup(position, id, selected, options, checkEnabled, style);

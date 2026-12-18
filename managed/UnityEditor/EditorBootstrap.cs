@@ -578,7 +578,7 @@ namespace UnityEditor
         public void RecordGuiBeginScrollView() => Unbound.Editor.EditorGuiStream.RecordBeginScrollView();
         public void RecordGuiEndScrollView() => Unbound.Editor.EditorGuiStream.RecordEndScrollView();
         public void RecordGuiSpace(float pixels) => Unbound.Editor.EditorGuiStream.RecordSpace(pixels);
-        public void RecordGuiBeginVertical() => Unbound.Editor.EditorGuiStream.RecordBeginVertical();
+        public void RecordGuiBeginVertical(GUIStyle style) => Unbound.Editor.EditorGuiStream.RecordBeginVertical(style);
         public void RecordGuiEndVertical() => Unbound.Editor.EditorGuiStream.RecordEndVertical();
         public void RecordGuiBeginHorizontal() => Unbound.Editor.EditorGuiStream.RecordBeginHorizontal();
         public void RecordGuiEndHorizontal() => Unbound.Editor.EditorGuiStream.RecordEndHorizontal();

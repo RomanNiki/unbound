@@ -567,6 +567,28 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class SampleMultiComponent : MonoBehaviour
+        {
+            public float hp = 50f;
+        }
+
+        [CustomEditor(typeof(SampleMultiComponent))]
+        [CanEditMultipleObjects]
+        sealed class SampleMultiEditor : Editor
+        {
+            public override void OnInspectorGUI()
+            {
+                serializedObject.Update();
+                EditorGUILayout.HelpBox($"Multi:{targets.Length}", MessageType.Info);
+                if (GUILayout.Button("Add10"))
+                {
+                    var hpProp = serializedObject.FindProperty("hp");
+                    hpProp.floatValue += 10f;
+                    serializedObject.ApplyModifiedProperties();
+                }
+            }
+        }
+
         [Fact]
         public void EditorGuiStreamRestoresStateOnExceptionAndExitGui()
         {
@@ -600,6 +622,69 @@ namespace UnityEngine.Tests
             Assert.Equal(prevEnabled, GUI.enabled);
             Assert.Equal(prevIndent, EditorGUI.indentLevel);
             Assert.NotEmpty(cmds);
+        }
+
+        [Fact]
+        public void MultiObjectCustomEditorSupportedAndUnsupportedPathsWorkOverNativeBridge()
+        {
+            using var _asm = WithTestAssemblyRegistered();
+            var go1 = new GameObject("Multi1");
+            var go2 = new GameObject("Multi2");
+            try
+            {
+                // Unsupported multi-edit: SampleComponentEditor lacks [CanEditMultipleObjects]
+                var s1 = go1.AddComponent<SampleComponent>();
+                var s2 = go2.AddComponent<SampleComponent>();
+                var unsupportedBytes = Unbound.Host.EditorGuiNativeBridge.ReadInspectorCustomGuiBytesForTests(
+                    new[] { s1.GetInstanceID(), s2.GetInstanceID() }, 360f);
+                Assert.NotEmpty(unsupportedBytes);
+                Assert.Contains("Multi-object editing not supported.", Encoding.UTF8.GetString(unsupportedBytes));
+
+                // Supported multi-edit: SampleMultiEditor has [CanEditMultipleObjects]
+                var m1 = go1.AddComponent<SampleMultiComponent>();
+                var m2 = go2.AddComponent<SampleMultiComponent>();
+                var supportedBytes = Unbound.Host.EditorGuiNativeBridge.ReadInspectorCustomGuiBytesForTests(
+                    new[] { m1.GetInstanceID(), m2.GetInstanceID() }, 360f);
+                Assert.NotEmpty(supportedBytes);
+                Assert.Contains("Multi:2", Encoding.UTF8.GetString(supportedBytes));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go1);
+                Object.DestroyImmediate(go2);
+            }
+        }
+
+        [Fact]
+        public void UssParserHandlesUtf8BomAndImportantDeclarations()
+        {
+            var sheet = ScriptableObject.CreateInstance<StyleSheet>();
+            try
+            {
+                new Unbound.UIElements.UssImporter("test.uss").Import(sheet, "\uFEFF.test-cls { width: 120px !important; opacity: 0.5 !IMPORTANT; }");
+                Assert.NotNull(sheet.rules);
+                Assert.NotEmpty(sheet.rules);
+                Assert.Equal(2, sheet.rules[0].properties.Length);
+            }
+            finally
+            {
+                Object.DestroyImmediate(sheet);
+            }
+        }
+
+        [Fact]
+        public void EditorGuiStreamEmitsBoxContainerForStyledBeginVertical()
+        {
+            var cmds = EditorGuiStream.Record(12347, null, () =>
+            {
+                GUILayout.BeginVertical(GUI.skin.box);
+                EditorGUILayout.LabelField("InsideBox");
+                GUILayout.EndVertical();
+            }, out _);
+
+            Assert.Contains(cmds, c => c.Kind == "box_begin");
+            Assert.Contains(cmds, c => c.Kind == "box_end");
+            Assert.Contains(cmds, c => c.Kind == "label" && (c.Text == "InsideBox" || c.Label == "InsideBox"));
         }
     }
 }

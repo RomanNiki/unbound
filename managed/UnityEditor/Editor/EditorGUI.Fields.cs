@@ -576,35 +576,35 @@ namespace UnityEditor
 
         internal static string TextFieldInternal(Rect position, string text, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, text, multiline: false);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, text, multiline: false, position);
             int id = GUIUtility.GetControlID(s_TextFieldHash, FocusType.Keyboard, position);
             return DoTextField(s_RecycledEditor, id, IndentedRect(position), text, style, null, out _, false, false, false);
         }
 
         internal static string TextFieldInternal(Rect position, GUIContent label, string text, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, text, multiline: false);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, text, multiline: false, position);
             int id = GUIUtility.GetControlID(s_TextFieldHash, FocusType.Keyboard, position);
             return DoTextField(s_RecycledEditor, id, PrefixLabel(position, id, label), text, style, null, out _, false, false, false);
         }
 
         internal static string TextAreaInternal(Rect position, string text, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, text, multiline: true);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, text, multiline: true, position);
             int id = GUIUtility.GetControlID(s_TextAreaHash, FocusType.Keyboard, position);
             return DoTextField(s_RecycledEditor, id, IndentedRect(position), text, style, null, out _, false, true, false);
         }
 
         internal static string PasswordFieldInternal(Rect position, string password, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, password, multiline: false);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText((GUIContent)null, password, multiline: false, position);
             int id = GUIUtility.GetControlID(s_PasswordFieldHash, FocusType.Keyboard, position);
             return DoTextField(s_RecycledEditor, id, IndentedRect(position), password, style, null, out _, false, false, true);
         }
 
         internal static string PasswordFieldInternal(Rect position, GUIContent label, string password, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, password, multiline: false);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, password, multiline: false, position);
             int id = GUIUtility.GetControlID(s_PasswordFieldHash, FocusType.Keyboard, position);
             return DoTextField(s_RecycledEditor, id, PrefixLabel(position, id, label), password, style, null, out _, false, false, true);
         }
@@ -872,14 +872,14 @@ namespace UnityEditor
 
         internal static float FloatFieldInternal(Rect position, float value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat((GUIContent)null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat((GUIContent)null, value, position);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             return DoFloatField(s_RecycledEditor, IndentedRect(position), new Rect(0, 0, 0, 0), id, value, kFloatFieldFormatString, style, false);
         }
 
         internal static float FloatFieldInternal(Rect position, GUIContent label, float value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat(label, value, position);
             var v = new NumberFieldValue(value);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             Rect position2 = PrefixLabel(position, id, label);
@@ -891,14 +891,14 @@ namespace UnityEditor
 
         internal static double DoubleFieldInternal(Rect position, double value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(null, value, position);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             return DoDoubleField(s_RecycledEditor, IndentedRect(position), new Rect(0, 0, 0, 0), id, value, kDoubleFieldFormatString, style, false);
         }
 
         internal static double DoubleFieldInternal(Rect position, GUIContent label, double value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(label, value, position);
             var v = new NumberFieldValue(value);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             Rect position2 = PrefixLabel(position, id, label);
@@ -910,14 +910,14 @@ namespace UnityEditor
 
         internal static int IntFieldInternal(Rect position, int value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt((GUIContent)null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt((GUIContent)null, value, position);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             return DoIntField(s_RecycledEditor, IndentedRect(position), new Rect(0, 0, 0, 0), id, value, kIntFieldFormatString, style, false, NumericFieldDraggerUtility.CalculateIntDragSensitivity(value));
         }
 
         internal static int IntFieldInternal(Rect position, GUIContent label, int value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt(label, value, position);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             Rect position2 = PrefixLabel(position, id, label);
             position.xMax = position2.x;
@@ -926,14 +926,14 @@ namespace UnityEditor
 
         internal static long LongFieldInternal(Rect position, long value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordLong(null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordLong(null, value, position);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             return DoLongField(s_RecycledEditor, IndentedRect(position), new Rect(0, 0, 0, 0), id, value, kIntFieldFormatString, style, false, NumericFieldDraggerUtility.CalculateIntDragSensitivity(value));
         }
 
         internal static long LongFieldInternal(Rect position, GUIContent label, long value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordLong(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordLong(label, value, position);
             var v = new NumberFieldValue(value);
             int id = GUIUtility.GetControlID(s_FloatFieldHash, FocusType.Keyboard, position);
             Rect position2 = PrefixLabel(position, id, label);
@@ -946,7 +946,7 @@ namespace UnityEditor
 
         internal static string DelayedTextFieldInternal(Rect position, int id, GUIContent label, string value, string allowedLetters, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, value, multiline: false);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordText(label, value, multiline: false, position);
             string str;
             if (HasKeyboardFocus(id))
             {
@@ -1081,7 +1081,7 @@ namespace UnityEditor
 
         internal static float DelayedFloatFieldInternal(Rect position, GUIContent label, float value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordFloat(label, value, position);
             bool wasChanged = GUI.changed;
             int id = GUIUtility.GetControlID(s_DelayedTextFieldHash, FocusType.Keyboard, position);
             long dummy = 0;
@@ -1101,7 +1101,7 @@ namespace UnityEditor
 
         internal static double DelayedDoubleFieldInternal(Rect position, GUIContent label, double value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordDouble(label, value, position);
             bool wasChanged = GUI.changed;
             int id = GUIUtility.GetControlID(s_DelayedTextFieldHash, FocusType.Keyboard, position);
             long dummy = 0;
@@ -1121,7 +1121,7 @@ namespace UnityEditor
 
         internal static int DelayedIntFieldInternal(Rect position, GUIContent label, int value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordInt(label, value, position);
             bool wasChanged = GUI.changed;
             int id = GUIUtility.GetControlID(s_DelayedTextFieldHash, FocusType.Keyboard, position);
             double dummy = 0;
@@ -1367,7 +1367,7 @@ namespace UnityEditor
 
         public static float Slider(Rect position, float value, float leftValue, float rightValue)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider((GUIContent)null, value, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider((GUIContent)null, value, leftValue, rightValue, position);
             if (!FieldsMeasured(nameof(Slider), out _)) return value;
             int id = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             return DoSlider(IndentedRect(position), DragZoneRect(position, false), id, value, leftValue, rightValue, kFloatFieldFormatString);
@@ -1378,7 +1378,7 @@ namespace UnityEditor
 
         public static float Slider(Rect position, GUIContent label, float value, float leftValue, float rightValue)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider(label, value, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider(label, value, leftValue, rightValue, position);
             if (!FieldsMeasured(nameof(Slider), out _)) return value;
             int id = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             Rect controlRect = PrefixLabel(position, id, label);
@@ -1388,7 +1388,7 @@ namespace UnityEditor
 
         public static int IntSlider(Rect position, int value, int leftValue, int rightValue)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider((GUIContent)null, value, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider((GUIContent)null, value, leftValue, rightValue, position);
             if (!FieldsMeasured(nameof(IntSlider), out _)) return value;
             int id = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             return Mathf.RoundToInt(DoSlider(IndentedRect(position), DragZoneRect(position), id, value, leftValue, rightValue, kIntFieldFormatString));
@@ -1399,7 +1399,7 @@ namespace UnityEditor
 
         public static int IntSlider(Rect position, GUIContent label, int value, int leftValue, int rightValue)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider(label, value, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider(label, value, leftValue, rightValue, position);
             if (!FieldsMeasured(nameof(IntSlider), out _)) return value;
             int id = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             return Mathf.RoundToInt(DoSlider(PrefixLabel(position, id, label), DragZoneRect(position), id, value, leftValue, rightValue, kIntFieldFormatString, NumberStyle));

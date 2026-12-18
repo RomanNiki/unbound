@@ -120,6 +120,8 @@ namespace Unbound.UIElements
         internal void Import(StyleSheet asset, string text)
         {
             m_Text = text ?? "";
+            if (m_Text.Length > 0 && m_Text[0] == '\uFEFF')
+                m_Text = m_Text.Substring(1);
             m_Pos = 0;
             try
             {
@@ -665,6 +667,14 @@ namespace Unbound.UIElements
         {
             int i = 0;
             var terms = Lex(text, ref i, false);
+            if (terms.Count >= 3
+                && terms[terms.Count - 2].Kind == TermKind.Other
+                && terms[terms.Count - 2].Text == "!"
+                && terms[terms.Count - 1].Kind == TermKind.Ident
+                && string.Equals(terms[terms.Count - 1].Text, "important", StringComparison.OrdinalIgnoreCase))
+            {
+                terms.RemoveRange(terms.Count - 2, 2);
+            }
             if (validate) Validate(propertyName, ValueText(terms), line);
             foreach (var term in terms) VisitTerm(term, line, propertyName);
         }

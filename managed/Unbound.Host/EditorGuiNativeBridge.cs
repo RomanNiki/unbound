@@ -262,7 +262,7 @@ public static unsafe partial class EditorGuiNativeBridge
     sealed class CachedInspectorEditor
     {
         internal UnityEditor.Editor? Editor;
-        internal Object? Target;
+        internal Object[]? Targets;
         internal Type? EditorType;
         internal VisualElement? UitkRoot;
         internal Panel? UitkPanel;
@@ -1637,18 +1637,30 @@ public static unsafe partial class EditorGuiNativeBridge
         return found;
     }
 
-    static CachedInspectorEditor? GetOrCreateCustomEditor(Object target, Type? explicitEditorType)
+    static bool SameTargets(Object[]? a, Object[] b)
     {
+        if (a == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+            if (!ReferenceEquals(a[i], b[i])) return false;
+        return true;
+    }
+
+    static CachedInspectorEditor? GetOrCreateCustomEditor(Object target, Type? explicitEditorType) =>
+        target == null ? null : GetOrCreateCustomEditor(new[] { target }, explicitEditorType);
+
+    static CachedInspectorEditor? GetOrCreateCustomEditor(Object[] targets, Type? explicitEditorType)
+    {
+        if (targets == null || targets.Length == 0 || targets[0] == null) return null;
         if (s_CustomEditorsDomainGen != GameDomain.Generation
             || s_CustomEditorsSessionGen != EditorSession.SessionGeneration)
         {
             ClearCustomEditorCache();
         }
-        int id = target.GetInstanceID();
+        int id = targets[0].GetInstanceID();
         if (s_CustomEditors.TryGetValue(id, out var cached))
         {
             if (cached.Editor != null && !cached.Editor.m_Destroyed
-                && ReferenceEquals(cached.Target, target)
+                && SameTargets(cached.Targets, targets)
                 && (explicitEditorType == null || cached.EditorType == explicitEditorType))
             {
                 return cached;
@@ -1660,14 +1672,14 @@ public static unsafe partial class EditorGuiNativeBridge
             ClearCustomEditorCache();
 
         var editor = explicitEditorType != null
-            ? UnityEditor.Editor.CreateEditor(target, explicitEditorType)
-            : UnityEditor.Editor.CreateEditor(target);
+            ? UnityEditor.Editor.CreateEditor(targets, explicitEditorType)
+            : UnityEditor.Editor.CreateEditor(targets);
         if (editor == null) return null;
 
         var entry = new CachedInspectorEditor
         {
             Editor = editor,
-            Target = target,
+            Targets = targets,
             EditorType = editor.GetType(),
         };
         s_CustomEditors[id] = entry;
@@ -1691,38 +1703,96 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    static int EvaluateInspectorCustomGui(int instanceId, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
+    static int EvaluateInspectorCustomGui(int[] instanceIds, float viewWidth, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
     {
-        var target = ObjectRegistry.FindById(instanceId);
-        if (target == null || target.m_Destroyed)
+        if (instanceIds == null || instanceIds.Length == 0)
             return 0;
 
+        var resolved = new List<Object>(instanceIds.Length);
+        for (int i = 0; i < instanceIds.Length; i++)
+        {
+            var o = ObjectRegistry.FindById(instanceIds[i]);
+            if (o != null && !o.m_Destroyed)
+                resolved.Add(o);
+        }
+        if (resolved.Count == 0)
+            return 0;
+
+        var targets = resolved.ToArray();
+        var target = targets[0];
+        bool multiEdit = targets.Length > 1;
         bool isMaterial = target is Material matTarget && matTarget.shader != null;
-        Type? customEditorType = isMaterial
+
+        Type? singleEditorType = isMaterial
             ? typeof(MaterialEditor)
             : CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
+        Type? customEditorType = isMaterial
+            ? typeof(MaterialEditor)
+            : (multiEdit
+                ? CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: true)
+                : singleEditorType);
+
+        bool singleIsUserCustom = isMaterial
+            || (singleEditorType != null
+                && singleEditorType.Assembly != typeof(UnityEditor.Editor).Assembly
+                && !IsBuiltInRenderPipelineEditor(singleEditorType));
         bool isBuiltinRp = !isMaterial && IsBuiltInRenderPipelineEditor(customEditorType);
         bool isUserCustomEditor = isMaterial
             || (customEditorType != null
                 && customEditorType.Assembly != typeof(UnityEditor.Editor).Assembly
                 && !isBuiltinRp);
-        bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
+        bool hasCustomDrawer = !isUserCustomEditor && !singleIsUserCustom && HasCustomPropertyDrawer(target);
+
+        // If multi-selecting a type whose CustomEditor lacks [CanEditMultipleObjects], match Unity
+        // by displaying the standard multi-object editing unsupported message.
+        if (multiEdit && singleIsUserCustom && !isUserCustomEditor)
+        {
+            var unsupportedCmds = new List<GuiStreamCommand>(1)
+            {
+                new GuiStreamCommand
+                {
+                    Id = "ctrl_multi_unsupported",
+                    Kind = "help_box",
+                    Text = "Multi-object editing not supported.",
+                    MessageType = "info",
+                    Enabled = true,
+                },
+            };
+            WriteGuiStreamSnapshot(
+                hasCustomEditor: true,
+                singleEditorType?.FullName ?? "",
+                title: "",
+                error: null,
+                unsupportedCmds,
+                outPtr,
+                outLen);
+            return 0;
+        }
 
         // Fast path: 0 bytes allocated for components without custom editors/drawers.
         if (!isUserCustomEditor && !hasCustomDrawer)
             return 0;
 
-        var entry = GetOrCreateCustomEditor(target, isUserCustomEditor ? customEditorType : null);
+        var entry = GetOrCreateCustomEditor(targets, isUserCustomEditor ? customEditorType : null);
         if (entry == null || entry.Editor == null)
             return 0;
 
         // Reject interactive writes against immutable package assets (read-only).
         if (events.Count > 0)
         {
-            string targetAssetPath = AssetDatabase.GetAssetPath(target);
-            if (!string.IsNullOrEmpty(targetAssetPath) && AssetDatabase.IsImmutablePackagePath(targetAssetPath))
-                events = s_EmptyEvents;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                string targetAssetPath = AssetDatabase.GetAssetPath(targets[i]);
+                if (!string.IsNullOrEmpty(targetAssetPath) && AssetDatabase.IsImmutablePackagePath(targetAssetPath))
+                {
+                    events = s_EmptyEvents;
+                    break;
+                }
+            }
         }
+
+        float effectiveW = float.IsFinite(viewWidth) && viewWidth >= 120f ? viewWidth : 360f;
+        EditorGuiStream.SetCurrentWindowSize(effectiveW, 600f);
 
         string editorTypeName = entry.Editor is MaterialEditor matEd && matEd.customShaderGUI != null
             ? (matEd.customShaderGUI.GetType().FullName ?? entry.EditorType?.FullName ?? "")
@@ -1738,17 +1808,32 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (uitk != null)
                 {
                     entry.UitkRoot = uitk;
-                    entry.UitkPanel = new Panel(entry.Editor, ContextType.Editor, EventDispatcher.CreateDefault());
+                    entry.UitkPanel = new Panel(entry.Editor, ContextType.Editor, EventDispatcher.CreateDefault())
+                    {
+                        contextualMenuManager = new UnityEditor.UIElements.EditorContextualMenuManager(),
+                    };
+                    EditorWindow.EnsureDefaultEditorStyleSheet(entry.UitkPanel);
+                    entry.UitkPanel.visualTree.AddToClassList("unity-inspector-main-container");
+                    entry.UitkPanel.visualTree.AddToClassList(UnityEditor.UIElements.InspectorElement.ussClassName);
+                    entry.UitkPanel.visualTree.style.width = effectiveW;
+                    entry.UitkPanel.visualTree.style.height = StyleKeyword.Auto;
                     entry.UitkPanel.visualTree.Add(uitk);
                     var so = entry.Editor.GetSerializedObjectInternal();
                     if (so != null) BindingExtensions.Bind(uitk, so);
+                    // Initial two-pass panel tick so AttachToPanel-scheduled updaters (e.g.
+                    // PeriodicRun / deferred property tree builders) and their bindings settle
+                    // before the first layout snapshot.
+                    EditorWindow.TickPanel(entry.UitkPanel);
+                    EditorWindow.TickPanel(entry.UitkPanel);
                 }
             }
             bool changed;
             if (entry.UitkRoot != null)
             {
-                cmds = EditorGuiStream.RecordVisualElement(
+                cmds = Unbound.Editor.EditorUitkHost.RecordInspectorVisualElementCanvas(
                     entry.UitkRoot,
+                    entry.UitkPanel,
+                    effectiveW,
                     entry.Editor.GetSerializedObjectInternal(),
                     entry.Editor.GetInstanceID(),
                     events,
@@ -1784,19 +1869,23 @@ public static unsafe partial class EditorGuiNativeBridge
             }
             if (changed)
             {
-                if (target is Material changedMat)
+                for (int i = 0; i < targets.Length; i++)
                 {
-                    EditorUtility.SetDirty(changedMat);
-                    AssetDatabase.SaveAssetIfDirty(changedMat);
-                }
-                else if (target is ScriptableObject changedSo && AssetDatabase.Contains(changedSo))
-                {
-                    EditorUtility.SetDirty(changedSo);
-                    AssetDatabase.SaveAssetIfDirty(changedSo);
-                }
-                else
-                {
-                    MarkObjectSceneDirty(target);
+                    var t = targets[i];
+                    if (t is Material changedMat)
+                    {
+                        EditorUtility.SetDirty(changedMat);
+                        AssetDatabase.SaveAssetIfDirty(changedMat);
+                    }
+                    else if (t is ScriptableObject changedSo && AssetDatabase.Contains(changedSo))
+                    {
+                        EditorUtility.SetDirty(changedSo);
+                        AssetDatabase.SaveAssetIfDirty(changedSo);
+                    }
+                    else
+                    {
+                        MarkObjectSceneDirty(t);
+                    }
                 }
             }
         }
@@ -1817,15 +1906,24 @@ public static unsafe partial class EditorGuiNativeBridge
         return 0;
     }
 
+    static int[] CopyInstanceIds(int* ptr, int count)
+    {
+        if (ptr == null || count <= 0) return Array.Empty<int>();
+        int n = Math.Min(count, 1024);
+        var arr = new int[n];
+        new ReadOnlySpan<int>(ptr, n).CopyTo(arr);
+        return arr;
+    }
+
     [UnmanagedCallersOnly]
-    public static int ReadInspectorCustomGui(int instanceId, byte** outPtr, int* outLen)
+    public static int ReadInspectorCustomGui(int* instanceIdsPtr, int instanceIdCount, float viewWidth, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
         {
-            return EvaluateInspectorCustomGui(instanceId, s_EmptyEvents, outPtr, outLen);
+            return EvaluateInspectorCustomGui(CopyInstanceIds(instanceIdsPtr, instanceIdCount), viewWidth, s_EmptyEvents, outPtr, outLen);
         }
         catch (Exception e)
         {
@@ -1834,11 +1932,14 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    internal static byte[] ReadInspectorCustomGuiBytesForTests(int instanceId)
+    internal static byte[] ReadInspectorCustomGuiBytesForTests(int instanceId, float viewWidth = 360f) =>
+        ReadInspectorCustomGuiBytesForTests(new[] { instanceId }, viewWidth);
+
+    internal static byte[] ReadInspectorCustomGuiBytesForTests(int[] instanceIds, float viewWidth = 360f)
     {
         byte* outPtr = null;
         int outLen = 0;
-        int rc = EvaluateInspectorCustomGui(instanceId, s_EmptyEvents, &outPtr, &outLen);
+        int rc = EvaluateInspectorCustomGui(instanceIds, viewWidth, s_EmptyEvents, &outPtr, &outLen);
         if (rc != 0) throw new InvalidOperationException($"ReadInspectorCustomGui returned {rc}");
         try
         {
@@ -1851,7 +1952,7 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     [UnmanagedCallersOnly]
-    public static int DispatchInspectorCustomGuiEvents(int instanceId, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
+    public static int DispatchInspectorCustomGuiEvents(int* instanceIdsPtr, int instanceIdCount, float viewWidth, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
@@ -1859,7 +1960,7 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var events = DecodeGuiEvents(eventsPtr, eventsLen);
-            return EvaluateInspectorCustomGui(instanceId, events, outPtr, outLen);
+            return EvaluateInspectorCustomGui(CopyInstanceIds(instanceIdsPtr, instanceIdCount), viewWidth, events, outPtr, outLen);
         }
         catch (Exception e)
         {

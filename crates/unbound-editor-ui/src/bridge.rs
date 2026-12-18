@@ -126,11 +126,15 @@ pub enum NativeGuiRequest {
         go_id: String,
         comp_id: String,
         instance_id: i32,
+        extra_instance_ids: Vec<i32>,
+        view_width: f32,
     },
     InspectorCustomGuiEvents {
         go_id: String,
         comp_id: String,
         instance_id: i32,
+        extra_instance_ids: Vec<i32>,
+        view_width: f32,
         events: Vec<GuiEvent>,
     },
     CustomWindowsList,
@@ -178,10 +182,12 @@ pub enum NativeGuiRequest {
     AssetCustomGui {
         path: String,
         instance_id: i32,
+        view_width: f32,
     },
     AssetCustomGuiEvents {
         path: String,
         instance_id: i32,
+        view_width: f32,
         events: Vec<GuiEvent>,
     },
     ShaderListGet,

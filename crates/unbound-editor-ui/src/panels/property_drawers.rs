@@ -3450,6 +3450,8 @@ pub fn show_object_picker_modal(
                     go_id,
                     instance_id: crate::bridge::parse_instance_id_from_handle(&comp_id)
                         .unwrap_or(0),
+                    extra_instance_ids: Vec::new(),
+                    view_width: state.inspector_body_width.max(120.0),
                     comp_id,
                     events: gui_events().into(),
                 })

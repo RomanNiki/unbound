@@ -1311,6 +1311,8 @@ pub struct EditorState {
     pub inspector_expanded_materials: HashSet<String>,
     pub inspector_collapsed_comps: HashSet<String>,
     pub inspector_custom_foldouts: HashMap<String, bool>,
+    pub inspector_body_width: f32,
+    pub last_inspector_custom_gui_width: f32,
     pub inspector_name_edit: Option<(String, String)>,
     pub inspector_clipboard: Option<(String, Vec<SerializedProp>)>,
     pub inspector_clipboard_source_id: Option<String>,
@@ -1464,6 +1466,7 @@ pub struct EditorState {
     pub custom_gui_texture_ids: HashMap<crate::imgui_stream::CustomGuiTextureKey, egui::TextureId>,
     pub custom_window_foldouts: HashMap<String, bool>,
     pub last_custom_window_poll: Instant,
+    pub last_uitk_inspector_poll: Instant,
 
     // Frame Telemetry & Session Flags
     pub fps_smoothed: f32,
@@ -1627,6 +1630,8 @@ impl EditorState {
             inspector_expanded_materials: HashSet::new(),
             inspector_collapsed_comps: HashSet::new(),
             inspector_custom_foldouts: HashMap::new(),
+            inspector_body_width: 360.0,
+            last_inspector_custom_gui_width: 0.0,
             inspector_name_edit: None,
             inspector_clipboard: None,
             inspector_clipboard_source_id: None,
@@ -1798,6 +1803,7 @@ impl EditorState {
             custom_gui_texture_ids: HashMap::new(),
             custom_window_foldouts: HashMap::new(),
             last_custom_window_poll: now,
+            last_uitk_inspector_poll: now,
             fps_smoothed: 60.0,
             frame_ms_smoothed: 16.6,
             ui_ms_smoothed: 0.4,

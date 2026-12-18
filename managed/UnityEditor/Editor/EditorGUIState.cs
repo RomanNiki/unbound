@@ -227,7 +227,7 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 RequireGUI();
-                return EditorGuiStream.RecordToggle(label, value);
+                return EditorGuiStream.RecordToggleLeft(label, value, position);
             }
             if (!Compat.InspectorGuiStylesMeasured)
             {
@@ -271,6 +271,19 @@ namespace UnityEditor
 
         public static Rect PrefixLabel(Rect totalPosition, int id, GUIContent label, GUIStyle style)
         {
+            if (EditorGuiStream.IsRecording && EditorGuiStream.ShouldUseExplicitRect(totalPosition))
+            {
+                if (!EditorGUIControls.HasLabelContent(label))
+                    return IndentedRect(totalPosition);
+                float lw = EditorGUIUtility.ExplicitLabelWidth > 0f
+                    ? EditorGUIUtility.ExplicitLabelWidth
+                    : MathF.Min(MathF.Max(totalPosition.width * 0.38f, 72f), 140f);
+                float indentPx = EditorGUI.indentLevel * 15f;
+                float effectiveLw = MathF.Min(lw, MathF.Max(24f, totalPosition.width - 40f));
+                var labelRect = new Rect(totalPosition.x + indentPx, totalPosition.y, MathF.Max(0f, effectiveLw - indentPx - 2f), totalPosition.height);
+                EditorGuiStream.RecordPositionedLabel(labelRect, label, style ?? EditorStyles.label);
+                return new Rect(totalPosition.x + effectiveLw, totalPosition.y, MathF.Max(16f, totalPosition.width - effectiveLw), totalPosition.height);
+            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.EditorGUI.PrefixLabel");

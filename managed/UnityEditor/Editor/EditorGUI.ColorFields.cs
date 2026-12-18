@@ -58,7 +58,7 @@ namespace UnityEditor
 
         public static Color ColorField(Rect position, Color value)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(null, value, position);
             if (!PickerFieldsMeasured("ColorField")) return value;
             int id = GUIUtility.GetControlID(s_ColorHash, FocusType.Keyboard, position);
             return DoColorField(IndentedRect(position), id, value, true, true, false);
@@ -82,7 +82,7 @@ namespace UnityEditor
 
         public static Color ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordColor(label, value, position);
             if (!PickerFieldsMeasured("ColorField")) return value;
             int id = GUIUtility.GetControlID(s_ColorHash, FocusType.Keyboard, position);
             return DoColorField(PrefixLabel(position, id, label), id, value, showEyedropper, showAlpha, hdr);
@@ -254,6 +254,11 @@ namespace UnityEditor
 
         public static AnimationCurve CurveField(Rect position, GUIContent label, AnimationCurve value, Color color, Rect ranges)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordCurve(label, value, color, position);
+                return value;
+            }
             if (!PickerFieldsMeasured("CurveField")) return value;
             int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
             return DoCurveField(PrefixLabel(position, id, label), id, value, color, ranges, null);
@@ -264,6 +269,11 @@ namespace UnityEditor
 
         public static void CurveField(Rect position, SerializedProperty property, Color color, Rect ranges, GUIContent label)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordCurve(label ?? (property != null ? EditorGUIUtility.TempContent(property.displayName) : null), property?.animationCurveValue, color, position);
+                return;
+            }
             if (!PickerFieldsMeasured("CurveField")) return;
             label = BeginProperty(position, label, property);
             int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
@@ -318,6 +328,11 @@ namespace UnityEditor
 
         public static Gradient GradientField(Rect position, Gradient gradient)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordGradient(null, gradient, position);
+                return gradient;
+            }
             if (!PickerFieldsMeasured("GradientField")) return gradient;
             int id = GUIUtility.GetControlID(s_GradientHash, FocusType.Keyboard, position);
             return DoGradientField(position, id, gradient, null, false, ColorSpace.Gamma);
@@ -334,6 +349,11 @@ namespace UnityEditor
 
         public static Gradient GradientField(Rect position, GUIContent label, Gradient gradient, bool hdr, ColorSpace colorSpace)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordGradient(label, gradient, position);
+                return gradient;
+            }
             if (!PickerFieldsMeasured("GradientField")) return gradient;
             int id = GUIUtility.GetControlID(s_GradientHash, FocusType.Keyboard, position);
             return DoGradientField(PrefixLabel(position, id, label), id, gradient, null, hdr, colorSpace);
@@ -341,6 +361,12 @@ namespace UnityEditor
 
         internal static Gradient GradientField(Rect position, GUIContent label, SerializedProperty property)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                var g = property?.gradientValue;
+                EditorGuiStream.RecordGradient(label ?? (property != null ? EditorGUIUtility.TempContent(property.displayName) : null), g, position);
+                return g;
+            }
             if (!PickerFieldsMeasured("GradientField")) return null;
             int id = GUIUtility.GetControlID(s_GradientHash, FocusType.Keyboard, position);
             return DoGradientField(PrefixLabel(position, id, label), id, null, property, false, ColorSpace.Gamma);

@@ -16,7 +16,7 @@ namespace UnityEditor
         // Skin-styled overloads require the measured release family's EditorStyles.
         public static bool Toggle(Rect position, bool value)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value, position);
             if (Unmeasured("UnityEditor.EditorGUI.Toggle")) return value;
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(IndentedRect(position), controlId, value, GUIContent.none, EditorStyles.toggle);
@@ -27,7 +27,7 @@ namespace UnityEditor
 
         public static bool Toggle(Rect position, bool value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value, position);
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(position, controlId, value, GUIContent.none, style);
         }
@@ -37,7 +37,7 @@ namespace UnityEditor
 
         public static bool Toggle(Rect position, GUIContent label, bool value)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value, position);
             if (Unmeasured("UnityEditor.EditorGUI.Toggle")) return value;
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(PrefixLabel(position, controlId, label), controlId, value, GUIContent.none, EditorStyles.toggle, false);
@@ -45,7 +45,7 @@ namespace UnityEditor
 
         public static bool Toggle(Rect position, GUIContent label, bool value, GUIStyle style)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value, position);
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(PrefixLabel(position, controlId, label), controlId, value, GUIContent.none, style);
         }
@@ -128,7 +128,7 @@ namespace UnityEditor
 
         internal static float PowerSlider(Rect position, GUIContent label, float sliderValue, float leftValue, float rightValue, GUIStyle textfieldStyle, float power)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider(label, sliderValue, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordSlider(label, sliderValue, leftValue, rightValue, position);
             int controlId = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             Rect fieldRect = PrefixLabel(position, controlId, label);
             Rect dragZone = LabelHasContent(label) ? DragZoneRect(position) : default;
@@ -181,7 +181,7 @@ namespace UnityEditor
             Texture2D sliderBackground = null,
             GUIStyle thumbStyleExtent = null)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider((GUIContent)null, value, leftValue, rightValue);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordIntSlider((GUIContent)null, value, leftValue, rightValue, position);
             int controlId = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);
             return Mathf.RoundToInt(DoSlider(
                 IndentedRect(position),

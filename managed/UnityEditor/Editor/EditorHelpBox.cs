@@ -14,7 +14,7 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 RequireGUI();
-                EditorGuiStream.RecordHelpBox(message, type);
+                EditorGuiStream.RecordHelpBox(message, type, position);
                 return;
             }
             if (Unmeasured("UnityEditor.EditorGUI.HelpBox")) return;
@@ -27,7 +27,7 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 RequireGUI();
-                EditorGuiStream.RecordHelpBox(content?.text ?? "", MessageType.Info);
+                EditorGuiStream.RecordHelpBox(content?.text ?? "", MessageType.Info, position);
                 return;
             }
             if (Unmeasured("UnityEditor.EditorGUI.HelpBox")) return;

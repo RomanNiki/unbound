@@ -21,7 +21,7 @@ namespace UnityEditor
 
         public static int Popup(Rect position, int selectedIndex, string[] displayedOptions, GUIStyle style) =>
             EditorGuiStream.IsRecording
-                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false)
+                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false, position)
                 : DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, Contents(displayedOptions), null, style);
 
         public static int Popup(Rect position, int selectedIndex, GUIContent[] displayedOptions) =>
@@ -29,7 +29,7 @@ namespace UnityEditor
 
         public static int Popup(Rect position, int selectedIndex, GUIContent[] displayedOptions, GUIStyle style) =>
             EditorGuiStream.IsRecording
-                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false)
+                ? EditorGuiStream.RecordPopup(null, selectedIndex, displayedOptions, isEnum: false, position)
                 : DoPopup(IndentedRect(position), GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position), selectedIndex, displayedOptions, null, style);
 
         public static int Popup(Rect position, string label, int selectedIndex, string[] displayedOptions) =>
@@ -71,7 +71,7 @@ namespace UnityEditor
         static int PopupInternal(Rect position, GUIContent label, int selectedIndex, GUIContent[] displayedOptions, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording)
-                return EditorGuiStream.RecordPopup(label, selectedIndex, displayedOptions, isEnum: false);
+                return EditorGuiStream.RecordPopup(label, selectedIndex, displayedOptions, isEnum: false, position);
             int id = GUIUtility.GetControlID(s_PopupHash, FocusType.Keyboard, position);
             if (label != null) position = PrefixLabel(position, id, label);
             return DoPopup(position, id, selectedIndex, displayedOptions, null, style);

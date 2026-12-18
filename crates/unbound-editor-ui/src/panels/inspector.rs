@@ -2019,7 +2019,7 @@ fn show_component_card(
     let is_multi = !extra_comp_ids.is_empty();
     let is_debug = state.inspector_debug_mode;
     let collapsed = state.inspector_collapsed_comps.contains(&comp_id);
-    let custom_gui = if !is_multi && !is_debug {
+    let custom_gui = if !is_debug {
         state
             .inspected_custom_gui
             .get(&comp_id)
@@ -2260,6 +2260,7 @@ fn show_component_card(
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     let body_w = (card_inner_w - 20.0).max(100.0);
+                    state.inspector_body_width = body_w;
                     ui.set_min_width(body_w);
                     ui.set_max_width(body_w);
                     ui.spacing_mut().item_spacing.y =
@@ -2290,12 +2291,13 @@ fn show_component_card(
                         if let Some(err) = &stream.error {
                             ui.colored_label(theme.sem_err, err);
                         }
-                        let mut events = imgui_stream::render_gui_stream(
+                        let mut events = imgui_stream::render_gui_stream_with_textures(
                             ui,
                             theme,
                             &comp_id,
                             &stream.commands,
                             &mut state.inspector_custom_foldouts,
+                            &state.custom_gui_texture_ids,
                         );
                         property_drawers::handle_picker_event(
                             &mut events,
@@ -2307,6 +2309,10 @@ fn show_component_card(
                             },
                         );
                         if !events.is_empty() {
+                            let extra_instance_ids: Vec<i32> = extra_comp_ids
+                                .iter()
+                                .filter_map(|cid| crate::bridge::parse_instance_id_from_handle(cid))
+                                .collect();
                             bridge.request_native(
                                 crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
                                     go_id: go_id.to_string(),
@@ -2314,6 +2320,8 @@ fn show_component_card(
                                         &comp_id,
                                     )
                                     .unwrap_or(0),
+                                    extra_instance_ids,
+                                    view_width: body_w,
                                     comp_id: comp_id.clone(),
                                     events,
                                 },

@@ -77,9 +77,17 @@ namespace UnityEditorInternal
             Rect headerRect = GUILayoutUtility.GetRect(0, HeaderHeight, GUILayout.ExpandWidth(true));
             Rect listRect = GUILayoutUtility.GetRect(10, GetElementAreaHeight(), GUILayout.ExpandWidth(true));
             Rect footerRect = GUILayoutUtility.GetRect(4, footerHeight, GUILayout.ExpandWidth(true));
-            DoListHeader(headerRect);
-            DoListElements(listRect, Defaults.infinityRect);
-            DoListFooter(footerRect);
+            if (Unbound.Editor.EditorGuiStream.IsRecording)
+            {
+                listRect.y = headerRect.yMax;
+                footerRect.y = listRect.yMax;
+            }
+            using (Unbound.Editor.EditorGuiStream.ExplicitRectScope())
+            {
+                DoListHeader(headerRect);
+                DoListElements(listRect, Defaults.infinityRect);
+                DoListFooter(footerRect);
+            }
             GUILayout.EndVertical();
         }
 
@@ -97,9 +105,12 @@ namespace UnityEditorInternal
             Rect footerRect = new Rect(rect.x, listRect.y + listRect.height, rect.width, footerHeight);
             visibleRect.y -= headerRect.height;
             visibleRect.height -= headerRect.height;
-            DoListHeader(headerRect);
-            DoListElements(listRect, visibleRect);
-            DoListFooter(footerRect);
+            using (Unbound.Editor.EditorGuiStream.ExplicitRectScope())
+            {
+                DoListHeader(headerRect);
+                DoListElements(listRect, visibleRect);
+                DoListFooter(footerRect);
+            }
         }
 
         float GetElementYOffset(int index) => ElementYOffset(index);

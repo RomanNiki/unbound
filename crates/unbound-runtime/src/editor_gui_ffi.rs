@@ -710,6 +710,10 @@ pub struct NativeStatusSnapshot {
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
 type ReadBuf0Fn = unsafe extern "system" fn(*mut *mut u8, *mut i32) -> i32;
 type ReadBuf1I32Fn = unsafe extern "system" fn(i32, *mut *mut u8, *mut i32) -> i32;
+type ReadInspectorCustomGuiFn =
+    unsafe extern "system" fn(*const i32, i32, f32, *mut *mut u8, *mut i32) -> i32;
+type DispatchInspectorCustomGuiEventsFn =
+    unsafe extern "system" fn(*const i32, i32, f32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
 type ReadWindowRenderFn = unsafe extern "system" fn(i32, f32, f32, *mut *mut u8, *mut i32) -> i32;
 type DispatchWindowEventsFn =
     unsafe extern "system" fn(i32, f32, f32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
@@ -998,8 +1002,8 @@ pub struct EditorGuiFfi {
     read_multi_transform: ReadMultiTransformFn,
     read_component_properties: ReadBuf1I32Fn,
     read_component_properties_multi: ReadPropsMultiFn,
-    read_inspector_custom_gui: ReadBuf1I32Fn,
-    dispatch_inspector_custom_gui_events: DispatchEventsFn,
+    read_inspector_custom_gui: ReadInspectorCustomGuiFn,
+    dispatch_inspector_custom_gui_events: DispatchInspectorCustomGuiEventsFn,
     read_custom_windows: ReadBuf0Fn,
     read_custom_window_render: ReadWindowRenderFn,
     dispatch_custom_window_events: DispatchWindowEventsFn,
@@ -1152,10 +1156,25 @@ impl EditorGuiFfi {
         self.take_buffer(ptr, len, decode_component_properties_block)
     }
 
-    pub fn read_inspector_custom_gui(&self, instance_id: i32) -> Result<NativeGuiStreamSnapshot> {
+    pub fn read_inspector_custom_gui(
+        &self,
+        instance_ids: &[i32],
+        view_width: f32,
+    ) -> Result<NativeGuiStreamSnapshot> {
+        if instance_ids.is_empty() {
+            return Ok(NativeGuiStreamSnapshot::default());
+        }
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
-        let rc = unsafe { (self.read_inspector_custom_gui)(instance_id, &mut ptr, &mut len) };
+        let rc = unsafe {
+            (self.read_inspector_custom_gui)(
+                instance_ids.as_ptr(),
+                instance_ids.len().min(i32::MAX as usize) as i32,
+                view_width,
+                &mut ptr,
+                &mut len,
+            )
+        };
         if rc != 0 {
             if !ptr.is_null() {
                 unsafe { (self.free_buffer)(ptr) };
@@ -1167,15 +1186,21 @@ impl EditorGuiFfi {
 
     pub fn dispatch_inspector_custom_gui_events(
         &self,
-        instance_id: i32,
+        instance_ids: &[i32],
+        view_width: f32,
         events: &[NativeGuiEvent],
     ) -> Result<NativeGuiStreamSnapshot> {
+        if instance_ids.is_empty() {
+            return Ok(NativeGuiStreamSnapshot::default());
+        }
         let encoded = encode_gui_events(events);
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
         let rc = unsafe {
             (self.dispatch_inspector_custom_gui_events)(
-                instance_id,
+                instance_ids.as_ptr(),
+                instance_ids.len().min(i32::MAX as usize) as i32,
+                view_width,
                 encoded.as_ptr(),
                 encoded.len() as i32,
                 &mut ptr,

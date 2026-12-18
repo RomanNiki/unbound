@@ -1113,7 +1113,27 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
-                var r = new Rect(0f, 0f, 240f, 18f);
+                float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
+                float rw = viewW;
+                float rh = 18f;
+                if (options != null)
+                {
+                    foreach (var opt in options)
+                    {
+                        if (opt == null) continue;
+                        switch (opt.type)
+                        {
+                            case GUILayoutOption.Type.fixedWidth: rw = (float)opt.value; break;
+                            case GUILayoutOption.Type.fixedHeight: rh = (float)opt.value; break;
+                            case GUILayoutOption.Type.minHeight: rh = Math.Max(rh, (float)opt.value); break;
+                            case GUILayoutOption.Type.maxWidth: rw = Math.Min(rw, (float)opt.value); break;
+                            case GUILayoutOption.Type.maxHeight: rh = Math.Min(rh, (float)opt.value); break;
+                        }
+                    }
+                }
+                float y = EditorGuiStream.LayoutCursorY;
+                EditorGuiStream.LayoutCursorY = y + Math.Max(rh, 1f) + 2f;
+                var r = new Rect(0f, y, Math.Max(1f, rw), Math.Max(1f, rh));
                 var entry = new GUILayoutEntry(r.width, r.width, r.height, r.height, style, options) { rect = r };
                 current.groups.Peek().Add(entry);
                 return r;
@@ -1165,11 +1185,55 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
-                float rw = maxWidth > 0f && maxWidth < 4096f ? maxWidth : Math.Max(minWidth, 720f);
-                float rh = maxHeight > 0f && maxHeight < 4096f ? maxHeight : Math.Max(minHeight, 240f);
-                if (maxWidth <= 0f && minWidth <= 0f) rw = 240f;
-                if (maxHeight <= 0f && minHeight <= 0f) rh = 18f;
-                var r = new Rect(0f, 0f, rw, rh);
+                float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
+                bool expandWidth = style == null || (style.stretchWidth && style.fixedWidth == 0f);
+                bool hasExplicitMaxW = false;
+                float? fixedW = null, fixedH = null;
+                float optMinW = minWidth, optMaxW = maxWidth, optMinH = minHeight, optMaxH = maxHeight;
+                if (options != null)
+                {
+                    foreach (var opt in options)
+                    {
+                        if (opt == null) continue;
+                        switch (opt.type)
+                        {
+                            case GUILayoutOption.Type.fixedWidth: fixedW = (float)opt.value; break;
+                            case GUILayoutOption.Type.fixedHeight: fixedH = (float)opt.value; break;
+                            case GUILayoutOption.Type.minWidth: optMinW = (float)opt.value; break;
+                            case GUILayoutOption.Type.maxWidth: optMaxW = (float)opt.value; hasExplicitMaxW = true; break;
+                            case GUILayoutOption.Type.minHeight: optMinH = (float)opt.value; break;
+                            case GUILayoutOption.Type.maxHeight: optMaxH = (float)opt.value; break;
+                            case GUILayoutOption.Type.stretchWidth: expandWidth = (int)opt.value != 0; break;
+                        }
+                    }
+                }
+                float rw;
+                if (fixedW.HasValue)
+                    rw = fixedW.Value;
+                else if (style != null && style.fixedWidth > 0f)
+                    rw = style.fixedWidth;
+                else if (hasExplicitMaxW)
+                    rw = Math.Min(optMaxW, viewW);
+                else if (expandWidth || optMaxW >= 4096f || (optMaxW <= 0f && optMinW <= 0f))
+                    rw = viewW;
+                else if (optMaxW > 0f)
+                    rw = Math.Min(optMaxW, viewW);
+                else
+                    rw = viewW;
+
+                float rh;
+                if (fixedH.HasValue)
+                    rh = fixedH.Value;
+                else if (optMaxH > 0f && optMaxH < 4096f)
+                    rh = Math.Max(optMinH, optMaxH);
+                else if (optMinH > 0f)
+                    rh = optMinH;
+                else
+                    rh = 18f;
+
+                float y = EditorGuiStream.LayoutCursorY;
+                EditorGuiStream.LayoutCursorY = y + Math.Max(rh, 1f) + 2f;
+                var r = new Rect(0f, y, Math.Max(1f, rw), Math.Max(1f, rh));
                 var entry = new GUILayoutEntry(minWidth, maxWidth, minHeight, maxHeight, style, options) { rect = r };
                 current.groups.Peek().Add(entry);
                 return r;
@@ -1468,11 +1532,12 @@ namespace UnityEngine
             group.isVertical = vertical;
             if (EditorGuiStream.IsRecording)
             {
-                if (vertical) EditorGuiStream.RecordBeginVertical();
+                if (vertical) EditorGuiStream.RecordBeginVertical(style);
                 else EditorGuiStream.RecordBeginHorizontal();
                 if (group.rect.width <= 0f || group.rect.height <= 0f)
                 {
-                    float gw = group.maxWidth > 0f && group.maxWidth < 4096f ? group.maxWidth : (group.minWidth > 0f ? group.minWidth : 720f);
+                    float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
+                    float gw = group.maxWidth > 0f && group.maxWidth < 4096f ? Math.Min(group.maxWidth, viewW) : (group.minWidth > 0f ? Math.Min(group.minWidth, viewW) : viewW);
                     float gh = group.maxHeight > 0f && group.maxHeight < 4096f ? group.maxHeight : (group.minHeight > 0f ? group.minHeight : (vertical ? 260f : 22f));
                     group.rect = new Rect(0f, 0f, gw, gh);
                 }

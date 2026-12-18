@@ -404,7 +404,8 @@ namespace UnityEditor
                     if (DrawerNesting.IsGameDrawer(decorator))
                     {
                         float labelWidth = EditorGUIUtility.labelWidth, fieldWidth = EditorGUIUtility.fieldWidth;
-                        decorator.OnGUI(position);
+                        using (Unbound.Editor.EditorGuiStream.ExplicitRectScope())
+                            decorator.OnGUI(position);
                         EditorGUIUtility.labelWidth = labelWidth;
                         EditorGUIUtility.fieldWidth = fieldWidth;
                     }
@@ -424,6 +425,7 @@ namespace UnityEditor
                 return EditorGUIControls.Property(position, property, label);
             float oldLabelWidth = EditorGUIUtility.labelWidth, oldFieldWidth = EditorGUIUtility.fieldWidth;
             using (DrawerNesting.Enter(property, level))
+            using (Unbound.Editor.EditorGuiStream.ExplicitRectScope())
             {
                 var copy = property.Copy();
                 var effectiveLabel = label ?? new GUIContent(property.displayName);

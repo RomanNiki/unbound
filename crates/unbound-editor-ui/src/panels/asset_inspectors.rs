@@ -163,6 +163,7 @@ pub fn show_specialized_asset_inspector(
                 &mut state.inspected_material_use_shader_gui,
                 custom_gui,
                 &mut state.inspector_custom_foldouts,
+                &state.custom_gui_texture_ids,
                 &mut trigger_set_shader,
                 &mut dispatch_gui_events,
                 asset_path,
@@ -174,6 +175,7 @@ pub fn show_specialized_asset_inspector(
                 bridge.request_native(NativeGuiRequest::AssetCustomGuiEvents {
                     path: asset_path.to_string(),
                     instance_id: main_inst_id,
+                    view_width: state.inspector_body_width.max(120.0),
                     events: dispatch_gui_events,
                 });
                 // Keep the structured UBI1 draft synchronized with immediate ShaderGUI edits.
@@ -222,18 +224,20 @@ pub fn show_specialized_asset_inspector(
                         .unwrap_or("Custom Inspector");
                     ui.label(RichText::new(title).size(11.5).strong().color(theme.text));
                     ui.add_space(4.0);
-                    events = imgui_stream::render_gui_stream(
+                    events = imgui_stream::render_gui_stream_with_textures(
                         ui,
                         theme,
                         asset_path,
                         &stream.commands,
                         &mut state.inspector_custom_foldouts,
+                        &state.custom_gui_texture_ids,
                     );
                 });
                 if !events.is_empty() && main_inst_id != 0 {
                     bridge.request_native(NativeGuiRequest::AssetCustomGuiEvents {
                         path: asset_path.to_string(),
                         instance_id: main_inst_id,
+                        view_width: state.inspector_body_width.max(120.0),
                         events,
                     });
                 }
@@ -1344,6 +1348,10 @@ fn show_material_inspector(
     use_shader_gui: &mut bool,
     custom_gui_stream: Option<&crate::imgui_stream::GuiStreamSnapshot>,
     custom_foldouts: &mut std::collections::HashMap<String, bool>,
+    custom_textures: &std::collections::HashMap<
+        crate::imgui_stream::CustomGuiTextureKey,
+        egui::TextureId,
+    >,
     trigger_set_shader: &mut Option<String>,
     dispatch_gui_events: &mut Vec<crate::imgui_stream::GuiEvent>,
     asset_path: &str,
@@ -1491,12 +1499,13 @@ fn show_material_inspector(
         && !stream.commands.is_empty()
     {
         card_frame(ui, theme, |ui| {
-            let events = imgui_stream::render_gui_stream(
+            let events = imgui_stream::render_gui_stream_with_textures(
                 ui,
                 theme,
                 asset_path,
                 &stream.commands,
                 custom_foldouts,
+                custom_textures,
             );
             dispatch_gui_events.extend(events);
         });

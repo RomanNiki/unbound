@@ -53,7 +53,22 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 RequireGUI();
-                EditorGuiStream.RecordLabel(label, label2, style);
+                if (EditorGuiStream.ShouldUseExplicitRect(position))
+                {
+                    if (EditorGUIControls.HasLabelContent(label))
+                    {
+                        var fieldRect = PrefixLabel(position, 0, label, style);
+                        EditorGuiStream.RecordPositionedLabel(fieldRect, label2, style);
+                    }
+                    else
+                    {
+                        EditorGuiStream.RecordPositionedLabel(position, label2, style);
+                    }
+                }
+                else
+                {
+                    EditorGuiStream.RecordLabel(label, label2, style);
+                }
                 return;
             }
             if (!Compat.InspectorGuiStylesMeasured)

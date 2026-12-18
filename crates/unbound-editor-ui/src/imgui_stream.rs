@@ -345,6 +345,27 @@ fn render_slice(
                     ui, theme, id_prefix, cmd, cmds, idx, foldouts, textures, events,
                 );
             }
+            "box_begin" => {
+                egui::Frame::NONE
+                    .fill(theme.panel_alt)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(64.0));
+                        render_slice(
+                            ui,
+                            theme,
+                            id_prefix,
+                            cmds,
+                            idx,
+                            Some("box_end"),
+                            foldouts,
+                            textures,
+                            events,
+                        );
+                    });
+            }
             "vertical_begin" => {
                 ui.vertical(|ui| {
                     render_slice(
@@ -450,9 +471,9 @@ fn render_slice(
                     skip_until(cmds, idx, "foldout_begin", "foldout_end");
                 }
             }
-            "horizontal_end" | "vertical_end" | "scroll_end" | "disabled_end" | "foldout_end"
-            | "toolbar_end" | "popup_card_end" | "split_pane" | "split_end" | "canvas_end"
-            | "clip_begin" | "clip_end" => {}
+            "horizontal_end" | "vertical_end" | "box_end" | "scroll_end" | "disabled_end"
+            | "foldout_end" | "toolbar_end" | "popup_card_end" | "split_pane" | "split_end"
+            | "canvas_end" | "clip_begin" | "clip_end" => {}
             _ => {
                 let row = ui.push_id((&cmd.id, *idx), |ui| {
                     if !cmd.enabled {
@@ -512,15 +533,17 @@ fn render_canvas(
     events: &mut Vec<GuiEvent>,
 ) {
     let is_uitk_root = begin_cmd.id == "__uitk_root__";
+    let is_uitk_inspector = begin_cmd.id == "__uitk_inspector__";
+    let is_uitk = is_uitk_root || is_uitk_inspector;
     let avail = ui.available_size();
     let avail_w = if avail.x.is_finite() {
-        avail.x.clamp(200.0, 4096.0)
+        avail.x.clamp(120.0, 4096.0)
     } else {
         800.0
     };
     let avail_h = if avail.y.is_finite() {
-        let max_h = if is_uitk_root { 4096.0 } else { 520.0 };
-        avail.y.clamp(120.0, max_h)
+        let max_h = if is_uitk { 8192.0 } else { 2048.0 };
+        avail.y.clamp(24.0, max_h)
     } else {
         320.0
     };
@@ -533,17 +556,19 @@ fn render_canvas(
     let req_h = begin_cmd
         .rect
         .map(|r| r[3])
-        .filter(|h| h.is_finite() && *h > 16.0)
-        .map(|h| h.clamp(16.0, 4096.0))
+        .filter(|h| h.is_finite() && *h > 12.0)
+        .map(|h| h.clamp(12.0, 8192.0))
         .unwrap_or(avail_h);
     let canvas_size = if is_uitk_root {
         Vec2::new(avail_w.max(req_w), avail_h.max(req_h))
+    } else if is_uitk_inspector {
+        Vec2::new(avail_w, req_h)
     } else {
-        Vec2::new(req_w, req_h)
+        Vec2::new(req_w.min(avail_w.max(64.0)), req_h)
     };
     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
         canvas_size,
-        if is_uitk_root {
+        if is_uitk {
             Sense::click_and_drag()
         } else {
             Sense::hover()
@@ -551,18 +576,19 @@ fn render_canvas(
     );
 
     // Subtle canvas surface backdrop.
-    let bg = begin_cmd
-        .color
-        .map(rgba_f32_to_color32)
-        .unwrap_or(theme.panel);
+    let bg = begin_cmd.color.map(rgba_f32_to_color32);
     let base_painter = ui.painter().with_clip_rect(canvas_rect);
-    let outer_radius = if is_uitk_root {
+    let outer_radius = if is_uitk {
         CornerRadius::ZERO
     } else {
         CornerRadius::same(4)
     };
-    base_painter.rect_filled(canvas_rect, outer_radius, bg);
-    if !is_uitk_root {
+    if let Some(bg_col) = bg {
+        base_painter.rect_filled(canvas_rect, outer_radius, bg_col);
+    } else if !is_uitk_inspector {
+        base_painter.rect_filled(canvas_rect, outer_radius, theme.panel);
+    }
+    if !is_uitk {
         base_painter.rect_stroke(
             canvas_rect,
             outer_radius,
@@ -661,13 +687,13 @@ fn render_canvas(
                     && dst.height() > 0.0
                     && dst.intersects(current_clip)
                 {
-                    let radius = corner_radii_to_egui(cmd.corner_radii, is_uitk_root);
+                    let radius = corner_radii_to_egui(cmd.corner_radii, is_uitk);
                     if let Some(c) = cmd.color {
                         let fill = rgba_f32_to_color32(c);
                         if fill.a() > 0 {
                             painter.rect_filled(dst, radius, fill);
                         }
-                    } else if !is_uitk_root {
+                    } else if !is_uitk {
                         painter.rect_filled(dst, radius, theme.panel_alt);
                     }
                     paint_borders(&painter, dst, radius, cmd);
@@ -736,19 +762,24 @@ fn render_canvas(
                         if col.a() > 0 {
                             let fsize = effective_font_size(
                                 cmd.font_size,
-                                if is_uitk_root { 12.0 } else { 11.0 },
+                                if is_uitk { 12.0 } else { 11.0 },
                             );
                             let font = FontId::proportional(fsize);
-                            let clip = dst.intersect(current_clip);
+                            let clip = if cmd.wrap {
+                                dst.intersect(current_clip)
+                            } else {
+                                dst.expand2(Vec2::new(2.0, 1.0)).intersect(current_clip)
+                            };
                             let clipped = ui.painter().with_clip_rect(clip);
+                            let text_display = normalize_ui_glyphs(text);
                             if cmd.wrap
                                 || (dst.width() > 36.0
                                     && dst.height() >= fsize * 2.1
-                                    && text.len() > 16)
+                                    && text_display.len() > 16)
                             {
                                 let galley = ui.fonts_mut(|f| {
                                     f.layout(
-                                        text.to_string(),
+                                        text_display.into_owned(),
                                         font,
                                         col,
                                         (dst.width() - 4.0).max(16.0),
@@ -758,7 +789,7 @@ fn render_canvas(
                                 clipped.galley(pos, galley, col);
                             } else {
                                 let (pos, align) = text_anchor_in_rect(dst, cmd.text_align);
-                                clipped.text(pos, align, text, font, col);
+                                clipped.text(pos, align, text_display.as_ref(), font, col);
                             }
                         }
                     }
@@ -814,11 +845,13 @@ fn render_canvas(
                             paint_texture_in_rect(&painter, theme, icon_rect, tex, textures);
                         }
                         if !title.is_empty() {
-                            let label_str = if cmd.kind == "dropdown_button" {
-                                format!("{title} v")
-                            } else {
-                                title.to_string()
-                            };
+                            let norm = normalize_ui_glyphs(title);
+                            let label_str: std::borrow::Cow<'_, str> =
+                                if cmd.kind == "dropdown_button" {
+                                    std::borrow::Cow::Owned(format!("{norm} v"))
+                                } else {
+                                    norm
+                                };
                             let fsize = effective_font_size(cmd.font_size, 11.5);
                             let text_col = if cmd.enabled {
                                 theme.text
@@ -829,7 +862,7 @@ fn render_canvas(
                             clipped.text(
                                 dst.center(),
                                 egui::Align2::CENTER_CENTER,
-                                label_str,
+                                label_str.as_ref(),
                                 FontId::proportional(fsize),
                                 text_col,
                             );
@@ -861,30 +894,46 @@ fn render_canvas(
                             Sense::hover()
                         };
                         let resp = ui.interact(dst.intersect(current_clip), id, sense);
-                        if cmd.kind == "toggle" && !cmd.label.is_empty() && cmd.texture.is_none() {
-                            // Standard UI Toolkit Toggle (label + checkbox)
-                            let label_w = (dst.width() * 0.42).clamp(60.0, 180.0);
-                            let label_rect =
-                                Rect::from_min_size(dst.min, Vec2::new(label_w, dst.height()));
+                        if cmd.kind == "toggle" && cmd.texture.is_none() {
+                            // Standard checkbox toggle (with optional left prefix label and/or right text)
                             let clipped = ui.painter().with_clip_rect(dst.intersect(current_clip));
-                            clipped.text(
-                                Pos2::new(label_rect.min.x + 2.0, dst.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &cmd.label,
-                                FontId::proportional(effective_font_size(cmd.font_size, 11.5)),
-                                if cmd.enabled {
-                                    theme.text
-                                } else {
-                                    theme.text_3
-                                },
-                            );
                             let box_sz = 14.0f32.min(dst.height() - 2.0).max(10.0);
+                            let box_x = if !cmd.label.is_empty() {
+                                let label_w = if dst.width() < 120.0 {
+                                    (dst.width() * 0.42).clamp(28.0, 64.0)
+                                } else {
+                                    (dst.width() * 0.42).clamp(52.0, 180.0)
+                                };
+                                let label_rect = Rect::from_min_size(
+                                    dst.min,
+                                    Vec2::new((label_w - 4.0).max(0.0), dst.height()),
+                                );
+                                let lbl_clip = ui
+                                    .painter()
+                                    .with_clip_rect(label_rect.intersect(current_clip));
+                                lbl_clip.text(
+                                    Pos2::new(label_rect.min.x + 2.0, dst.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &cmd.label,
+                                    FontId::proportional(effective_font_size(cmd.font_size, 11.5)),
+                                    if cmd.enabled {
+                                        theme.text
+                                    } else {
+                                        theme.text_3
+                                    },
+                                );
+                                dst.min.x + label_w + 4.0
+                            } else {
+                                dst.min.x + 1.0
+                            };
                             let box_rect = Rect::from_min_size(
-                                Pos2::new(dst.min.x + label_w + 4.0, dst.center().y - box_sz * 0.5),
+                                Pos2::new(box_x, dst.center().y - box_sz * 0.5),
                                 Vec2::splat(box_sz),
                             );
                             let box_fill = if cur {
                                 theme.selected_strong
+                            } else if cmd.enabled && resp.hovered() {
+                                theme.hover
                             } else {
                                 theme.input
                             };
@@ -911,12 +960,12 @@ fn render_canvas(
                             }
                             if !cmd.text.is_empty() {
                                 clipped.text(
-                                    Pos2::new(box_rect.max.x + 6.0, dst.center().y),
+                                    Pos2::new(box_rect.max.x + 5.0, dst.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     &cmd.text,
                                     FontId::proportional(effective_font_size(cmd.font_size, 11.5)),
                                     if cmd.enabled {
-                                        theme.text_2
+                                        theme.text
                                     } else {
                                         theme.text_3
                                     },
@@ -1112,6 +1161,9 @@ fn render_canvas(
                                     FIELD_FONT,
                                 )))
                         };
+                        if let Some(tint) = cmd.color {
+                            child.visuals_mut().extreme_bg_color = rgba_f32_to_color32(tint);
+                        }
                         let resp = child.add_sized(input_rect.size(), edit);
                         if resp.has_focus() {
                             text_widget_focused = true;
@@ -1153,6 +1205,12 @@ fn render_canvas(
                         child.set_clip_rect(input_rect.intersect(current_clip));
                         if !cmd.enabled {
                             child.disable();
+                        }
+                        if let Some(tint) = cmd.color {
+                            let c = rgba_f32_to_color32(tint);
+                            child.visuals_mut().widgets.inactive.weak_bg_fill = c;
+                            child.visuals_mut().widgets.hovered.weak_bg_fill = c;
+                            child.visuals_mut().extreme_bg_color = c;
                         }
                         let resp = if cmd.kind == "int" || cmd.kind == "long" {
                             let mut v = cmd.value.as_i64().unwrap_or(0);
@@ -1732,6 +1790,167 @@ fn render_canvas(
                     }
                 }
             }
+            "help_box" => {
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 32.0, 20.0)) {
+                    if dst.intersects(current_clip) {
+                        let (bg_col, border_col, icon_col, glyph) =
+                            match cmd.message_type.as_deref().unwrap_or("info") {
+                                "warning" => (
+                                    Color32::from_rgba_unmultiplied(120, 92, 22, 68),
+                                    theme.sem_warn,
+                                    theme.sem_warn,
+                                    "!",
+                                ),
+                                "error" => (
+                                    Color32::from_rgba_unmultiplied(140, 38, 38, 80),
+                                    theme.sem_err,
+                                    theme.sem_err,
+                                    "x",
+                                ),
+                                _ => (
+                                    Color32::from_rgba_unmultiplied(70, 90, 120, 56),
+                                    theme.border,
+                                    theme.text_2,
+                                    "i",
+                                ),
+                            };
+                        painter.rect_filled(dst, CornerRadius::same(3), bg_col);
+                        painter.rect_stroke(
+                            dst,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, border_col),
+                            StrokeKind::Inside,
+                        );
+                        let badge = Pos2::new(dst.min.x + 12.0, dst.center().y);
+                        painter.circle_stroke(badge, 6.5, Stroke::new(1.2, icon_col));
+                        painter.text(
+                            badge,
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            FontId::proportional(9.5),
+                            icon_col,
+                        );
+                        let text_rect = Rect::from_min_max(
+                            Pos2::new(dst.min.x + 24.0, dst.min.y + 3.0),
+                            Pos2::new((dst.max.x - 5.0).max(dst.min.x + 28.0), dst.max.y - 3.0),
+                        );
+                        let clipped = ui
+                            .painter()
+                            .with_clip_rect(text_rect.intersect(current_clip));
+                        let galley = ui.fonts_mut(|f| {
+                            f.layout(
+                                cmd.text.clone(),
+                                FontId::proportional(effective_font_size(cmd.font_size, 11.0)),
+                                theme.text,
+                                text_rect.width().max(24.0),
+                            )
+                        });
+                        clipped.galley(text_rect.min, galley, theme.text);
+                    }
+                }
+            }
+            "min_max_slider" => {
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 48.0, 18.0)) {
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut lo_v =
+                            cmd.value.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                        let mut hi_v =
+                            cmd.value.get("y").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                        let min_lim = cmd.min.unwrap_or(0.0) as f32;
+                        let max_lim = cmd.max.unwrap_or(1.0).max(min_lim as f64 + 1e-4) as f32;
+                        if paint_min_max_slider_in_rect(
+                            ui,
+                            &painter,
+                            theme,
+                            id_prefix,
+                            &cmd.id,
+                            *idx,
+                            input_rect,
+                            current_clip,
+                            cmd.enabled,
+                            &mut lo_v,
+                            &mut hi_v,
+                            min_lim,
+                            max_lim,
+                        ) {
+                            widget_consumed_pointer = true;
+                            events.push(GuiEvent {
+                                control_id: cmd.id.clone(),
+                                kind: "change".into(),
+                                value: json!({ "x": lo_v, "y": hi_v }),
+                            });
+                        }
+                    }
+                }
+            }
+            "vector2" | "vector3" | "vector4" => {
+                if let Some(dst) = cmd.rect.and_then(|r| finite_rect(origin, r, 60.0, 18.0)) {
+                    if dst.intersects(current_clip) {
+                        let input_rect = paint_positioned_field_label(
+                            &painter,
+                            theme,
+                            dst,
+                            current_clip,
+                            &cmd.label,
+                            cmd.font_size,
+                            cmd.enabled,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(input_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.set_clip_rect(input_rect.intersect(current_clip));
+                        if !cmd.enabled {
+                            child.disable();
+                        }
+                        if ui.rect_contains_pointer(input_rect.intersect(current_clip)) {
+                            widget_consumed_pointer = true;
+                        }
+                        match cmd.kind.as_str() {
+                            "vector2" => {
+                                let mut v = json_to_vec2(&cmd.value);
+                                if widgets::vec2_editor(&mut child, theme, &mut v, 0.05) {
+                                    events.push(GuiEvent {
+                                        control_id: cmd.id.clone(),
+                                        kind: "change".into(),
+                                        value: json!({ "x": v[0], "y": v[1] }),
+                                    });
+                                }
+                            }
+                            "vector3" => {
+                                let mut v = json_to_vec3(&cmd.value);
+                                if widgets::vec3_editor(&mut child, theme, &mut v, 0.05) {
+                                    events.push(GuiEvent {
+                                        control_id: cmd.id.clone(),
+                                        kind: "change".into(),
+                                        value: json!({ "x": v[0], "y": v[1], "z": v[2] }),
+                                    });
+                                }
+                            }
+                            _ => {
+                                let mut v = json_to_vec4(&cmd.value);
+                                if widgets::vec4_editor(&mut child, theme, &mut v, 0.05) {
+                                    events.push(GuiEvent {
+                                        control_id: cmd.id.clone(),
+                                        kind: "change".into(),
+                                        value: json!({ "x": v[0], "y": v[1], "z": v[2], "w": v[3] }),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "imgui_substream_begin" => {
                 let end_idx =
                     find_matching_end(cmds, *idx, "imgui_substream_begin", "imgui_substream_end");
@@ -1772,7 +1991,7 @@ fn render_canvas(
     }
 
     // Forward real UI Toolkit pointer, wheel, drag, keyboard, and context-menu events into IPanel.
-    if is_uitk_root {
+    if is_uitk {
         let suppress_pointer_buttons = widget_consumed_pointer || events.len() != events_before;
         collect_uitk_panel_events(
             ui,
@@ -1781,6 +2000,7 @@ fn render_canvas(
             origin,
             suppress_pointer_buttons,
             text_widget_focused,
+            !is_uitk_inspector,
             events,
         );
     }
@@ -1907,6 +2127,27 @@ fn paint_borders(painter: &egui::Painter, dst: Rect, radius: CornerRadius, cmd: 
     }
 }
 
+fn normalize_ui_glyphs(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.is_ascii()
+        || !s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{2715}' | '\u{2716}' | '\u{2717}' | '\u{2718}' | '\u{2A2F}'
+            )
+        })
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{2715}' | '\u{2716}' | '\u{2717}' | '\u{2718}' | '\u{2A2F}' => out.push('×'),
+            _ => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn text_anchor_in_rect(dst: Rect, text_align: u8) -> (Pos2, egui::Align2) {
     let pad = 2.0f32.min(dst.width() * 0.1);
     match text_align {
@@ -1970,10 +2211,14 @@ fn paint_positioned_field_label(
     font_size: f32,
     enabled: bool,
 ) -> Rect {
-    if label.is_empty() || dst.width() < 90.0 {
+    if label.is_empty() || dst.width() < 48.0 {
         return dst;
     }
-    let label_w = (dst.width() * 0.42).clamp(52.0, 180.0);
+    let label_w = if dst.width() < 120.0 {
+        (dst.width() * 0.36).clamp(24.0, 52.0)
+    } else {
+        (dst.width() * 0.42).clamp(52.0, 180.0)
+    };
     let label_rect = Rect::from_min_size(dst.min, Vec2::new(label_w - 4.0, dst.height()));
     let clipped = painter.with_clip_rect(label_rect.intersect(current_clip));
     clipped.text(
@@ -1984,6 +2229,78 @@ fn paint_positioned_field_label(
         if enabled { theme.text } else { theme.text_3 },
     );
     Rect::from_min_max(Pos2::new(dst.min.x + label_w, dst.min.y), dst.max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_min_max_slider_in_rect(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    theme: &Theme,
+    id_prefix: &str,
+    cmd_id: &str,
+    idx: usize,
+    rect: Rect,
+    clip: Rect,
+    enabled: bool,
+    lo_val: &mut f32,
+    hi_val: &mut f32,
+    min_lim: f32,
+    max_lim: f32,
+) -> bool {
+    let span = (max_lim - min_lim).max(1e-4);
+    let t0 = ((*lo_val - min_lim) / span).clamp(0.0, 1.0);
+    let t1 = ((*hi_val - min_lim) / span).clamp(t0, 1.0);
+    let track_h = 4.0;
+    let track_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + 4.0, rect.center().y - track_h * 0.5),
+        Vec2::new((rect.width() - 8.0).max(8.0), track_h),
+    );
+    painter.rect_filled(track_rect, CornerRadius::same(2), theme.input);
+    painter.rect_stroke(
+        track_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+    let x0 = track_rect.min.x + t0 * track_rect.width();
+    let x1 = track_rect.min.x + t1 * track_rect.width();
+    let fill_rect = Rect::from_min_max(
+        Pos2::new(x0, rect.center().y - 4.0),
+        Pos2::new(x1.max(x0 + 6.0), rect.center().y + 4.0),
+    );
+    let fill_col = if enabled {
+        theme.selected_strong
+    } else {
+        theme.text_3
+    };
+    painter.rect_filled(fill_rect, CornerRadius::same(3), fill_col);
+    painter.circle_filled(Pos2::new(x0, rect.center().y), 4.5, theme.text);
+    painter.circle_filled(Pos2::new(x1, rect.center().y), 4.5, theme.text);
+
+    let id = ui.make_persistent_id((id_prefix, "minmax", cmd_id, idx));
+    let resp = ui.interact(
+        rect.intersect(clip),
+        id,
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled
+        && (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_rect.min.x) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = min_lim + t * span;
+        if (v - *lo_val).abs() <= (v - *hi_val).abs() {
+            *lo_val = v.min(*hi_val);
+        } else {
+            *hi_val = v.max(*lo_val);
+        }
+        return true;
+    }
+    false
 }
 
 fn egui_modifiers_bits(m: egui::Modifiers) -> i32 {
@@ -2080,6 +2397,7 @@ fn collect_uitk_panel_events(
     origin: Pos2,
     suppress_pointer_buttons: bool,
     text_widget_focused: bool,
+    forward_wheel: bool,
     events: &mut Vec<GuiEvent>,
 ) {
     let hovered = canvas_resp.hovered();
@@ -2205,7 +2523,7 @@ fn collect_uitk_panel_events(
             });
         }
 
-        if pointer_over_canvas && inp.smooth_scroll_delta.length_sq() > 0.01 {
+        if forward_wheel && pointer_over_canvas && inp.smooth_scroll_delta.length_sq() > 0.01 {
             let pos = inp
                 .pointer
                 .hover_pos()
@@ -2582,6 +2900,120 @@ fn render_leaf(
                         value: json!(val),
                     });
                 }
+            });
+        }
+        "min_max_slider" => {
+            let mut lo_v = cmd.value.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let mut hi_v = cmd.value.get("y").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+            let min_lim = cmd.min.unwrap_or(0.0) as f32;
+            let max_lim = cmd.max.unwrap_or(1.0).max(min_lim as f64 + 1e-4) as f32;
+            widgets::property_row(ui, theme, &cmd.label, false, |ui| {
+                let w = ui.available_width().max(64.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                let painter = ui.painter().with_clip_rect(ui.clip_rect());
+                if paint_min_max_slider_in_rect(
+                    ui,
+                    &painter,
+                    theme,
+                    id_prefix,
+                    &cmd.id,
+                    0,
+                    rect,
+                    ui.clip_rect(),
+                    cmd.enabled,
+                    &mut lo_v,
+                    &mut hi_v,
+                    min_lim,
+                    max_lim,
+                ) {
+                    events.push(GuiEvent {
+                        control_id: cmd.id.clone(),
+                        kind: "change".into(),
+                        value: json!({ "x": lo_v, "y": hi_v }),
+                    });
+                }
+            });
+        }
+        "curve" => {
+            widgets::property_row(ui, theme, &cmd.label, false, |ui| {
+                let w = ui.available_width().max(64.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(2), theme.input);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, theme.border),
+                    StrokeKind::Inside,
+                );
+                if cmd.points.len() >= 2 {
+                    let col = cmd
+                        .color
+                        .map(rgba_f32_to_color32)
+                        .unwrap_or(Color32::from_rgb(90, 220, 120));
+                    let inner = rect.shrink(1.5);
+                    let pts: Vec<Pos2> = cmd
+                        .points
+                        .iter()
+                        .filter(|p| p[0].is_finite() && p[1].is_finite())
+                        .map(|p| {
+                            Pos2::new(
+                                inner.min.x + p[0].clamp(0.0, 1.0) * inner.width(),
+                                inner.max.y - p[1].clamp(0.0, 1.0) * inner.height(),
+                            )
+                        })
+                        .collect();
+                    if pts.len() >= 2 {
+                        painter.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
+                    }
+                }
+            });
+        }
+        "gradient" => {
+            widgets::property_row(ui, theme, &cmd.label, false, |ui| {
+                let w = ui.available_width().max(64.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+                let painter = ui.painter();
+                let inner = rect.shrink(1.0);
+                if let Some(stops) = cmd.value.as_array()
+                    && stops.len() >= 2
+                {
+                    let mut mesh = egui::Mesh::default();
+                    for (si, stop) in stops.iter().enumerate() {
+                        let t = stop
+                            .get("t")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0) as f32;
+                        let x = inner.min.x + t * inner.width();
+                        let col = rgba_f32_to_color32(json_to_rgba(stop));
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(x, inner.min.y),
+                            uv: egui::epaint::WHITE_UV,
+                            color: col,
+                        });
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: Pos2::new(x, inner.max.y),
+                            uv: egui::epaint::WHITE_UV,
+                            color: col,
+                        });
+                        if si > 0 {
+                            let b = ((si - 1) * 2) as u32;
+                            mesh.indices
+                                .extend_from_slice(&[b, b + 2, b + 1, b + 1, b + 2, b + 3]);
+                        }
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                } else {
+                    painter.rect_filled(inner, CornerRadius::same(2), theme.input);
+                }
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, theme.border),
+                    StrokeKind::Inside,
+                );
             });
         }
         "text" | "text_area" => {

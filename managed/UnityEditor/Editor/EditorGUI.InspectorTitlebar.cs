@@ -79,6 +79,12 @@ namespace UnityEditor
         /// <summary>A titlebar without a foldout.</summary>
         public static void InspectorTitlebar(Rect position, Object[] targetObjs)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordInspectorTitlebar(true, targetObjs, expandable: false);
+                return;
+            }
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUI.InspectorTitlebar"); return; }
             GUIStyle baseStyle = GUIStyle.none;
             int id = GUIUtility.GetControlID(s_TitlebarHash, FocusType.Keyboard, position);
@@ -91,6 +97,11 @@ namespace UnityEditor
         /// <summary>A foldable titlebar.</summary>
         public static bool InspectorTitlebar(Rect position, bool foldout, Object[] targetObjs, bool expandable)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                return EditorGuiStream.RecordInspectorTitlebar(foldout, targetObjs, expandable);
+            }
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUI.InspectorTitlebar"); return foldout; }
             GUIStyle baseStyle = EditorStyles.inspectorTitlebar;
             // The foldout's id comes first, so it takes the keyboard focus before the toggle does.
@@ -105,6 +116,11 @@ namespace UnityEditor
         /// <summary>A foldable titlebar of an editor's targets, its toggle the editor's m_Enabled.</summary>
         public static bool InspectorTitlebar(Rect position, bool foldout, Editor editor)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                return EditorGuiStream.RecordInspectorTitlebar(foldout, editor?.targets, expandable: true);
+            }
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUI.InspectorTitlebar"); return foldout; }
             GUIStyle baseStyle = EditorStyles.inspectorTitlebar;
             int id = GUIUtility.GetControlID(s_TitlebarHash, FocusType.Keyboard, position);

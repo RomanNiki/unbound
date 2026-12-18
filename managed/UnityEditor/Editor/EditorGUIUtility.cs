@@ -21,6 +21,7 @@ namespace UnityEditor
     public sealed partial class EditorGUIUtility : GUIUtility
     {
         static float s_LabelWidth;
+        internal static float ExplicitLabelWidth => s_LabelWidth;
         static float s_FieldWidth;
         internal static int s_FontIsBold = -1;
         static Stack<float> s_ContextWidthStack = new Stack<float>(10);

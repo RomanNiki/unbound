@@ -302,45 +302,159 @@ namespace Unbound.Editor
             IReadOnlyList<GuiStreamEvent> events,
             out bool changed)
         {
+            return RecordVisualElementCanvasCore(
+                root,
+                panel,
+                width,
+                height,
+                autoHeight: false,
+                canvasId: "__uitk_root__",
+                canvasEndId: "__uitk_root_end__",
+                serializedObject,
+                scopeId,
+                events,
+                out changed);
+        }
+
+        internal static List<GuiStreamCommand> RecordInspectorVisualElementCanvas(
+            VisualElement root,
+            Panel panel,
+            float width,
+            SerializedObject serializedObject,
+            int scopeId,
+            IReadOnlyList<GuiStreamEvent> events,
+            out bool changed)
+        {
+            return RecordVisualElementCanvasCore(
+                root,
+                panel,
+                width,
+                height: 0f,
+                autoHeight: true,
+                canvasId: "__uitk_inspector__",
+                canvasEndId: "__uitk_inspector_end__",
+                serializedObject,
+                scopeId,
+                events,
+                out changed);
+        }
+
+        static List<GuiStreamCommand> RecordVisualElementCanvasCore(
+            VisualElement root,
+            Panel panel,
+            float width,
+            float height,
+            bool autoHeight,
+            string canvasId,
+            string canvasEndId,
+            SerializedObject serializedObject,
+            int scopeId,
+            IReadOnlyList<GuiStreamEvent> events,
+            out bool changed)
+        {
+            float effW = float.IsFinite(width) && width >= 64f ? width : 360f;
+            if (autoHeight && panel != null && !panel.disposed && root != null)
+            {
+                panel.visualTree.style.width = effW;
+                panel.visualTree.style.height = StyleKeyword.Auto;
+                root.style.width = effW;
+                root.style.height = StyleKeyword.Auto;
+                root.style.flexShrink = 0f;
+            }
+
             bool panelEventDispatched = DispatchPanelEvents(panel, root, events);
             if (!panelEventDispatched && panel != null && !panel.disposed)
                 EditorWindow.TickPanel(panel);
 
-            var cmds = EditorGuiStream.Record(scopeId, events, () =>
+            bool hasWidgetEvents = false;
+            if (events != null)
             {
-                EditorGuiStream.MarkSkipAutoCanvasWrap();
-                if (root == null) return;
-                if (serializedObject != null) serializedObject.UpdateIfRequiredOrScript();
-
-                Color? rootBg = null;
-                var rbg = root.resolvedStyle.backgroundColor;
-                if (rbg.a > 0.01f) rootBg = rbg;
-
-                EditorGuiStream.Emit(new GuiStreamCommand
+                for (int i = 0; i < events.Count; i++)
                 {
-                    Id = "__uitk_root__",
-                    Kind = "canvas_begin",
-                    Rect = new Rect(0f, 0f, width, height),
-                    Color = rootBg,
-                    Value = JsonValue.Create(true),
-                    Enabled = true,
-                });
+                    if (events[i] != null && !string.Equals(events[i].ControlId, "__uitk__", StringComparison.Ordinal))
+                    {
+                        hasWidgetEvents = true;
+                        break;
+                    }
+                }
+            }
 
-                EmitElement(root, 1f, serializedObject, skipRootSelfBox: rootBg.HasValue);
-
-                EditorGuiStream.Emit(new GuiStreamCommand
+            List<GuiStreamCommand> RecordOnce(IReadOnlyList<GuiStreamEvent> passEvents, out bool passChanged)
+            {
+                float effH = autoHeight ? MeasureRootHeight(root) : height;
+                return EditorGuiStream.Record(scopeId, passEvents, () =>
                 {
-                    Id = "__uitk_root_end__",
-                    Kind = "canvas_end",
-                    Enabled = true,
-                });
+                    EditorGuiStream.MarkSkipAutoCanvasWrap();
+                    if (root == null) return;
+                    if (serializedObject != null) serializedObject.UpdateIfRequiredOrScript();
 
-                if (serializedObject != null && GUI.changed)
-                    serializedObject.ApplyModifiedProperties();
-            }, out changed);
+                    Color? rootBg = null;
+                    var rbg = root.resolvedStyle.backgroundColor;
+                    if (rbg.a > 0.01f) rootBg = rbg;
+
+                    EditorGuiStream.Emit(new GuiStreamCommand
+                    {
+                        Id = canvasId,
+                        Kind = "canvas_begin",
+                        Rect = new Rect(0f, 0f, effW, effH),
+                        Color = rootBg,
+                        Value = JsonValue.Create(true),
+                        Enabled = true,
+                    });
+
+                    EmitElement(root, 1f, serializedObject, skipRootSelfBox: rootBg.HasValue);
+
+                    EditorGuiStream.Emit(new GuiStreamCommand
+                    {
+                        Id = canvasEndId,
+                        Kind = "canvas_end",
+                        Enabled = true,
+                    });
+
+                    if (serializedObject != null && GUI.changed)
+                        serializedObject.ApplyModifiedProperties();
+                }, out passChanged);
+            }
+
+            var cmds = RecordOnce(events, out changed);
+
+            // When a widget event (e.g., tab click, foldout toggle, button action, or field edit)
+            // mutated UI Toolkit state or triggered callbacks, tick the panel and re-snapshot on
+            // the same frame so visibility/layout changes take effect immediately.
+            if (hasWidgetEvents && changed && panel != null && !panel.disposed)
+            {
+                EditorWindow.TickPanel(panel);
+                cmds = RecordOnce(null, out _);
+            }
 
             if (panelEventDispatched) changed = true;
             return cmds;
+        }
+
+        static float MeasureRootHeight(VisualElement root)
+        {
+            if (root == null) return 24f;
+            float maxY = 0f;
+            var wb = root.worldBound;
+            if (float.IsFinite(wb.yMax) && wb.height > 0.5f)
+                maxY = MathF.Max(maxY, wb.yMax);
+            AccumulateMaxY(root, ref maxY);
+            if (!float.IsFinite(maxY) || maxY < 20f) return 24f;
+            return MathF.Min(8192f, MathF.Ceiling(maxY + 4f));
+        }
+
+        static void AccumulateMaxY(VisualElement el, ref float maxY)
+        {
+            if (el == null) return;
+            var rs = el.resolvedStyle;
+            if (rs.display == DisplayStyle.None || !el.visible || el.disableRendering) return;
+            var wb = el.worldBound;
+            if (float.IsFinite(wb.yMax) && wb.height > 0.25f && wb.yMax < 16384f)
+                maxY = MathF.Max(maxY, wb.yMax);
+            if (el.computedValues.overflow != OverflowInternal.Visible) return;
+            int count = el.hierarchy.childCount;
+            for (int i = 0; i < count; i++)
+                AccumulateMaxY(el.hierarchy[i], ref maxY);
         }
 
         static void EmitElement(VisualElement el, float parentOpacity, SerializedObject serializedObject, bool skipRootSelfBox = false)
@@ -385,18 +499,47 @@ namespace Unbound.Editor
                     {
                         if (hasArea)
                         {
+                            // Clamp negative left offsets (e.g., Unity's inspector negative margin-left
+                            // on IMGUI property containers) so explicit-rect IMGUI streams do not clip.
+                            float sx = MathF.Max(0f, wb.x);
+                            float sw = MathF.Max(16f, wb.xMax - sx);
+                            var subRect = new Rect(sx, wb.y, sw, wb.height);
                             EditorGuiStream.Emit(new GuiStreamCommand
                             {
                                 Id = EditorGuiStream.NextId(),
                                 Kind = "imgui_substream_begin",
-                                Rect = wb,
+                                Rect = subRect,
                                 Enabled = GUI.enabled,
                             });
-                            imgui.onGUIHandler?.Invoke();
+                            EditorGuiStream.RecordNestedImGuiBlock(subRect.width, subRect.height, () => imgui.onGUIHandler?.Invoke());
                             EditorGuiStream.Emit(new GuiStreamCommand
                             {
                                 Id = EditorGuiStream.NextId(),
                                 Kind = "imgui_substream_end",
+                                Enabled = GUI.enabled,
+                            });
+                        }
+                        return;
+                    }
+                    case HelpBox helpBox:
+                    {
+                        if (hasArea)
+                        {
+                            var mt = helpBox.messageType switch
+                            {
+                                HelpBoxMessageType.Warning => "warning",
+                                HelpBoxMessageType.Error => "error",
+                                _ => "info",
+                            };
+                            EditorGuiStream.Emit(new GuiStreamCommand
+                            {
+                                Id = EditorGuiStream.NextId(),
+                                Kind = "help_box",
+                                Text = helpBox.text ?? "",
+                                Tooltip = helpBox.tooltip ?? "",
+                                MessageType = mt,
+                                Rect = wb,
+                                FontSize = SanitizePositive(rs.fontSize),
                                 Enabled = GUI.enabled,
                             });
                         }
@@ -439,13 +582,19 @@ namespace Unbound.Editor
                     case RadioButton radio:
                     {
                         if (hasArea)
-                            EmitPositionedToggle(radio, rs, wb, opacity, radio.label ?? "", radio.text ?? "", radio.value, null, "toggle", next => radio.value = next);
+                        {
+                            ResolveBaseFieldLayout(radio, radio.labelElement, radio.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedToggle(radio, rs, inRect, opacity, lbl, radio.text ?? "", radio.value, null, "toggle", next => radio.value = next);
+                        }
                         return;
                     }
                     case Toggle toggle:
                     {
                         if (hasArea)
-                            EmitPositionedToggle(toggle, rs, wb, opacity, toggle.label ?? "", toggle.text ?? "", toggle.value, null, "toggle", next => toggle.value = next);
+                        {
+                            ResolveBaseFieldLayout(toggle, toggle.labelElement, toggle.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedToggle(toggle, rs, inRect, opacity, lbl, toggle.text ?? "", toggle.value, null, "toggle", next => toggle.value = next);
+                        }
                         return;
                     }
                     case Foldout foldout:
@@ -465,102 +614,191 @@ namespace Unbound.Editor
                     }
                     case TextField textField:
                     {
-                        if (hasArea) EmitPositionedText(textField, rs, wb, opacity, textField.label ?? "", textField.value ?? "", textField.multiline ? "text_area" : "text", next => textField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(textField, textField.labelElement, textField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedText(textField, rs, inRect, opacity, lbl, textField.value ?? "", textField.multiline ? "text_area" : "text", next => textField.value = next, bgTint);
+                        }
                         return;
                     }
                     case FloatField floatField:
                     {
-                        if (hasArea) EmitPositionedFloat(floatField, rs, wb, floatField.label ?? "", floatField.value, next => floatField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(floatField, floatField.labelElement, floatField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedFloat(floatField, rs, inRect, lbl, floatField.value, next => floatField.value = next, bgTint);
+                        }
                         return;
                     }
                     case DoubleField doubleField:
                     {
-                        if (hasArea) EmitPositionedDouble(doubleField, rs, wb, doubleField.label ?? "", doubleField.value, next => doubleField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(doubleField, doubleField.labelElement, doubleField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedDouble(doubleField, rs, inRect, lbl, doubleField.value, next => doubleField.value = next, bgTint);
+                        }
                         return;
                     }
                     case IntegerField intField:
                     {
-                        if (hasArea) EmitPositionedInt(intField, rs, wb, intField.label ?? "", intField.value, next => intField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(intField, intField.labelElement, intField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedInt(intField, rs, inRect, lbl, intField.value, next => intField.value = next, bgTint);
+                        }
                         return;
                     }
                     case LongField longField:
                     {
-                        if (hasArea) EmitPositionedLong(longField, rs, wb, longField.label ?? "", longField.value, next => longField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(longField, longField.labelElement, longField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedLong(longField, rs, inRect, lbl, longField.value, next => longField.value = next, bgTint);
+                        }
                         return;
                     }
                     case UnsignedIntegerField uintField:
                     {
-                        if (hasArea) EmitPositionedLong(uintField, rs, wb, uintField.label ?? "", uintField.value, next => uintField.value = (uint)Math.Max(0L, next));
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(uintField, uintField.labelElement, uintField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedLong(uintField, rs, inRect, lbl, uintField.value, next => uintField.value = (uint)Math.Max(0L, next), bgTint);
+                        }
                         return;
                     }
                     case UnsignedLongField ulongField:
                     {
-                        if (hasArea) EmitPositionedLong(ulongField, rs, wb, ulongField.label ?? "", (long)Math.Min(ulongField.value, long.MaxValue), next => ulongField.value = (ulong)Math.Max(0L, next));
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(ulongField, ulongField.labelElement, ulongField.visualInput, wb, opacity, out var inRect, out var lbl, out var bgTint);
+                            EmitPositionedLong(ulongField, rs, inRect, lbl, (long)Math.Min(ulongField.value, long.MaxValue), next => ulongField.value = (ulong)Math.Max(0L, next), bgTint);
+                        }
                         return;
                     }
                     case Slider slider:
                     {
-                        if (hasArea) EmitPositionedSlider(slider, rs, wb, slider.label ?? "", slider.value, slider.lowValue, slider.highValue, next => slider.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(slider, slider.labelElement, slider.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedSlider(slider, rs, inRect, lbl, slider.value, slider.lowValue, slider.highValue, next => slider.value = next);
+                        }
                         return;
                     }
                     case SliderInt sliderInt:
                     {
-                        if (hasArea) EmitPositionedIntSlider(sliderInt, rs, wb, sliderInt.label ?? "", sliderInt.value, sliderInt.lowValue, sliderInt.highValue, next => sliderInt.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(sliderInt, sliderInt.labelElement, sliderInt.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedIntSlider(sliderInt, rs, inRect, lbl, sliderInt.value, sliderInt.lowValue, sliderInt.highValue, next => sliderInt.value = next);
+                        }
+                        return;
+                    }
+                    case MinMaxSlider minMaxSlider:
+                    {
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(minMaxSlider, minMaxSlider.labelElement, minMaxSlider.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedMinMaxSlider(minMaxSlider, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case ColorField colorField:
                     {
-                        if (hasArea) EmitPositionedColor(colorField, rs, wb, colorField.label ?? "", colorField.value, next => colorField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(colorField, colorField.labelElement, colorField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedColor(colorField, rs, inRect, lbl, colorField.value, next => colorField.value = next);
+                        }
                         return;
                     }
                     case EnumFlagsField enumFlagsField:
                     {
-                        if (hasArea) EmitPositionedEnumFlags(enumFlagsField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(enumFlagsField, enumFlagsField.labelElement, enumFlagsField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedEnumFlags(enumFlagsField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case EnumField enumField:
                     {
-                        if (hasArea) EmitPositionedEnum(enumField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(enumField, enumField.labelElement, enumField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedEnum(enumField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case LayerMaskField layerMaskField:
                     {
-                        if (hasArea) EmitPositionedMask(layerMaskField, rs, wb, layerMaskField.label ?? "", layerMaskField.value, layerMaskField.choices, next => layerMaskField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(layerMaskField, layerMaskField.labelElement, layerMaskField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedMask(layerMaskField, rs, inRect, lbl, layerMaskField.value, layerMaskField.choices, next => layerMaskField.value = next);
+                        }
                         return;
                     }
                     case MaskField maskField:
                     {
-                        if (hasArea) EmitPositionedMask(maskField, rs, wb, maskField.label ?? "", maskField.value, maskField.choices, next => maskField.value = next);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(maskField, maskField.labelElement, maskField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedMask(maskField, rs, inRect, lbl, maskField.value, maskField.choices, next => maskField.value = next);
+                        }
                         return;
                     }
                     case LayerField layerField:
                     {
-                        if (hasArea) EmitPositionedLayerField(layerField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(layerField, layerField.labelElement, layerField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedLayerField(layerField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case TagField tagField:
                     {
-                        if (hasArea) EmitPositionedDropdown(tagField, rs, wb, tagField.label ?? "", tagField.index, tagField.choices, tagField.value ?? "", nextIdx => tagField.index = nextIdx);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(tagField, tagField.labelElement, tagField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedDropdown(tagField, rs, inRect, lbl, tagField.index, tagField.choices, tagField.value ?? "", nextIdx => tagField.index = nextIdx);
+                        }
                         return;
                     }
                     case DropdownField dropdownField:
                     {
-                        if (hasArea) EmitPositionedDropdown(dropdownField, rs, wb, dropdownField.label ?? "", dropdownField.index, dropdownField.choices, dropdownField.value ?? "", nextIdx => dropdownField.index = nextIdx);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(dropdownField, dropdownField.labelElement, dropdownField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedDropdown(dropdownField, rs, inRect, lbl, dropdownField.index, dropdownField.choices, dropdownField.value ?? "", nextIdx => dropdownField.index = nextIdx);
+                        }
                         return;
                     }
                     case ObjectField objField:
                     {
-                        if (hasArea) EmitPositionedObjectField(objField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(objField, objField.labelElement, objField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedObjectField(objField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case CurveField curveField:
                     {
-                        if (hasArea) EmitPositionedCurveField(curveField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(curveField, curveField.labelElement, curveField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedCurveField(curveField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case GradientField gradientField:
                     {
-                        if (hasArea) EmitPositionedGradientField(gradientField, rs, wb);
+                        if (hasArea)
+                        {
+                            ResolveBaseFieldLayout(gradientField, gradientField.labelElement, gradientField.visualInput, wb, opacity, out var inRect, out var lbl, out _);
+                            EmitPositionedGradientField(gradientField, rs, inRect, lbl);
+                        }
                         return;
                     }
                     case ProgressBar progressBar:
@@ -651,6 +889,8 @@ namespace Unbound.Editor
             || el is UnsignedLongField
             || el is Slider
             || el is SliderInt
+            || el is MinMaxSlider
+            || el is HelpBox
             || el is ColorField
             || el is EnumField
             || el is EnumFlagsField
@@ -998,7 +1238,46 @@ namespace Unbound.Editor
             }
         }
 
-        static void EmitPositionedText(VisualElement el, IResolvedStyle rs, Rect wb, float opacity, string label, string value, string kind, Action<string> setter)
+        static void ResolveBaseFieldLayout(
+            VisualElement field,
+            Label labelEl,
+            VisualElement inputEl,
+            Rect wb,
+            float opacity,
+            out Rect inputRect,
+            out string fallbackLabel,
+            out Color? inputBgTint)
+        {
+            inputBgTint = null;
+            if (inputEl != null)
+            {
+                var bg = inputEl.resolvedStyle.backgroundColor;
+                if (bg.a > 0.01f && inputEl.style.backgroundColor.keyword == StyleKeyword.Undefined)
+                {
+                    bg.a *= opacity;
+                    inputBgTint = bg;
+                }
+            }
+            bool hasLabel = labelEl != null && labelEl.parent != null && !string.IsNullOrEmpty(labelEl.text)
+                && labelEl.resolvedStyle.display != DisplayStyle.None && labelEl.visible;
+            if (hasLabel && inputEl != null)
+            {
+                var lwb = labelEl.worldBound;
+                var iwb = inputEl.worldBound;
+                if (float.IsFinite(lwb.x) && float.IsFinite(lwb.width) && lwb.width > 1f && lwb.height > 1f
+                    && float.IsFinite(iwb.x) && float.IsFinite(iwb.width) && iwb.width > 8f && iwb.height > 1f)
+                {
+                    EmitPositionedLabel(labelEl, labelEl.resolvedStyle, lwb, opacity, labelEl.text);
+                    inputRect = iwb;
+                    fallbackLabel = "";
+                    return;
+                }
+            }
+            inputRect = wb;
+            fallbackLabel = hasLabel ? labelEl.text : "";
+        }
+
+        static void EmitPositionedText(VisualElement el, IResolvedStyle rs, Rect wb, float opacity, string label, string value, string kind, Action<string> setter, Color? bgTint = null)
         {
             string id = EditorGuiStream.NextId();
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadString(ev.Value, out string next))
@@ -1014,13 +1293,14 @@ namespace Unbound.Editor
                 Label = label ?? "",
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
+                Color = bgTint,
                 FontSize = SanitizePositive(rs.fontSize),
                 Value = JsonValue.Create(value ?? ""),
                 Enabled = GUI.enabled,
             });
         }
 
-        static void EmitPositionedFloat(VisualElement el, IResolvedStyle rs, Rect wb, string label, float value, Action<float> setter)
+        static void EmitPositionedFloat(VisualElement el, IResolvedStyle rs, Rect wb, string label, float value, Action<float> setter, Color? bgTint = null)
         {
             string id = EditorGuiStream.NextId();
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadFloat(ev.Value, out float next))
@@ -1036,13 +1316,14 @@ namespace Unbound.Editor
                 Label = label,
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
+                Color = bgTint,
                 FontSize = SanitizePositive(rs.fontSize),
                 Value = JsonValue.Create(float.IsFinite(value) ? value : 0f),
                 Enabled = GUI.enabled,
             });
         }
 
-        static void EmitPositionedDouble(VisualElement el, IResolvedStyle rs, Rect wb, string label, double value, Action<double> setter)
+        static void EmitPositionedDouble(VisualElement el, IResolvedStyle rs, Rect wb, string label, double value, Action<double> setter, Color? bgTint = null)
         {
             string id = EditorGuiStream.NextId();
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadDouble(ev.Value, out double next))
@@ -1058,13 +1339,14 @@ namespace Unbound.Editor
                 Label = label,
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
+                Color = bgTint,
                 FontSize = SanitizePositive(rs.fontSize),
                 Value = JsonValue.Create(double.IsFinite(value) ? value : 0.0),
                 Enabled = GUI.enabled,
             });
         }
 
-        static void EmitPositionedInt(VisualElement el, IResolvedStyle rs, Rect wb, string label, int value, Action<int> setter)
+        static void EmitPositionedInt(VisualElement el, IResolvedStyle rs, Rect wb, string label, int value, Action<int> setter, Color? bgTint = null)
         {
             string id = EditorGuiStream.NextId();
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadInt(ev.Value, out int next))
@@ -1080,13 +1362,14 @@ namespace Unbound.Editor
                 Label = label,
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
+                Color = bgTint,
                 FontSize = SanitizePositive(rs.fontSize),
                 Value = JsonValue.Create(value),
                 Enabled = GUI.enabled,
             });
         }
 
-        static void EmitPositionedLong(VisualElement el, IResolvedStyle rs, Rect wb, string label, long value, Action<long> setter)
+        static void EmitPositionedLong(VisualElement el, IResolvedStyle rs, Rect wb, string label, long value, Action<long> setter, Color? bgTint = null)
         {
             string id = EditorGuiStream.NextId();
             if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && EditorGuiStream.TryReadLong(ev.Value, out long next))
@@ -1102,6 +1385,7 @@ namespace Unbound.Editor
                 Label = label,
                 Tooltip = el.tooltip ?? "",
                 Rect = wb,
+                Color = bgTint,
                 FontSize = SanitizePositive(rs.fontSize),
                 Value = JsonValue.Create(value),
                 Enabled = GUI.enabled,
@@ -1159,6 +1443,39 @@ namespace Unbound.Editor
             });
         }
 
+        static void EmitPositionedMinMaxSlider(MinMaxSlider slider, IResolvedStyle rs, Rect wb, string label)
+        {
+            string id = EditorGuiStream.NextId();
+            var val = slider.value;
+            float low = float.IsFinite(slider.lowLimit) ? slider.lowLimit : 0f;
+            float high = float.IsFinite(slider.highLimit) ? slider.highLimit : MathF.Max(low + 1f, 1f);
+            if (GUI.enabled && EditorGuiStream.TryConsumeEvent(id, out var ev) && ev.Value is JsonObject obj
+                && EditorGuiStream.TryReadFloat(obj["x"], out float nx)
+                && EditorGuiStream.TryReadFloat(obj["y"], out float ny))
+            {
+                val = new Vector2(Mathf.Clamp(nx, low, high), Mathf.Clamp(Mathf.Max(nx, ny), low, high));
+                slider.value = val;
+                EditorGuiStream.MarkChanged();
+            }
+            EditorGuiStream.Emit(new GuiStreamCommand
+            {
+                Id = id,
+                Kind = "min_max_slider",
+                Label = label,
+                Tooltip = slider.tooltip ?? "",
+                Rect = wb,
+                FontSize = SanitizePositive(rs.fontSize),
+                Value = new JsonObject
+                {
+                    ["x"] = float.IsFinite(val.x) ? val.x : low,
+                    ["y"] = float.IsFinite(val.y) ? val.y : high,
+                },
+                Min = low,
+                Max = high,
+                Enabled = GUI.enabled,
+            });
+        }
+
         static void EmitPositionedColor(VisualElement el, IResolvedStyle rs, Rect wb, string label, Color value, Action<Color> setter)
         {
             string id = EditorGuiStream.NextId();
@@ -1187,7 +1504,7 @@ namespace Unbound.Editor
             });
         }
 
-        static void EmitPositionedEnum(EnumField enumField, IResolvedStyle rs, Rect wb)
+        static void EmitPositionedEnum(EnumField enumField, IResolvedStyle rs, Rect wb, string label)
         {
             var curVal = enumField.value;
             if (curVal == null) return;
@@ -1211,7 +1528,7 @@ namespace Unbound.Editor
             {
                 Id = id,
                 Kind = "enum_popup",
-                Label = enumField.label ?? "",
+                Label = label,
                 Tooltip = enumField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
@@ -1221,7 +1538,7 @@ namespace Unbound.Editor
             });
         }
 
-        static void EmitPositionedEnumFlags(EnumFlagsField enumFlagsField, IResolvedStyle rs, Rect wb)
+        static void EmitPositionedEnumFlags(EnumFlagsField enumFlagsField, IResolvedStyle rs, Rect wb, string label)
         {
             var curVal = enumFlagsField.value;
             if (curVal == null) return;
@@ -1265,7 +1582,7 @@ namespace Unbound.Editor
             {
                 Id = id,
                 Kind = "mask",
-                Label = enumFlagsField.label ?? "",
+                Label = label,
                 Tooltip = enumFlagsField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
@@ -1299,7 +1616,7 @@ namespace Unbound.Editor
             });
         }
 
-        static void EmitPositionedLayerField(LayerField layerField, IResolvedStyle rs, Rect wb)
+        static void EmitPositionedLayerField(LayerField layerField, IResolvedStyle rs, Rect wb, string label)
         {
             var names = new string[32];
             for (int i = 0; i < 32; i++)
@@ -1320,7 +1637,7 @@ namespace Unbound.Editor
             {
                 Id = id,
                 Kind = "popup",
-                Label = layerField.label ?? "",
+                Label = label,
                 Tooltip = layerField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
@@ -1405,7 +1722,7 @@ namespace Unbound.Editor
             });
         }
 
-        static void EmitPositionedObjectField(ObjectField objField, IResolvedStyle rs, Rect wb)
+        static void EmitPositionedObjectField(ObjectField objField, IResolvedStyle rs, Rect wb, string label)
         {
             string id = EditorGuiStream.NextId();
             var obj = objField.value;
@@ -1444,7 +1761,7 @@ namespace Unbound.Editor
             {
                 Id = id,
                 Kind = "object_field",
-                Label = objField.label ?? "",
+                Label = label,
                 Tooltip = objField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
@@ -1459,52 +1776,36 @@ namespace Unbound.Editor
             });
         }
 
-        static void EmitPositionedCurveField(CurveField curveField, IResolvedStyle rs, Rect wb)
+        internal static float[] SampleCurvePoints(AnimationCurve curve)
         {
-            var curve = curveField.value;
-            float[] pts = null;
-            if (curve != null && curve.length > 0)
+            if (curve == null || curve.length == 0) return null;
+            const int samples = 24;
+            float tMin = curve[0].time;
+            float tMax = curve[curve.length - 1].time;
+            if (tMax - tMin < 1e-4f) { tMin = 0f; tMax = 1f; }
+            float vMin = float.MaxValue, vMax = float.MinValue;
+            var vals = new float[samples];
+            for (int i = 0; i < samples; i++)
             {
-                const int samples = 24;
-                float tMin = curve[0].time;
-                float tMax = curve[curve.length - 1].time;
-                if (tMax - tMin < 1e-4f) { tMin = 0f; tMax = 1f; }
-                float vMin = float.MaxValue, vMax = float.MinValue;
-                var vals = new float[samples];
-                for (int i = 0; i < samples; i++)
-                {
-                    float t = Mathf.Lerp(tMin, tMax, i / (float)(samples - 1));
-                    float v = curve.Evaluate(t);
-                    if (!float.IsFinite(v)) v = 0f;
-                    vals[i] = v;
-                    if (v < vMin) vMin = v;
-                    if (v > vMax) vMax = v;
-                }
-                if (vMax - vMin < 1e-4f) { vMin -= 0.5f; vMax += 0.5f; }
-                pts = new float[samples * 2];
-                for (int i = 0; i < samples; i++)
-                {
-                    pts[i * 2] = i / (float)(samples - 1);
-                    pts[i * 2 + 1] = (vals[i] - vMin) / (vMax - vMin);
-                }
+                float t = Mathf.Lerp(tMin, tMax, i / (float)(samples - 1));
+                float v = curve.Evaluate(t);
+                if (!float.IsFinite(v)) v = 0f;
+                vals[i] = v;
+                if (v < vMin) vMin = v;
+                if (v > vMax) vMax = v;
             }
-            EditorGuiStream.Emit(new GuiStreamCommand
+            if (vMax - vMin < 1e-4f) { vMin -= 0.5f; vMax += 0.5f; }
+            var pts = new float[samples * 2];
+            for (int i = 0; i < samples; i++)
             {
-                Id = EditorGuiStream.NextId(),
-                Kind = "curve",
-                Label = curveField.label ?? "",
-                Tooltip = curveField.tooltip ?? "",
-                Rect = wb,
-                FontSize = SanitizePositive(rs.fontSize),
-                Color = new Color(0.35f, 0.88f, 0.48f, 1f),
-                Points = pts,
-                Enabled = GUI.enabled,
-            });
+                pts[i * 2] = i / (float)(samples - 1);
+                pts[i * 2 + 1] = (vals[i] - vMin) / (vMax - vMin);
+            }
+            return pts;
         }
 
-        static void EmitPositionedGradientField(GradientField gradientField, IResolvedStyle rs, Rect wb)
+        internal static JsonArray SampleGradientStops(Gradient grad)
         {
-            var grad = gradientField.value;
             var stops = new JsonArray();
             if (grad != null)
             {
@@ -1523,15 +1824,36 @@ namespace Unbound.Editor
                     });
                 }
             }
+            return stops;
+        }
+
+        static void EmitPositionedCurveField(CurveField curveField, IResolvedStyle rs, Rect wb, string label)
+        {
+            EditorGuiStream.Emit(new GuiStreamCommand
+            {
+                Id = EditorGuiStream.NextId(),
+                Kind = "curve",
+                Label = label,
+                Tooltip = curveField.tooltip ?? "",
+                Rect = wb,
+                FontSize = SanitizePositive(rs.fontSize),
+                Color = new Color(0.35f, 0.88f, 0.48f, 1f),
+                Points = SampleCurvePoints(curveField.value),
+                Enabled = GUI.enabled,
+            });
+        }
+
+        static void EmitPositionedGradientField(GradientField gradientField, IResolvedStyle rs, Rect wb, string label)
+        {
             EditorGuiStream.Emit(new GuiStreamCommand
             {
                 Id = EditorGuiStream.NextId(),
                 Kind = "gradient",
-                Label = gradientField.label ?? "",
+                Label = label,
                 Tooltip = gradientField.tooltip ?? "",
                 Rect = wb,
                 FontSize = SanitizePositive(rs.fontSize),
-                Value = stops,
+                Value = SampleGradientStops(gradientField.value),
                 Enabled = GUI.enabled,
             });
         }
@@ -1568,7 +1890,44 @@ namespace Unbound.Editor
             }
             Texture texObj = img.image ?? (img.sprite != null ? img.sprite.texture : null);
             if (texObj == null) return;
-            var tex = EditorGuiStream.PublishTexture(texObj, img.uv, tint, channelMask: 6, mipLevel: 0f);
+            Rect dst = wb;
+            Rect uv = img.uv;
+            if (texObj.width > 0 && texObj.height > 0 && wb.width > 0.5f && wb.height > 0.5f)
+            {
+                float uvW = MathF.Abs(uv.width) > 1e-4f ? MathF.Abs(uv.width) : 1f;
+                float uvH = MathF.Abs(uv.height) > 1e-4f ? MathF.Abs(uv.height) : 1f;
+                float srcAspect = (texObj.width * uvW) / MathF.Max(1f, texObj.height * uvH);
+                float dstAspect = wb.width / wb.height;
+                if (img.scaleMode == ScaleMode.ScaleToFit && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
+                {
+                    if (dstAspect > srcAspect)
+                    {
+                        float fittedW = wb.height * srcAspect;
+                        dst = new Rect(wb.x + (wb.width - fittedW) * 0.5f, wb.y, fittedW, wb.height);
+                    }
+                    else
+                    {
+                        float fittedH = wb.width / srcAspect;
+                        dst = new Rect(wb.x, wb.y + (wb.height - fittedH) * 0.5f, wb.width, fittedH);
+                    }
+                }
+                else if (img.scaleMode == ScaleMode.ScaleAndCrop && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
+                {
+                    if (srcAspect > dstAspect)
+                    {
+                        float keep = dstAspect / srcAspect;
+                        float inset = (1f - keep) * 0.5f * uv.width;
+                        uv = new Rect(uv.x + inset, uv.y, uv.width * keep, uv.height);
+                    }
+                    else
+                    {
+                        float keep = srcAspect / dstAspect;
+                        float inset = (1f - keep) * 0.5f * uv.height;
+                        uv = new Rect(uv.x, uv.y + inset, uv.width, uv.height * keep);
+                    }
+                }
+            }
+            var tex = EditorGuiStream.PublishTexture(texObj, uv, tint, channelMask: 6, mipLevel: 0f);
             if (tex != null)
             {
                 EditorGuiStream.Emit(new GuiStreamCommand
@@ -1576,7 +1935,7 @@ namespace Unbound.Editor
                     Id = EditorGuiStream.NextId(),
                     Kind = "texture",
                     Tooltip = img.tooltip ?? "",
-                    Rect = wb,
+                    Rect = dst,
                     Texture = tex,
                     Enabled = GUI.enabled,
                 });

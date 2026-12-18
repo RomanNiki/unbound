@@ -48,7 +48,7 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 RequireGUI();
-                return EditorGuiStream.RecordFoldout(content, foldout, isHeaderGroup: false);
+                return EditorGuiStream.RecordFoldout(content, foldout, isHeaderGroup: false, position);
             }
             Rect originalRect = position;
             Rect contentRect = style.margin.Remove(position);
@@ -243,6 +243,12 @@ namespace UnityEditor
 
         public static void MinMaxSlider(Rect position, GUIContent label, ref float minValue, ref float maxValue, float minLimit, float maxLimit)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordMinMaxSlider(label, ref minValue, ref maxValue, minLimit, maxLimit, position);
+                return;
+            }
             if (Unmeasured("UnityEditor.EditorGUI.MinMaxSlider")) return;
             int controlId = GUIUtility.GetControlID(s_MinMaxSliderHint, FocusType.Passive);
             RenderMinMaxSlider(PrefixLabel(position, controlId, label), controlId, ref minValue, ref maxValue, minLimit, maxLimit);
@@ -250,6 +256,12 @@ namespace UnityEditor
 
         public static void MinMaxSlider(Rect position, ref float minValue, ref float maxValue, float minLimit, float maxLimit)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                RequireGUI();
+                EditorGuiStream.RecordMinMaxSlider(null, ref minValue, ref maxValue, minLimit, maxLimit, position);
+                return;
+            }
             if (Unmeasured("UnityEditor.EditorGUI.MinMaxSlider")) return;
             int controlId = GUIUtility.GetControlID(s_MinMaxSliderHint, FocusType.Passive);
             RenderMinMaxSlider(IndentedRect(position), controlId, ref minValue, ref maxValue, minLimit, maxLimit);

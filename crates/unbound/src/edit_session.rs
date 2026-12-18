@@ -919,8 +919,13 @@ impl EditSession {
                 go_id,
                 comp_id,
                 instance_id,
+                extra_instance_ids,
+                view_width,
             } => {
-                let stream = match ffi.read_inspector_custom_gui(instance_id) {
+                let mut ids = Vec::with_capacity(1 + extra_instance_ids.len());
+                ids.push(instance_id);
+                ids.extend(extra_instance_ids);
+                let stream = match ffi.read_inspector_custom_gui(&ids, view_width) {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native custom inspector read failed: {err:#}");
@@ -937,12 +942,19 @@ impl EditSession {
                 go_id,
                 comp_id,
                 instance_id,
+                extra_instance_ids,
+                view_width,
                 events,
             } => {
+                let mut ids = Vec::with_capacity(1 + extra_instance_ids.len());
+                ids.push(instance_id);
+                ids.extend(extra_instance_ids);
                 let native_events = convert_gui_events_to_native(events);
-                let stream = match ffi
-                    .dispatch_inspector_custom_gui_events(instance_id, &native_events)
-                {
+                let stream = match ffi.dispatch_inspector_custom_gui_events(
+                    &ids,
+                    view_width,
+                    &native_events,
+                ) {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native custom inspector event dispatch failed: {err:#}");
@@ -1146,8 +1158,13 @@ impl EditSession {
                 let result = ffi.read_importer(&path).map_err(|e| format!("{e:#}"));
                 NativeGuiResponse::ImporterData { path, result }
             }
-            NativeGuiRequest::AssetCustomGui { path, instance_id } => {
-                let stream = match ffi.read_inspector_custom_gui(instance_id) {
+            NativeGuiRequest::AssetCustomGui {
+                path,
+                instance_id,
+                view_width,
+            } => {
+                let ids = [instance_id];
+                let stream = match ffi.read_inspector_custom_gui(&ids, view_width) {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native asset custom inspector read failed: {err:#}");
@@ -1159,17 +1176,22 @@ impl EditSession {
             NativeGuiRequest::AssetCustomGuiEvents {
                 path,
                 instance_id,
+                view_width,
                 events,
             } => {
+                let ids = [instance_id];
                 let native_events = convert_gui_events_to_native(events);
-                let stream =
-                    match ffi.dispatch_inspector_custom_gui_events(instance_id, &native_events) {
-                        Ok(raw) => convert_native_gui_stream(raw),
-                        Err(err) => {
-                            tracing::warn!("native asset custom inspector events failed: {err:#}");
-                            GuiStreamSnapshot::default()
-                        }
-                    };
+                let stream = match ffi.dispatch_inspector_custom_gui_events(
+                    &ids,
+                    view_width,
+                    &native_events,
+                ) {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native asset custom inspector events failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
                 NativeGuiResponse::AssetCustomGui { path, stream }
             }
             NativeGuiRequest::ShaderListGet => {

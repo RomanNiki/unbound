@@ -109,12 +109,22 @@ namespace UnityEditor
                 }
                 case SerializedPropertyType.AnimationCurve:
                 {
+                    if (EditorGuiStream.IsRecording)
+                    {
+                        EditorGuiStream.RecordCurve(label, property.animationCurveValue, kCurveColor, position);
+                        break;
+                    }
                     int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
                     DoCurveField(PrefixLabel(position, id, label), id, null, kCurveColor, new Rect(), property);
                     break;
                 }
                 case SerializedPropertyType.Gradient:
                 {
+                    if (EditorGuiStream.IsRecording)
+                    {
+                        EditorGuiStream.RecordGradient(label, property.gradientValue, position);
+                        break;
+                    }
                     // (The Editor's gradient property takes the curve field's hash.)
                     int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
                     DoGradientField(PrefixLabel(position, id, label), id, null, property, false, ColorSpace.Gamma);

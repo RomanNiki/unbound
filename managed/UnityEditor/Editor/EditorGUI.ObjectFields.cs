@@ -71,7 +71,7 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording && property != null)
             {
                 BeginChangeCheck();
-                var next = EditorGuiStream.RecordObjectField(label, property.objectReferenceValue, objType ?? property.ObjectReferenceFieldType);
+                var next = EditorGuiStream.RecordObjectField(label, property.objectReferenceValue, objType ?? property.ObjectReferenceFieldType, position);
                 if (EndChangeCheck()) property.objectReferenceValue = next;
                 return;
             }
@@ -91,7 +91,7 @@ namespace UnityEditor
 
         public static Object ObjectField(Rect position, Object obj, Type objType, Object targetBeingEdited)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType, position);
             if (!PickerFieldsMeasured("ObjectField")) return obj;
             int id = GUIUtility.GetControlID(s_ObjectFieldHash, FocusType.Keyboard, position);
             return DoObjectField(IndentedRect(position), IndentedRect(position), id, obj, targetBeingEdited, objType, null, null, true, ObjectFieldStyle);
@@ -99,7 +99,7 @@ namespace UnityEditor
 
         public static Object ObjectField(Rect position, Object obj, Type objType, bool allowSceneObjects)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType, position);
             if (!PickerFieldsMeasured("ObjectField")) return obj;
             int id = GUIUtility.GetControlID(s_ObjectFieldHash, FocusType.Keyboard, position);
             return DoObjectField(IndentedRect(position), IndentedRect(position), id, obj, null, objType, null, null, allowSceneObjects, ObjectFieldStyle);
@@ -108,7 +108,7 @@ namespace UnityEditor
         [Obsolete("Check the docs for the usage of the new parameter 'allowSceneObjects'.")]
         public static Object ObjectField(Rect position, Object obj, Type objType)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(null, obj, objType, position);
             if (!PickerFieldsMeasured("ObjectField")) return obj;
             int id = GUIUtility.GetControlID(s_ObjectFieldHash, FocusType.Keyboard, position);
             return DoObjectField(position, position, id, obj, null, objType, null, null, true, ObjectFieldStyle);
@@ -138,7 +138,7 @@ namespace UnityEditor
 
         public static Object ObjectField(Rect position, GUIContent label, Object obj, Type objType, Object targetBeingEdited)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(label, obj, objType);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(label, obj, objType, position);
             if (!PickerFieldsMeasured("ObjectField")) return obj;
             int id = GUIUtility.GetControlID(s_ObjectFieldHash, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);
@@ -148,7 +148,7 @@ namespace UnityEditor
 
         public static Object ObjectField(Rect position, GUIContent label, Object obj, Type objType, bool allowSceneObjects)
         {
-            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(label, obj, objType);
+            if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordObjectField(label, obj, objType, position);
             if (!PickerFieldsMeasured("ObjectField")) return obj;
             int id = GUIUtility.GetControlID(s_ObjectFieldHash, FocusType.Keyboard, position);
             position = PrefixLabel(position, id, label);

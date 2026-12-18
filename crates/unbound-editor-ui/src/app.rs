@@ -1109,6 +1109,41 @@ impl EditorApp {
             self.state.inspector_dirty = true;
         }
 
+        if (!self.state.inspected_custom_gui.is_empty()
+            || self.state.inspected_asset_custom_gui.is_some())
+            && self.state.inspector_body_width >= 120.0
+            && (self.state.inspector_body_width - self.state.last_inspector_custom_gui_width).abs()
+                >= 2.0
+        {
+            self.state.inspector_dirty = true;
+        }
+
+        // Tick active UI Toolkit custom inspectors (for scheduled PeriodicRun / conditional
+        // visibility / validation updaters) at a light cadence ONLY while visible and idle.
+        let has_uitk_inspector = self.state.inspected_custom_gui.values().any(|s| {
+            s.has_custom_editor
+                && s.commands
+                    .first()
+                    .is_some_and(|c| c.id == "__uitk_inspector__")
+        }) || self.state.inspected_asset_custom_gui.as_ref().is_some_and(
+            |(_, s)| {
+                s.has_custom_editor
+                    && s.commands
+                        .first()
+                        .is_some_and(|c| c.id == "__uitk_inspector__")
+            },
+        );
+        if has_uitk_inspector
+            && inspector_visible
+            && !live_dragging
+            && !self.inspector_in_flight
+            && !self.ctx.egui_wants_keyboard_input()
+            && self.state.last_uitk_inspector_poll.elapsed() >= Duration::from_millis(150)
+        {
+            self.state.last_uitk_inspector_poll = now;
+            self.state.inspector_dirty = true;
+        }
+
         if self.state.inspector_dirty && inspector_visible && !self.inspector_in_flight {
             self.state.inspector_dirty = false;
             self.request_inspector_refresh();
@@ -1433,12 +1468,16 @@ impl EditorApp {
                                 extra_instance_ids: comp_inst_ids[1..].to_vec(),
                                 debug_mode,
                             });
-                        if nodes.len() == 1 && !debug_mode {
+                        if !debug_mode {
+                            let view_width = self.state.inspector_body_width.max(120.0);
+                            self.state.last_inspector_custom_gui_width = view_width;
                             self.bridge
                                 .request_native(NativeGuiRequest::InspectorCustomGui {
                                     go_id: go_id.clone(),
                                     comp_id: comp.id.clone(),
                                     instance_id: first_cid,
+                                    extra_instance_ids: comp_inst_ids[1..].to_vec(),
+                                    view_width,
                                 });
                         } else {
                             self.state.inspected_custom_gui.remove(&comp.id);
@@ -1871,10 +1910,13 @@ impl EditorApp {
                             self.state.inspected_importer_draft = Some(data);
                             self.state.asset_preview.dirty = true;
                             if request_custom_gui {
+                                let view_width = self.state.inspector_body_width.max(120.0);
+                                self.state.last_inspector_custom_gui_width = view_width;
                                 self.bridge
                                     .request_native(NativeGuiRequest::AssetCustomGui {
                                         path,
                                         instance_id: inst_id,
+                                        view_width,
                                     });
                             }
                         }
@@ -4022,15 +4064,12 @@ impl EditorApp {
                 self.frame_counter,
             );
 
-            // Blit native GPU textures referenced by visible CustomWindow streams (zero CPU
-            // pixel readback, zero JSON).
+            // Blit native GPU textures referenced by visible CustomWindow and CustomInspector
+            // streams (zero CPU pixel readback, zero JSON).
             let mut active_tex_reqs: Vec<(imgui_stream::CustomGuiTextureKey, (u32, u32))> =
                 Vec::new();
-            for win in &self.state.custom_windows {
-                if !self.layout.is_custom_window_visible(&win.window_id) {
-                    continue;
-                }
-                for cmd in &win.stream.commands {
+            let mut collect_stream_textures = |commands: &[crate::imgui_stream::GuiCmd]| {
+                for cmd in commands {
                     if let Some(tex) = cmd.texture.as_ref()
                         && tex.handle != 0
                     {
@@ -4044,6 +4083,22 @@ impl EditorApp {
                         }
                     }
                 }
+            };
+            for win in &self.state.custom_windows {
+                if !self.layout.is_custom_window_visible(&win.window_id) {
+                    continue;
+                }
+                collect_stream_textures(&win.stream.commands);
+            }
+            for stream in self.state.inspected_custom_gui.values() {
+                if stream.has_custom_editor {
+                    collect_stream_textures(&stream.commands);
+                }
+            }
+            if let Some((_, stream)) = self.state.inspected_asset_custom_gui.as_ref()
+                && stream.has_custom_editor
+            {
+                collect_stream_textures(&stream.commands);
             }
             for (key, desired) in &active_tex_reqs {
                 let (handle, channel_mask, mip_level) = *key;
