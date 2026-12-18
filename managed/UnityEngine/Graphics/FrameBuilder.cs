@@ -1809,6 +1809,8 @@ namespace Unbound.Runtime
                         {
                             var saved = GfxStream.Current;
                             GfxStream.Viewport(fullScreen);
+                            if (SpriteMasking.HasStencilOnCurrentTarget())
+                                GfxStream.Clear(GfxStream.ClearStencil, Color.black);
                             GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
                             EmitOverlayItems(panels, true, in ortho);
                             GfxStream.Restore(saved);
@@ -1817,6 +1819,8 @@ namespace Unbound.Runtime
                         {
                             SetupCamera(rtHandle, fullScreen, CameraClearFlags.Nothing, Color.clear,
                                 Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                            if (SpriteMasking.HasStencilOnCurrentTarget())
+                                GfxStream.Clear(GfxStream.ClearStencil, Color.black);
                             EmitOverlayItems(panels, intoTarget, in ortho);
                         }
                     }
@@ -3239,7 +3243,8 @@ namespace Unbound.Runtime
             var nextMasked = next.Masked ?? next.Renderer;
             var nextMaskInteraction = nextMasked != null ? nextMasked.MaskInteraction : SpriteMaskInteraction.None;
             if (nextMaskInteraction != headMaskInteraction) return false;
-            if (headMaskInteraction != SpriteMaskInteraction.None
+            if (!head.CanvasDraw
+                && (headMaskInteraction != SpriteMaskInteraction.None || SpriteMasking.HasActiveMasks)
                 && !SpriteMasking.HasSameCoveringMasks(in head, headMasked, in next, nextMasked))
                 return false;
             if (!SameDrawProperties(head.Properties, next.Properties) || !ReferenceEquals(head.TypedProperties, next.TypedProperties))
@@ -4675,7 +4680,7 @@ namespace Unbound.Runtime
         static unsafe bool TryDrawVisibleListNative(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
             List<string> passTags, CameraContext context, CameraContext.RendererListScratch scratch)
         {
-            if (!RenderRegistry.Renderers.EnsureNativeSynced()) return false;
+            if (SpriteMasking.HasActiveMasks || !RenderRegistry.Renderers.EnsureNativeSynced()) return false;
             int layerMask = filtering.layerMask;
             uint renderingLayerMask = filtering.renderingLayerMask;
             if ((data.Parameters.cullingMask & (uint)layerMask) == 0 || renderingLayerMask == 0) return true;
@@ -5267,7 +5272,7 @@ namespace Unbound.Runtime
             if (context.BuiltinVisibleLayoutEpoch != RenderRegistry.Renderers.SlotLayoutEpoch
                 || !RenderRegistry.Renderers.EnsureNativeSynced())
                 return false;
-            if (camera.m_ReplacementShader != null || Trace.RenderDetailOn || s_ShadowmaskLight != null)
+            if (camera.m_ReplacementShader != null || Trace.RenderDetailOn || s_ShadowmaskLight != null || SpriteMasking.HasActiveMasks)
                 return false;
             for (int si = 0; si < Sources.Count; si++)
             {
@@ -6459,9 +6464,10 @@ namespace Unbound.Runtime
                     else targetBits &= ~BakedLighting.KeywordLodFadeCrossFade;
                 }
                 var masked = item.Masked ?? renderer;
-                bool masking = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+                bool hasMaskInteraction = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+                bool syncMasks = hasMaskInteraction || (!item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, RenderDispatchContext.Unknown));
                 RenderStateBlock? previousState = null;
-                if (masking)
+                if (syncMasks)
                 {
                     keywords.RestoreGlobals();
                     previousState = SpriteMasking.Before(item, masked, RenderDispatchContext.Unknown);
@@ -6477,7 +6483,7 @@ namespace Unbound.Runtime
                         typedProperties.CopyTo(merged);
                         properties = merged;
                     }
-                    ulong dotsSrpKey = srpBatcherSetPass && !masking
+                    ulong dotsSrpKey = srpBatcherSetPass && !syncMasks
                         ? ComputeSrpSetPassKey(effectiveMat, srpPassIndex, (item.Dots.Value.Header.Flags & 1u) != 0, drawMode: 2u) : 0UL;
                     BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes, manageCrossFadeKeyword: false, srpSetPassKey: dotsSrpKey);
                 }
@@ -6486,7 +6492,7 @@ namespace Unbound.Runtime
                     Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                     Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
                     bool flipWinding = renderer is SkinnedMeshRenderer smr && smr.DrawFlipWinding(item.Model);
-                    if (srpBatcherSetPass && !masking && !item.Setup.HasValue)
+                    if (srpBatcherSetPass && !syncMasks && !item.Setup.HasValue)
                     {
                         bool mirrored = item.StaticBatchIndexCount > 0 && renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null
                             ? false : IsMirrored(in item.Model);
@@ -6499,7 +6505,7 @@ namespace Unbound.Runtime
                 }
                 if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material)
                     item.Material.MarkProfilerDrawEmitted();
-                if (masking)
+                if (hasMaskInteraction)
                 {
                     keywords.RestoreGlobals();
                     SpriteMasking.After(previousState);
@@ -6571,7 +6577,7 @@ namespace Unbound.Runtime
             windDrawn = false;
             windMotion = false;
             mr = item.Renderer as MeshRenderer;
-            if (mr == null || mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None)
+            if (mr == null || mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None || SpriteMasking.HasActiveMasks)
                 return false;
             if (item.Masked != null || item.Dots.HasValue || item.Setup.HasValue || item.CanvasDraw
                 || item.ClipEnabled || item.MainTexture != 0 || item.Tint != DrawTint.None)
@@ -6604,7 +6610,7 @@ namespace Unbound.Runtime
             windDrawn = false;
             windMotion = false;
             mr = item.Renderer as MeshRenderer;
-            if (mr == null || !mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None)
+            if (mr == null || !mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None || SpriteMasking.HasActiveMasks)
                 return false;
             if (item.Masked != null || item.Dots.HasValue || item.Setup.HasValue || item.CanvasDraw
                 || item.ClipEnabled || item.MainTexture != 0 || item.Tint != DrawTint.None)
@@ -6767,8 +6773,9 @@ namespace Unbound.Runtime
             for (int k = 0; k < s_DrawKeywords.Count; k++)
                 if (!Shader.s_GlobalKeywords.Contains(s_DrawKeywords[k])) GfxStream.Keyword(s_DrawKeywords[k], true);
             var masked = item.Masked ?? renderer;
-            bool masking = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
-            var previousState = masking ? SpriteMasking.Before(item, masked, dispatch) : null;
+            bool hasMaskInteraction = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+            bool syncMasks = hasMaskInteraction || (!item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, dispatch));
+            var previousState = syncMasks ? SpriteMasking.Before(item, masked, dispatch) : null;
             if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
             bool restoreCanvasClip = item.CanvasDraw && Shader.s_GlobalKeywords.Contains("UNITY_UI_CLIP_RECT");
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", false);
@@ -6795,7 +6802,7 @@ namespace Unbound.Runtime
             }
             if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material) item.Material.MarkProfilerDrawEmitted();
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", true);
-            if (masking) SpriteMasking.After(previousState);
+            if (hasMaskInteraction) SpriteMasking.After(previousState);
             for (int k = 0; k < s_DrawKeywords.Count; k++)
                 if (!Shader.s_GlobalKeywords.Contains(s_DrawKeywords[k])) GfxStream.Keyword(s_DrawKeywords[k], false);
         }

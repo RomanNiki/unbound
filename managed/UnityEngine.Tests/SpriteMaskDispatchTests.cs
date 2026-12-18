@@ -211,6 +211,88 @@ namespace UnityEngine.Tests
             Assert.Equal(outer.Item.Mesh, Assert.Single(outer.Emit(RenderDispatchContext.BuiltinForwardOpaque)).Mesh);
         }
 
+        [Fact]
+        public void MeshRendererWithNoneMaskInteractionWritesCoveringSpriteMaskAndRestoresOverride()
+        {
+            using var f = new Fixture();
+            var meshRenderer = f.Component<MeshRenderer>();
+            f.Item.Renderer = meshRenderer;
+            f.Item.Masked = null;
+            f.Item.Queue = (int)RenderQueue.Transparent;
+            var original = new RenderStateBlock(RenderStateMask.Depth)
+                { depthState = new DepthState(true, CompareFunction.Greater) };
+            GfxStream.StateOverride(original);
+
+            var draws = f.Emit();
+            Assert.Equal(2, draws.Count);
+            Assert.Equal(f.MaskMesh.m_Handle, draws[0].Mesh);
+            Assert.Equal(StencilOp.IncrementSaturate, draws[0].Stencil.Pass);
+            Assert.Equal(255, draws[0].Stencil.WriteMask);
+            // The MeshRenderer draws with its own shader Stencil block (previous override restored,
+            // no VisibleInsideMask/VisibleOutsideMask stencil override injected).
+            Assert.Equal(f.Item.Mesh, draws[1].Mesh);
+            Assert.Equal(RenderStateMask.Depth, draws[1].Stencil.Mask);
+            Assert.Equal(CompareFunction.Greater, draws[1].Stencil.DepthComparison);
+            Assert.Equal((RenderStateBlock?)original, GfxStream.CurrentOverride);
+
+            // A subsequent draw under the same covering mask needs no extra mask draw.
+            Assert.True(SpriteMasking.HasStencilOnCurrentTarget());
+            Assert.False(SpriteMasking.NeedsSync(in f.Item, meshRenderer));
+            var second = Assert.Single(f.Emit());
+            Assert.Equal(f.Item.Mesh, second.Mesh);
+
+            // Leaving a custom-range mask decrements the stencil and still restores the previous override.
+            f.Mask.isCustomRangeActive = true;
+            f.Mask.frontSortingOrder = 2;
+            f.Mask.backSortingOrder = 0;
+            SpriteMasking.Begin(null, new FrameBuilder.CameraContext());
+            f.Item.SortingOrder = 5;
+            Assert.True(SpriteMasking.NeedsSync(in f.Item, meshRenderer));
+            var afterRange = f.Emit();
+            Assert.Equal(2, afterRange.Count);
+            Assert.Equal(f.MaskMesh.m_Handle, afterRange[0].Mesh);
+            Assert.Equal(StencilOp.DecrementSaturate, afterRange[0].Stencil.Pass);
+            Assert.Equal(f.Item.Mesh, afterRange[1].Mesh);
+            Assert.Equal(RenderStateMask.Depth, afterRange[1].Stencil.Mask);
+            Assert.Equal((RenderStateBlock?)original, GfxStream.CurrentOverride);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+
+            // Writing again then clearing stencil resets target tracking cleanly.
+            f.Item.SortingOrder = 1;
+            Assert.Equal(2, f.Emit().Count);
+            Assert.True(SpriteMasking.HasStencilOnCurrentTarget());
+            GfxStream.Clear(GfxStream.ClearStencil, Color.black);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+
+            // Writing again then switching to a camera that culls the mask decrements the stale stencil.
+            Assert.Equal(2, f.Emit().Count);
+            Assert.True(SpriteMasking.HasStencilOnCurrentTarget());
+            var cam = f.Component<Camera>();
+            cam.cullingMask = 0;
+            SpriteMasking.Begin(cam, new FrameBuilder.CameraContext());
+            Assert.True(SpriteMasking.HasActiveMasks);
+            Assert.True(SpriteMasking.NeedsSync(in f.Item, meshRenderer));
+            var afterCull = f.Emit();
+            Assert.Equal(2, afterCull.Count);
+            Assert.Equal(f.MaskMesh.m_Handle, afterCull[0].Mesh);
+            Assert.Equal(StencilOp.DecrementSaturate, afterCull[0].Stencil.Pass);
+            Assert.Equal(f.Item.Mesh, afterCull[1].Mesh);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+        }
+
+        [Fact]
+        public void CanvasDrawDoesNotTriggerSpriteMaskSync()
+        {
+            using var f = new Fixture();
+            var meshRenderer = f.Component<MeshRenderer>();
+            f.Item.Renderer = meshRenderer;
+            f.Item.Masked = null;
+            f.Item.CanvasDraw = true;
+            var draw = Assert.Single(f.Emit());
+            Assert.Equal(f.Item.Mesh, draw.Mesh);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+        }
+
         static void AssertMaskThenRenderer(Fixture f, List<Draw> draws)
         {
             Assert.Equal(2, draws.Count);

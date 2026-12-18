@@ -334,9 +334,53 @@ namespace Unbound.Runtime
             return true;
         }
 
-        /// <summary>Before a draw of a renderer with a mask interaction: brings the stencil to the
-        /// masks covering it and sets the stencil test (over the current state override) to draw it
-        /// with; returns the override to put back after.</summary>
+        /// <summary>Whether any active, visible <see cref="SpriteMask"/> exists for the current camera,
+        /// or the current render target still holds stencil marks from an earlier camera pass.</summary>
+        internal static bool HasActiveMasks => Masks().Count > 0 || HasStencilOnCurrentTarget();
+
+        /// <summary>Whether the current render target still holds active <see cref="SpriteMask"/> stencil marks.</summary>
+        internal static bool HasStencilOnCurrentTarget()
+        {
+            if (s_Stencil.Count == 0) return false;
+            var state = GfxStream.Current;
+            return s_Stencil.TryGetValue((state.Color, state.Depth), out var current) && current.Count > 0;
+        }
+
+        static bool CanWriteMask(SpriteMask mask, RenderDispatchContext dispatch)
+        {
+            if (dispatch != RenderDispatchContext.BuiltinForwardOpaque) return true;
+            var material = mask.sharedMaterial != null ? mask.sharedMaterial : BuiltinObjects.SpritesMask;
+            return material == null || material.renderQueue <= (int)RenderQueue.GeometryLast;
+        }
+
+        /// <summary>Zero-allocation check whether the current render target's stencil differs from the
+        /// masks covering <paramref name="item"/> under <paramref name="dispatch"/>.</summary>
+        internal static bool NeedsSync(in FrameBuilder.DrawItem item, Renderer renderer,
+            RenderDispatchContext dispatch = RenderDispatchContext.Unknown)
+        {
+            var masks = Masks();
+            if (masks.Count == 0) return HasStencilOnCurrentTarget();
+            var state = GfxStream.Current;
+            s_Stencil.TryGetValue((state.Color, state.Depth), out var current);
+            int currentCount = current != null ? current.Count : 0;
+            int kept = 0;
+            for (int i = 0; i < masks.Count; i++)
+            {
+                var info = masks[i];
+                if (!info.Mask || !Covers(info, item, renderer)) continue;
+                bool inCurrent = current != null && current.Contains(info.Mask);
+                if (inCurrent)
+                    kept++;
+                else if (CanWriteMask(info.Mask, dispatch))
+                    return true;
+            }
+            return kept != currentCount;
+        }
+
+        /// <summary>Before a draw of a renderer with a mask interaction (or a renderer in a scene with
+        /// active masks whose shader may test the stencil directly): brings the stencil to the masks
+        /// covering it and, when <see cref="Renderer.MaskInteraction"/> is active, sets the stencil
+        /// test override; returns the override to put back after.</summary>
         internal static RenderStateBlock? Before(in FrameBuilder.DrawItem item, Renderer renderer,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown)
         {
@@ -348,10 +392,11 @@ namespace Unbound.Runtime
             var key = (state.Color, state.Depth);
             if (!s_Stencil.TryGetValue(key, out var current)) s_Stencil[key] = current = new List<SpriteMask>();
             var previous = GfxStream.CurrentOverride;
+            bool changedStencil = false;
             for (int i = current.Count - 1; i >= 0; i--)
             {
                 if (s_Wanted.Contains(current[i])) continue;
-                DrawMask(current[i], StencilOp.DecrementSaturate);
+                if (DrawMask(current[i], StencilOp.DecrementSaturate)) changedStencil = true;
                 current.RemoveAt(i);
             }
             foreach (var mask in s_Wanted)
@@ -360,13 +405,14 @@ namespace Unbound.Runtime
                 // Only exclude NEW writes. A later-queue mask already in this target's stencil
                 // (for example from an explicit draw) still follows the range/group reconciliation
                 // above. Filtering s_Wanted would wrongly decrement that existing contribution.
-                if (dispatch == RenderDispatchContext.BuiltinForwardOpaque)
-                {
-                    var material = mask.sharedMaterial != null ? mask.sharedMaterial : BuiltinObjects.SpritesMask;
-                    if (material != null && material.renderQueue > (int)RenderQueue.GeometryLast) continue;
-                }
-                DrawMask(mask, StencilOp.IncrementSaturate);
+                if (!CanWriteMask(mask, dispatch)) continue;
+                if (DrawMask(mask, StencilOp.IncrementSaturate)) changedStencil = true;
                 current.Add(mask);
+            }
+            if (interaction == SpriteMaskInteraction.None)
+            {
+                if (changedStencil) GfxStream.StateOverride(previous);
+                return previous;
             }
             var block = previous ?? new RenderStateBlock(RenderStateMask.Nothing);
             block.mask |= RenderStateMask.Stencil;
