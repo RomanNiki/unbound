@@ -684,6 +684,7 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     public static int RegisterCallbacks()
     {
+        EnsureLazyBclResolverInstalled();
         NativeRegisterHostCallbacks(&PrepareDomain, &StartPlayer, &Tick, &DeliverMessage, &Shutdown);
         return 0;
     }
@@ -691,6 +692,7 @@ public static unsafe class AndroidEntry
     [System.Diagnostics.CodeAnalysis.DynamicDependency(nameof(RegisterCallbacks), typeof(AndroidEntry))]
     public static int Main(string[] args)
     {
+        EnsureLazyBclResolverInstalled();
         NativeRegisterHostCallbacks(&PrepareDomain, &StartPlayer, &Tick, &DeliverMessage, &Shutdown);
         return 0;
     }
@@ -707,6 +709,7 @@ public static unsafe class AndroidEntry
         try
         {
             if (s_Prepared) return 0;
+            EnsureLazyBclResolverInstalled();
 
             AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             {
@@ -780,7 +783,6 @@ public static unsafe class AndroidEntry
                 WorldApi = &WorldApiTrampoline,
             };
             Native.Initialize(&api);
-            EnsureLazyBclResolverInstalled();
 
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
             AndroidBootConfig cfg;

@@ -50,10 +50,14 @@ namespace Unbound.Runtime
         {
             if (api->Version != NativeApi.CurrentVersion)
                 throw new InvalidOperationException($"native API version {api->Version}, managed expects {NativeApi.CurrentVersion}");
+            bool wasReady = s_Ready;
             s_Api = *api;
             s_Ready = true;
-            GfxStream.ResetSessionStrings();
-            AssetDatabaseRuntime.ClearInfoCache();
+            if (wasReady)
+            {
+                GfxStream.ResetSessionStrings();
+                AssetDatabaseRuntime.ClearInfoCache();
+            }
             if (s_Api.JobsApi != null) Jobs.JobSystem.Install(s_Api.JobsApi());
             if (s_Api.WorldApi != null) TransformWorldNative.Install(s_Api.WorldApi());
             // Scene and prefab instances of ScriptedImporter prefabs expand from documents this writes.
