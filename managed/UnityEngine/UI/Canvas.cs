@@ -173,7 +173,24 @@ namespace UnityEngine
             }
         }
 
-        public float referencePixelsPerUnit { get => m_ReferencePixelsPerUnit; set => m_ReferencePixelsPerUnit = value; }
+        public float referencePixelsPerUnit
+        {
+            get
+            {
+                MainThreadCheck.Check("get_referencePixelsPerUnit");
+                return isRootCanvas ? m_ReferencePixelsPerUnit : rootCanvas.m_ReferencePixelsPerUnit;
+            }
+            set
+            {
+                MainThreadCheck.Check("set_referencePixelsPerUnit");
+                var root = isRootCanvas ? this : rootCanvas;
+                if (value < 1e-4f) value = 1e-4f;
+                if (root.m_ReferencePixelsPerUnit == value) return;
+                root.m_ReferencePixelsPerUnit = value;
+                CanvasSystem.MarkLayoutDirty(root);
+                UiMessages.DimensionsChanged((RectTransform)root.transform);
+            }
+        }
         public bool overridePixelPerfect { get => m_OverridePixelPerfect; set => m_OverridePixelPerfect = value; }
         public bool vertexColorAlwaysGammaSpace { get => m_VertexColorAlwaysGammaSpace; set => m_VertexColorAlwaysGammaSpace = value; }
 
