@@ -1237,6 +1237,11 @@ pub trait RenderBackend: Send + Sync {
         _tangents: Vec<Vector4>,
     ) {
     }
+    /// Directly uploads native skinning output without intermediate heap `Vec` copies when the
+    /// backend can consume it synchronously. Returns `true` when handled directly.
+    fn upload_mesh_deformed_native(&self, _handle: u64, _skin_output_id: u64) -> bool {
+        false
+    }
     fn release_mesh(&self, handle: u64);
     fn upload_texture(&self, handle: u64, texture: owned::Texture);
     /// Sampler metadata delivered separately from the ABI-stable texture packet.
@@ -1532,6 +1537,36 @@ fn update_sprite_cache_deformed(
     );
 }
 
+fn update_sprite_cache_deformed_raw(
+    handle: u64,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    tangents: &[[f32; 4]],
+) {
+    let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() else {
+        return;
+    };
+    cache.update_mesh_deformed(handle, positions, normals, tangents);
+}
+
+fn copy_vec3_slice(src: &[[f32; 3]]) -> Vec<Vector3> {
+    const _: () = assert!(size_of::<Vector3>() == size_of::<[f32; 3]>());
+    const _: () = assert!(align_of::<Vector3>() == align_of::<[f32; 3]>());
+    // SAFETY: `Vector3` is `#[repr(C)] { x: f32, y: f32, z: f32 }`, layout-identical to `[f32; 3]`.
+    let view: &[Vector3] =
+        unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<Vector3>(), src.len()) };
+    view.to_vec()
+}
+
+fn copy_vec4_slice(src: &[[f32; 4]]) -> Vec<Vector4> {
+    const _: () = assert!(size_of::<Vector4>() == size_of::<[f32; 4]>());
+    const _: () = assert!(align_of::<Vector4>() == align_of::<[f32; 4]>());
+    // SAFETY: `Vector4` is `#[repr(C)] { x: f32, y: f32, z: f32, w: f32 }`, layout-identical to `[f32; 4]`.
+    let view: &[Vector4] =
+        unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<Vector4>(), src.len()) };
+    view.to_vec()
+}
+
 fn upload_mesh_deformed_native<B: RenderBackend + ?Sized>(
     backend: &B,
     handle: u64,
@@ -1540,37 +1575,19 @@ fn upload_mesh_deformed_native<B: RenderBackend + ?Sized>(
     if handle == 0 || skin_output_id == 0 || backend.is_null() {
         return;
     }
+    if backend.upload_mesh_deformed_native(handle, skin_output_id) {
+        return;
+    }
     let payload =
         unbound_world::skinning::with_deformed_output(skin_output_id, |pos, norm, tan| {
-            let positions: Vec<Vector3> = pos
-                .iter()
-                .map(|p| Vector3 {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2],
-                })
-                .collect();
-            let normals: Vec<Vector3> = norm
-                .iter()
-                .map(|n| Vector3 {
-                    x: n[0],
-                    y: n[1],
-                    z: n[2],
-                })
-                .collect();
-            let tangents: Vec<Vector4> = tan
-                .iter()
-                .map(|t| Vector4 {
-                    x: t[0],
-                    y: t[1],
-                    z: t[2],
-                    w: t[3],
-                })
-                .collect();
-            (positions, normals, tangents)
+            update_sprite_cache_deformed_raw(handle, pos, norm, tan);
+            (
+                copy_vec3_slice(pos),
+                copy_vec3_slice(norm),
+                copy_vec4_slice(tan),
+            )
         });
     if let Some((positions, normals, tangents)) = payload {
-        update_sprite_cache_deformed(handle, &positions, &normals, &tangents);
         backend.upload_mesh_deformed(handle, positions, normals, tangents);
     }
 }
@@ -1959,9 +1976,11 @@ mod upload_mesh_packet_tests {
     struct RecordingBackend {
         prepacked_supported: bool,
         raw_supported: bool,
+        native_deformed_supported: bool,
         meshes: Mutex<Vec<(u64, owned::Mesh)>>,
         prepacked: Mutex<Vec<(u64, owned::PrepackedMesh)>>,
         deformed: Mutex<Vec<(u64, Vec<Vector3>, Vec<Vector3>, Vec<Vector4>)>>,
+        native_deformed: Mutex<Vec<(u64, u64)>>,
         raw_streams: Mutex<Vec<Vec<u8>>>,
         batches: Mutex<Vec<usize>>,
     }
@@ -1971,9 +1990,11 @@ mod upload_mesh_packet_tests {
             Self {
                 prepacked_supported,
                 raw_supported,
+                native_deformed_supported: false,
                 meshes: Mutex::new(Vec::new()),
                 prepacked: Mutex::new(Vec::new()),
                 deformed: Mutex::new(Vec::new()),
+                native_deformed: Mutex::new(Vec::new()),
                 raw_streams: Mutex::new(Vec::new()),
                 batches: Mutex::new(Vec::new()),
             }
@@ -2001,6 +2022,16 @@ mod upload_mesh_packet_tests {
                 .lock()
                 .unwrap()
                 .push((handle, positions, normals, tangents));
+        }
+        fn upload_mesh_deformed_native(&self, handle: u64, skin_output_id: u64) -> bool {
+            if !self.native_deformed_supported {
+                return false;
+            }
+            self.native_deformed
+                .lock()
+                .unwrap()
+                .push((handle, skin_output_id));
+            true
         }
         fn release_mesh(&self, _: u64) {}
         fn upload_texture(&self, _: u64, _: owned::Texture) {}
@@ -2206,6 +2237,7 @@ mod upload_mesh_packet_tests {
         skin_pkt.submesh_count = MESH_PACKET_DEFORMED_NATIVE;
         skin_pkt.vertex_count = out_id as u32 as i32;
         skin_pkt.index_count = (out_id >> 32) as u32 as i32;
+        // Fallback path (upload_mesh_deformed_native returns false) copies slices & updates sprite cache.
         unsafe { upload_mesh_packet(&prepacked_backend, 99, &skin_pkt) };
         {
             let defs = prepacked_backend.deformed.lock().unwrap();
@@ -2214,6 +2246,17 @@ mod upload_mesh_packet_tests {
             assert_eq!(defs[0].1.len(), 2);
             assert!((defs[0].1[0].x - 6.0).abs() < 1e-4);
             assert!((defs[0].1[1].y - 2.0).abs() < 1e-4);
+        }
+        // Direct native path (upload_mesh_deformed_native returns true) bypasses Vec copies.
+        let mut direct_backend = RecordingBackend::new(true, true);
+        direct_backend.native_deformed_supported = true;
+        unsafe { upload_mesh_packet(&direct_backend, 99, &skin_pkt) };
+        {
+            assert!(direct_backend.deformed.lock().unwrap().is_empty());
+            assert_eq!(
+                direct_backend.native_deformed.lock().unwrap().as_slice(),
+                &[(99, out_id)]
+            );
         }
         (sk.output_destroy)(out_id);
         (sk.source_destroy)(src_id);

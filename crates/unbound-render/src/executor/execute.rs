@@ -9,10 +9,17 @@ impl UnityRenderer {
         // to the presenting thread well below wgpu-hal's context lock timeout.
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
+        let perf_enabled = crate::stage_profile::is_enabled();
+        let perf_exec_t0 = perf_enabled.then(Instant::now);
         if self.shaders.compiled.has_in_flight_async() {
             self.shaders.compiled.drain_async_completions();
         }
+        let perf_pre_t0 = perf_enabled.then(Instant::now);
         self.precompile_batch(&batch);
+        if let Some(t0) = perf_pre_t0 {
+            self.frame.perf.precompile_us += t0.elapsed().as_micros() as u64;
+            self.frame.perf.cmds += batch.len() as u64;
+        }
         let resuming = self.has_pending_work();
         self.batch.last_prop_summary = None;
         if !resuming {
@@ -2206,7 +2213,11 @@ impl UnityRenderer {
                 // On GLES, run the non-blocking poll inside the already-pinned EGL context so
                 // reclaiming StagingRing buffers does not incur a separate `eglMakeCurrent` pair.
                 if self.gpu.is_gles {
+                    let poll_t0 = perf_enabled.then(Instant::now);
                     let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                    if let Some(t0) = poll_t0 {
+                        self.frame.perf.poll_us += t0.elapsed().as_micros() as u64;
+                    }
                 }
             }
             true
@@ -2263,9 +2274,16 @@ impl UnityRenderer {
                 completed.fetch_max(frame, std::sync::atomic::Ordering::AcqRel);
             });
         }
+        if let Some(t0) = perf_exec_t0 {
+            self.frame.perf.exec_us += t0.elapsed().as_micros() as u64;
+        }
         if end_frame {
             if !self.gpu.is_gles {
+                let poll_t0 = perf_enabled.then(Instant::now);
                 let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                if let Some(t0) = poll_t0 {
+                    self.frame.perf.poll_us += t0.elapsed().as_micros() as u64;
+                }
             }
             if let Some(timing) = self.gpu.vulkan_timing.as_mut() {
                 timing.poll_completed();
@@ -2326,6 +2344,49 @@ impl UnityRenderer {
                 );
             }
             *self.frame.presented.lock().unwrap() = Some(entry);
+            if perf_enabled {
+                let p = &mut self.frame.perf;
+                p.frames += 1;
+                p.draws += u64::from(self.frame.frame_stats.draw_calls);
+                p.setpass += u64::from(self.frame.frame_stats.set_pass_calls);
+                p.passes += u64::from(self.frame.frame_stats.render_passes);
+                p.shadow_passes += u64::from(self.frame.frame_stats.shadow_passes);
+                p.shadow_draws += u64::from(self.frame.frame_stats.shadow_caster_draws);
+                if p.frames >= 60 || (p.frames >= 15 && p.exec_us >= 2_000_000) {
+                    let n = f64::from(p.frames);
+                    let avg_exec = p.exec_us as f64 / (1000.0 * n);
+                    let avg_pre = p.precompile_us as f64 / (1000.0 * n);
+                    let avg_enc = p.encode_us as f64 / (1000.0 * n);
+                    let avg_sub = p.submit_us as f64 / (1000.0 * n);
+                    let avg_poll = p.poll_us as f64 / (1000.0 * n);
+                    let avg_up = p.upload_us as f64 / (1000.0 * n);
+                    let avg_plan = (avg_exec - avg_pre - avg_enc).max(0.0);
+                    let extra = format!(
+                        "frames={} pre_ms={:.2} plan_ms={:.2} enc_ms={:.2} sub_ms={:.2} poll_ms={:.2} up_ms={:.2} cmds={:.0} draws={:.0} setpass={:.0} passes={:.1} spasses={:.1} sdraws={:.0} flushes={:.1} bg_new={:.1} deforms={:.1} m_up={:.1} t_up={:.1} mat_up={:.1}",
+                        p.frames,
+                        avg_pre,
+                        avg_plan,
+                        avg_enc,
+                        avg_sub,
+                        avg_poll,
+                        avg_up,
+                        p.cmds as f64 / n,
+                        p.draws as f64 / n,
+                        p.setpass as f64 / n,
+                        p.passes as f64 / n,
+                        p.shadow_passes as f64 / n,
+                        p.shadow_draws as f64 / n,
+                        p.flushes as f64 / n,
+                        p.bg_creates as f64 / n,
+                        p.deforms as f64 / n,
+                        p.mesh_uploads as f64 / n,
+                        p.tex_uploads as f64 / n,
+                        p.mat_updates as f64 / n,
+                    );
+                    *p = RenderPerfAccum::default();
+                    crate::stage_profile::emit_phase("render_perf", avg_exec, &extra);
+                }
+            }
         }
     }
 }

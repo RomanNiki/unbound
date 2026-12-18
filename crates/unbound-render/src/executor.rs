@@ -887,6 +887,29 @@ struct ShaderGlobalState {
     last_camera_time_bits: u32,
 }
 
+#[derive(Default)]
+struct RenderPerfAccum {
+    frames: u32,
+    exec_us: u64,
+    precompile_us: u64,
+    encode_us: u64,
+    submit_us: u64,
+    poll_us: u64,
+    upload_us: u64,
+    cmds: u64,
+    draws: u64,
+    setpass: u64,
+    passes: u64,
+    shadow_passes: u64,
+    shadow_draws: u64,
+    flushes: u64,
+    deforms: u64,
+    mesh_uploads: u64,
+    tex_uploads: u64,
+    mat_updates: u64,
+    bg_creates: u64,
+}
+
 struct FramePresentationAndTelemetry {
     frame_number: u64,
     presented: Arc<Mutex<Option<Presented>>>,
@@ -911,6 +934,7 @@ struct FramePresentationAndTelemetry {
     multiplied_instances_warned: bool,
     multiplied_past_batch_warned: bool,
     traced_frames: u64,
+    perf: RenderPerfAccum,
 }
 
 pub struct UnityRenderer {

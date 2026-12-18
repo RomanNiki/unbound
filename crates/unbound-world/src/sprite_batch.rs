@@ -34,6 +34,14 @@ const STEADY_DYNAMIC_HANDLES: usize = 64;
 /// are released back to the GPU backend.
 const DYNAMIC_HANDLE_IDLE_FRAMES: u64 = 120;
 
+/// Maximum number of unchanged merged sprite/canvas batches retained across frames so static
+/// UI canvases and sprite layers skip per-frame SoA repacking and GPU buffer uploads.
+const MAX_CACHED_BATCHES: usize = 128;
+
+/// Unused frames before a retained cached batch slot is evicted and recycled. Exceeds
+/// `MAX_IN_FLIGHT_FRAMES` so an evicted handle is never still referenced by an in-flight draw.
+const CACHED_BATCH_IDLE_FRAMES: u64 = 8;
+
 const POS_BYTES: usize = 12;
 const UV0_BYTES: usize = 16;
 const NT_BYTES: usize = 28;
@@ -113,6 +121,8 @@ pub struct NativeSpriteBatchChunk {
 /// Compact CPU copy of a small single-submesh triangle mesh retained for dynamic 2D batching.
 #[derive(Clone, Debug)]
 pub struct CachedSpriteMesh {
+    /// Monotonic revision bumped on every upload or deformed update for batch cache validation.
+    pub version: u64,
     pub positions: Box<[[f32; 3]]>,
     pub normals: Box<[[f32; 3]]>,
     pub tangents: Box<[[f32; 4]]>,
@@ -128,13 +138,22 @@ pub struct CachedSpriteMesh {
 #[derive(Default)]
 pub struct SpriteMeshCache {
     meshes: HashMap<u64, CachedSpriteMesh>,
+    next_version: u64,
 }
 
 impl SpriteMeshCache {
     pub fn new() -> Self {
         Self {
             meshes: HashMap::new(),
+            next_version: 1,
         }
+    }
+
+    #[inline]
+    fn alloc_version(&mut self) -> u64 {
+        let v = self.next_version.max(1);
+        self.next_version = v.wrapping_add(1).max(1);
+        v
     }
 
     /// Inserts or replaces a mesh if it is eligible for dynamic 2D batching, otherwise removes
@@ -258,9 +277,11 @@ impl SpriteMeshCache {
                 .into_boxed_slice()
         };
 
+        let version = self.alloc_version();
         self.meshes.insert(
             handle,
             CachedSpriteMesh {
+                version,
                 positions: positions.to_vec().into_boxed_slice(),
                 normals: normals_box,
                 tangents: tangents_box,
@@ -281,6 +302,7 @@ impl SpriteMeshCache {
         normals: &[[f32; 3]],
         tangents: &[[f32; 4]],
     ) {
+        let next_version = self.alloc_version();
         let Some(entry) = self.meshes.get_mut(&handle) else {
             return;
         };
@@ -289,6 +311,7 @@ impl SpriteMeshCache {
             self.meshes.remove(&handle);
             return;
         }
+        entry.version = next_version;
         entry.positions.copy_from_slice(positions);
         if normals.is_empty() {
             entry.normals = Box::new([]);
@@ -338,20 +361,117 @@ impl SpriteMeshCache {
     }
 }
 
-/// Dynamic GPU mesh handle pool recycled across frames with idle high-water trimming.
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedBatchItemKey {
+    mesh_handle: u64,
+    mesh_version: u64,
+    model_bits: [u32; 16],
+    color_bits: [u32; 4],
+    bake_color: u8,
+    mirrored: u8,
+}
+
+impl CachedBatchItemKey {
+    #[inline]
+    fn from_item(item: &NativeSpriteBatchItem, mesh_version: u64) -> Self {
+        Self {
+            mesh_handle: item.mesh_handle,
+            mesh_version,
+            model_bits: item.model.map(f32::to_bits),
+            color_bits: item.color.map(f32::to_bits),
+            bake_color: item.bake_color,
+            mirrored: item.mirrored,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, item: &NativeSpriteBatchItem, mesh_version: u64) -> bool {
+        self.mesh_handle == item.mesh_handle
+            && self.mesh_version == mesh_version
+            && self.bake_color == item.bake_color
+            && self.mirrored == item.mirrored
+            && self.color_bits == item.color.map(f32::to_bits)
+            && self.model_bits == item.model.map(f32::to_bits)
+    }
+}
+
+#[inline]
+fn mix_u64(acc: u64, v: u64) -> u64 {
+    acc.rotate_left(5)
+        .wrapping_add(v)
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn hash_batch_slice(cache: &SpriteMeshCache, items: &[NativeSpriteBatchItem]) -> u64 {
+    let mut h = mix_u64(0x9e37_79b9_7f4a_7c15, items.len() as u64);
+    for item in items {
+        let ver = cache.get(item.mesh_handle).map_or(0, |m| m.version);
+        h = mix_u64(h, item.mesh_handle);
+        h = mix_u64(h, ver);
+        h = mix_u64(h, ((item.bake_color as u64) << 8) | (item.mirrored as u64));
+        for c in item.color {
+            h = mix_u64(h, c.to_bits() as u64);
+        }
+        for k in (0..16).step_by(2) {
+            let pair =
+                (item.model[k].to_bits() as u64) | ((item.model[k + 1].to_bits() as u64) << 32);
+            h = mix_u64(h, pair);
+        }
+    }
+    h
+}
+
+struct CachedBatchEntry {
+    slot: usize,
+    handle: u64,
+    triangles: u32,
+    vertices: u32,
+    last_used_frame: u64,
+    items: Vec<CachedBatchItemKey>,
+}
+
+/// Dynamic GPU mesh handle pool recycled across frames with idle high-water trimming and
+/// content-keyed retention for unchanged merged sprite/canvas batches.
 pub struct SpriteBatchPool {
     frame_cursor: usize,
     allocated_count: usize,
     frame_index: u64,
     last_high_water_frame: u64,
+    retained_slots: [bool; MAX_DYNAMIC_HANDLES_PER_FRAME],
+    cached_batches: HashMap<u64, Vec<CachedBatchEntry>>,
+    cached_count: usize,
+    free_entries: Vec<CachedBatchEntry>,
+    free_buckets: Vec<Vec<CachedBatchEntry>>,
+    empty_hashes_scratch: Vec<u64>,
+}
+
+impl Default for SpriteBatchPool {
+    fn default() -> Self {
+        Self {
+            frame_cursor: 0,
+            allocated_count: 0,
+            frame_index: 0,
+            last_high_water_frame: 0,
+            retained_slots: [false; MAX_DYNAMIC_HANDLES_PER_FRAME],
+            cached_batches: HashMap::new(),
+            cached_count: 0,
+            free_entries: Vec::new(),
+            free_buckets: Vec::new(),
+            empty_hashes_scratch: Vec::new(),
+        }
+    }
 }
 
 impl SpriteBatchPool {
-    /// Allocates the next dynamic GPU mesh handle for the current frame, or returns `None`
-    /// once [`MAX_DYNAMIC_HANDLES_PER_FRAME`] handles are already in flight in the current
+    /// Allocates the next unretained dynamic GPU mesh handle for the current frame, or returns
+    /// `None` once [`MAX_DYNAMIC_HANDLES_PER_FRAME`] handles are already in flight in the current
     /// unflushed command stream (preventing wrap-around overwrite of buffered draws).
     pub fn next_handle(&mut self) -> Option<u64> {
+        while self.frame_cursor < MAX_DYNAMIC_HANDLES_PER_FRAME
+            && self.retained_slots[self.frame_cursor]
+        {
+            self.frame_cursor += 1;
+        }
         if self.frame_cursor >= MAX_DYNAMIC_HANDLES_PER_FRAME {
             return None;
         }
@@ -367,20 +487,133 @@ impl SpriteBatchPool {
         Some(SPRITE_BATCH_HANDLE_BASE + slot as u64)
     }
 
-    /// Resets the per-frame handle cursor at `EndFrame` and appends any excess idle dynamic
-    /// handles (above [`STEADY_DYNAMIC_HANDLES`]) into `retired_handles` so the backend can
-    /// release their GPU buffers.
+    fn lookup_cached_batch(
+        &mut self,
+        hash: u64,
+        items: &[NativeSpriteBatchItem],
+        cache: &SpriteMeshCache,
+    ) -> Option<(u64, u32, u32)> {
+        let bucket = self.cached_batches.get_mut(&hash)?;
+        for entry in bucket.iter_mut() {
+            if entry.items.len() != items.len() {
+                continue;
+            }
+            let all_match = entry.items.iter().zip(items.iter()).all(|(k, item)| {
+                cache
+                    .get(item.mesh_handle)
+                    .is_some_and(|m| k.matches(item, m.version))
+            });
+            if all_match {
+                entry.last_used_frame = self.frame_index;
+                if entry.slot + 1 > STEADY_DYNAMIC_HANDLES {
+                    self.last_high_water_frame = self.frame_index;
+                }
+                return Some((entry.handle, entry.triangles, entry.vertices));
+            }
+        }
+        None
+    }
+
+    fn retain_cached_batch(
+        &mut self,
+        hash: u64,
+        handle: u64,
+        triangles: u32,
+        vertices: u32,
+        items: &[NativeSpriteBatchItem],
+        cache: &SpriteMeshCache,
+    ) {
+        if self.cached_count >= MAX_CACHED_BATCHES {
+            return;
+        }
+        let slot = (handle - SPRITE_BATCH_HANDLE_BASE) as usize;
+        if slot >= MAX_DYNAMIC_HANDLES_PER_FRAME || self.retained_slots[slot] {
+            return;
+        }
+        let mut entry = self.free_entries.pop().unwrap_or_else(|| CachedBatchEntry {
+            slot: 0,
+            handle: 0,
+            triangles: 0,
+            vertices: 0,
+            last_used_frame: 0,
+            items: Vec::with_capacity(items.len()),
+        });
+        entry.slot = slot;
+        entry.handle = handle;
+        entry.triangles = triangles;
+        entry.vertices = vertices;
+        entry.last_used_frame = self.frame_index;
+        entry.items.clear();
+        entry.items.extend(items.iter().map(|item| {
+            let ver = cache.get(item.mesh_handle).map_or(0, |m| m.version);
+            CachedBatchItemKey::from_item(item, ver)
+        }));
+        self.retained_slots[slot] = true;
+        self.cached_count += 1;
+        if let Some(bucket) = self.cached_batches.get_mut(&hash) {
+            bucket.push(entry);
+        } else {
+            let mut bucket = self.free_buckets.pop().unwrap_or_default();
+            bucket.push(entry);
+            self.cached_batches.insert(hash, bucket);
+        }
+    }
+
+    /// Resets the per-frame handle cursor at `EndFrame`, evicts stale retained batch cache
+    /// entries, and appends any excess idle dynamic handles (above [`STEADY_DYNAMIC_HANDLES`])
+    /// into `retired_handles` so the backend can release their GPU buffers.
     pub fn end_frame(&mut self, retired_handles: &mut Vec<u64>) {
         self.frame_cursor = 0;
         self.frame_index = self.frame_index.wrapping_add(1);
+        if self.cached_count > 0 {
+            let now = self.frame_index;
+            self.empty_hashes_scratch.clear();
+            for (&hash, entries) in &mut self.cached_batches {
+                let mut idx = 0;
+                while idx < entries.len() {
+                    if now.saturating_sub(entries[idx].last_used_frame) >= CACHED_BATCH_IDLE_FRAMES
+                    {
+                        let mut evicted = entries.swap_remove(idx);
+                        self.retained_slots[evicted.slot] = false;
+                        self.cached_count = self.cached_count.saturating_sub(1);
+                        evicted.items.clear();
+                        if evicted.items.capacity() > 256 {
+                            evicted.items.shrink_to(256);
+                        }
+                        if self.free_entries.len() < MAX_CACHED_BATCHES {
+                            self.free_entries.push(evicted);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if entries.is_empty() {
+                    self.empty_hashes_scratch.push(hash);
+                }
+            }
+            for hash in self.empty_hashes_scratch.drain(..) {
+                if let Some(bucket) = self.cached_batches.remove(&hash) {
+                    if self.free_buckets.len() < MAX_CACHED_BATCHES {
+                        self.free_buckets.push(bucket);
+                    }
+                }
+            }
+        }
         if self.allocated_count > STEADY_DYNAMIC_HANDLES
             && self.frame_index.saturating_sub(self.last_high_water_frame)
                 >= DYNAMIC_HANDLE_IDLE_FRAMES
         {
-            for slot in STEADY_DYNAMIC_HANDLES..self.allocated_count {
+            let mut new_allocated = STEADY_DYNAMIC_HANDLES;
+            for slot in (STEADY_DYNAMIC_HANDLES..self.allocated_count).rev() {
+                if self.retained_slots[slot] {
+                    new_allocated = slot + 1;
+                    break;
+                }
+            }
+            for slot in new_allocated..self.allocated_count {
                 retired_handles.push(SPRITE_BATCH_HANDLE_BASE + slot as u64);
             }
-            self.allocated_count = STEADY_DYNAMIC_HANDLES;
+            self.allocated_count = new_allocated;
         }
     }
 
@@ -392,6 +625,12 @@ impl SpriteBatchPool {
         self.frame_cursor = 0;
         self.allocated_count = 0;
         self.last_high_water_frame = self.frame_index;
+        self.retained_slots.fill(false);
+        self.cached_batches.clear();
+        self.cached_count = 0;
+        self.free_entries.clear();
+        self.free_buckets.clear();
+        self.empty_hashes_scratch.clear();
     }
 }
 
@@ -449,10 +688,20 @@ fn is_identity(m: &[f32; 16]) -> bool {
 
 #[inline(always)]
 fn write_f32s<const N: usize>(dst: &mut [u8], vals: [f32; N]) {
-    for i in 0..N {
-        let bytes = vals[i].to_ne_bytes();
-        let off = i * 4;
-        dst[off..off + 4].copy_from_slice(&bytes);
+    debug_assert!(dst.len() >= N * 4);
+    // SAFETY: `[f32; N]` has no padding and `dst` has at least `N * 4` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(vals.as_ptr().cast::<u8>(), dst.as_mut_ptr(), N * 4);
+    }
+}
+
+#[inline(always)]
+fn copy_f32_arrays<const N: usize>(dst: &mut [u8], src: &[[f32; N]]) {
+    let bytes = src.len() * N * 4;
+    debug_assert!(dst.len() >= bytes);
+    // SAFETY: `[[f32; N]]` is tightly packed f32 data with no padding.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst.as_mut_ptr(), bytes);
     }
 }
 
@@ -555,36 +804,79 @@ pub fn pack_sprite_chunk_soa(
 
         let identity_xform = item.mirrored == 0 && is_identity(&m);
         if identity_xform {
-            for i in 0..vcount {
-                let dst_v = base_v + i;
+            // Section 0: Position (bulk memcpy)
+            let p_start = base_v * POS_BYTES;
+            copy_f32_arrays(
+                &mut pos_sec[p_start..p_start + vcount * POS_BYTES],
+                &mesh.positions,
+            );
+            if all_positions_zero
+                && mesh
+                    .positions
+                    .iter()
+                    .any(|p| p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0)
+            {
+                all_positions_zero = false;
+            }
 
-                let p = mesh.positions[i];
-                if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
-                    all_positions_zero = false;
-                }
-                let p_off = dst_v * POS_BYTES;
-                write_f32s(&mut pos_sec[p_off..p_off + POS_BYTES], p);
-
-                let u0 = if has_uv0 { mesh.uv0[i] } else { ZERO_UV };
-                let u_off = dst_v * UV0_BYTES;
-                write_f32s(&mut uv0_sec[u_off..u_off + UV0_BYTES], u0);
-
-                let wn = if has_normals {
-                    mesh.normals[i]
-                } else {
-                    DEFAULT_NORMAL
-                };
-                let wt = if has_tangents {
-                    mesh.tangents[i]
-                } else {
-                    DEFAULT_TANGENT
-                };
-                let nt_off = dst_v * NT_BYTES;
-                write_f32s(
-                    &mut nt_sec[nt_off..nt_off + NT_BYTES],
-                    [wn[0], wn[1], wn[2], wt[0], wt[1], wt[2], wt[3]],
+            // Section 1: UV0 (bulk memcpy or zero-fill)
+            let u_start = base_v * UV0_BYTES;
+            if has_uv0 {
+                copy_f32_arrays(
+                    &mut uv0_sec[u_start..u_start + vcount * UV0_BYTES],
+                    &mesh.uv0,
                 );
+            } else {
+                uv0_sec[u_start..u_start + vcount * UV0_BYTES].fill(0);
+            }
 
+            // Section 2: Normal + Tangent
+            if has_normals && has_tangents {
+                for i in 0..vcount {
+                    let wn = mesh.normals[i];
+                    let wt = mesh.tangents[i];
+                    let nt_off = (base_v + i) * NT_BYTES;
+                    write_f32s(
+                        &mut nt_sec[nt_off..nt_off + NT_BYTES],
+                        [wn[0], wn[1], wn[2], wt[0], wt[1], wt[2], wt[3]],
+                    );
+                }
+            } else if !has_normals && !has_tangents {
+                let def_nt = [
+                    DEFAULT_NORMAL[0],
+                    DEFAULT_NORMAL[1],
+                    DEFAULT_NORMAL[2],
+                    DEFAULT_TANGENT[0],
+                    DEFAULT_TANGENT[1],
+                    DEFAULT_TANGENT[2],
+                    DEFAULT_TANGENT[3],
+                ];
+                for i in 0..vcount {
+                    let nt_off = (base_v + i) * NT_BYTES;
+                    write_f32s(&mut nt_sec[nt_off..nt_off + NT_BYTES], def_nt);
+                }
+            } else {
+                for i in 0..vcount {
+                    let wn = if has_normals {
+                        mesh.normals[i]
+                    } else {
+                        DEFAULT_NORMAL
+                    };
+                    let wt = if has_tangents {
+                        mesh.tangents[i]
+                    } else {
+                        DEFAULT_TANGENT
+                    };
+                    let nt_off = (base_v + i) * NT_BYTES;
+                    write_f32s(
+                        &mut nt_sec[nt_off..nt_off + NT_BYTES],
+                        [wn[0], wn[1], wn[2], wt[0], wt[1], wt[2], wt[3]],
+                    );
+                }
+            }
+
+            // Section 3: Color + UV1..UV3
+            for i in 0..vcount {
                 let c = match (has_colors, bake_color) {
                     (true, true) => {
                         let mc = mesh.colors[i];
@@ -603,9 +895,10 @@ pub fn pack_sprite_chunk_soa(
                     let extra = mesh.uv123[i];
                     (extra[0], extra[1], extra[2])
                 } else {
+                    let u0 = if has_uv0 { mesh.uv0[i] } else { ZERO_UV };
                     (u0, u0, u0)
                 };
-                let c_off = dst_v * CUV_BYTES;
+                let c_off = (base_v + i) * CUV_BYTES;
                 write_f32s(
                     &mut cuv_sec[c_off..c_off + CUV_BYTES],
                     [
@@ -616,9 +909,7 @@ pub fn pack_sprite_chunk_soa(
             }
 
             let base_u32 = base_v as u32;
-            for &idx in mesh.indices.iter() {
-                indices_out.push(base_u32 + idx);
-            }
+            indices_out.extend(mesh.indices.iter().map(|&idx| base_u32 + idx));
             base_v += vcount;
             continue;
         }
@@ -846,6 +1137,23 @@ where
             continue;
         }
 
+        let slice = &items[start..j];
+        let chunk_hash = hash_batch_slice(cache, slice);
+        if let Some((handle, triangles, reported_verts)) =
+            pool.lookup_cached_batch(chunk_hash, slice, cache)
+        {
+            out_chunks[chunk_count] = NativeSpriteBatchChunk {
+                mesh_handle: handle,
+                first_item: start as u32,
+                item_count: item_count as u32,
+                triangles,
+                vertices: reported_verts,
+            };
+            chunk_count += 1;
+            i = j;
+            continue;
+        }
+
         let Some(handle) = pool.next_handle() else {
             out_chunks[chunk_count] = NativeSpriteBatchChunk {
                 mesh_handle: 0,
@@ -858,7 +1166,6 @@ where
             i = j;
             continue;
         };
-        let slice = &items[start..j];
         let mut pack = |vbuf: &mut [u8], ibuf: &mut Vec<u32>| -> bool {
             pack_sprite_chunk_soa(cache, slice, total_verts, total_indices, vbuf, ibuf)
         };
@@ -866,6 +1173,7 @@ where
 
         let triangles = total_indices / 3;
         let reported_verts = total_verts.min(triangles.saturating_mul(3));
+        pool.retain_cached_batch(chunk_hash, handle, triangles, reported_verts, slice, cache);
         out_chunks[chunk_count] = NativeSpriteBatchChunk {
             mesh_handle: handle,
             first_item: start as u32,
@@ -1255,5 +1563,90 @@ mod tests {
         assert_eq!(std::mem::offset_of!(NativeSpriteBatchChunk, item_count), 12);
         assert_eq!(std::mem::offset_of!(NativeSpriteBatchChunk, triangles), 16);
         assert_eq!(std::mem::offset_of!(NativeSpriteBatchChunk, vertices), 20);
+    }
+
+    #[test]
+    fn unchanged_batch_reuses_cached_handle_and_invalidates_on_mesh_or_transform_change() {
+        let mut cache = SpriteMeshCache::new();
+        let mut pool = SpriteBatchPool::default();
+        insert_quad(&mut cache, 70, 0.0, None);
+        insert_quad(&mut cache, 71, 0.25, None);
+
+        let mut items = [
+            NativeSpriteBatchItem {
+                mesh_handle: 70,
+                model: identity(),
+                color: [1.0; 4],
+                bake_color: 1,
+                mirrored: 0,
+                _pad: [0; 2],
+            },
+            NativeSpriteBatchItem {
+                mesh_handle: 71,
+                model: identity(),
+                color: [1.0; 4],
+                bake_color: 1,
+                mirrored: 0,
+                _pad: [0; 2],
+            },
+        ];
+        let run = |cache: &SpriteMeshCache,
+                   pool: &mut SpriteBatchPool,
+                   items: &[NativeSpriteBatchItem],
+                   uploads: &mut usize|
+         -> NativeSpriteBatchChunk {
+            let mut chunks = [NativeSpriteBatchChunk::default(); 2];
+            let n = build_sprite_batch(cache, pool, items, &mut chunks, |_, v, idx, pack| {
+                *uploads += 1;
+                let sec = SoaSections::of(v);
+                let mut vb = vec![0u8; sec.total_bytes as usize];
+                let mut ib = Vec::with_capacity(idx as usize);
+                pack(&mut vb, &mut ib);
+            });
+            assert_eq!(n, 1);
+            chunks[0]
+        };
+
+        let mut uploads = 0usize;
+
+        // Frame 1: miss -> packs & uploads once.
+        let c1 = run(&cache, &mut pool, &items, &mut uploads);
+        assert_eq!(uploads, 1);
+        assert_eq!(c1.mesh_handle, SPRITE_BATCH_HANDLE_BASE);
+
+        // Frame 2: identical inputs -> cache hit, zero repacking/upload.
+        let mut retired = Vec::new();
+        pool.end_frame(&mut retired);
+        let c2 = run(&cache, &mut pool, &items, &mut uploads);
+        assert_eq!(uploads, 1);
+        assert_eq!(c2.mesh_handle, c1.mesh_handle);
+        assert_eq!(c2.triangles, c1.triangles);
+
+        // Control 1: deform one source mesh -> version bumps -> cache miss -> re-uploads.
+        pool.end_frame(&mut retired);
+        let moved = [
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ];
+        cache.update_mesh_deformed(70, &moved, &[], &[]);
+        let c3 = run(&cache, &mut pool, &items, &mut uploads);
+        assert_eq!(uploads, 2);
+        assert_ne!(c3.mesh_handle, c1.mesh_handle);
+
+        // Control 2: change item transform -> cache miss -> re-uploads.
+        pool.end_frame(&mut retired);
+        items[1].model = translation_scale(3.0, 4.0, 0.0, 1.0, 1.0, 1.0);
+        let c4 = run(&cache, &mut pool, &items, &mut uploads);
+        assert_eq!(uploads, 3);
+        assert_ne!(c4.mesh_handle, c3.mesh_handle);
+
+        // After CACHED_BATCH_IDLE_FRAMES unused frames, stale retained entries are evicted.
+        for _ in 0..CACHED_BATCH_IDLE_FRAMES {
+            pool.end_frame(&mut retired);
+        }
+        assert_eq!(pool.cached_count, 0);
+        assert_eq!(pool.next_handle(), Some(SPRITE_BATCH_HANDLE_BASE));
     }
 }

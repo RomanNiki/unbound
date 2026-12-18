@@ -202,6 +202,7 @@ impl UnityRenderer {
     /// true and Vulkan timestamp timing is active, brackets the closing timestamp and resolve
     /// inside the same encoder and returns `true`.
     pub(super) fn encode_frame(&mut self, mut passes: Vec<Op>, closing_frame: bool) -> bool {
+        let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
         if passes.is_empty()
             && self.batch.pre_stage_copies.is_empty()
             && self.batch.pre_stage_direct_copies.is_empty()
@@ -1544,6 +1545,9 @@ impl UnityRenderer {
             }
         }
         self.recycle_passes_scratch(passes);
+        if let Some(t0) = perf_t0 {
+            self.frame.perf.encode_us += t0.elapsed().as_micros() as u64;
+        }
         closed_vulkan_frame
     }
 
@@ -1602,11 +1606,25 @@ impl UnityRenderer {
         I: IntoIterator<Item = wgpu::CommandBuffer>,
     {
         self.gpu.submit_count += 1;
+        let perf_t0 = if crate::stage_profile::is_enabled() {
+            self.frame.perf.flushes += 1;
+            Some(Instant::now())
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
         if let Some(timing) = self.gpu.metal_timing.as_mut() {
-            return timing.submit_timed(&self.gpu.queue, commands);
+            let idx = timing.submit_timed(&self.gpu.queue, commands);
+            if let Some(t0) = perf_t0 {
+                self.frame.perf.submit_us += t0.elapsed().as_micros() as u64;
+            }
+            return idx;
         }
-        self.gpu.queue.submit(commands)
+        let idx = self.gpu.queue.submit(commands);
+        if let Some(t0) = perf_t0 {
+            self.frame.perf.submit_us += t0.elapsed().as_micros() as u64;
+        }
+        idx
     }
 
     /// The pixels of a rectangle of a texture (0: this frame's screen) after everything queued:

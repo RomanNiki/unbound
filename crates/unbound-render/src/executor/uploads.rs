@@ -533,6 +533,7 @@ impl UnityRenderer {
                 multiplied_instances_warned: false,
                 multiplied_past_batch_warned: false,
                 traced_frames: 0,
+                perf: RenderPerfAccum::default(),
             },
             state: State {
                 target: None,
@@ -1010,12 +1011,29 @@ impl UnityRenderer {
 
     /// Applies a resource change.
     pub fn apply(&mut self, upload: Upload) {
+        let perf_t0 = if crate::stage_profile::is_enabled() {
+            match &upload {
+                Upload::UploadMeshDeformed { .. } => self.frame.perf.deforms += 1,
+                Upload::UploadMesh(_, _)
+                | Upload::UploadMeshPrepacked(_, _)
+                | Upload::UploadMeshPrepackedBatch(_) => self.frame.perf.mesh_uploads += 1,
+                Upload::UploadTexture(_, _) => self.frame.perf.tex_uploads += 1,
+                Upload::UpdateMaterial(_, _) => self.frame.perf.mat_updates += 1,
+                _ => {}
+            }
+            Some(Instant::now())
+        } else {
+            None
+        };
         if self.upload_needs_flush(&upload) {
             self.flush_deferred();
         }
         if self.gpu.is_gles {
             if Self::upload_is_cpu_only(&upload) && self.batch.pending_gles_uploads.is_empty() {
                 self.apply_inner(upload);
+                if let Some(t0) = perf_t0 {
+                    self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
+                }
                 return;
             }
             let bytes = Self::upload_approx_bytes(&upload);
@@ -1029,6 +1047,9 @@ impl UnityRenderer {
             }
         } else {
             self.apply_inner(upload);
+        }
+        if let Some(t0) = perf_t0 {
+            self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
         }
     }
 
@@ -1384,6 +1405,98 @@ impl UnityRenderer {
         );
     }
 
+    /// Directly streams native skinning output slices into an existing mesh's vertex buffer
+    /// without intermediate heap `Vec` allocations when running on a non-GLES direct renderer.
+    /// Returns `Some(staged_bytes)` if handled directly, or `None` to fall back to `UploadMeshDeformed`.
+    pub fn try_apply_mesh_deformed_native(
+        &mut self,
+        handle: u64,
+        skin_output_id: u64,
+    ) -> Option<usize> {
+        if self.gpu.is_gles {
+            return None;
+        }
+        let perf_t0 = if crate::stage_profile::is_enabled() {
+            self.frame.perf.deforms += 1;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        if self.has_pending_work() && self.batch.pending_mesh_handles.contains(&handle) {
+            self.flush_deferred();
+        }
+        let staged = unbound_world::skinning::with_deformed_output(
+            skin_output_id,
+            |positions, normals, tangents| {
+                if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+                    cache.update_mesh_deformed(handle, positions, normals, tangents);
+                }
+                self.apply_mesh_deformed_slices(handle, positions, normals, tangents);
+                positions.len().saturating_mul(
+                    size_of::<resources::PositionVertex>()
+                        + size_of::<resources::NormalTangentVertex>(),
+                )
+            },
+        )
+        .unwrap_or(0);
+        if let Some(t0) = perf_t0 {
+            self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
+        }
+        Some(staged)
+    }
+
+    fn apply_mesh_deformed_slices(
+        &mut self,
+        handle: u64,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        tangents: &[[f32; 4]],
+    ) {
+        let _mesh_scope = crate::stage_profile::scope_mesh();
+        let n = positions.len();
+        let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
+            if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes {
+                m.all_positions_zero = positions
+                    .iter()
+                    .all(|p| p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0);
+                Some((m.vertex.clone(), m.sections))
+            } else {
+                None
+            }
+        });
+        if let Some((vertex_buf, sections)) = target {
+            if n > 0 {
+                let pos_slice: &[u8] = bytemuck::cast_slice(positions);
+                if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
+                    self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
+                }
+                // Pack normals+tangents in L1-cached scratch first so the write into write-combined
+                // mapped GPU staging memory is a single sequential vectorized `memcpy`.
+                let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
+                let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
+                scratch.resize(nt_bytes, 0);
+                resources::write_normal_tangent_section_raw(
+                    n,
+                    normals,
+                    tangents,
+                    &mut scratch[..nt_bytes],
+                );
+                if !self.stage_direct_write(&vertex_buf, sections.nt_offset, &scratch[..nt_bytes]) {
+                    self.fallback_write_partial_mesh_buffer(
+                        &vertex_buf,
+                        sections.nt_offset,
+                        &scratch[..nt_bytes],
+                    );
+                }
+                if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+                    scratch = Vec::new();
+                }
+                self.resources.mesh_build_scratch = scratch;
+            }
+            self.invalidate_mesh_buffers(handle, true);
+        }
+    }
+
     pub(super) fn apply_inner(&mut self, upload: Upload) {
         let device = self.gpu.device.clone();
         match upload {
@@ -1393,61 +1506,28 @@ impl UnityRenderer {
                 normals,
                 tangents,
             } => {
-                let _mesh_scope = crate::stage_profile::scope_mesh();
-                let n = positions.len();
-                let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
-                    if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes
-                    {
-                        m.all_positions_zero = positions
-                            .iter()
-                            .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
-                        Some((m.vertex.clone(), m.sections))
-                    } else {
-                        None
-                    }
-                });
-                if let Some((vertex_buf, sections)) = target {
-                    if n > 0 {
-                        const _: () = assert!(
-                            size_of::<crate::protocol::Vector3>()
-                                == size_of::<resources::PositionVertex>()
-                        );
-                        let pos_bytes = n * size_of::<resources::PositionVertex>();
-                        // SAFETY: `Vector3` is `#[repr(C)] { x: f32, y: f32, z: f32 }`, layout-identical
-                        // to `PositionVertex { position: [f32; 3] }`.
-                        let pos_slice: &[u8] = unsafe {
-                            std::slice::from_raw_parts(positions.as_ptr().cast::<u8>(), pos_bytes)
-                        };
-                        if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
-                            self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
-                        }
-                        let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
-                        let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
-                        scratch.resize(nt_bytes, 0);
-                        resources::write_normal_tangent_section(
-                            n,
-                            &normals,
-                            &tangents,
-                            &mut scratch[..nt_bytes],
-                        );
-                        if !self.stage_direct_write(
-                            &vertex_buf,
-                            sections.nt_offset,
-                            &scratch[..nt_bytes],
-                        ) {
-                            self.fallback_write_partial_mesh_buffer(
-                                &vertex_buf,
-                                sections.nt_offset,
-                                &scratch[..nt_bytes],
-                            );
-                        }
-                        if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
-                            scratch = Vec::new();
-                        }
-                        self.resources.mesh_build_scratch = scratch;
-                    }
-                    self.invalidate_mesh_buffers(handle, true);
-                }
+                const _: () =
+                    assert!(size_of::<crate::protocol::Vector3>() == size_of::<[f32; 3]>());
+                const _: () =
+                    assert!(align_of::<crate::protocol::Vector3>() == align_of::<[f32; 3]>());
+                const _: () =
+                    assert!(size_of::<crate::protocol::Vector4>() == size_of::<[f32; 4]>());
+                const _: () =
+                    assert!(align_of::<crate::protocol::Vector4>() == align_of::<[f32; 4]>());
+                // SAFETY: `Vector3`/`Vector4` are `#[repr(C)]` f32 tuples layout-identical to `[f32; 3]`/`[f32; 4]`.
+                let raw_pos: &[[f32; 3]] = unsafe {
+                    std::slice::from_raw_parts(
+                        positions.as_ptr().cast::<[f32; 3]>(),
+                        positions.len(),
+                    )
+                };
+                let raw_norm: &[[f32; 3]] = unsafe {
+                    std::slice::from_raw_parts(normals.as_ptr().cast::<[f32; 3]>(), normals.len())
+                };
+                let raw_tan: &[[f32; 4]] = unsafe {
+                    std::slice::from_raw_parts(tangents.as_ptr().cast::<[f32; 4]>(), tangents.len())
+                };
+                self.apply_mesh_deformed_slices(handle, raw_pos, raw_norm, raw_tan);
             }
             Upload::UploadMesh(handle, mesh) => {
                 let _mesh_scope = crate::stage_profile::scope_mesh();

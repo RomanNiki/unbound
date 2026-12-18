@@ -103,6 +103,13 @@ fn upload_staging_bytes(upload: &Upload) -> usize {
 /// What the render thread drives: the renderer (a stand-in in tests).
 trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
+    fn try_apply_mesh_deformed_native(
+        &mut self,
+        _handle: u64,
+        _skin_output_id: u64,
+    ) -> Option<usize> {
+        None
+    }
     fn execute(&mut self, commands: CommandBatch);
     fn flush_deferred(&mut self) {}
     /// Commits queued `wgpu` staging writes and waits for transfer completion so host-visible
@@ -131,6 +138,14 @@ trait Rendering: Send + 'static {
 impl Rendering for UnityRenderer {
     fn apply(&mut self, upload: Upload) {
         UnityRenderer::apply(self, upload);
+    }
+
+    fn try_apply_mesh_deformed_native(
+        &mut self,
+        handle: u64,
+        skin_output_id: u64,
+    ) -> Option<usize> {
+        UnityRenderer::try_apply_mesh_deformed_native(self, handle, skin_output_id)
     }
 
     fn execute(&mut self, commands: CommandBatch) {
@@ -1001,9 +1016,7 @@ impl<R: Rendering> Backend<R> {
         }
     }
 
-    fn apply_direct_upload(&self, r: &mut R, upload: Upload) {
-        let bytes = upload_staging_bytes(&upload);
-        r.apply(upload);
+    fn record_direct_staged_bytes(&self, r: &mut R, bytes: usize) {
         if bytes > 0 {
             let prev = self
                 .direct_staged_bytes
@@ -1017,6 +1030,26 @@ impl<R: Rendering> Backend<R> {
                     .store(0, std::sync::atomic::Ordering::Release);
             }
         }
+    }
+
+    fn apply_direct_upload(&self, r: &mut R, upload: Upload) {
+        let bytes = upload_staging_bytes(&upload);
+        r.apply(upload);
+        self.record_direct_staged_bytes(r, bytes);
+    }
+
+    fn try_upload_mesh_deformed_native(&self, handle: u64, skin_output_id: u64) -> bool {
+        if !self.is_direct_active() {
+            return false;
+        }
+        self.with_direct(|r| {
+            let Some(bytes) = r.try_apply_mesh_deformed_native(handle, skin_output_id) else {
+                return false;
+            };
+            self.record_direct_staged_bytes(r, bytes);
+            true
+        })
+        .unwrap_or(false)
     }
 
     fn upload(&self, upload: Upload) {
@@ -1376,6 +1409,11 @@ impl RenderBackend for GpuBackend {
             normals,
             tangents,
         });
+    }
+
+    fn upload_mesh_deformed_native(&self, handle: u64, skin_output_id: u64) -> bool {
+        self.0
+            .try_upload_mesh_deformed_native(handle, skin_output_id)
     }
 
     fn release_mesh(&self, handle: u64) {

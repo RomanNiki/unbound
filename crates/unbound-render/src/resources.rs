@@ -167,6 +167,27 @@ pub fn write_positions_section(positions: &[crate::protocol::Vector3], out: &mut
     }
 }
 
+/// Packs raw `normals` and `tangents` into Section 2 (`NormalTangentVertex`, 28 B/vert) of `out`.
+pub fn write_normal_tangent_section_raw(
+    n: usize,
+    normals: &[[f32; 3]],
+    tangents: &[[f32; 4]],
+    out: &mut [u8],
+) {
+    let nt_dst: &mut [NormalTangentVertex] = bytemuck::cast_slice_mut(out);
+    if normals.len() >= n && tangents.len() >= n {
+        for ((dst, nm), tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
+            dst.normal = *nm;
+            dst.tangent = *tg;
+        }
+    } else {
+        for (i, dst) in nt_dst.iter_mut().enumerate() {
+            dst.normal = normals.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
+            dst.tangent = tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+        }
+    }
+}
+
 /// Packs `normals` and `tangents` into Section 2 (`NormalTangentVertex`, 28 B/vert) of `out`.
 pub fn write_normal_tangent_section(
     n: usize,
@@ -174,22 +195,16 @@ pub fn write_normal_tangent_section(
     tangents: &[crate::protocol::Vector4],
     out: &mut [u8],
 ) {
-    let nt_dst: &mut [NormalTangentVertex] = bytemuck::cast_slice_mut(out);
-    let has_normals = !normals.is_empty();
-    let has_tangents = !tangents.is_empty();
-    if has_normals && has_tangents && normals.len() >= n && tangents.len() >= n {
-        for ((dst, nm), tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
-            dst.normal = [nm.x, nm.y, nm.z];
-            dst.tangent = [tg.x, tg.y, tg.z, tg.w];
-        }
-    } else {
-        for (i, dst) in nt_dst.iter_mut().enumerate() {
-            dst.normal = normals.get(i).map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
-            dst.tangent = tangents
-                .get(i)
-                .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
-        }
-    }
+    const _: () = assert!(size_of::<crate::protocol::Vector3>() == size_of::<[f32; 3]>());
+    const _: () = assert!(align_of::<crate::protocol::Vector3>() == align_of::<[f32; 3]>());
+    const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<[f32; 4]>());
+    const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<[f32; 4]>());
+    // SAFETY: `Vector3`/`Vector4` are `#[repr(C)]` f32 tuples layout-identical to `[f32; 3]`/`[f32; 4]`.
+    let raw_normals: &[[f32; 3]] =
+        unsafe { std::slice::from_raw_parts(normals.as_ptr().cast::<[f32; 3]>(), normals.len()) };
+    let raw_tangents: &[[f32; 4]] =
+        unsafe { std::slice::from_raw_parts(tangents.as_ptr().cast::<[f32; 4]>(), tangents.len()) };
+    write_normal_tangent_section_raw(n, raw_normals, raw_tangents, out);
 }
 
 pub fn build_mesh_soa(
