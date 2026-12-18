@@ -64,8 +64,21 @@ namespace UnityEngine.U2D
         bool m_MasterAtlasModified;
         string m_Tag;
         bool m_TagModified;
+        internal sealed class SerializedRenderData
+        {
+            internal Texture2D Texture;
+            internal Rect TextureRect;
+            internal Vector2 TextureRectOffset;
+            internal Vector4 UvTransform;
+            internal float DownscaleMultiplier = 1f;
+            internal int SettingsRaw;
+            internal SecondarySpriteTexture[] SecondaryTextures;
+        }
+
         readonly List<ObjectRef> m_SerializedPackedSprites = new List<ObjectRef>();
         readonly List<string> m_SerializedPackedSpriteNames = new List<string>();
+        Dictionary<(string Guid, long InternalId), SerializedRenderData> m_SerializedRenderDataMap;
+        List<Sprite> m_SerializedBundleSprites;
         bool m_PackedDataModified;
         List<Sprite> m_Sprites;
         List<Sprite> m_IndexedSprites;
@@ -89,12 +102,52 @@ namespace UnityEngine.U2D
         public bool CanBindTo(Sprite sprite)
         {
             if (sprite == null) return false;
+            if (m_SerializedRenderDataMap != null
+                && sprite.m_SerializedRenderDataKey is { } rdKey
+                && m_SerializedRenderDataMap.ContainsKey(rdKey))
+                return true;
             if (SpriteAtlasPacking.TryCanBindTo(this, sprite, out bool packedBind))
                 return packedBind;
             var list = Sprites();
             if (list.Count == 0) return false;
             EnsureUnpackedIndices(list);
             return m_SpriteSet.Contains(sprite);
+        }
+
+        internal bool HasSerializedRenderData =>
+            m_SerializedRenderDataMap != null && m_SerializedRenderDataMap.Count > 0;
+
+        internal bool TryBindSerializedSprite(Sprite sprite, (string Guid, long InternalId) key)
+        {
+            if (sprite == null || m_SerializedRenderDataMap == null) return false;
+            if (!m_SerializedRenderDataMap.TryGetValue(key, out var entry) || entry.Texture == null)
+                return false;
+            var mode = (SpritePackingMode)((entry.SettingsRaw >> 1) & 1);
+            var rotation = (SpritePackingRotation)((entry.SettingsRaw >> 2) & 0xF);
+            float scale = entry.DownscaleMultiplier > 0f ? entry.DownscaleMultiplier : 1f;
+            sprite.m_SerializedTextureRectOffset = entry.TextureRectOffset;
+            sprite.BindAtlas(
+                entry.Texture,
+                entry.TextureRect,
+                entry.UvTransform,
+                mode,
+                rotation,
+                new Vector2(entry.Texture.width / scale, entry.Texture.height / scale),
+                scale,
+                reportAsPacked: true);
+            if (entry.SecondaryTextures is { Length: > 0 } sec)
+            {
+                var names = new string[sec.Length];
+                for (int i = 0; i < sec.Length; i++) names[i] = sec[i].name ?? "";
+                sprite.BindAtlasSecondary(names, prop =>
+                {
+                    for (int i = 0; i < sec.Length; i++)
+                        if (string.Equals(sec[i].name, prop, StringComparison.Ordinal))
+                            return sec[i].texture;
+                    return null;
+                });
+            }
+            return true;
         }
 
         public Sprite GetSprite(string name)
@@ -179,6 +232,8 @@ namespace UnityEngine.U2D
         {
             var packed = SpriteAtlasPacking.PackedSprites(this);
             if (packed != null) return packed;
+            if (m_SerializedBundleSprites != null && m_SerializedBundleSprites.Count > 0)
+                return m_SerializedBundleSprites;
             if (m_Sprites != null) return m_Sprites;
             if (!IsPersistentAsset || m_SerializedPackedSprites.Count == 0)
                 return s_EmptySprites;
@@ -518,6 +573,76 @@ namespace UnityEngine.U2D
             m_SerializedPackedSpriteNames.Clear();
             foreach (var packedName in body.Get("m_PackedSpriteNamesToIndex")?.Seq() ?? Array.Empty<YNode>())
                 m_SerializedPackedSpriteNames.Add(packedName.Scalar ?? "");
+            m_SerializedRenderDataMap = null;
+            if (body.Get("m_RenderDataMap") is YNode rdmNode && rdmNode.Kind == YKind.Seq && rdmNode.Count > 0 && resolver != null)
+            {
+                var rdMap = new Dictionary<(string Guid, long InternalId), SerializedRenderData>(rdmNode.Count);
+                foreach (var item in rdmNode.Items)
+                {
+                    if (item == null || item.Kind != YKind.Map) continue;
+                    if (!Sprite.TryReadRenderDataKey(item.Get("first"), out var rdKey)) continue;
+                    var sec = item.Get("second");
+                    if (sec == null || sec.Kind != YKind.Map) continue;
+                    var texRef = sec.Ref("texture");
+                    if (texRef.IsNull) continue;
+                    if (resolver.Resolve(texRef, typeof(Texture2D)) is not Texture2D pageTex) continue;
+                    var trNode = sec.Get("textureRect");
+                    var tr = trNode != null
+                        ? new Rect(trNode.Float("x"), trNode.Float("y"), trNode.Float("width"), trNode.Float("height"))
+                        : new Rect(0f, 0f, pageTex.width, pageTex.height);
+                    var troNode = sec.Get("textureRectOffset");
+                    var tro = troNode != null ? new Vector2(troNode.Float("x"), troNode.Float("y")) : Vector2.zero;
+                    var uvNode = sec.Get("uvTransform");
+                    var uv = uvNode != null
+                        ? new Vector4(uvNode.Float("x"), uvNode.Float("y"), uvNode.Float("z"), uvNode.Float("w"))
+                        : new Vector4(100f, 0f, 100f, 0f);
+                    float downscale = sec.Float("downscaleMultiplier", 1f);
+                    int settingsRaw = sec.Int("settingsRaw");
+                    SecondarySpriteTexture[] secTex = null;
+                    if (sec.Get("secondaryTextures") is YNode stNode && stNode.Kind == YKind.Seq && stNode.Count > 0)
+                    {
+                        secTex = new SecondarySpriteTexture[stNode.Count];
+                        for (int i = 0; i < stNode.Count; i++)
+                        {
+                            var st = stNode.Items[i];
+                            var stRef = st.Ref("texture");
+                            secTex[i] = new SecondarySpriteTexture
+                            {
+                                name = st.Str("name"),
+                                texture = stRef.IsNull ? null : resolver.Resolve(stRef, typeof(Texture2D)) as Texture2D,
+                            };
+                        }
+                    }
+                    rdMap[rdKey] = new SerializedRenderData
+                    {
+                        Texture = pageTex,
+                        TextureRect = tr,
+                        TextureRectOffset = tro,
+                        UvTransform = uv,
+                        DownscaleMultiplier = downscale > 0f ? downscale : 1f,
+                        SettingsRaw = settingsRaw,
+                        SecondaryTextures = secTex,
+                    };
+                }
+                if (rdMap.Count > 0) m_SerializedRenderDataMap = rdMap;
+            }
+            m_SerializedBundleSprites = null;
+            if (m_SerializedRenderDataMap != null && m_SerializedPackedSprites.Count > 0 && resolver != null)
+            {
+                var resolved = new List<Sprite>(m_SerializedPackedSprites.Count);
+                for (int i = 0; i < m_SerializedPackedSprites.Count; i++)
+                {
+                    var r = m_SerializedPackedSprites[i];
+                    if (r.IsNull) continue;
+                    if (resolver.Resolve(r, typeof(Sprite)) is Sprite s)
+                    {
+                        if (s.m_SerializedRenderDataKey is { } sKey && s.texture == null)
+                            TryBindSerializedSprite(s, sKey);
+                        resolved.Add(s);
+                    }
+                }
+                if (resolved.Count > 0) m_SerializedBundleSprites = resolved;
+            }
             m_PackedDataModified = false;
             ResetSpriteCache();
             EditorHooks.Current.ClearDirty(this);

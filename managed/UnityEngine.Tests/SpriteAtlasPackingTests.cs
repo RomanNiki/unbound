@@ -192,5 +192,182 @@ namespace UnityEngine.Tests
             Assert.False(SpriteAtlasPacking.PackJsonIsComplete("{\"guid\":\"a\",\"complete\":false}"));
             Assert.False(SpriteAtlasPacking.PackJsonIsComplete("{\"guid\":\"a\"}"));
         }
+
+        sealed class DictResolver : Unbound.Runtime.IReferenceResolver
+        {
+            readonly System.Collections.Generic.Dictionary<long, Object> m_ById = new System.Collections.Generic.Dictionary<long, Object>();
+            public void Add(long id, Object obj) => m_ById[id] = obj;
+            public Object Resolve(Unbound.Runtime.ObjectRef reference, Type expected) =>
+                m_ById.TryGetValue(reference.FileId, out var obj) && (expected == null || expected.IsInstanceOfType(obj)) ? obj : null;
+        }
+
+        [Fact]
+        public void SerializedBundleSpriteAtlasLateBindsWaitingSpriteAndAnswersCanBindTo()
+        {
+            using var scope = SpriteAtlasPacking.ScopeForTests();
+            var page = new Texture2D(64, 32) { hideFlags = HideFlags.HideAndDontSave };
+            var resolver = new DictResolver();
+            resolver.Add(100, page);
+
+            // A late-bound AssetBundle sprite with m_RD.texture == null, m_AtlasTags, and binary GUID m_RenderDataKey.
+            // 4 quad vertices: stream 0 = 4x float3 positions (48 bytes), stream 1 = 4x float2 UVs (32 bytes) = 80 bytes.
+            string vertHex =
+                "00000000" + "00000000" + "00000000" +
+                "0000803f" + "00000000" + "00000000" +
+                "00000000" + "0000803f" + "00000000" +
+                "0000803f" + "0000803f" + "00000000" +
+                new string('0', 64);
+            string emptyChannel =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 0\n";
+            string uv0Channel =
+                "      - stream: 1\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 2\n";
+            string channelsYaml =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 3\n" +
+                string.Concat(System.Linq.Enumerable.Repeat(emptyChannel, 3)) +
+                uv0Channel +
+                string.Concat(System.Linq.Enumerable.Repeat(emptyChannel, 9));
+            string spriteYaml = @"Sprite:
+  m_Name: SkipFrame
+  m_Rect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 16
+    height: 8
+  m_Pivot: {x: 0.5, y: 0.5}
+  m_Border: {x: 2, y: 2, z: 2, w: 2}
+  m_PixelsToUnits: 100
+  m_Extrude: 0
+  m_IsPolygon: 0
+  m_RenderDataKey:
+    first:
+      data[0]: 173707566
+      data[1]: 287454020
+      data[2]: 305419896
+      data[3]: 4022250974
+    second: 21300000
+  m_AtlasTags:
+  - CommonReusableUIAtlas
+  m_SpriteAtlas: {fileID: 0}
+  m_RD:
+    serializedVersion: 3
+    texture: {fileID: 0}
+    alphaTexture: {fileID: 0}
+    textureRect:
+      serializedVersion: 2
+      x: 0
+      y: 0
+      width: 16
+      height: 8
+    textureRectOffset: {x: 0, y: 0}
+    atlasRectOffset: {x: -1, y: -1}
+    settingsRaw: 64
+    uvTransform: {x: 100, y: 8, z: 100, w: 4}
+    downscaleMultiplier: 1
+    m_IndexBuffer: 000001000200020001000300
+    m_SubMeshes:
+    - serializedVersion: 2
+      firstByte: 0
+      indexCount: 6
+      topology: 0
+      baseVertex: 0
+      firstVertex: 0
+      vertexCount: 4
+    m_VertexData:
+      serializedVersion: 3
+      m_VertexCount: 4
+      m_Channels:
+" + channelsYaml + "      m_DataSize: 80\n      _typelessdata: " + vertHex + "\n";
+
+            string otherSpriteYaml = spriteYaml.Replace("second: 21300000", "second: 99999999");
+
+            string atlasYaml = @"SpriteAtlas:
+  m_Name: CommonReusableUIAtlas
+  m_Tag: CommonReusableUIAtlas
+  m_IsVariant: 0
+  m_MasterAtlas: {fileID: 0}
+  m_PackedSprites: []
+  m_PackedSpriteNamesToIndex: []
+  m_RenderDataMap:
+  - first:
+      first:
+        data[0]: 173707566
+        data[1]: 287454020
+        data[2]: 305419896
+        data[3]: 4022250974
+      second: 21300000
+    second:
+      texture: {fileID: 100}
+      alphaTexture: {fileID: 0}
+      textureRect:
+        x: 16
+        y: 8
+        width: 16
+        height: 8
+      textureRectOffset: {x: 0, y: 0}
+      uvTransform: {x: 100, y: 24, z: 100, w: 12}
+      downscaleMultiplier: 1
+      settingsRaw: 1
+";
+
+            var sprite = (Sprite)System.Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var otherSprite = (Sprite)System.Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var atlas = new SpriteAtlas { name = "CommonReusableUIAtlas", hideFlags = HideFlags.HideAndDontSave };
+            sprite.hideFlags = HideFlags.HideAndDontSave;
+            otherSprite.hideFlags = HideFlags.HideAndDontSave;
+
+            string requestedTag = null;
+            SpriteAtlas registeredAtlas = null;
+            void Listener(string tag, Action<SpriteAtlas> register)
+            {
+                requestedTag = tag;
+                atlas.ReadSerialized(TestYaml.DocumentBody(atlasYaml), resolver);
+                register(atlas);
+            }
+            void OnRegistered(SpriteAtlas a) => registeredAtlas = a;
+
+            SpriteAtlasManager.atlasRequested += Listener;
+            SpriteAtlasManager.atlasRegistered += OnRegistered;
+            try
+            {
+                sprite.ReadSerialized(TestYaml.DocumentBody(spriteYaml), resolver);
+                otherSprite.ReadSerialized(TestYaml.DocumentBody(otherSpriteYaml), resolver);
+                Assert.Null(sprite.texture);
+                Assert.False(sprite.packed);
+
+                SpriteAtlasPacking.DispatchRequests();
+
+                Assert.Equal("CommonReusableUIAtlas", requestedTag);
+                Assert.Same(atlas, registeredAtlas);
+                Assert.Same(page, sprite.texture);
+                Assert.True(sprite.packed);
+                Assert.True(atlas.CanBindTo(sprite));
+                Assert.Equal(new Rect(16, 8, 16, 8), sprite.textureRect);
+                Assert.Equal(new Vector4(16f / 64f, 8f / 32f, 32f / 64f, 16f / 32f),
+                    UnityEngine.Sprites.DataUtility.GetOuterUV(sprite));
+
+                // Control: sprite with an absent render-data key stays unbound.
+                Assert.Null(otherSprite.texture);
+                Assert.False(atlas.CanBindTo(otherSprite));
+            }
+            finally
+            {
+                SpriteAtlasManager.atlasRequested -= Listener;
+                SpriteAtlasManager.atlasRegistered -= OnRegistered;
+                Object.DestroyImmediate(sprite);
+                Object.DestroyImmediate(otherSprite);
+                Object.DestroyImmediate(atlas);
+                Object.DestroyImmediate(page);
+            }
+        }
     }
 }

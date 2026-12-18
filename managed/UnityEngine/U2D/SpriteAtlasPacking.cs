@@ -124,6 +124,11 @@ namespace UnityEngine.U2D
 
         /// <summary>Late-binding sprites waiting for their atlas, by atlas tag.</summary>
         static readonly Dictionary<string, Waiting> s_Waiting = new Dictionary<string, Waiting>(StringComparer.Ordinal);
+        /// <summary>Serialized AssetBundle atlases (with `m_RenderDataMap`) registered via
+        /// <see cref="SpriteAtlasManager"/>, keyed by tag/name.</summary>
+        static readonly Dictionary<string, List<SpriteAtlas>> s_RegisteredSerializedByTag = new Dictionary<string, List<SpriteAtlas>>(StringComparer.Ordinal);
+        /// <summary>Serialized AssetBundle sprites waiting for a late-bound atlas by tag.</summary>
+        static readonly Dictionary<string, Waiting> s_WaitingSerialized = new Dictionary<string, Waiting>(StringComparer.Ordinal);
         static readonly List<string> s_Requests = new List<string>();
         static readonly List<Sprite> s_None = new List<Sprite>();
 
@@ -252,6 +257,12 @@ namespace UnityEngine.U2D
                 foreach (var waiting in s_Waiting.Values)
                     waiting.RemoveDestroyed();
             }
+            if (s_WaitingSerialized.Count > 0)
+            {
+                foreach (var waiting in s_WaitingSerialized.Values)
+                    waiting.RemoveDestroyed();
+            }
+            s_RegisteredSerializedByTag.Clear();
         }
 
         /// <summary>Loads the lightweight YAML/meta atlas membership index from the native side
@@ -612,13 +623,69 @@ namespace UnityEngine.U2D
                     Debug.LogWarning($"SpriteAtlasManager.atlasRequested wasn't listened to while {tag} requested.");
         }
 
+        /// <summary>Binds a serialized AssetBundle sprite against an already-registered
+        /// <see cref="SpriteAtlas"/> if available, or enqueues a late-binding request on
+        /// <see cref="SpriteAtlasManager.atlasRequested"/> for its atlas tag(s).</summary>
+        internal static void BindOrQueueSerializedSprite(Sprite sprite, (string Guid, long InternalId) key, string[] tags)
+        {
+            if (sprite == null || tags == null || tags.Length == 0) return;
+            for (int i = 0; i < tags.Length; i++)
+            {
+                var tag = tags[i];
+                if (string.IsNullOrEmpty(tag)) continue;
+                if (s_RegisteredSerializedByTag.TryGetValue(tag, out var registered))
+                {
+                    for (int j = 0; j < registered.Count; j++)
+                    {
+                        var atlas = registered[j];
+                        if (atlas != null && atlas.TryBindSerializedSprite(sprite, key))
+                            return;
+                    }
+                }
+            }
+            for (int i = 0; i < tags.Length; i++)
+            {
+                var tag = tags[i];
+                if (string.IsNullOrEmpty(tag)) continue;
+                if (!s_WaitingSerialized.TryGetValue(tag, out var waiting))
+                    s_WaitingSerialized[tag] = waiting = new Waiting();
+                waiting.Add(sprite);
+                if (!s_Requests.Contains(tag)) s_Requests.Add(tag);
+            }
+        }
+
+        static void RegisterSerializedTag(string tag, SpriteAtlas spriteAtlas)
+        {
+            if (string.IsNullOrEmpty(tag)) return;
+            if (!s_RegisteredSerializedByTag.TryGetValue(tag, out var list))
+                s_RegisteredSerializedByTag[tag] = list = new List<SpriteAtlas>(1);
+            if (!list.Contains(spriteAtlas)) list.Add(spriteAtlas);
+            if (!s_WaitingSerialized.TryGetValue(tag, out var waiting)) return;
+            s_WaitingSerialized.Remove(tag);
+            for (int i = 0; i < waiting.Sprites.Count; i++)
+            {
+                var sprite = waiting.Sprites[i];
+                if (sprite != null && sprite.m_SerializedRenderDataKey is { } key)
+                    spriteAtlas.TryBindSerializedSprite(sprite, key);
+            }
+        }
+
         /// <summary>An atlas given to an atlasRequested callback: its waiting sprites bind to it
         /// (whether master or variant; a sprite waiting on multiple excluded tags re-binds to each
         /// matching atlas registered, matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/spriteatlasmultibind).</summary>
         internal static void Register(SpriteAtlas spriteAtlas)
         {
-            if (spriteAtlas == null || !Active) return;
+            if (spriteAtlas == null) return;
+            if (spriteAtlas.HasSerializedRenderData)
+            {
+                var primaryTag = spriteAtlas.tag;
+                RegisterSerializedTag(primaryTag, spriteAtlas);
+                if (!string.IsNullOrEmpty(spriteAtlas.name)
+                    && !string.Equals(spriteAtlas.name, primaryTag, StringComparison.Ordinal))
+                    RegisterSerializedTag(spriteAtlas.name, spriteAtlas);
+            }
+            if (!Active) return;
             EnsureAtlasPacked(spriteAtlas);
             var atlas = Find(spriteAtlas);
             if (atlas == null) return;
@@ -1064,6 +1131,8 @@ namespace UnityEngine.U2D
                 Targets: new Dictionary<string, int>(s_PackedTargets, StringComparer.OrdinalIgnoreCase),
                 PlayPacked: new HashSet<string>(s_PlayModePacked, StringComparer.OrdinalIgnoreCase),
                 Waiting: new Dictionary<string, Waiting>(s_Waiting, StringComparer.Ordinal),
+                RegisteredSerialized: new Dictionary<string, List<SpriteAtlas>>(s_RegisteredSerializedByTag, StringComparer.Ordinal),
+                WaitingSerialized: new Dictionary<string, Waiting>(s_WaitingSerialized, StringComparer.Ordinal),
                 Requests: new List<string>(s_Requests));
             s_BuiltInBySprite = new Dictionary<(string, long), List<Binding>>();
             s_ExcludedBySprite = new Dictionary<(string, long), List<Binding>>();
@@ -1081,6 +1150,8 @@ namespace UnityEngine.U2D
             s_PackedTargets.Clear();
             s_PlayModePacked.Clear();
             s_Waiting.Clear();
+            s_RegisteredSerializedByTag.Clear();
+            s_WaitingSerialized.Clear();
             s_Requests.Clear();
             return new TestScope(saved);
         }
@@ -1102,6 +1173,8 @@ namespace UnityEngine.U2D
                 Dictionary<string, int> Targets,
                 HashSet<string> PlayPacked,
                 Dictionary<string, Waiting> Waiting,
+                Dictionary<string, List<SpriteAtlas>> RegisteredSerialized,
+                Dictionary<string, Waiting> WaitingSerialized,
                 List<string> Requests) m_Saved;
 
             internal TestScope((
@@ -1118,6 +1191,8 @@ namespace UnityEngine.U2D
                 Dictionary<string, List<Atlas>>,
                 Dictionary<string, int>,
                 HashSet<string>,
+                Dictionary<string, Waiting>,
+                Dictionary<string, List<SpriteAtlas>>,
                 Dictionary<string, Waiting>,
                 List<string>) saved) => m_Saved = saved;
 
@@ -1144,6 +1219,10 @@ namespace UnityEngine.U2D
                 foreach (var g in m_Saved.PlayPacked) s_PlayModePacked.Add(g);
                 s_Waiting.Clear();
                 foreach (var kv in m_Saved.Waiting) s_Waiting[kv.Key] = kv.Value;
+                s_RegisteredSerializedByTag.Clear();
+                foreach (var kv in m_Saved.RegisteredSerialized) s_RegisteredSerializedByTag[kv.Key] = kv.Value;
+                s_WaitingSerialized.Clear();
+                foreach (var kv in m_Saved.WaitingSerialized) s_WaitingSerialized[kv.Key] = kv.Value;
                 s_Requests.Clear();
                 s_Requests.AddRange(m_Saved.Requests);
             }
