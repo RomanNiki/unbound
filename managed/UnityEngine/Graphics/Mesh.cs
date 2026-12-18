@@ -290,6 +290,7 @@ namespace UnityEngine
         /// the source's is copied into instead of made anew.</summary>
         internal void CopyGeometryFrom(Mesh source, bool reuseArrays)
         {
+            if (ReferenceEquals(this, source)) return;
             source.EnsureModelLoaded();
             m_DeferredModel = false;
             m_ModelGuid = null;

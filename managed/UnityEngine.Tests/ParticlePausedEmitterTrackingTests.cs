@@ -15,10 +15,12 @@ namespace UnityEngine.Tests
     public sealed class ParticlePausedEmitterTrackingTests
     {
         [Theory]
-        [InlineData(ParticleSystemCullingMode.AlwaysSimulate, true)]
-        [InlineData(ParticleSystemCullingMode.Pause, false)]
-        [InlineData(ParticleSystemCullingMode.Automatic, false)]
-        public void FrameUpdateDoesNotOverwritePausedEmitterPosition(ParticleSystemCullingMode cullingMode, bool rendererEnabled)
+        [InlineData(ParticleSystemCullingMode.AlwaysSimulate, true, false)]
+        [InlineData(ParticleSystemCullingMode.Pause, false, false)]
+        [InlineData(ParticleSystemCullingMode.Pause, true, true)]
+        [InlineData(ParticleSystemCullingMode.PauseAndCatchup, true, true)]
+        public void FrameUpdateDoesNotOverwritePausedEmitterPosition(
+            ParticleSystemCullingMode cullingMode, bool rendererEnabled, bool expectCulledOffscreen)
         {
             float savedDelta = Time.s_DeltaTime;
             float savedUnscaled = Time.s_UnscaledDeltaTime;
@@ -28,6 +30,11 @@ namespace UnityEngine.Tests
                 var ps = go.AddComponent<ParticleSystem>();
                 var pr = go.GetComponent<ParticleSystemRenderer>();
                 pr.enabled = rendererEnabled;
+                if (expectCulledOffscreen)
+                {
+                    pr.SetVisible(false);
+                    Assert.False(pr.isVisible);
+                }
 
                 var main = ps.main;
                 main.playOnAwake = false;
@@ -92,6 +99,79 @@ namespace UnityEngine.Tests
                         anyBetween = true;
                 }
                 Assert.True(anyBetween, "Control failed: expected particles interpolated between scaledPos and nextScaledPos");
+            }
+            finally
+            {
+                Time.s_DeltaTime = savedDelta;
+                Time.s_UnscaledDeltaTime = savedUnscaled;
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void StoppedEmptySystemTracksPositionAcrossFramesBeforeReplay()
+        {
+            float savedDelta = Time.s_DeltaTime;
+            float savedUnscaled = Time.s_UnscaledDeltaTime;
+            var go = new GameObject("stopped-world-ps");
+            try
+            {
+                var ps = go.AddComponent<ParticleSystem>();
+                var main = ps.main;
+                main.playOnAwake = false;
+                main.simulationSpace = ParticleSystemSimulationSpace.World;
+                main.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+                main.startSpeed = 0f;
+                main.startLifetime = 2f;
+                main.startSize = 1f;
+                main.maxParticles = 200;
+
+                var shape = ps.shape;
+                shape.enabled = false;
+
+                var emission = ps.emission;
+                emission.enabled = true;
+                emission.rateOverTime = 600f;
+                emission.rateOverDistance = 10f;
+
+                var inherit = ps.inheritVelocity;
+                inherit.enabled = true;
+                inherit.mode = ParticleSystemInheritVelocityMode.Initial;
+                inherit.curveMultiplier = 1f;
+
+                var posA = new Vector3(0f, 0f, 0f);
+                var posB = new Vector3(50f, 0f, 0f);
+                Time.s_DeltaTime = 1f / 60f;
+                Time.s_UnscaledDeltaTime = 1f / 60f;
+
+                // Play at posA, then stop & clear so the system is stopped-empty (not paused).
+                go.transform.position = posA;
+                ps.Play();
+                ParticleSystemManager.UpdateAll();
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                Assert.False(ps.isPlaying);
+                Assert.False(ps.isPaused);
+                Assert.Equal(0, ps.particleCount);
+
+                // Move to posB across idle stopped frames so emitter tracking stays synced to posB.
+                go.transform.position = posB;
+                ParticleSystemManager.UpdateAll();
+                ParticleSystemManager.UpdateAll();
+
+                // Replaying at posB must emit right at posB with zero inherited teleport velocity
+                // and no spurious rateOverDistance burst from posA -> posB.
+                ps.Play();
+                ParticleSystemManager.UpdateAll();
+
+                var particles = new ParticleSystem.Particle[200];
+                int count = ps.GetParticles(particles);
+                Assert.InRange(count, 5, 15);
+                for (int i = 0; i < count; i++)
+                {
+                    float dist = Vector3.Distance(particles[i].position, posB);
+                    Assert.True(dist < 1e-3f, $"Replay particle {i} smeared to {particles[i].position} instead of {posB}");
+                    Assert.True(particles[i].velocity.magnitude < 1e-3f, $"Replay particle {i} inherited stale velocity {particles[i].velocity}");
+                }
             }
             finally
             {

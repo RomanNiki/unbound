@@ -124,13 +124,14 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void BakeTrailsMeshRespectsApplyActiveColorSpaceInLinear()
+        public void BakeTrailsMeshRespectsApplyActiveColorSpaceInLinearAndGamma()
         {
             var previousSpace = QualitySettings.activeColorSpace;
             var go = new GameObject("ps-trail-color");
             var camGo = new GameObject("cam");
             var trailOn = new Mesh();
             var trailOff = new Mesh();
+            var trailGamma = new Mesh();
             try
             {
                 var cam = camGo.AddComponent<Camera>();
@@ -166,16 +167,25 @@ namespace UnityEngine.Tests
                 renderer.m_ApplyActiveColorSpace = false;
                 renderer.BakeTrailsMesh(trailOff, cam, ParticleSystemBakeMeshOptions.Default);
 
+                // Control: in Gamma color space, m_ApplyActiveColorSpace = true keeps gamma vertex colors.
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                renderer.m_ApplyActiveColorSpace = true;
+                renderer.BakeTrailsMesh(trailGamma, cam, ParticleSystemBakeMeshOptions.Default);
+
                 var cOn = trailOn.colors32;
                 var cOff = trailOff.colors32;
+                var cGamma = trailGamma.colors32;
                 Assert.True(cOn.Length >= 4);
                 Assert.True(cOff.Length >= 4);
+                Assert.True(cGamma.Length >= 4);
                 Assert.InRange(cOn[0].r, (byte)50, (byte)60);
                 Assert.InRange(cOff[0].r, (byte)125, (byte)130);
+                Assert.Equal(cGamma[0], cOff[0]);
             }
             finally
             {
                 QualitySettings.s_ColorSpace = previousSpace;
+                Object.DestroyImmediate(trailGamma);
                 Object.DestroyImmediate(trailOff);
                 Object.DestroyImmediate(trailOn);
                 Object.DestroyImmediate(camGo);

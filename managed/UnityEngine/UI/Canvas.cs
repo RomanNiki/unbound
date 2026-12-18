@@ -608,12 +608,17 @@ namespace UnityEngine
                 m_Mesh = null;
                 return;
             }
+            if (ReferenceEquals(mesh, m_Own))
+            {
+                m_Mesh = m_Own;
+                return;
+            }
             if (m_Own == null)
             {
                 using (ObjectRegistry.AsAssets())
                     m_Own = new Mesh { name = "CanvasRenderer", hideFlags = HideFlags.HideAndDontSave };
             }
-            // The renderer's own copy, which nothing else holds: refilled in place.
+            // The renderer's own retained copy, refilled in place.
             m_Own.CopyGeometryFrom(mesh, reuseArrays: true);
             m_Mesh = m_Own;
         }

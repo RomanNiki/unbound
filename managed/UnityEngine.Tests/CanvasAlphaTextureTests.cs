@@ -223,6 +223,37 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SetMeshWithGetMeshPreservesGeometryWithoutSelfAliasingCorruption()
+        {
+            var src = Own(new Mesh());
+            src.vertices = new[] { Vector3.zero, Vector3.up, Vector3.right };
+            src.triangles = new[] { 0, 1, 2 };
+            src.AddBlendShapeFrame("shape", 100f,
+                new[] { Vector3.forward, Vector3.forward, Vector3.forward }, null, null);
+
+            var go = new GameObject("self-mesh", typeof(RectTransform), typeof(CanvasRenderer));
+            go.transform.SetParent(m_Canvas.transform, false);
+            var cr = go.GetComponent<CanvasRenderer>();
+
+            cr.SetMesh(src);
+            var retained = cr.GetMesh();
+            Assert.NotNull(retained);
+            Assert.Equal(3, retained.vertexCount);
+            Assert.Equal(1, retained.blendShapeCount);
+
+            // Re-assigning cr.GetMesh() must preserve vertices and blend shapes and bump mesh version.
+            int versionBefore = cr.m_MeshVersion;
+            retained.vertices = new[] { Vector3.zero, new Vector3(0f, 5f, 0f), Vector3.right };
+            cr.SetMesh(retained);
+
+            Assert.Same(retained, cr.GetMesh());
+            Assert.Equal(versionBefore + 1, cr.m_MeshVersion);
+            Assert.Equal(3, cr.GetMesh().vertexCount);
+            Assert.Equal(new Vector3(0f, 5f, 0f), cr.GetMesh().vertices[1]);
+            Assert.Equal(1, cr.GetMesh().blendShapeCount);
+        }
+
+        [Fact]
         public void ANullAlphaTexturePassesNone()
         {
             var alpha = MakeTexture("alpha");
