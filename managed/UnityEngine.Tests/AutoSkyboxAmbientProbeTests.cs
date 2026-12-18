@@ -24,6 +24,8 @@ namespace Unbound.Tests
         readonly bool m_PrevAndroidPlayer;
         readonly bool m_PrevAmbientBaking;
         readonly bool m_PrevReflectionBaking;
+        readonly bool m_PrevInDrawingFrame;
+        readonly bool m_PrevInSkyRender;
         readonly Material m_SkyMaterial;
 
         public AutoSkyboxAmbientProbeTests()
@@ -36,12 +38,18 @@ namespace Unbound.Tests
             m_PrevAndroidPlayer = ProjectInfo.IsAndroidPlayer;
             m_PrevAmbientBaking = SupportedRenderingFeatures.active.ambientProbeBaking;
             m_PrevReflectionBaking = SupportedRenderingFeatures.active.defaultReflectionProbeBaking;
+            m_PrevInDrawingFrame = FrameBuilder.InDrawingFrame;
+            m_PrevInSkyRender = DynamicGI.InSkyRender;
+            FrameBuilder.InDrawingFrame = false;
+            DynamicGI.InSkyRender = false;
             m_SkyMaterial = new Material();
         }
 
         public void Dispose()
         {
             RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
+            FrameBuilder.InDrawingFrame = m_PrevInDrawingFrame;
+            DynamicGI.InSkyRender = m_PrevInSkyRender;
             QualitySettings.s_ColorSpace = m_PrevColorSpace;
             ProjectInfo.IsAndroidPlayer = m_PrevAndroidPlayer;
             SupportedRenderingFeatures.active.ambientProbeBaking = m_PrevAmbientBaking;
