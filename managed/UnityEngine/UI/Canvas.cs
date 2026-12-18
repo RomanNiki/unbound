@@ -474,7 +474,6 @@ namespace UnityEngine
         /// <summary>The geometry drawn: a copy owned by this renderer.</summary>
         internal Mesh m_Mesh;
         Mesh m_Own;
-        Mesh m_Assigned;
         internal Material[] m_Materials = new Material[1];
         internal Material[] m_PopMaterials = new Material[1];
         internal int m_MaterialCount;
@@ -604,7 +603,6 @@ namespace UnityEngine
                 return;
             }
             m_MeshVersion++;
-            m_Assigned = mesh;
             if (mesh == null)
             {
                 m_Mesh = null;
@@ -620,7 +618,7 @@ namespace UnityEngine
             m_Mesh = m_Own;
         }
 
-        public Mesh GetMesh() => m_Assigned;
+        public Mesh GetMesh() => m_Mesh;
 
         internal override void OnEngineDestroy()
         {

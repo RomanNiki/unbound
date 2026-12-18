@@ -115,65 +115,111 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MultiMaterialAndPopDrawsKeepIndependentTextureSampleAdd()
+        public void NullRendererTextureDoesNotSetTextureSampleAddFromMaterialMainTexture()
         {
+            // Matches Unity 6000.0.71f1: _TextureSampleAdd is derived solely from the texture
+            // assigned via CanvasRenderer.SetTexture, never from material.mainTexture.
             int sampleAddId = Shader.PropertyToID("_TextureSampleAdd");
             var alphaTex = Own(new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave });
             var rgbaTex = Own(new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave });
             var alphaMat = Own(new Material(m_Shader) { mainTexture = alphaTex, hideFlags = HideFlags.HideAndDontSave });
             var rgbaMat = Own(new Material(m_Shader) { mainTexture = rgbaTex, hideFlags = HideFlags.HideAndDontSave });
-            var popMat = Own(new Material(m_Shader) { mainTexture = null, hideFlags = HideFlags.HideAndDontSave });
 
-            // Multi-material CanvasRenderer: slot 0 Alpha8, slot 1 RGBA32.
-            var multi = Renderer("multi", null);
-            multi.materialCount = 2;
-            multi.SetMaterial(alphaMat, 0);
-            multi.SetMaterial(rgbaMat, 1);
+            // SetTexture(null) with an Alpha8 material.mainTexture must NOT emit _TextureSampleAdd.
+            var nullTex = Renderer("null-tex", null);
+            nullTex.materialCount = 2;
+            nullTex.SetMaterial(alphaMat, 0);
+            nullTex.SetMaterial(rgbaMat, 1);
 
-            // Masked CanvasRenderer: main draw Alpha8, pop draw non-Alpha8.
-            var masked = Renderer("masked", null);
-            masked.materialCount = 1;
-            masked.SetMaterial(alphaMat, 0);
-            masked.popMaterialCount = 1;
-            masked.SetPopMaterial(popMat, 0);
+            // Control: SetTexture(alphaTex) DOES emit _TextureSampleAdd on main and pop draws.
+            var explicitAlpha = Renderer("explicit-alpha", alphaTex);
+            explicitAlpha.materialCount = 1;
+            explicitAlpha.SetMaterial(rgbaMat, 0);
+            explicitAlpha.popMaterialCount = 1;
+            explicitAlpha.SetPopMaterial(rgbaMat, 0);
 
             var draws = Draws();
             Assert.Equal(4, draws.Count);
-            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[0].Properties[sampleAddId]);
+            Assert.False(draws[0].Properties.ContainsKey(sampleAddId));
             Assert.False(draws[1].Properties.ContainsKey(sampleAddId));
             Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[2].Properties[sampleAddId]);
-            Assert.False(draws[3].Properties.ContainsKey(sampleAddId));
+            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[3].Properties[sampleAddId]);
         }
 
         [Fact]
-        public void DestroyedRendererTextureFallsBackToMaterialMainTextureForSampleAdd()
+        public void DestroyedRendererTextureClearsTextureSampleAddEvenWithAlphaMaterial()
         {
             int sampleAddId = Shader.PropertyToID("_TextureSampleAdd");
             var destroyedAlpha = new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave };
-            var destroyedRgba = new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
-            var liveRgba = Own(new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave });
             var liveAlpha = Own(new Texture2D(2, 2, TextureFormat.Alpha8, false) { hideFlags = HideFlags.HideAndDontSave });
-            var rgbaMat = Own(new Material(m_Shader) { mainTexture = liveRgba, hideFlags = HideFlags.HideAndDontSave });
             var alphaMat = Own(new Material(m_Shader) { mainTexture = liveAlpha, hideFlags = HideFlags.HideAndDontSave });
 
-            var first = Renderer("destroyed-alpha", destroyedAlpha);
-            first.SetMaterial(rgbaMat, 0);
+            var renderer = Renderer("destroyed-alpha", destroyedAlpha);
+            renderer.SetMaterial(alphaMat, 0);
+            renderer.popMaterialCount = 1;
+            renderer.SetPopMaterial(alphaMat, 0);
             Object.DestroyImmediate(destroyedAlpha);
 
-            var second = Renderer("destroyed-rgba", destroyedRgba);
-            second.SetMaterial(alphaMat, 0);
-            second.popMaterialCount = 1;
-            second.SetPopMaterial(rgbaMat, 0);
-            Object.DestroyImmediate(destroyedRgba);
-
             var draws = Draws();
-            Assert.Equal(3, draws.Count);
+            Assert.Equal(2, draws.Count);
             Assert.Equal(0UL, draws[0].MainTexture);
             Assert.False(draws[0].Properties.ContainsKey(sampleAddId));
             Assert.Equal(0UL, draws[1].MainTexture);
-            Assert.Equal(new Vector4(1f, 1f, 1f, 0f), draws[1].Properties[sampleAddId]);
-            Assert.Equal(0UL, draws[2].MainTexture);
-            Assert.False(draws[2].Properties.ContainsKey(sampleAddId));
+            Assert.False(draws[1].Properties.ContainsKey(sampleAddId));
+        }
+
+        [Fact]
+        public void MultiMaterialAndPopDrawsKeepIndependentPropertySlots()
+        {
+            var main = MakeTexture("main");
+            var alphaA = MakeTexture("alphaA");
+            var otherMat = Own(new Material(m_Shader) { hideFlags = HideFlags.HideAndDontSave });
+            var first = Renderer("first", main);
+            first.SetAlphaTexture(alphaA);
+
+            // Second renderer shares slot-0 batch with 'first' (gets alphaA on slot 0) while
+            // its pop draw uses its own null m_AlphaTexture: slot 0 and pop slot must not clobber.
+            var second = Renderer("second", main);
+            second.materialCount = 1;
+            second.SetMaterial(m_Material, 0);
+            second.popMaterialCount = 1;
+            second.SetPopMaterial(otherMat, 0);
+
+            var draws = Draws();
+            Assert.Equal(3, draws.Count);
+            Assert.Same(alphaA, AlphaOf(draws[0]));
+            Assert.Same(alphaA, AlphaOf(draws[1]));
+            Assert.Null(AlphaOf(draws[2]));
+        }
+
+        [Fact]
+        public void GetMeshReturnsRetainedCopyAndNullWhenCleared()
+        {
+            var shared = Own(new Mesh());
+            shared.vertices = new[] { Vector3.zero, Vector3.up, Vector3.right };
+            shared.triangles = new[] { 0, 1, 2 };
+
+            var go = new GameObject("retained", typeof(RectTransform), typeof(CanvasRenderer));
+            go.transform.SetParent(m_Canvas.transform, false);
+            var cr = go.GetComponent<CanvasRenderer>();
+
+            Assert.Null(cr.GetMesh());
+            cr.SetMesh(shared);
+            var retained = cr.GetMesh();
+            Assert.NotNull(retained);
+            Assert.Equal(3, retained.vertexCount);
+
+            // Mutating or clearing the shared worker mesh must not affect CanvasRenderer.GetMesh().
+            shared.Clear();
+            Assert.Equal(3, cr.GetMesh().vertexCount);
+
+            cr.Clear();
+            Assert.Null(cr.GetMesh());
+
+            cr.SetMesh(shared);
+            Assert.NotNull(cr.GetMesh());
+            cr.SetMesh(null);
+            Assert.Null(cr.GetMesh());
         }
 
         [Fact]

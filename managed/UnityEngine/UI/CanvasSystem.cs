@@ -680,7 +680,6 @@ namespace Unbound.Runtime
                 var alphaTexture = useAlphaBatches ? m_Batches.AlphaFor(canvas, material, cr, matCount) : null;
                 int submesh = Math.Min(i, submeshes - 1);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
-                var mainTex = cr.m_Texture != null ? cr.m_Texture : (material.m_Textures.Count > 0 ? material.mainTexture : null);
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
@@ -691,7 +690,7 @@ namespace Unbound.Runtime
                     Material = drawMaterial,
                     Model = model,
                     Color = Color.white,
-                    Properties = DrawProperties(cr, alwaysGamma, alphaTexture, mainTex, i),
+                    Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture, i),
                     MainTexture = texture,
                     Queue = material.renderQueue,
                     SortingLayer = layer,
@@ -718,7 +717,6 @@ namespace Unbound.Runtime
                 var material = cr.m_PopMaterials[i];
                 if (material == null) continue;
                 var drawMaterial = cr.CanvasMaterial(material);
-                var mainTex = cr.m_Texture != null ? cr.m_Texture : (material.m_Textures.Count > 0 ? material.mainTexture : null);
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
@@ -729,7 +727,7 @@ namespace Unbound.Runtime
                     Material = drawMaterial,
                     Model = model,
                     Color = Color.white,
-                    Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, mainTex, cr.m_MaterialCount + i),
+                    Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture, cr.m_MaterialCount + i),
                     MainTexture = texture,
                     Queue = material.renderQueue,
                     SortingLayer = layer,
@@ -751,7 +749,7 @@ namespace Unbound.Runtime
         static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture, int drawSlot)
         {
             var properties = cr.CanvasProperties(alwaysGamma, drawSlot);
-            bool alpha8 = mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8;
+            bool alpha8 = mainTexture != null && mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8;
             if (drawSlot == 0)
             {
                 if (alphaTexture != null)
