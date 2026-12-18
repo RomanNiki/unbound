@@ -804,6 +804,17 @@ namespace UnityEngine
                 return;
             }
             int count = m_OwnSecondaryTextures?.Length ?? m_OwnSecondaryGuids?.Length ?? 0;
+            if (count == 0)
+            {
+                // AssetBundle sprites packed into a SpriteAtlas store secondary textures only in
+                // the atlas's `m_RenderDataMap` entry, with an empty own secondary array.
+                var fromAtlas = new SecondarySpriteTexture[packed.Count];
+                for (int i = 0; i < packed.Count; i++)
+                    fromAtlas[i] = new SecondarySpriteTexture { name = packed[i], texture = pageOf(packed[i]) };
+                m_SecondaryTextures = fromAtlas;
+                m_SecondaryGuids = null;
+                return;
+            }
             var bound = new SecondarySpriteTexture[count];
             for (int i = 0; i < count; i++)
             {
