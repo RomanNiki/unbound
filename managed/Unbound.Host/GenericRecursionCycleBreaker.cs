@@ -482,12 +482,32 @@ static class GenericRecursionCycleBreaker
         if (method.HasThis && IsByRefLike(declaringType))
             return false;
 
-        if (ContainsUnsupportedSignatureType(method.ReturnType))
+        if (ContainsUnsupportedSignatureType(method.ReturnType)
+            || !IsTypeAccessibleOrLocal(method.ReturnType, module))
+        {
             return false;
+        }
         foreach (var p in method.Parameters)
         {
-            if (ContainsUnsupportedSignatureType(p.ParameterType))
+            if (ContainsUnsupportedSignatureType(p.ParameterType)
+                || !IsTypeAccessibleOrLocal(p.ParameterType, module))
+            {
                 return false;
+            }
+        }
+        foreach (var gp in declaringType.GenericParameters)
+        {
+            if (!gp.HasConstraints) continue;
+            foreach (var c in gp.Constraints)
+                if (!IsTypeAccessibleOrLocal(c.ConstraintType, module))
+                    return false;
+        }
+        foreach (var gp in method.GenericParameters)
+        {
+            if (!gp.HasConstraints) continue;
+            foreach (var c in gp.Constraints)
+                if (!IsTypeAccessibleOrLocal(c.ConstraintType, module))
+                    return false;
         }
 
         // Check body for constructs that cannot be relocated cleanly into a sibling top-level class:
