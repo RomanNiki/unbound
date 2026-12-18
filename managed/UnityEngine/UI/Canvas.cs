@@ -173,22 +173,27 @@ namespace UnityEngine
             }
         }
 
+        // Minimum non-NaN value accepted by Canvas.referencePixelsPerUnit (measured in Unity 6000.0.71f1:
+        // nested canvases read and write rootCanvas, values < 1e-4f clamp to 1e-4f, NaN is preserved,
+        // and any change synchronously delivers OnRectTransformDimensionsChange on the root canvas).
+        const float MinReferencePixelsPerUnit = 1e-4f;
+
         public float referencePixelsPerUnit
         {
             get
             {
                 MainThreadCheck.Check("get_referencePixelsPerUnit");
-                return isRootCanvas ? m_ReferencePixelsPerUnit : rootCanvas.m_ReferencePixelsPerUnit;
+                return rootCanvas.m_ReferencePixelsPerUnit;
             }
             set
             {
                 MainThreadCheck.Check("set_referencePixelsPerUnit");
-                var root = isRootCanvas ? this : rootCanvas;
-                if (value < 1e-4f) value = 1e-4f;
+                var root = rootCanvas;
+                if (value < MinReferencePixelsPerUnit) value = MinReferencePixelsPerUnit;
                 if (root.m_ReferencePixelsPerUnit == value) return;
                 root.m_ReferencePixelsPerUnit = value;
                 CanvasSystem.MarkLayoutDirty(root);
-                UiMessages.DimensionsChanged((RectTransform)root.transform);
+                if (root.transform is RectTransform rt) UiMessages.DimensionsChanged(rt);
             }
         }
         public bool overridePixelPerfect { get => m_OverridePixelPerfect; set => m_OverridePixelPerfect = value; }
