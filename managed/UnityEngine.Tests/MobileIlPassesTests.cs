@@ -517,6 +517,8 @@ public static class CycleHarness
                 const string extSrc = @"
 public class ExternalBase<T>
 {
+    protected class ProtectedNested { }
+    protected internal class ProtectedInternalNested { }
     protected virtual int Compute() => 1;
     protected internal int ProtectedInternalHelper() => 2;
 }
@@ -562,6 +564,14 @@ public class DerivedUnsafe<T> : ExternalBase<T>
     public DerivedUnsafe<List<T>> CallsExternalProtectedInternal()
     {
         _ = ProtectedInternalHelper();
+        return new DerivedUnsafe<List<T>>();
+    }
+    protected DerivedUnsafe<List<T>> UsesExternalProtectedNestedParam(ProtectedNested _)
+    {
+        return new DerivedUnsafe<List<T>>();
+    }
+    protected DerivedUnsafe<List<T>> UsesExternalProtectedInternalConstraint<U>() where U : ProtectedInternalNested
+    {
         return new DerivedUnsafe<List<T>>();
     }
 }
@@ -680,6 +690,9 @@ public class EdgeCycle<T>
             }
             finally
             {
+                AccessChecks.SetSearchDirectories(
+                    Array.Empty<string>(),
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
                 AccessChecks.ReleaseResolved();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
