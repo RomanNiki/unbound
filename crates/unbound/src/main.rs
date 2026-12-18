@@ -92,16 +92,17 @@ fn build_target_group_id_to_name(group: i64) -> Option<&'static str> {
 /// Extracts the active build target group from an `EditorUserBuildSettings` object value.
 fn target_group_from_user_build_settings(value: &unbound_yaml::Value) -> Option<&'static str> {
     let settings = value.get("EditorUserBuildSettings").unwrap_or(value);
-    settings
+    if let Some(active) = settings
         .get("m_ActiveBuildTarget")
         .and_then(unbound_yaml::Value::as_i64)
-        .and_then(build_target_to_group)
-        .or_else(|| {
-            settings
-                .get("m_SelectedBuildTargetGroup")
-                .and_then(unbound_yaml::Value::as_i64)
-                .and_then(build_target_group_id_to_name)
-        })
+        && active > 0
+    {
+        return build_target_to_group(active);
+    }
+    settings
+        .get("m_SelectedBuildTargetGroup")
+        .and_then(unbound_yaml::Value::as_i64)
+        .and_then(build_target_group_id_to_name)
 }
 
 /// Reads the saved active build target group from `<project_root>/Library/EditorUserBuildSettings.asset`
@@ -111,8 +112,9 @@ pub(crate) fn saved_active_build_target(project_root: &Path) -> Option<&'static 
         .join("Library")
         .join("EditorUserBuildSettings.asset");
     let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(b"%YAML") {
-        let text = std::str::from_utf8(&bytes).ok()?;
+    let yaml_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    if yaml_bytes.starts_with(b"%YAML") {
+        let text = std::str::from_utf8(yaml_bytes).ok()?;
         if let Ok(docs) = unbound_yaml::parse_documents(text) {
             for doc in &docs {
                 if let Some(group) = target_group_from_user_build_settings(&doc.body) {
@@ -2485,6 +2487,21 @@ mod cli_tests {
         )
         .unwrap();
         assert_eq!(resolve_project_target(&dir, None), "Android");
+
+        // Control: m_SelectedBuildTargetGroup (the selected UI tab) must not override a valid
+        // mapped or unmapped m_ActiveBuildTarget (e.g. StandaloneLinux64 = 24 or tvOS = 37).
+        std::fs::write(
+            &settings_path,
+            "%YAML 1.1\n--- !u!159 &1\nEditorUserBuildSettings:\n  m_ActiveBuildTarget: 24\n  m_SelectedBuildTargetGroup: 7\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "Standalone");
+        std::fs::write(
+            &settings_path,
+            "%YAML 1.1\n--- !u!159 &1\nEditorUserBuildSettings:\n  m_ActiveBuildTarget: 37\n  m_SelectedBuildTargetGroup: 7\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "Standalone");
 
         // Control: corrupt/truncated EditorUserBuildSettings.asset falls back safely to Standalone.
         std::fs::write(&settings_path, b"not-a-valid-unity-asset").unwrap();

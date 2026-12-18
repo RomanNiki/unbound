@@ -2294,14 +2294,13 @@ namespace UnityEngine
             _ => 0,
         };
 
-        /// <summary>True when two finite, non-zero, same-sign IEEE-754 floats differ by at most
-        /// 4 ULPs, covering cross-runtime float32 vs double-intermediate evaluation differences
-        /// (such as TextMeshPro <c>ShaderUtilities.UpdateShaderRatios</c>) without suppressing real
-        /// edits.</summary>
+        /// <summary>True when two normal, same-sign IEEE-754 floats differ by at most 4 ULPs,
+        /// covering cross-runtime float32 vs double-intermediate evaluation differences (such as
+        /// TextMeshPro <c>ShaderUtilities.UpdateShaderRatios</c>) without suppressing real edits.</summary>
         internal static bool IsWithinCrossRuntimeFloatDrift(float held, float value)
         {
             if (held == value) return true;
-            if (held == 0f || value == 0f || !float.IsFinite(held) || !float.IsFinite(value)) return false;
+            if (!float.IsNormal(held) || !float.IsNormal(value)) return false;
             int a = BitConverter.SingleToInt32Bits(held);
             int b = BitConverter.SingleToInt32Bits(value);
             if ((a ^ b) < 0) return false;

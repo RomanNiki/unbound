@@ -783,7 +783,7 @@ impl RuntimeState {
                         result["newMeta"] = json!(true);
                     }
                     found.push(result);
-                    taken.insert(asset.guid, request.path.to_ascii_lowercase());
+                    taken.insert(asset.guid, normalize_unity_asset_key(&request.path));
                     entries.push((request.path.clone(), Some(asset)));
                 }
                 Ok(None) => {

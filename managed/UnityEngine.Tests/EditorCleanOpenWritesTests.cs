@@ -85,9 +85,35 @@ namespace UnityEngine.Tests
             Assert.True(EditorUtility.IsDirty(mat));
             Assert.Equal(1e-6f, mat.GetFloat("_ZeroProp"));
 
-            // Control 3: sign flip always dirties.
+            // Control 3: sign flip, negative float >4 ULP, NaN/Infinity, and subnormals all dirty.
             EditorUtility.ClearDirty(mat);
             mat.SetFloat("_ScaleRatioC", -realSmallEdit);
+            Assert.True(EditorUtility.IsDirty(mat));
+
+            // Negative float within 2 ULPs stays clean; 5 ULPs dirties.
+            float negSerialized = -serialized;
+            mat.SetFloat("_ScaleRatioC", negSerialized);
+            EditorUtility.ClearDirty(mat);
+            float negDrifted2Ulp = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(negSerialized) + 2);
+            mat.SetFloat("_ScaleRatioC", negDrifted2Ulp);
+            Assert.False(EditorUtility.IsDirty(mat));
+            float negEdit5Ulp = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(negSerialized) + 5);
+            mat.SetFloat("_ScaleRatioC", negEdit5Ulp);
+            Assert.True(EditorUtility.IsDirty(mat));
+
+            // Subnormals are excluded from ULP drift suppression.
+            mat.SetFloat("_ZeroProp", float.Epsilon);
+            EditorUtility.ClearDirty(mat);
+            mat.SetFloat("_ZeroProp", 3f * float.Epsilon);
+            Assert.True(EditorUtility.IsDirty(mat));
+
+            // NaN / Infinity are excluded from ULP drift suppression.
+            mat.SetFloat("_ZeroProp", 1f);
+            EditorUtility.ClearDirty(mat);
+            mat.SetFloat("_ZeroProp", float.PositiveInfinity);
+            Assert.True(EditorUtility.IsDirty(mat));
+            EditorUtility.ClearDirty(mat);
+            mat.SetFloat("_ZeroProp", float.NaN);
             Assert.True(EditorUtility.IsDirty(mat));
 
             // Control 4: setting a new property not previously stored always dirties.
@@ -108,17 +134,21 @@ namespace UnityEngine.Tests
         {
             var prevRoot = ProjectInfo.ProjectPath;
             var prevAssets = ProjectInfo.AssetsPath;
-            string root = Path.Combine(Path.GetTempPath(), "unbound-clean-open-guid-" + Guid.NewGuid().ToString("N"));
+            string suffix = Guid.NewGuid().ToString("N");
+            string root = Path.Combine(Path.GetTempPath(), "unbound-clean-open-guid-" + suffix);
             m_TempDirs.Add(root);
+            string folderName = "Mod_" + suffix;
             string assets = Path.Combine(root, "Assets");
-            Directory.CreateDirectory(Path.Combine(assets, "Mod"));
+            Directory.CreateDirectory(Path.Combine(assets, folderName));
 
             const string fileGuid = "1234567890abcdef1234567890abcdef";
-            string filePath = Path.Combine(assets, "Mod", "note.txt");
+            string assetNotePath = $"Assets/{folderName}/note.txt";
+            string assetOtherPath = $"Assets/{folderName}/other.txt";
+            string filePath = Path.Combine(assets, folderName, "note.txt");
             File.WriteAllText(filePath, "v1\n");
             File.WriteAllText(filePath + ".meta",
                 $"fileFormatVersion: 2\nguid: {fileGuid}\nTextScriptImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
-            File.WriteAllText(Path.Combine(assets, "Mod.meta"),
+            File.WriteAllText(Path.Combine(assets, folderName + ".meta"),
                 "fileFormatVersion: 2\nguid: fedcba0987654321fedcba0987654321\nfolderAsset: yes\nDefaultImporter:\n  externalObjects: {}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
 
             try
@@ -127,27 +157,28 @@ namespace UnityEngine.Tests
                 ProjectInfo.AssetsPath = assets;
                 AssetDatabase.Invalidate();
 
-                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID("Assets/Mod/note.txt"));
-                Assert.True(AssetDatabase.DeleteAsset("Assets/Mod/note.txt"));
+                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID(assetNotePath));
+                Assert.True(AssetDatabase.DeleteAsset(assetNotePath));
 
                 // Recreate without .meta and import -> must reuse the deleted path's GUID.
                 File.WriteAllText(filePath, "v2\n");
-                AssetDatabase.ImportAsset("Assets/Mod/note.txt");
-                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID("Assets/Mod/note.txt"));
+                AssetDatabase.ImportAsset(assetNotePath);
+                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID(assetNotePath));
 
                 // Control: if another asset claims that GUID while the original is deleted,
-                // recreating the original allocates a fresh GUID.
-                Assert.True(AssetDatabase.DeleteAsset("Assets/Mod/note.txt"));
-                string otherPath = Path.Combine(assets, "Mod", "other.txt");
+                // recreating the original allocates a fresh GUID even after Invalidate().
+                Assert.True(AssetDatabase.DeleteAsset(assetNotePath));
+                string otherPath = Path.Combine(assets, folderName, "other.txt");
                 File.WriteAllText(otherPath, "moved\n");
                 File.WriteAllText(otherPath + ".meta",
                     $"fileFormatVersion: 2\nguid: {fileGuid}\nTextScriptImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
-                AssetDatabase.ImportAsset("Assets/Mod/other.txt");
-                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID("Assets/Mod/other.txt"));
+                AssetDatabase.Invalidate();
+                AssetDatabase.ImportAsset(assetOtherPath);
+                Assert.Equal(fileGuid, AssetDatabase.AssetPathToGUID(assetOtherPath));
 
                 File.WriteAllText(filePath, "v3\n");
-                AssetDatabase.ImportAsset("Assets/Mod/note.txt");
-                string newGuid = AssetDatabase.AssetPathToGUID("Assets/Mod/note.txt");
+                AssetDatabase.ImportAsset(assetNotePath);
+                string newGuid = AssetDatabase.AssetPathToGUID(assetNotePath);
                 Assert.False(string.IsNullOrEmpty(newGuid));
                 Assert.NotEqual(fileGuid, newGuid);
             }

@@ -153,7 +153,9 @@ namespace UnityEditor
 
         static Imported[] ImportOffline(List<ImportRequest> requests)
         {
+            _ = Entries;
             var results = new Imported[requests.Count];
+            var batchTaken = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < requests.Count; i++)
             {
                 var req = requests[i];
@@ -190,6 +192,8 @@ namespace UnityEditor
                 {
                     if (s_DeletedGuidByPath.TryGetValue(path, out var deletedGuid)
                         && !string.IsNullOrEmpty(deletedGuid)
+                        && (!batchTaken.TryGetValue(deletedGuid, out var batchOwner)
+                            || string.Equals(batchOwner, path, StringComparison.OrdinalIgnoreCase))
                         && (s_ByGuid == null || !s_ByGuid.TryGetValue(deletedGuid, out var owner)
                             || string.Equals(owner.Path, path, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -213,6 +217,8 @@ namespace UnityEditor
                     }
                     catch { }
                 }
+                if (!string.IsNullOrEmpty(guid))
+                    batchTaken[guid] = path;
 
                 string kind = isDir ? "folder" : Path.GetExtension(full).ToLowerInvariant() switch
                 {

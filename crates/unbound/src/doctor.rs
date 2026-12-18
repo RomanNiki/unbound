@@ -109,11 +109,11 @@ struct MessageCoverage {
 fn message_coverage(
     project: &Project,
     args: &ProjectArgs,
+    target: &str,
     runtime: &unbound_host::ManagedRuntime,
 ) -> Result<MessageCoverage> {
     let mode = crate::commands::mode(args);
-    let target = args.resolved_target();
-    let graph = project.script_graph(mode, &target)?;
+    let graph = project.script_graph(mode, target)?;
     for warning in &graph.warnings {
         tracing::warn!("{warning}");
     }
@@ -383,7 +383,8 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             &json!({ "release": release, "classes": request }),
         )
         .context("classifying the project's classes")?;
-    let messages = message_coverage(&project, args, &runtime)?;
+    let target = args.resolved_target();
+    let messages = message_coverage(&project, args, &target, &runtime)?;
     let message_seconds = message_start.elapsed().as_secs_f64();
     // Model files of formats Unbound does not import, with why; one whose .meta names a
     // ScriptedImporter or overrides its importer with one may be imported by a project's
@@ -412,7 +413,6 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
     )?;
     let fields_seconds = fields_start.elapsed().as_secs_f64();
     let settings_start = Instant::now();
-    let target = args.resolved_target();
     let settings_coverage = fields::settings_report(&project, &db, &runtime, &target)?;
     let shaders_start = Instant::now();
     let (shader_device, shader_substitutions) = shader_substitutions(&project)?;
