@@ -1941,6 +1941,10 @@ fn prepare_documents_with_mode(
             inline_texture_with_mode(source, &mut doc.body, keep_compressed_blocks)
                 .with_context(|| format!("texture {}", doc.file_id))?;
         }
+        if doc.class_id == 89 {
+            inline_cubemap(source, &mut doc.body)
+                .with_context(|| format!("cubemap {}", doc.file_id))?;
+        }
         if doc.class_id == 43 {
             inline_mesh(source, &mut doc.body);
         }
@@ -2065,15 +2069,27 @@ fn inline_texture_with_mode(
     let height = scalar_i64(map, "m_Height").unwrap_or(0).max(0) as usize;
     let mips = scalar_i64(map, "m_MipCount").unwrap_or(1).max(1) as usize;
     let is_readable = scalar_i64(map, "m_IsReadable").unwrap_or(0) != 0;
-    if keep_compressed_blocks && !is_readable {
+    let kept_compressed = if keep_compressed_blocks && !is_readable {
         if let Some(total) = compressed_mip_chain_len(format, &pixels, width, height, mips)? {
             pixels.truncate(total);
             set(map, "m_TextureFormat", Value::Scalar(format.to_string()));
             set(map, "m_MipCount", Value::Scalar(mips.to_string()));
+            true
+        } else {
+            false
         }
-    } else if let Some(decoded) = decode_texture_mips(format, &pixels, width, height, mips)? {
+    } else {
+        false
+    };
+    if !kept_compressed
+        && let Some(decoded) = decode_texture_mips(format, &pixels, width, height, mips)?
+    {
         // CPU raw-data queries expose the encoded bytes, even though the renderer uses RGBA.
-        set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+        // In compact non-readable mobile mode omit `m_SourceTextureData` to avoid duplicating
+        // large compressed hex blobs that are never read back on the CPU.
+        if !keep_compressed_blocks || is_readable {
+            set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+        }
         pixels = decoded;
         set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
         set(
@@ -2083,6 +2099,80 @@ fn inline_texture_with_mode(
         );
         set(map, "m_TextureFormat", Value::Scalar("4".into()));
         set(map, "m_MipCount", Value::Scalar(mips.to_string()));
+    }
+    set(map, "image data", Value::Scalar(hex(&pixels)));
+    Ok(())
+}
+
+/// Inlines a streamed/compressed `Cubemap` (class 89) from an AssetBundle: 6 sequential face mip
+/// chains decoded to RGBA32 (`m_TextureFormat` 4) so `Cubemap.ReadSerialized` can upload them.
+fn inline_cubemap(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
+    let Value::Map(map) = body else {
+        return Ok(());
+    };
+    let streamed = match map.get("m_StreamData") {
+        Some(Value::Map(stream)) => {
+            let path = match stream.get("path") {
+                Some(Value::Scalar(p)) => p.clone(),
+                _ => String::new(),
+            };
+            let offset = scalar_i64(stream, "offset").unwrap_or(0) as usize;
+            let size = scalar_i64(stream, "size").unwrap_or(0) as usize;
+            (!path.is_empty() && size > 0).then(|| (path, offset, size))
+        }
+        _ => None,
+    };
+    let mut pixels: Vec<u8> = match &streamed {
+        Some((path, offset, size)) => bundle
+            .stream_bytes(path, *offset, *size)
+            .with_context(|| format!("its stream {path} is not in the bundle"))?
+            .into_owned(),
+        None => match map.get("image data") {
+            Some(Value::Scalar(h)) => unhex(h),
+            _ => Vec::new(),
+        },
+    };
+    if let Some(Value::Map(stream)) = map
+        .0
+        .iter_mut()
+        .find(|(k, _)| k == "m_StreamData")
+        .map(|(_, v)| v)
+    {
+        set(stream, "path", Value::Scalar(String::new()));
+        set(stream, "size", Value::Scalar("0".into()));
+    }
+    let format = scalar_i64(map, "m_TextureFormat").unwrap_or(4) as i32;
+    let width = scalar_i64(map, "m_Width").unwrap_or(0).max(0) as usize;
+    let height = scalar_i64(map, "m_Height").unwrap_or(0).max(0) as usize;
+    let mips = scalar_i64(map, "m_MipCount").unwrap_or(1).max(1) as usize;
+    let face_count = scalar_i64(map, "m_ImageCount").unwrap_or(6).max(1) as usize;
+    if !pixels.is_empty() && width > 0 && height > 0 && face_count == 6 {
+        let per_face_size = compressed_mip_chain_len(format, &pixels, width, height, mips)
+            .ok()
+            .flatten()
+            .or_else(|| pvrtc_mip_chain_len(format, width, height, mips));
+        if let Some(face_bytes) = per_face_size
+            && pixels.len() >= face_bytes.saturating_mul(6)
+        {
+            let mut decoded_faces = Vec::new();
+            let mut all_ok = true;
+            for face in 0..6 {
+                let start = face * face_bytes;
+                let slice = &pixels[start..start + face_bytes];
+                match decode_texture_mips(format, slice, width, height, mips) {
+                    Ok(Some(face_rgba)) => decoded_faces.extend(face_rgba),
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                pixels = decoded_faces;
+                set(map, "m_TextureFormat", Value::Scalar("4".into()));
+                set(map, "m_MipCount", Value::Scalar(mips.to_string()));
+            }
+        }
     }
     set(map, "image data", Value::Scalar(hex(&pixels)));
     Ok(())
@@ -2137,6 +2227,123 @@ fn compressed_mip_size(format: i32, width: usize, height: usize) -> Option<usize
     Some(width.div_ceil(block).max(1) * height.div_ceil(block).max(1) * bytes)
 }
 
+fn is_crunch_format(format: i32) -> bool {
+    matches!(format, 28 | 29 | 64 | 65)
+}
+
+/// Byte size of one PVRTC mip level (Unity pads sub-minimum levels to 2x2 blocks = 32 bytes).
+fn pvrtc_mip_size(format: i32, width: usize, height: usize) -> Option<usize> {
+    match format {
+        30 | 31 => Some(width.max(16).div_ceil(8) * height.max(8).div_ceil(4) * 8),
+        32 | 33 => Some(width.max(8).div_ceil(4) * height.max(8).div_ceil(4) * 8),
+        _ => None,
+    }
+}
+
+fn pvrtc_mip_chain_len(format: i32, width: usize, height: usize, mips: usize) -> Option<usize> {
+    pvrtc_mip_size(format, width, height)?;
+    let mut total = 0usize;
+    for mip in 0..mips {
+        let w = (width >> mip).max(1);
+        let h = (height >> mip).max(1);
+        total = total.checked_add(pvrtc_mip_size(format, w, h)?)?;
+    }
+    Some(total)
+}
+
+fn decode_pvrtc_to_rgba8(format: i32, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    use texture2ddecoder as t;
+    let is_2bpp = match format {
+        30 | 31 => true,
+        32 | 33 => false,
+        _ => return None,
+    };
+    let opaque = matches!(format, 30 | 32);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pw = width.max(if is_2bpp { 16 } else { 8 });
+    let ph = height.max(8);
+    let blocks_x = pw.div_ceil(if is_2bpp { 8 } else { 4 });
+    let blocks_y = ph.div_ceil(4);
+    if !blocks_x.is_power_of_two() || !blocks_y.is_power_of_two() {
+        return None;
+    }
+    let required_bytes = blocks_x.checked_mul(blocks_y)?.checked_mul(8)?;
+    if data.len() < required_bytes {
+        return None;
+    }
+    let padded_pixels = pw.checked_mul(ph)?;
+    let mut image = vec![0u32; padded_pixels];
+    let res = if is_2bpp {
+        t::decode_pvrtc_2bpp(data, pw, ph, &mut image)
+    } else {
+        t::decode_pvrtc_4bpp(data, pw, ph, &mut image)
+    };
+    res.ok()?;
+    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut out = Vec::with_capacity(rgba_len);
+    for y in 0..height {
+        let row = &image[y * pw..y * pw + width];
+        for &p in row {
+            let [b, g, r, a] = p.to_le_bytes();
+            out.extend_from_slice(&[r, g, b, if opaque { 255 } else { a }]);
+        }
+    }
+    Some(out)
+}
+
+fn downsample_rgba8_2x2(prev: &[u8], width: usize, height: usize) -> (Vec<u8>, usize, usize) {
+    let nw = (width >> 1).max(1);
+    let nh = (height >> 1).max(1);
+    let mut out = Vec::with_capacity(nw * nh * 4);
+    for y in 0..nh {
+        let sy0 = (y * 2).min(height - 1);
+        let sy1 = (sy0 + 1).min(height - 1);
+        for x in 0..nw {
+            let sx0 = (x * 2).min(width - 1);
+            let sx1 = (sx0 + 1).min(width - 1);
+            let i00 = (sy0 * width + sx0) * 4;
+            let i10 = (sy0 * width + sx1) * 4;
+            let i01 = (sy1 * width + sx0) * 4;
+            let i11 = (sy1 * width + sx1) * 4;
+            for c in 0..4 {
+                let sum = u32::from(prev[i00 + c])
+                    + u32::from(prev[i10 + c])
+                    + u32::from(prev[i01 + c])
+                    + u32::from(prev[i11 + c]);
+                out.push(((sum + 2) >> 2) as u8);
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+fn decode_crunch_base_rgba8(
+    format: i32,
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    use texture2ddecoder as t;
+    if !is_crunch_format(format) || width == 0 || height == 0 || data.is_empty() {
+        return None;
+    }
+    let pixel_count = width.checked_mul(height)?;
+    let rgba_len = pixel_count.checked_mul(4)?;
+    let mut image = vec![0u32; pixel_count];
+    t::decode_unity_crunch(data, width, height, &mut image)
+        .or_else(|_| t::decode_crunch(data, width, height, &mut image))
+        .ok()?;
+    let opaque = matches!(format, 28 | 64);
+    let mut out = Vec::with_capacity(rgba_len);
+    for p in image {
+        let [b, g, r, a] = p.to_le_bytes();
+        out.extend_from_slice(&[r, g, b, if opaque { 255 } else { a }]);
+    }
+    Some(out)
+}
+
 fn decode_texture_mips(
     format: i32,
     data: &[u8],
@@ -2144,6 +2351,57 @@ fn decode_texture_mips(
     height: usize,
     mips: usize,
 ) -> Result<Option<Vec<u8>>> {
+    if is_crunch_format(format) {
+        if data.is_empty() || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let full_chain = usize::BITS - width.max(height).leading_zeros();
+        anyhow::ensure!(
+            mips > 0 && mips <= full_chain as usize,
+            "crunched texture format {format}: invalid {width}x{height} / {mips} mip levels"
+        );
+        let mut cur = decode_crunch_base_rgba8(format, data, width, height).with_context(|| {
+            format!("crunched texture format {format}: decoding {width}x{height} failed")
+        })?;
+        let mut out = Vec::with_capacity(cur.len().saturating_mul(4) / 3 + 16);
+        out.extend_from_slice(&cur);
+        let mut cw = width;
+        let mut ch = height;
+        for _ in 1..mips {
+            let (next, nw, nh) = downsample_rgba8_2x2(&cur, cw, ch);
+            out.extend_from_slice(&next);
+            cur = next;
+            cw = nw;
+            ch = nh;
+        }
+        return Ok(Some(out));
+    }
+    if pvrtc_mip_size(format, width, height).is_some() {
+        if data.is_empty() || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let full_chain = usize::BITS - width.max(height).leading_zeros();
+        anyhow::ensure!(
+            mips > 0 && mips <= full_chain as usize,
+            "PVRTC texture format {format}: invalid {width}x{height} / {mips} mip levels"
+        );
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for mip in 0..mips {
+            let w = (width >> mip).max(1);
+            let h = (height >> mip).max(1);
+            let size = pvrtc_mip_size(format, w, h).unwrap();
+            let bytes = data.get(offset..offset + size).with_context(|| {
+                format!("PVRTC texture format {format}: missing data for mip {mip} ({w}x{h})")
+            })?;
+            let decoded = decode_pvrtc_to_rgba8(format, bytes, w, h).with_context(|| {
+                format!("PVRTC texture format {format}: decoding mip {mip} ({w}x{h}) failed")
+            })?;
+            out.extend(decoded);
+            offset += size;
+        }
+        return Ok(Some(out));
+    }
     if compressed_mip_size(format, width, height).is_none() {
         return Ok(None);
     }
@@ -2180,6 +2438,12 @@ pub fn decode_unity_blocks_to_rgba8(
     use texture2ddecoder as t;
     if width == 0 || height == 0 {
         return None;
+    }
+    if is_crunch_format(format) {
+        return decode_crunch_base_rgba8(format, data, width, height);
+    }
+    if pvrtc_mip_size(format, width, height).is_some() {
+        return decode_pvrtc_to_rgba8(format, data, width, height);
     }
     let pixel_count = width.checked_mul(height)?;
     let rgba_len = pixel_count.checked_mul(4)?;
@@ -2638,6 +2902,82 @@ mod texture_mip_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("mip 3"));
+    }
+
+    #[test]
+    fn compact_inlining_decodes_pvrtc_mips_and_preserves_source_format() {
+        // 8x8 PVRTC_RGB4 (32) with 4 mips: 8x8 (32B), 4x4 (32B), 2x2 (32B), 1x1 (32B) = 128 bytes.
+        let pvrtc_bytes = vec![0u8; 32 * 4];
+        let mut body = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("8".into())),
+            ("m_TextureFormat".into(), Value::Scalar("32".into())),
+            ("m_MipCount".into(), Value::Scalar("4".into())),
+            ("m_IsReadable".into(), Value::Scalar("0".into())),
+            ("image data".into(), Value::Scalar(hex(&pvrtc_bytes))),
+        ]));
+        inline_texture_with_mode(
+            &Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: Vec::new(),
+            },
+            &mut body,
+            true,
+        )
+        .unwrap();
+        let Value::Map(map) = body else {
+            panic!("texture map")
+        };
+        assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
+        assert_eq!(scalar_i64(&map, "m_SourceTextureFormat"), Some(32));
+        assert_eq!(scalar_i64(&map, "m_MipCount"), Some(4));
+        assert!(map.get("m_SourceTextureData").is_none());
+        let Some(Value::Scalar(data_hex)) = map.get("image data") else {
+            panic!("decoded hex")
+        };
+        let rgba = unhex(data_hex);
+        // 8*8 + 4*4 + 2*2 + 1*1 = 85 pixels = 340 bytes; RGB4 forces alpha = 255.
+        assert_eq!(rgba.len(), 85 * 4);
+        assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn inline_cubemap_decodes_six_compressed_astc_faces_to_rgba32() {
+        // 4x4 ASTC 6x6 (format 50) void-extent block encoding constant RGBA=(0xFF, 0x80, 0x40, 0xFF).
+        let astc_void: [u8; 16] = [
+            0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, 0x80, 0x40, 0x40,
+            0xFF, 0xFF,
+        ];
+        let mut six_faces = Vec::with_capacity(16 * 6);
+        for _ in 0..6 {
+            six_faces.extend_from_slice(&astc_void);
+        }
+        let mut body = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("4".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            ("m_TextureFormat".into(), Value::Scalar("50".into())),
+            ("m_MipCount".into(), Value::Scalar("1".into())),
+            ("m_ImageCount".into(), Value::Scalar("6".into())),
+            ("image data".into(), Value::Scalar(hex(&six_faces))),
+        ]));
+        inline_cubemap(
+            &Bundle {
+                unity_version: "6000.0.71f1".into(),
+                files: Vec::new(),
+            },
+            &mut body,
+        )
+        .unwrap();
+        let Value::Map(map) = body else {
+            panic!("cubemap map")
+        };
+        assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
+        let Some(Value::Scalar(data_hex)) = map.get("image data") else {
+            panic!("decoded cubemap hex")
+        };
+        let rgba = unhex(data_hex);
+        assert_eq!(rgba.len(), 6 * 4 * 4 * 4);
+        assert_eq!(&rgba[0..4], &[0xFF, 0x80, 0x40, 0xFF]);
     }
 }
 
