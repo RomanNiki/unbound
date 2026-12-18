@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using Xunit;
@@ -91,6 +93,7 @@ namespace UnityEngine.Tests
                 Assert.Equal("Soft", fallback.name);
                 Assert.Equal(TextureWrapMode.Clamp, fallback.wrapMode);
                 Assert.Equal(FilterMode.Bilinear, fallback.filterMode);
+                Assert.Equal(HideFlags.HideAndDontSave, fallback.hideFlags);
                 Assert.True(fallback.GetPixel(fallback.width / 2, fallback.height / 2).a > 0.95f);
                 Assert.Equal(0f, fallback.GetPixel(0, 0).a);
 
@@ -202,6 +205,115 @@ namespace UnityEngine.Tests
             {
                 Debug.unityLogger.logHandler = prev;
                 ForwardLights.ResetSpotCookieForTests();
+            }
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public void StandalonePlayerLoadsRadialSoftSpotCookieNotOpaqueWhite(bool isAndroid, bool isIos)
+        {
+            const long softFileId = 10001;
+            var builtinObjects = (IDictionary)typeof(BuiltinObjects)
+                .GetField("s_Objects", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            object softCacheKey = (BuiltinShaders.DefaultGuid, softFileId);
+            bool hadCachedObj = builtinObjects.Contains(softCacheKey);
+            object prevCachedObj = hadCachedObj ? builtinObjects[softCacheKey] : null;
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool hadPath = BuiltinResources.DefaultPaths.TryGetValue(("Soft.psd", 28), out long prevPathId);
+            bool hadName = BuiltinShaders.DefaultNames.TryGetValue(softFileId, out string prevName);
+            bool hadClass = BuiltinObjects.DefaultClasses.TryGetValue(softFileId, out int prevClass);
+            ForwardLights.ResetSpotCookieForTests();
+            var prevLog = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler(prevLog);
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                builtinObjects.Remove(softCacheKey);
+                ProjectInfo.IsAndroidPlayer = isAndroid;
+                ProjectInfo.IsIosPlayer = isIos;
+                Assert.True(ProjectInfo.IsStandalonePlayer);
+
+                BuiltinResources.DefaultPaths[("Soft.psd", 28)] = softFileId;
+                BuiltinShaders.DefaultNames[softFileId] = "Soft";
+                BuiltinObjects.DefaultClasses[softFileId] = 28;
+
+                // Direct built-in texture resolution on standalone players (by name, path, or default fileID,
+                // including uppercase GUID and null name).
+                var byName = BuiltinSpriteData.LoadTexture(BuiltinShaders.DefaultGuid, softFileId, "Soft");
+                var byPath = BuiltinSpriteData.LoadTexture(BuiltinShaders.DefaultGuid, 0, "Soft.psd");
+                var byFileId = BuiltinSpriteData.LoadTexture(BuiltinShaders.DefaultGuid, softFileId, "");
+                var byUpperGuidNullName = BuiltinSpriteData.LoadTexture(BuiltinShaders.DefaultGuid.ToUpperInvariant(), softFileId, null);
+                Assert.NotNull(byName);
+                Assert.Same(byName, byPath);
+                Assert.Same(byName, byFileId);
+                Assert.Same(byName, byUpperGuidNullName);
+                Assert.Equal("Soft", byName.name);
+                Assert.Equal(TextureWrapMode.Clamp, byName.wrapMode);
+                Assert.Equal(FilterMode.Bilinear, byName.filterMode);
+                Assert.Equal(HideFlags.None, byName.hideFlags);
+                Assert.True(byName.IsPersistentAsset);
+                Assert.False(byName.isDataSRGB);
+                Assert.True(byName.GetPixel(byName.width / 2, byName.height / 2).a > 0.95f);
+
+                // Every border texel must be strictly transparent so clamped UVs outside the cone stay 0.
+                for (int i = 0; i < byName.width; i++)
+                {
+                    Assert.Equal(0f, byName.GetPixel(i, 0).a);
+                    Assert.Equal(0f, byName.GetPixel(i, byName.height - 1).a);
+                }
+                for (int j = 0; j < byName.height; j++)
+                {
+                    Assert.Equal(0f, byName.GetPixel(0, j).a);
+                    Assert.Equal(0f, byName.GetPixel(byName.width - 1, j).a);
+                }
+
+                // End-to-end ForwardLights resolution under nativeReady=true via the real production loader
+                // resolves the radial Soft cookie (never the 4x4 opaque white fallback) without fallback warnings.
+                var spot = ForwardLights.ResolveSpotCookie(true, ForwardLights.LoadDefaultSpotCookie);
+                Assert.Same(byName, spot);
+                Assert.Empty(capture.Logs.FindAll(l => l.Type == LogType.Warning && l.Message.Contains("Soft.psd", StringComparison.Ordinal)));
+
+                // Controls: matching fileID under a non-default GUID or null GUID/name must NOT match Soft.psd;
+                // ordinary standalone built-in textures still resolve to opaque white, and Default-Particle
+                // still resolves to the soft particle disk.
+                var wrongGuid = BuiltinSpriteData.LoadTexture(BuiltinShaders.ExtraGuid, softFileId, "Other");
+                Assert.NotNull(wrongGuid);
+                Assert.NotSame(byName, wrongGuid);
+                Assert.Equal(1f, wrongGuid.GetPixel(0, 0).a);
+
+                var nullInputs = BuiltinSpriteData.LoadTexture(null, softFileId, null);
+                Assert.NotNull(nullInputs);
+                Assert.NotSame(byName, nullInputs);
+                Assert.Equal(1f, nullInputs.GetPixel(0, 0).a);
+
+                var uiWhite = BuiltinSpriteData.LoadTexture(BuiltinShaders.ExtraGuid, 10904, "UISprite");
+                Assert.NotNull(uiWhite);
+                Assert.NotSame(byName, uiWhite);
+                Assert.Equal(1f, uiWhite.GetPixel(0, 0).a);
+
+                var particle = BuiltinSpriteData.LoadTexture(BuiltinShaders.ExtraGuid, 10300, "Default-Particle");
+                Assert.NotNull(particle);
+                Assert.Equal("Default-Particle", particle.name);
+                Assert.Equal(0f, particle.GetPixel(0, 0).a);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLog;
+                ForwardLights.ResetSpotCookieForTests();
+                if (hadCachedObj) builtinObjects[softCacheKey] = prevCachedObj;
+                else builtinObjects.Remove(softCacheKey);
+                if (hadPath) BuiltinResources.DefaultPaths[("Soft.psd", 28)] = prevPathId;
+                else BuiltinResources.DefaultPaths.Remove(("Soft.psd", 28));
+                if (hadName) BuiltinShaders.DefaultNames[softFileId] = prevName;
+                else BuiltinShaders.DefaultNames.Remove(softFileId);
+                if (hadClass) BuiltinObjects.DefaultClasses[softFileId] = prevClass;
+                else BuiltinObjects.DefaultClasses.Remove(softFileId);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
             }
         }
     }
