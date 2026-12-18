@@ -19,6 +19,7 @@ pub(crate) mod op {
     pub(crate) const MEMBER_NAME: u32 = 6;
     pub(crate) const LINE: u32 = 8;
     pub(crate) const EXTENSION: u32 = 10;
+    pub(crate) const EXT_INST_IMPORT: u32 = 11;
     pub(crate) const EXT_INST: u32 = 12;
     pub(crate) const ENTRY_POINT: u32 = 15;
     pub(crate) const EXECUTION_MODE: u32 = 16;
@@ -38,6 +39,7 @@ pub(crate) mod op {
     pub(crate) const TYPE_POINTER: u32 = 32;
     pub(crate) const TYPE_FORWARD_POINTER: u32 = 39;
     pub(crate) const CONSTANT: u32 = 43;
+    pub(crate) const CONSTANT_COMPOSITE: u32 = 44;
     pub(crate) const FUNCTION: u32 = 54;
     pub(crate) const FUNCTION_PARAMETER: u32 = 55;
     pub(crate) const FUNCTION_END: u32 = 56;
@@ -67,6 +69,8 @@ pub(crate) mod op {
     pub(crate) const IMAGE_READ: u32 = 98;
     pub(crate) const IMAGE_WRITE: u32 = 99;
     pub(crate) const BITCAST: u32 = 124;
+    pub(crate) const F_SUB: u32 = 131;
+    pub(crate) const F_MUL: u32 = 133;
     pub(crate) const F_DIV: u32 = 136;
     pub(crate) const SELECT: u32 = 169;
     pub(crate) const ATOMIC_STORE: u32 = 228;

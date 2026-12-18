@@ -558,3 +558,45 @@ fn spv_parser_guard_converts_naga_panics_into_errors() {
     let spv = fragment_spirv("float4 frag() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }");
     assert!(parse(&spv, ClipSpace::Renderer).is_ok());
 }
+
+#[test]
+fn lowers_hlsl_smoothstep_for_inverted_edge_compatibility() {
+    let spv = fragment_spirv(
+        r#"
+cbuffer Params {
+    float _Edge0;
+    float _Edge1;
+    float3 _Vec0;
+    float3 _Vec1;
+    float3 _Val;
+};
+float4 frag() : SV_Target {
+    float s = smoothstep(_Edge0, _Edge1, _Val.x);
+    float3 v = smoothstep(_Vec0, _Vec1, _Val);
+    return float4(v, s);
+}
+"#,
+    );
+    let module = parse(&spv, ClipSpace::Renderer).expect("lowered smoothstep must parse");
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all() - naga::valid::ValidationFlags::BINDINGS,
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .expect("lowered smoothstep must validate");
+    let wgsl =
+        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+            .expect("lowered smoothstep must emit WGSL");
+    assert!(
+        !wgsl.contains("smoothstep("),
+        "WGSL must not retain WGSL/MSL smoothstep() (UB for edge0 > edge1):\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("clamp("),
+        "lowered HLSL smoothstep must emit explicit clamp() Hermite polynomial:\n{wgsl}"
+    );
+    assert!(
+        naga::front::wgsl::parse_str(&wgsl).is_ok(),
+        "emitted WGSL must parse back cleanly:\n{wgsl}"
+    );
+}
