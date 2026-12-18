@@ -63,6 +63,7 @@ namespace UnityEngine
         void Edited()
         {
             m_ChangeVersion++;
+            PhysicsWorld.NotifyMaterialChanged();
             if (IsPersistentAsset && Compat.ReadAssetSavesMeasured) EditorHooks.Current.SetDirty(this);
         }
 
@@ -74,6 +75,7 @@ namespace UnityEngine
             m_FrictionCombine = s.m_FrictionCombine;
             m_BounceCombine = s.m_BounceCombine;
             m_ChangeVersion++;
+            PhysicsWorld.NotifyMaterialChanged();
         }
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
@@ -84,6 +86,7 @@ namespace UnityEngine
             m_FrictionCombine = (PhysicsMaterialCombine)body.Int("frictionCombine", body.Int("m_FrictionCombine", 0));
             m_BounceCombine = (PhysicsMaterialCombine)body.Int("bounceCombine", body.Int("m_BounceCombine", 0));
             m_ChangeVersion++;
+            PhysicsWorld.NotifyMaterialChanged();
         }
 
         internal Object CloneObject()

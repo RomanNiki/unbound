@@ -483,6 +483,8 @@ namespace Unbound.Runtime
                 else
                 {
                     go.m_Components.Add(clone);
+                    if (clone is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+                    else if (clone is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
                 }
                 map[c] = clone;
                 pairs.Add((c, clone));

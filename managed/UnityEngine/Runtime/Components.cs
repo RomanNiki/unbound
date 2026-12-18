@@ -581,6 +581,8 @@ namespace Unbound.Runtime
             else t.MarkChanged();
             if (!ReferenceEquals(oldParent, parent))
             {
+                PhysicsWorld.NotifyContactTopologyChanged();
+                PhysicsWorld.NotifyWheelTopologyChanged();
                 EditorHooks.Current.MarkObjectDirty(t);
                 if (oldParent != null) EditorHooks.Current.MarkObjectDirty(oldParent);
                 if (parent != null) EditorHooks.Current.MarkObjectDirty(parent);
@@ -631,6 +633,7 @@ namespace Unbound.Runtime
                 list.Remove(t);
                 index = index < 0 || index > list.Count ? list.Count : index;
                 list.Insert(index, t);
+                PhysicsWorld.NotifyWheelTopologyChanged();
                 Messaging.SendFast(t.m_Parent.m_GameObject, "OnTransformChildrenChanged");
             }
             else

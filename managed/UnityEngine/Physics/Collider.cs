@@ -305,7 +305,12 @@ namespace UnityEngine
         public bool providesContacts
         {
             get => m_ProvidesContacts;
-            set => m_ProvidesContacts = value;
+            set
+            {
+                if (m_ProvidesContacts == value) return;
+                m_ProvidesContacts = value;
+                W.NotifyContactTopologyChanged();
+            }
         }
 
         public int layerOverridePriority

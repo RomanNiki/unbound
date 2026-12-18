@@ -333,6 +333,7 @@ namespace UnityEngine
                 }
                 if (m_Layer == value) return;
                 m_Layer = value;
+                PhysicsWorld.NotifyLayerChanged();
                 EditorHooks.Current.MarkObjectDirty(this);
                 // A renderer's layer is its own data (GPU-driven rendering and native RenderWorld filter by it).
                 for (int i = 0; i < m_Components.Count; i++)
@@ -771,6 +772,8 @@ namespace UnityEngine
         internal void AddComponentToList(Component component)
         {
             m_Components.Add(component);
+            if (component is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+            else if (component is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
             SceneRegistry.BumpHierarchyRevisionFor(this);
             if (m_ProfilerComponentCapacity != 0 && m_Components.Count > m_ProfilerComponentCapacity)
                 m_ProfilerComponentCapacity = Math.Max(m_Components.Count, m_ProfilerComponentCapacity * 2);

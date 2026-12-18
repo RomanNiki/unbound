@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Box3D;
 using UnityEngine;
 using PL = UnityEngine.PlayerLoop;
@@ -89,6 +90,11 @@ namespace Unbound.Runtime
             internal bool ArticulationsDirty, ArticulationMassDirty, ArticulationSettingsDirty;
             internal readonly HashSet<Rigidbody> InitiallyKinematic = new HashSet<Rigidbody>();
             internal readonly List<Collider> Colliders = new List<Collider>();
+            internal readonly List<WheelCollider> Wheels = new List<WheelCollider>();
+            internal long LastContactScanVersion = -1;
+            internal bool LastSelectiveContactReports;
+            internal long LastLayerSyncVersion = -1;
+            internal long LastMaterialSyncVersion = -1;
             internal readonly Dictionary<(PairKey Colliders, bool Trigger), Pair> Pairs = new Dictionary<(PairKey, bool), Pair>();
             internal readonly List<Pair> PairOrder = new List<Pair>();
             internal readonly HashSet<(ulong, ulong)> PublicContactPairs = new HashSet<(ulong, ulong)>();
@@ -136,6 +142,16 @@ namespace Unbound.Runtime
         static List<Rigidbody> s_Rigidbodies => s_Space.Rigidbodies;
         static HashSet<Rigidbody> s_InitiallyKinematic => s_Space.InitiallyKinematic;
         static List<Collider> s_Colliders => s_Space.Colliders;
+        internal static List<WheelCollider> WheelColliders => s_Space.Wheels;
+        static long s_ContactTopologyVersion = 1;
+        static long s_WheelTopologyVersion = 1;
+        static long s_LayerVersion = 1;
+        static long s_MaterialVersion = 1;
+        internal static long WheelTopologyVersion => s_WheelTopologyVersion;
+        internal static void NotifyContactTopologyChanged() => s_ContactTopologyVersion++;
+        internal static void NotifyWheelTopologyChanged() => s_WheelTopologyVersion++;
+        internal static void NotifyLayerChanged() => s_LayerVersion++;
+        internal static void NotifyMaterialChanged() => s_MaterialVersion++;
         static Dictionary<(PairKey Colliders, bool Trigger), Pair> s_Pairs => s_Space.Pairs;
         static List<Pair> s_PairOrder => s_Space.PairOrder;
         static HashSet<(ulong, ulong)> s_PublicContactPairs => s_Space.PublicContactPairs;
@@ -467,7 +483,13 @@ namespace Unbound.Runtime
             ClearArticulations(s_Default);
             s_InitiallyKinematic.Clear();
             s_Colliders.Clear();
+            s_Default.Wheels.Clear();
             s_Default.TerrainColliderCount = 0;
+            s_Default.LastContactScanVersion = -1;
+            s_Default.LastLayerSyncVersion = -1;
+            s_Default.LastMaterialSyncVersion = -1;
+            s_ContactTopologyVersion++;
+            s_WheelTopologyVersion++;
             s_Default.HasGravity = false;
             s_Default.LastSimTime = 0;
             s_Default.LastStepDt = 0;
@@ -560,6 +582,7 @@ namespace Unbound.Runtime
             rb.m_TransformVersion = -1;
             s_StructureDirty = true;
             s_AttachmentDirty = true;
+            s_ContactTopologyVersion++;
             // Converting an existing static collider is local to the new component.
             bool hasStatic = false;
             foreach (var c in s_Colliders)
@@ -598,6 +621,7 @@ namespace Unbound.Runtime
             DestroyBody(rb);
             s_StructureDirty = true;
             s_AttachmentDirty = true;
+            s_ContactTopologyVersion++;
         }
 
         internal static void Add(Collider c)
@@ -622,7 +646,13 @@ namespace Unbound.Runtime
             c.m_AddedMatrix = t.localToWorldMatrix;
             c.m_AddedVersion = t.m_Version;
             s_Colliders.Add(c);
+            if (c is WheelCollider wc)
+            {
+                s_Space.Wheels.Add(wc);
+                s_WheelTopologyVersion++;
+            }
             if (c is TerrainCollider) s_Space.TerrainColliderCount++;
+            s_ContactTopologyVersion++;
             if (c is CharacterController)
             {
                 s_StructureDirty = true;
@@ -658,8 +688,17 @@ namespace Unbound.Runtime
         static void RemoveCurrent(Collider c)
         {
             c.m_Registered = false;
-            if (s_Colliders.Remove(c) && c is TerrainCollider)
-                s_Space.TerrainColliderCount = Math.Max(0, s_Space.TerrainColliderCount - 1);
+            if (s_Colliders.Remove(c))
+            {
+                if (c is TerrainCollider)
+                    s_Space.TerrainColliderCount = Math.Max(0, s_Space.TerrainColliderCount - 1);
+                else if (c is WheelCollider wc)
+                {
+                    s_Space.Wheels.Remove(wc);
+                    s_WheelTopologyVersion++;
+                }
+            }
+            s_ContactTopologyVersion++;
             DestroyShape(c);
             if (c.m_StaticBody != 0)
             {
@@ -724,6 +763,8 @@ namespace Unbound.Runtime
                 space.StructureDirty = true;
                 space.AttachmentDirty = true;
             }
+            s_ContactTopologyVersion++;
+            s_WheelTopologyVersion++;
         }
 
         // ------------------------------------------------------------------ structure
@@ -748,6 +789,7 @@ namespace Unbound.Runtime
         static void FlushCurrent()
         {
             s_StructureDirty = false;
+            s_ContactTopologyVersion++;
             FlushArticulations();
             // Triangle meshes can simulate on a static or kinematic actor, but not a dynamic
             // one. Drop them before changing to dynamic and retry previously rejected meshes
@@ -1036,6 +1078,7 @@ namespace Unbound.Runtime
             }
             c.m_StaticActorDirty = false;
             var previousBody = c.m_AttachedBody;
+            var previousArt = c.m_AttachedArticulation;
             DestroyShape(c, keepShape: Compat.ColliderLifetimeMeasured && !(c is CharacterController));
             if (previousBody != null && !ReferenceEquals(previousBody, rb)) previousBody.m_MassDirty = true;
             ulong previousShape = c.m_Shape;
@@ -1055,6 +1098,8 @@ namespace Unbound.Runtime
                 MarkArticulationMassDirty(art);
             }
             c.m_AttachedArticulation = art;
+            if (!ReferenceEquals(previousBody, rb) || !ReferenceEquals(previousArt, art))
+                s_ContactTopologyVersion++;
             c.m_ShapeArticulationTree = art?.m_Tree;
             bool addedPose = c.m_UseAddedPose;
             c.m_UseAddedPose = false;
@@ -1306,12 +1351,14 @@ namespace Unbound.Runtime
             if (s_World == 0) return;
             Flush();
             Transform.SyncJobs();
+
             TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
 
             int batchCount = 0;
-            for (int i = 0; i < s_Rigidbodies.Count; i++)
+            var rigidbodies = CollectionsMarshal.AsSpan(s_Rigidbodies);
+            for (int i = 0; i < rigidbodies.Length; i++)
             {
-                var rb = s_Rigidbodies[i];
+                var rb = rigidbodies[i];
                 if (rb.m_Body == 0) continue;
                 var t = rb.m_GameObject.m_Transform;
                 // Every sync consumes the stamps so far, so an older animated write on a new
@@ -1369,18 +1416,27 @@ namespace Unbound.Runtime
             FlushSoaSyncBatch(batchCount);
 
             batchCount = 0;
+            bool checkLayers = s_Space.LastLayerSyncVersion != s_LayerVersion;
+            bool checkMaterials = s_Space.LastMaterialSyncVersion != s_MaterialVersion;
+            bool hasTerrains = s_Space.TerrainColliderCount > 0;
+            bool fastColliderCheck = !checkLayers && !checkMaterials && !hasTerrains;
+            long layerVerSnapshot = s_LayerVersion;
+            long matVerSnapshot = s_MaterialVersion;
             for (int i = 0; i < s_Colliders.Count; i++)
             {
                 var c = s_Colliders[i];
                 var go = c.m_GameObject;
-                if (go.m_Layer != c.m_Layer)
+                if (!fastColliderCheck)
                 {
-                    c.m_Layer = go.m_Layer;
-                    Refilter(c);
+                    if (checkLayers && go.m_Layer != c.m_Layer)
+                    {
+                        c.m_Layer = go.m_Layer;
+                        Refilter(c);
+                    }
+                    if (checkMaterials && c.m_UsedMaterial != null && c.m_UsedMaterial.m_ChangeVersion != c.m_MaterialVersion)
+                        UpdateMaterial(c);
+                    if (hasTerrains && c is TerrainCollider terrain) terrain.UpdateTreeMaterial();
                 }
-                if (c.m_UsedMaterial != null && c.m_UsedMaterial.m_ChangeVersion != c.m_MaterialVersion)
-                    UpdateMaterial(c);
-                if (s_Space.TerrainColliderCount > 0 && c is TerrainCollider terrain) terrain.UpdateTreeMaterial();
                 var t = go.m_Transform;
                 var h = t.m_Header;
                 int ver = h != null ? h->Versions[t.m_Slot] : t.m_Version;
@@ -1473,6 +1529,8 @@ namespace Unbound.Runtime
                 if (rb.m_MassDirty) rb.ApplyMass();
             }
             UpdateArticulationMass();
+            s_Space.LastLayerSyncVersion = layerVerSnapshot;
+            s_Space.LastMaterialSyncVersion = matVerSnapshot;
         }
 
         /// <summary>Before a query: structural changes always apply, transform changes when
@@ -1743,8 +1801,13 @@ namespace Unbound.Runtime
 
         static void UpdateContactRequests()
         {
-            ulong stamp = ++s_ContactRequestStamp;
             bool selective = s_Space.SelectiveContactReports;
+            long topoVer = s_ContactTopologyVersion;
+            if (s_Space.LastContactScanVersion == topoVer && s_Space.LastSelectiveContactReports == selective)
+                return;
+            s_Space.LastContactScanVersion = topoVer;
+            s_Space.LastSelectiveContactReports = selective;
+            ulong stamp = ++s_ContactRequestStamp;
             var colliders = s_Colliders;
             int count = colliders.Count;
             for (int i = 0; i < count; i++)

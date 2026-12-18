@@ -184,6 +184,7 @@ namespace Unbound.Runtime
                 body.m_Space = s_Space;
                 body.m_LinkOrder = ++s_NextArticulationOrder;
                 s_Space.Articulations.Add(body);
+                NotifyContactTopologyChanged();
                 body.Changed();
                 MarkSubtreeNonConvexCollidersDirty(body.m_GameObject.m_Transform, requireShape: false);
             }
@@ -195,6 +196,7 @@ namespace Unbound.Runtime
             if (space == null) return;
             CompleteQueryJobs();
             space.Articulations.Remove(body);
+            NotifyContactTopologyChanged();
             body.m_Space = null;
             // The source tree still owns its native handles until its shapes have been retired.
             // The component can register in another space before the source flush runs.

@@ -28,6 +28,7 @@ namespace Unbound.Runtime
             internal ulong Native;
             internal ulong Body;
             internal WheelCollider[] Wheels = Array.Empty<WheelCollider>();
+            internal long WheelsVersion = -1;
             internal float Threshold = 5f;
             internal int Below = 5, Above = 1;
             // The mass and center of mass the sprung masses were shared for.
@@ -187,16 +188,19 @@ namespace Unbound.Runtime
         internal static void Update(float dt)
         {
             s_Bodies.Clear();
-            var colliders = W.Colliders;
-            for (int i = 0; i < colliders.Count; i++)
+            var wheels = W.WheelColliders;
+            int count = wheels.Count;
+            if (count == 0) return;
+            for (int i = 0; i < count; i++)
             {
-                if (!(colliders[i] is WheelCollider w)) continue;
+                var w = wheels[i];
                 var rb = W.FindRigidbody(w);
                 if (rb == null || rb.m_Body == 0 || s_Bodies.Contains(rb)) continue;
                 s_Bodies.Add(rb);
             }
-            foreach (var rb in s_Bodies)
+            for (int i = 0; i < s_Bodies.Count; i++)
             {
+                var rb = s_Bodies[i];
                 try { Prepare(rb); }
                 catch (Exception e) { Debug.LogException(e, rb); }
             }
@@ -205,9 +209,21 @@ namespace Unbound.Runtime
         static unsafe void Prepare(Rigidbody rb)
         {
             var v = VehicleOf(rb);
-            var wheels = WheelsOf(rb);
-            bool same = v.Native != 0 && v.Body == rb.m_Body && wheels.Length == v.Wheels.Length;
-            for (int i = 0; same && i < wheels.Length; i++) same = ReferenceEquals(wheels[i], v.Wheels[i]);
+            long wheelVer = W.WheelTopologyVersion;
+            WheelCollider[] wheels;
+            bool same;
+            if (v.Native != 0 && v.Body == rb.m_Body && v.WheelsVersion == wheelVer)
+            {
+                wheels = v.Wheels;
+                same = true;
+            }
+            else
+            {
+                wheels = WheelsOf(rb);
+                same = v.Native != 0 && v.Body == rb.m_Body && wheels.Length == v.Wheels.Length;
+                for (int i = 0; same && i < wheels.Length; i++) same = ReferenceEquals(wheels[i], v.Wheels[i]);
+                v.WheelsVersion = wheelVer;
+            }
             if (!same)
             {
                 // A new vehicle (Unity rebuilds it when its wheels change; a body that went took its
@@ -328,6 +344,7 @@ namespace Unbound.Runtime
                 v.Native = 0;
                 v.Body = 0;
                 v.Wheels = Array.Empty<WheelCollider>();
+                v.WheelsVersion = -1;
             }
             s_Vehicles.Clear();
         }

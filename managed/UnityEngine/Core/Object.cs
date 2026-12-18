@@ -667,6 +667,8 @@ namespace UnityEngine
         {
             if (m_Destroyed) return;
             m_Destroyed = true;
+            if (this is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+            else if (this is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
             if (this is Transform tr)
             {
                 tr.ClearPendingDirty();
