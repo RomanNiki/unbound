@@ -920,24 +920,42 @@ fn is_builtin_rp_cginclude_without_sprite_color(inc: &str) -> bool {
 }
 
 fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    use crate::preprocess::{
+        is_absolute_include_path, lexical_normalize, normalize_contained_relative,
+    };
     let rel = inc.replace('\\', "/");
+    if rel.is_empty() || is_absolute_include_path(&rel) {
+        return None;
+    }
     if let Some(dir) = cur_file.parent()
         && !dir.as_os_str().is_empty()
     {
-        let candidate = dir.join(&rel);
-        if candidate.is_file() {
+        let norm_dir = lexical_normalize(dir);
+        let candidate = lexical_normalize(&norm_dir.join(&rel));
+        let enclosing = roots.iter().find_map(|root| {
+            let norm_root = lexical_normalize(root);
+            if norm_dir.starts_with(&norm_root) {
+                return Some(
+                    norm_root
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(norm_root),
+                );
+            }
+            None
+        });
+        if enclosing.is_none_or(|bound| candidate.starts_with(&bound)) && candidate.is_file() {
             return Some(candidate);
         }
     }
+    let contained = normalize_contained_relative(&rel)?;
     for root in roots {
-        let candidate = root.join(&rel);
+        let candidate = root.join(&contained);
         if candidate.is_file() {
             return Some(candidate);
         }
-        if let Some(root_name) = root.file_name().and_then(|s| s.to_str())
-            && let Some(stripped) = rel
-                .strip_prefix(root_name)
-                .and_then(|rest| rest.strip_prefix('/'))
+        if let Some(root_name) = root.file_name()
+            && let Ok(stripped) = contained.strip_prefix(root_name)
         {
             let candidate = root.join(stripped);
             if candidate.is_file() {
@@ -945,7 +963,7 @@ fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Op
             }
         }
         if let Some(parent) = root.parent() {
-            let candidate = parent.join(&rel);
+            let candidate = parent.join(&contained);
             if candidate.is_file() {
                 return Some(candidate);
             }

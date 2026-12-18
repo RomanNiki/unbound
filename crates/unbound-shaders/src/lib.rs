@@ -67,7 +67,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 103;
+pub const FORMAT_VERSION: u32 = 104;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -133,7 +133,7 @@ impl Program {
 /// Where `#include`s are found.
 #[derive(Debug, Clone, Default)]
 pub struct Includes {
-    /// The project root (`Assets/...` includes).
+    /// The project root (`Assets/...`, `Modules/...`, and other project-root-relative includes).
     pub project: PathBuf,
     /// Packages by name (`Packages/<name>/...` includes).
     pub packages: Vec<(String, PathBuf)>,

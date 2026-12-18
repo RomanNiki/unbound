@@ -335,7 +335,7 @@ pub fn precompile_project_shaders(
     if cg_includes.is_dir() {
         include_roots.push(cg_includes.clone());
     }
-    hash_shader_includes(&mut cache_hasher, &include_roots);
+    hash_shader_includes(&mut cache_hasher, &include_roots, Some(&project.root));
 
     for name in &closed_shaders {
         let Some(path) = index.path_of(name).cloned() else {
@@ -1436,10 +1436,49 @@ fn expand_shader_closure(
     closed
 }
 
+fn is_shader_include_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("hlsl")
+            || e.eq_ignore_ascii_case("cginc")
+            || e.eq_ignore_ascii_case("glslinc")
+            || e.eq_ignore_ascii_case("hlslinc")
+    })
+}
+
+/// Top-level Unity project directories that either are already walked via `roots` (`Assets`,
+/// `Packages`) or hold build/editor/VCS artifacts rather than project-root-relative shader
+/// includes (such as `Modules/...`).
+fn skip_project_root_include_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.starts_with('.')
+            || matches!(
+                s,
+                "Assets"
+                    | "Packages"
+                    | "Library"
+                    | "Temp"
+                    | "Obj"
+                    | "Logs"
+                    | "Build"
+                    | "Builds"
+                    | "UserSettings"
+                    | "ProjectSettings"
+                    | "MemoryCaptures"
+                    | "Recordings"
+                    | "node_modules"
+            )
+    })
+}
+
 /// Hashes all shader include files (`.hlsl`, `.cginc`, `.glslinc`, `.hlslinc`) under `roots`
+/// (and any project-root-relative include files outside `Assets`/`Packages`, such as `Modules/...`)
 /// in deterministic path order so editing any project/package/built-in include invalidates the
 /// cached precompiled bundle.
-fn hash_shader_includes(hasher: &mut blake3::Hasher, roots: &[PathBuf]) {
+fn hash_shader_includes(
+    hasher: &mut blake3::Hasher,
+    roots: &[PathBuf],
+    project_root: Option<&Path>,
+) {
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (root_idx, root) in roots.iter().enumerate() {
         if !root.is_dir() {
@@ -1454,18 +1493,42 @@ fn hash_shader_includes(hasher: &mut blake3::Hasher, roots: &[PathBuf]) {
                 continue;
             }
             let path = entry.path();
-            let is_include = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                e.eq_ignore_ascii_case("hlsl")
-                    || e.eq_ignore_ascii_case("cginc")
-                    || e.eq_ignore_ascii_case("glslinc")
-                    || e.eq_ignore_ascii_case("hlslinc")
-            });
-            if !is_include {
+            if !is_shader_include_file(path) {
                 continue;
             }
             let rel = path.strip_prefix(root).unwrap_or(path);
             files.insert(
                 format!("{root_idx}:{}", rel.to_string_lossy()),
+                path.to_path_buf(),
+            );
+        }
+    }
+    if let Some(proj) = project_root
+        && proj.is_dir()
+    {
+        for entry in WalkDir::new(proj)
+            .into_iter()
+            .filter_entry(|e| {
+                if unbound_project::is_unbound_dir(e.path()) {
+                    return false;
+                }
+                if e.depth() == 1 && e.file_type().is_dir() {
+                    return !skip_project_root_include_dir(e.file_name());
+                }
+                true
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !is_shader_include_file(path) {
+                continue;
+            }
+            let rel = path.strip_prefix(proj).unwrap_or(path);
+            files.insert(
+                format!("project-root:{}", rel.to_string_lossy()),
                 path.to_path_buf(),
             );
         }
@@ -2071,11 +2134,23 @@ mod tests {
         let inc = assets.join("Common.hlsl");
         fs::write(&inc, "float foo() { return 1.0; }\n").unwrap();
         let mut h1 = blake3::Hasher::new();
-        hash_shader_includes(&mut h1, &[assets.clone()]);
+        hash_shader_includes(&mut h1, &[assets.clone()], Some(&tmp));
         fs::write(&inc, "float foo() { return 2.0; }\n").unwrap();
         let mut h2 = blake3::Hasher::new();
-        hash_shader_includes(&mut h2, &[assets.clone()]);
+        hash_shader_includes(&mut h2, &[assets.clone()], Some(&tmp));
         assert_ne!(h1.finalize(), h2.finalize());
+
+        // 4. Editing a project-root-relative include under `Modules/` also invalidates the hash.
+        let mod_inc = tmp.join("Modules/Sub/Common.cginc");
+        fs::create_dir_all(mod_inc.parent().unwrap()).unwrap();
+        fs::write(&mod_inc, "#define MOD_A 1\n").unwrap();
+        let mut h3 = blake3::Hasher::new();
+        hash_shader_includes(&mut h3, &[assets.clone()], Some(&tmp));
+        assert_ne!(h2.finalize(), h3.finalize());
+        fs::write(&mod_inc, "#define MOD_A 2\n").unwrap();
+        let mut h4 = blake3::Hasher::new();
+        hash_shader_includes(&mut h4, &[assets.clone()], Some(&tmp));
+        assert_ne!(h3.finalize(), h4.finalize());
 
         let _ = fs::remove_dir_all(&tmp);
     }

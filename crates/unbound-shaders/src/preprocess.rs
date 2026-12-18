@@ -422,6 +422,73 @@ impl ParsedInclude {
     }
 }
 
+/// Rejects absolute paths (POSIX leading `/` or Windows drive-letter prefixes such as `C:/...`).
+pub(crate) fn is_absolute_include_path(name: &str) -> bool {
+    if name.starts_with('/') || Path::new(name).is_absolute() {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Lexically normalizes a path (collapsing `.` and resolving `..` against preceding normal
+/// components) without touching the filesystem.
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a relative `#include` path (with `/` separators) and ensures it never escapes its
+/// base directory via leading `..` components. Returns `None` if empty, absolute, or escaping.
+pub(crate) fn normalize_contained_relative(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || is_absolute_include_path(name) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in name.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for part in parts {
+        rel.push(part);
+    }
+    Some(rel)
+}
+
 /// Finds an included file: `(including file's directory, name)` → its path and text.
 pub type Resolve<'a> = dyn Fn(Option<&Path>, &str) -> Option<(PathBuf, String)> + 'a;
 

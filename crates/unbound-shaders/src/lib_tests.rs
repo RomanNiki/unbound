@@ -5619,3 +5619,249 @@ fn sampler1d_compiles_as_2d_at_v_half_and_explicit_texture1d_fails_loudly() {
         .expect("_DiffuseRampTex must be reflected in multi-stage OpenGL shader");
     assert_eq!(gl_compiled.texture_dims[gl_idx], TextureDim::D2);
 }
+
+#[test]
+fn project_root_relative_includes_precedence_containment_and_cache_invalidation() {
+    let base = std::env::temp_dir().join(format!(
+        "unbound-root-include-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let project = base.join("proj");
+    let main_dir = project.join("Assets/Main");
+    let sub_dir = project.join("Assets/Sub");
+    let mod_dir = project.join("Modules/Sub");
+    let ext_pkg = base.join("ext_pkg");
+    let cg_dir = base.join("cg_includes");
+    let cache_dir = base.join("cache");
+    for d in [&main_dir, &sub_dir, &mod_dir, &ext_pkg, &cg_dir, &cache_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Sibling project-root folder `Modules/Sub/Inc.cginc`
+    let mod_inc = mod_dir.join("Inc.cginc");
+    std::fs::write(&mod_inc, "float4 _FromModulesA;\n#define MOD_COLOR _FromModulesA\n").unwrap();
+
+    // Outside project root (must never be reachable via `..` traversal)
+    let outside_inc = base.join("Outside.cginc");
+    std::fs::write(&outside_inc, "float4 _Escaped;\n").unwrap();
+
+    // Precedence fixtures matching Unity 6000.0.71f1:
+    // 1. Including file dir > shader file dir > project root
+    std::fs::write(project.join("Same.cginc"), "float4 _SameRoot;\n#define SAME_VAL _SameRoot\n")
+        .unwrap();
+    std::fs::write(
+        main_dir.join("Same.cginc"),
+        "float4 _SameShader;\n#define SAME_VAL _SameShader\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sub_dir.join("Same.cginc"),
+        "float4 _SameIncluding;\n#define SAME_VAL _SameIncluding\n",
+    )
+    .unwrap();
+    std::fs::write(sub_dir.join("IncludeSame.cginc"), "#include \"Same.cginc\"\n").unwrap();
+
+    // 2. Shader file dir > project root when absent in including file dir
+    std::fs::write(
+        project.join("RootVsShader.cginc"),
+        "float4 _RvsRoot;\n#define RVS_VAL _RvsRoot\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main_dir.join("RootVsShader.cginc"),
+        "float4 _RvsShader;\n#define RVS_VAL _RvsShader\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sub_dir.join("IncludeRvs.cginc"),
+        "#include \"RootVsShader.cginc\"\n",
+    )
+    .unwrap();
+
+    // 3. Packages/ package root takes precedence over project-root fallback of same path,
+    //    while shader-local dir takes precedence over Packages/ (matches Unity 6000.0.71f1).
+    let pkg_inc = ext_pkg.join("PkgInc.cginc");
+    std::fs::write(&pkg_inc, "float4 _FromPkg;\n#define PKG_VAL _FromPkg\n").unwrap();
+    let proj_pkg_fallback = project.join("Packages/com.test.pkg/PkgInc.cginc");
+    std::fs::create_dir_all(proj_pkg_fallback.parent().unwrap()).unwrap();
+    std::fs::write(
+        &proj_pkg_fallback,
+        "float4 _FromProjPkg;\n#define PKG_VAL _FromProjPkg\n",
+    )
+    .unwrap();
+
+    // 4. Project root takes precedence over CGIncludes
+    std::fs::write(
+        project.join("RootVsCg.cginc"),
+        "float4 _RootCg;\n#define RCG_VAL _RootCg\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("RootVsCg.cginc"),
+        "float4 _BuiltinCg;\n#define RCG_VAL _BuiltinCg\n",
+    )
+    .unwrap();
+
+    let make_settings = || Settings {
+        includes: Includes {
+            project: project.clone(),
+            packages: vec![("com.test.pkg".into(), ext_pkg.clone())],
+            cg_includes: Some(cg_dir.clone()),
+        },
+        unity_version: 6000071,
+        cache_dir: Some(cache_dir.clone()),
+        ..Settings::default()
+    };
+
+    let shader_program = |name: &str, body: &str| Program {
+        file: main_dir.join(name),
+        source: format!(
+            "#pragma vertex vert\n#pragma fragment frag\n{body}\n\
+             float4 vert(float4 p : POSITION) : SV_Position {{ return p; }}\n"
+        ),
+        cg: false,
+        light_mode: None,
+    };
+
+    // A. Resolve `Modules/Sub/Inc.cginc` (and normalized `Assets/../Modules/Sub/Inc.cginc` and backslashes)
+    let mod_prog = shader_program(
+        "Mod.shader",
+        r#"
+#include "Modules/Sub/Inc.cginc"
+float4 frag() : SV_Target { return MOD_COLOR; }
+"#,
+    );
+    let mut c1 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled1 = c1.compile(&mod_prog, &[], true).unwrap();
+    assert!(c1.preprocess_runs() > 0);
+    assert!(compiled1.uniforms.iter().any(|u| u.name == "_FromModulesA"));
+
+    // Warm cache hit skips preprocessing
+    let mut c2 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled2 = c2.compile(&mod_prog, &[], true).unwrap();
+    assert_eq!(c2.preprocess_runs(), 0);
+    assert_eq!(*compiled1, *compiled2);
+
+    // Editing `Modules/Sub/Inc.cginc` invalidates pre-preprocess cache cleanly
+    std::fs::write(
+        &mod_inc,
+        "float4 _FromModulesB;\n#define MOD_COLOR _FromModulesB\n",
+    )
+    .unwrap();
+    let mut c3 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled3 = c3.compile(&mod_prog, &[], true).unwrap();
+    assert!(
+        c3.preprocess_runs() > 0,
+        "editing project-root include must invalidate pre-preprocess cache"
+    );
+    assert!(compiled3.uniforms.iter().any(|u| u.name == "_FromModulesB"));
+    assert!(!compiled3.uniforms.iter().any(|u| u.name == "_FromModulesA"));
+
+    // Normalized `Assets/../Modules/Sub/Inc.cginc` and Windows backslashes resolve identically
+    let norm_prog = shader_program(
+        "ModNorm.shader",
+        r#"
+#include "Assets/../Modules\Sub\Inc.cginc"
+float4 frag() : SV_Target { return MOD_COLOR; }
+"#,
+    );
+    let compiled_norm = c3.compile(&norm_prog, &[], true).unwrap();
+    assert!(
+        compiled_norm
+            .uniforms
+            .iter()
+            .any(|u| u.name == "_FromModulesB")
+    );
+
+    // Control: adding a file of the same relative path in the shader's local dir takes precedence
+    // and invalidates the cache.
+    let local_shadow = main_dir.join("Modules/Sub/Inc.cginc");
+    std::fs::create_dir_all(local_shadow.parent().unwrap()).unwrap();
+    std::fs::write(
+        &local_shadow,
+        "float4 _FromLocalShadow;\n#define MOD_COLOR _FromLocalShadow\n",
+    )
+    .unwrap();
+    let mut c4 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled4 = c4.compile(&mod_prog, &[], true).unwrap();
+    assert!(
+        c4.preprocess_runs() > 0,
+        "local shadowing include must invalidate pre-preprocess cache"
+    );
+    assert!(
+        compiled4
+            .uniforms
+            .iter()
+            .any(|u| u.name == "_FromLocalShadow")
+    );
+    std::fs::remove_file(&local_shadow).unwrap();
+
+    // B. Verify full precedence order (including dir > shader dir > Packages > project root > CGIncludes)
+    let prec_prog = shader_program(
+        "Precedence.shader",
+        r#"
+#include "../Sub/IncludeSame.cginc"
+#include "../Sub/IncludeRvs.cginc"
+#include "Packages/com.test.pkg/PkgInc.cginc"
+#include "RootVsCg.cginc"
+float4 frag() : SV_Target { return SAME_VAL + RVS_VAL + PKG_VAL + RCG_VAL; }
+"#,
+    );
+    let mut c5 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled_prec = c5.compile(&prec_prog, &[], true).unwrap();
+    let names: Vec<&str> = compiled_prec
+        .uniforms
+        .iter()
+        .map(|u| u.name.as_str())
+        .collect();
+    assert!(names.contains(&"_SameIncluding"), "{names:?}");
+    assert!(names.contains(&"_RvsShader"), "{names:?}");
+    assert!(names.contains(&"_FromPkg"), "{names:?}");
+    assert!(names.contains(&"_RootCg"), "{names:?}");
+
+    // Control: local shader dir shadows `Packages/com.test.pkg/PkgInc.cginc` (matches Unity 6000.0.71f1)
+    let local_pkg_shadow = main_dir.join("Packages/com.test.pkg/PkgInc.cginc");
+    std::fs::create_dir_all(local_pkg_shadow.parent().unwrap()).unwrap();
+    std::fs::write(
+        &local_pkg_shadow,
+        "float4 _FromLocalPkgShadow;\n#define PKG_VAL _FromLocalPkgShadow\n",
+    )
+    .unwrap();
+    let mut c6 = ShaderCompiler::new(make_settings()).unwrap();
+    let compiled_local_pkg = c6.compile(&prec_prog, &[], true).unwrap();
+    assert!(
+        compiled_local_pkg
+            .uniforms
+            .iter()
+            .any(|u| u.name == "_FromLocalPkgShadow")
+    );
+
+    // C. Containment: escaping project root via `..` or absolute paths is rejected cleanly
+    for bad in [
+        "../Outside.cginc",
+        "../../../Outside.cginc",
+        "Assets/../../Outside.cginc",
+        "Packages/com.test.pkg/../../../Outside.cginc",
+        "/etc/hosts",
+    ] {
+        let bad_prog = shader_program(
+            "Escape.shader",
+            &format!("#include \"{bad}\"\nfloat4 frag() : SV_Target {{ return float4(1,0,0,1); }}"),
+        );
+        let err = c6
+            .compile(&bad_prog, &[], true)
+            .expect_err(&format!("include {bad:?} must not escape project root"));
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("cannot find include file"),
+            "unexpected error for {bad:?}: {err_msg}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+

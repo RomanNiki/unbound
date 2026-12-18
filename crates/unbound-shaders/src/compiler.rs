@@ -3371,8 +3371,59 @@ fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
     }
 }
 
-/// Unity's include lookup: `Assets/...` and `Packages/<name>/...` from the project, then the
-/// including file's directory, the `.shader` file's, then the release's CGIncludes.
+/// Joins `name` onto a local directory (`dir` or `root`), lexically normalizing `..` and keeping
+/// the resolved path inside whichever known root (`includes.project`, a package root, or
+/// `includes.cg_includes`) encloses `base`.
+fn join_relative_checked(base: &Path, name: &str, includes: &Includes) -> Option<PathBuf> {
+    use preprocess::{is_absolute_include_path, lexical_normalize};
+    if name.is_empty() || is_absolute_include_path(name) {
+        return None;
+    }
+    let norm_base = lexical_normalize(base);
+    let candidate = lexical_normalize(&norm_base.join(name));
+
+    // Keep relative `..` traversal within the project root when `base` lies inside the project
+    // (allowing e.g. `Assets/Sub/A.shader` or an embedded `Packages/...` file to reach
+    // `Modules/...`), otherwise within whichever external package root or CGIncludes encloses it.
+    let mut enclosing: Option<PathBuf> = None;
+    if !includes.project.as_os_str().is_empty() {
+        let norm_project = lexical_normalize(&includes.project);
+        if norm_base.starts_with(&norm_project) {
+            enclosing = Some(norm_project);
+        }
+    }
+    if enclosing.is_none() {
+        for (_, pkg_root) in &includes.packages {
+            if pkg_root.as_os_str().is_empty() {
+                continue;
+            }
+            let norm_root = lexical_normalize(pkg_root);
+            if norm_base.starts_with(&norm_root) {
+                enclosing = Some(norm_root);
+                break;
+            }
+        }
+    }
+    if enclosing.is_none()
+        && let Some(cg) = &includes.cg_includes
+        && !cg.as_os_str().is_empty()
+    {
+        let norm_cg = lexical_normalize(cg);
+        if norm_base.starts_with(&norm_cg) {
+            enclosing = Some(norm_cg);
+        }
+    }
+    if let Some(enclosing_root) = enclosing
+        && !candidate.starts_with(&enclosing_root)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Unity's include lookup (matches Unity 6000.0.71f1): relative to the including file's directory,
+/// the `.shader` file's directory, `Packages/<name>/...` package roots, the project root
+/// (`Assets/...`, `Modules/...`, and other root-relative paths), then the release's CGIncludes.
 fn resolve_include_parsed(
     includes: &Includes,
     cache: &precache::IncludeCache,
@@ -3381,6 +3432,7 @@ fn resolve_include_parsed(
     name: &str,
     mut deps: Option<&mut precache::DepRecorder>,
 ) -> Option<(PathBuf, Arc<preprocess::ParsedInclude>)> {
+    use preprocess::{is_absolute_include_path, lexical_normalize, normalize_contained_relative};
     let normalized;
     let name = if name.contains('\\') {
         normalized = name.replace('\\', "/");
@@ -3388,24 +3440,44 @@ fn resolve_include_parsed(
     } else {
         name
     };
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
-    if name.starts_with("Assets/") {
-        candidates.push(includes.project.join(name));
+    if name.is_empty() || is_absolute_include_path(name) {
+        return None;
     }
-    if let Some(rest) = name.strip_prefix("Packages/") {
-        let (package, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if let Some((_, root)) = includes.packages.iter().find(|(n, _)| n == package) {
-            candidates.push(root.join(path));
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
         }
+    };
+    if let Some(dir) = dir
+        && let Some(p) = join_relative_checked(dir, name, includes)
+    {
+        push_unique(p);
     }
-    if let Some(dir) = dir {
-        candidates.push(dir.join(name));
+    if let Some(root) = root
+        && let Some(p) = join_relative_checked(root, name, includes)
+    {
+        push_unique(p);
     }
-    if let Some(root) = root {
-        candidates.push(root.join(name));
-    }
-    if let Some(cg) = &includes.cg_includes {
-        candidates.push(cg.join(name));
+    if let Some(rel) = normalize_contained_relative(name) {
+        if let Ok(rest) = rel.strip_prefix("Packages") {
+            let mut comps = rest.components();
+            if let Some(std::path::Component::Normal(pkg_os)) = comps.next()
+                && let Some(package) = pkg_os.to_str()
+                && let Some((_, pkg_root)) = includes.packages.iter().find(|(n, _)| n == package)
+            {
+                let sub: PathBuf = comps.collect();
+                if !sub.as_os_str().is_empty() {
+                    push_unique(lexical_normalize(pkg_root).join(sub));
+                }
+            }
+        }
+        if !includes.project.as_os_str().is_empty() {
+            push_unique(lexical_normalize(&includes.project).join(&rel));
+        }
+        if let Some(cg) = &includes.cg_includes {
+            push_unique(lexical_normalize(cg).join(&rel));
+        }
     }
     for p in candidates {
         match cache.get(&p) {
