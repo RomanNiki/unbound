@@ -188,7 +188,17 @@ namespace UnityEditor
                 string guid = File.Exists(metaPath) ? ReadGuidFromMetaFile(metaPath) : null;
                 if (string.IsNullOrEmpty(guid))
                 {
-                    guid = Guid.NewGuid().ToString("N");
+                    if (s_DeletedGuidByPath.TryGetValue(path, out var deletedGuid)
+                        && !string.IsNullOrEmpty(deletedGuid)
+                        && (s_ByGuid == null || !s_ByGuid.TryGetValue(deletedGuid, out var owner)
+                            || string.Equals(owner.Path, path, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        guid = deletedGuid;
+                    }
+                    else
+                    {
+                        guid = Guid.NewGuid().ToString("N");
+                    }
                     newMeta = true;
                     try
                     {

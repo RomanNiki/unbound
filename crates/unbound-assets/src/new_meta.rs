@@ -593,6 +593,24 @@ fn write_with(
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
 ) -> anyhow::Result<Option<Guid>> {
+    write_with_guid(
+        asset,
+        context,
+        special_default,
+        project,
+        skip_builtin,
+        &mut |_| new_guid(),
+    )
+}
+
+fn write_with_guid(
+    asset: &Path,
+    context: &MetaContext,
+    special_default: bool,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+    guid_for: &mut dyn FnMut(&Path) -> Guid,
+) -> anyhow::Result<Option<Guid>> {
     let meta = meta_path(asset);
     if meta.exists() {
         return Ok(None);
@@ -615,7 +633,7 @@ fn write_with(
                 .unwrap_or_else(|| "extensionless".into())
         )
     })?;
-    let guid = new_guid();
+    let guid = guid_for(asset);
     std::fs::write(&meta, text(importer, guid, asset, context))?;
     Ok(Some(guid))
 }
@@ -781,24 +799,41 @@ pub fn import_new_with(
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
 ) -> Imported {
-    let missing = collect_missing_metas(root, &hidden);
-    write_missing_metas(missing, context, project, skip_builtin)
+    import_new_with_guids(root, context, hidden, project, skip_builtin, &mut |_| {
+        new_guid()
+    })
 }
 
-fn write_missing_metas(
+/// [`import_new_with`] with a caller-supplied GUID selector (`guid_for`) for each asset path
+/// receiving a newly created `.meta`.
+pub fn import_new_with_guids(
+    root: &Path,
+    context: &MetaContext,
+    hidden: impl Fn(&str) -> bool + Sync,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+    guid_for: &mut dyn FnMut(&Path) -> Guid,
+) -> Imported {
+    let missing = collect_missing_metas(root, &hidden);
+    write_missing_metas_with_guids(missing, context, project, skip_builtin, guid_for)
+}
+
+fn write_missing_metas_with_guids(
     missing: Vec<MissingMeta>,
     context: &MetaContext,
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
+    guid_for: &mut dyn FnMut(&Path) -> Guid,
 ) -> Imported {
     let mut imported = Imported::default();
     for item in missing {
-        match write_with(
+        match write_with_guid(
             &item.path,
             context,
             item.special_default,
             project,
             skip_builtin,
+            guid_for,
         ) {
             Ok(Some(_)) => imported.written.push(meta_path(&item.path)),
             Ok(None) => {}
@@ -828,6 +863,21 @@ pub fn import_roots_with<P: AsRef<Path>>(
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
 ) -> Imported {
+    import_roots_with_guids(roots, context, hidden, project, skip_builtin, &mut |_| {
+        new_guid()
+    })
+}
+
+/// [`import_roots_with`] with a caller-supplied GUID selector (`guid_for`) for each asset path
+/// receiving a newly created `.meta`.
+pub fn import_roots_with_guids<P: AsRef<Path>>(
+    roots: &[P],
+    context: &MetaContext,
+    hidden: impl Fn(&str) -> bool + Copy + Sync,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+    guid_for: &mut dyn FnMut(&Path) -> Guid,
+) -> Imported {
     let existing_roots: Vec<&Path> = roots
         .iter()
         .map(AsRef::as_ref)
@@ -839,7 +889,8 @@ pub fn import_roots_with<P: AsRef<Path>>(
         .collect();
     let mut imported = Imported::default();
     for missing in per_root {
-        let found = write_missing_metas(missing, context, project, skip_builtin);
+        let found =
+            write_missing_metas_with_guids(missing, context, project, skip_builtin, guid_for);
         imported.written.extend(found.written);
         imported.unsupported.extend(found.unsupported);
     }
