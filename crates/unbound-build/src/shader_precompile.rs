@@ -1928,6 +1928,14 @@ fn project_uses_linear_color_space(project: &Project) -> bool {
     true
 }
 
+pub fn detect_active_pipeline_for_project(project: &Project) -> String {
+    let has_urp = project
+        .packages
+        .iter()
+        .any(|p| p.name == "com.unity.render-pipelines.universal");
+    detect_active_pipeline(project, has_urp)
+}
+
 fn detect_active_pipeline(project: &Project, has_urp: bool) -> String {
     detect_active_pipeline_in_root(&project.root, has_urp)
 }

@@ -304,11 +304,16 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
     };
     let mut roots = project_roots;
     roots.extend(builtin_roots);
-    let index = unbound_shaders::shaderlab::ShaderIndex::scan_with(
+    let mut index = unbound_shaders::shaderlab::ShaderIndex::scan_with(
         &roots,
         rules,
         Some(unbound_project::is_unbound_dir),
     );
+    let active_pipeline =
+        unbound_build::shader_precompile::detect_active_pipeline_for_project(&project);
+    if !active_pipeline.is_empty() {
+        index.set_pipeline(&active_pipeline);
+    }
     let mut resolver = unbound_shaders::materials::Resolver::new(index);
     let mut compiler = unbound_shaders::ShaderCompiler::new(settings)?;
     let (mut good, mut bad) = (0, 0);
@@ -321,12 +326,13 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
         if resolved.shader != *name {
             println!("fallback  {name}: draws as `{}`", resolved.shader);
         }
-        if resolved.passes.is_empty() {
+        // The variant a material without keywords draws, per pass.
+        let selected_passes = select_cli_passes(&resolved, &active_pipeline);
+        if selected_passes.is_empty() {
             println!("nothing   {name}: no pass draws in forward rendering");
             continue;
         }
-        // The variant a material without keywords draws, per pass.
-        let (summary, failures) = compile_resolved_passes(&mut compiler, &resolved);
+        let (summary, failures) = compile_resolved_passes(&mut compiler, &selected_passes);
         if failures.is_empty() {
             good += 1;
             println!("compiled  {name} ({})", summary.join("; "));
@@ -343,15 +349,50 @@ pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
     Ok(())
 }
 
-/// Compiles each forward pass of `resolved` for `unbound shaders`, skipping `GrabPass` entries
+/// Selects the forward-rendering passes to validate in `unbound shaders`.
+/// Built-in RP projects use `resolved.passes`; URP projects also include
+/// `UniversalForward`, `UniversalForwardOnly`, `Universal2D`, and `SRPDefaultUnlit` passes.
+fn select_cli_passes<'a>(
+    resolved: &'a unbound_shaders::materials::ResolvedMaterial,
+    active_pipeline: &str,
+) -> Vec<&'a unbound_shaders::materials::ResolvedPass> {
+    if active_pipeline != "UniversalPipeline" {
+        return resolved.passes.iter().collect();
+    }
+    let mut out = Vec::new();
+    for (info, pass) in resolved.lab.passes.iter().zip(&resolved.all) {
+        let Ok(rp) = pass else { continue };
+        let mode = info
+            .states
+            .tags
+            .get("LightMode")
+            .map(String::as_str)
+            .unwrap_or("");
+        let is_urp_draw = mode.is_empty()
+            || mode.eq_ignore_ascii_case("UniversalForward")
+            || mode.eq_ignore_ascii_case("UniversalForwardOnly")
+            || mode.eq_ignore_ascii_case("Universal2D")
+            || mode.eq_ignore_ascii_case("SRPDefaultUnlit")
+            || mode.eq_ignore_ascii_case("ForwardBase");
+        if is_urp_draw {
+            out.push(rp);
+        }
+    }
+    if out.is_empty() {
+        out.extend(resolved.passes.iter());
+    }
+    out
+}
+
+/// Compiles each selected pass for `unbound shaders`, skipping `GrabPass` entries
 /// (which copy the framebuffer rather than running a shader program).
 fn compile_resolved_passes(
     compiler: &mut unbound_shaders::ShaderCompiler,
-    resolved: &unbound_shaders::materials::ResolvedMaterial,
+    passes: &[&unbound_shaders::materials::ResolvedPass],
 ) -> (Vec<String>, Vec<String>) {
     let mut summary = Vec::new();
     let mut failures = Vec::new();
-    for (i, pass) in resolved.passes.iter().enumerate() {
+    for (i, pass) in passes.iter().enumerate() {
         if let Some(grab) = &pass.grab {
             summary.push(format!("grab {grab}"));
             continue;
@@ -2972,10 +3013,78 @@ mod stub_generation_tests {
         assert_eq!(resolved.passes[0].grab.as_deref(), Some("_GrabTexture"));
         let mut compiler =
             unbound_shaders::ShaderCompiler::new(unbound_shaders::Settings::default()).unwrap();
-        let (summary, failures) = super::compile_resolved_passes(&mut compiler, &resolved);
+        let passes = super::select_cli_passes(&resolved, "");
+        let (summary, failures) = super::compile_resolved_passes(&mut compiler, &passes);
         assert!(failures.is_empty(), "unexpected failures: {failures:?}");
         assert_eq!(summary.len(), 2);
         assert_eq!(summary[0], "grab _GrabTexture");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_cli_passes_includes_urp_forward_and_2d_passes() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_urp_cli_passes_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shader_path = dir.join("UrpForwardAnd2D.shader");
+        std::fs::write(
+            &shader_path,
+            r#"Shader "Tests/UrpForwardAnd2D" {
+    SubShader {
+        Tags { "RenderPipeline"="UniversalPipeline" }
+        Pass {
+            Tags { "LightMode"="UniversalForward" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode"="Universal2D" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(0, 1, 0, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode"="ShadowCaster" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(0, 0, 0, 1); }
+            ENDHLSL
+        }
+    }
+}"#,
+        )
+        .unwrap();
+
+        let mut index = unbound_shaders::shaderlab::ShaderIndex::scan(&[dir.clone()]);
+        index.set_pipeline("UniversalPipeline");
+        let mut resolver = unbound_shaders::materials::Resolver::new(index);
+        let material = unbound_runtime::render_protocol::owned::Material {
+            shader: "Tests/UrpForwardAnd2D".to_string(),
+            ..Default::default()
+        };
+        let resolved = resolver.resolve(&material);
+        assert!(resolved.passes.is_empty());
+        let urp_passes = super::select_cli_passes(&resolved, "UniversalPipeline");
+        assert_eq!(
+            urp_passes.len(),
+            2,
+            "expected UniversalForward + Universal2D, excluding ShadowCaster"
+        );
+        let builtin_passes = super::select_cli_passes(&resolved, "");
+        assert!(builtin_passes.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
