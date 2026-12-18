@@ -9,7 +9,7 @@ namespace UnityEngine
     public sealed partial class Sprite
     {
         // The authored offset is independent of the original rectangle, e.g. trimmed meshes.
-        Vector2? m_SerializedTextureRectOffset { get => m_State.m_SerializedTextureRectOffset; set => m_State.m_SerializedTextureRectOffset = value; }
+        internal Vector2? m_SerializedTextureRectOffset { get => m_State.m_SerializedTextureRectOffset; set => m_State.m_SerializedTextureRectOffset = value; }
 
         internal static void ValidateSerialized(YNode body) => ReadSpriteData(body);
 
@@ -33,6 +33,45 @@ namespace UnityEngine
             internal uint Extrude;
             internal bool IsPolygon;
             internal ObjectRef[] ScriptableObjects;
+            internal (string Guid, long InternalId)? RenderDataKey;
+            internal string[] AtlasTags;
+            internal ObjectRef SpriteAtlas;
+        }
+
+        /// <summary>Parses a Unity `pair&lt;GUID, SInt64&gt;` (`m_RenderDataKey` / `m_RenderDataMap[*].first`)
+        /// from either YAML scalar-key or binary `data[0..3]` struct form.</summary>
+        internal static bool TryReadRenderDataKey(YNode node, out (string Guid, long InternalId) key)
+        {
+            key = default;
+            if (node == null || node.Kind != YKind.Map) return false;
+            var first = node.Get("first");
+            var second = node.Get("second");
+            if (first == null || second == null) return false;
+            string guid = null;
+            if (first.Kind == YKind.Scalar && !string.IsNullOrEmpty(first.Scalar))
+            {
+                guid = first.Scalar.Trim().ToLowerInvariant();
+            }
+            else if (first.Kind == YKind.Map)
+            {
+                var d0 = first.Get("data[0]");
+                var d1 = first.Get("data[1]");
+                var d2 = first.Get("data[2]");
+                var d3 = first.Get("data[3]");
+                if (d0 != null && d1 != null && d2 != null && d3 != null
+                    && uint.TryParse(d0.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint w0)
+                    && uint.TryParse(d1.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint w1)
+                    && uint.TryParse(d2.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint w2)
+                    && uint.TryParse(d3.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint w3))
+                {
+                    guid = string.Create(CultureInfo.InvariantCulture, $"{w0:x8}{w1:x8}{w2:x8}{w3:x8}");
+                }
+            }
+            if (string.IsNullOrEmpty(guid)) return false;
+            if (!long.TryParse(second.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out long internalId))
+                return false;
+            key = (guid, internalId);
+            return true;
         }
 
         /// <summary>settingsRaw bits a saved Sprite's own render data has.</summary>
@@ -138,6 +177,18 @@ namespace UnityEngine
             var secondary = rd.Get("secondaryTextures") != null
                 ? Array.ConvertAll(Sequence(rd, "secondaryTextures"), t => (t.Str("name"), Ref(t, "texture")))
                 : Array.Empty<(string, ObjectRef)>();
+            (string Guid, long InternalId)? renderDataKey = TryReadRenderDataKey(body.Get("m_RenderDataKey"), out var parsedKey)
+                ? parsedKey
+                : null;
+            string[] atlasTags = Array.Empty<string>();
+            if (body.Get("m_AtlasTags") is YNode tagsNode && tagsNode.Kind == YKind.Seq && tagsNode.Count > 0)
+            {
+                var tagList = new List<string>(tagsNode.Count);
+                foreach (var item in tagsNode.Items)
+                    if (!string.IsNullOrEmpty(item?.Scalar)) tagList.Add(item.Scalar);
+                if (tagList.Count > 0) atlasTags = tagList.ToArray();
+            }
+            var spriteAtlasRef = body.Get("m_SpriteAtlas") != null ? Ref(body, "m_SpriteAtlas") : default;
             return new SavedSprite
             {
                 Rect = rect, Pivot = pivot, Border = border, Ppu = ppu, TextureRect = textureRect, Offset = offset,
@@ -147,6 +198,9 @@ namespace UnityEngine
                 Extrude = body.Get("m_Extrude") != null ? checked((uint)Integer(body, "m_Extrude")) : 0u,
                 IsPolygon = body.Get("m_IsPolygon") != null && Integer(body, "m_IsPolygon") != 0,
                 ScriptableObjects = scriptableObjects,
+                RenderDataKey = renderDataKey,
+                AtlasTags = atlasTags,
+                SpriteAtlas = spriteAtlasRef,
             };
         }
 
@@ -162,7 +216,8 @@ namespace UnityEngine
             }
             var rect = data.Rect;
             var textureRect = data.TextureRect;
-            if (textureRect.width <= 0 || textureRect.height <= 0)
+            bool isAtlasBacked = texture == null && (data.RenderDataKey != null || !data.SpriteAtlas.IsNull || data.AtlasTags.Length > 0);
+            if (!isAtlasBacked && (textureRect.width <= 0 || textureRect.height <= 0))
                 throw new NotSupportedException("Sprite texture rectangle is empty");
             if (texture != null && (rect.x < 0 || rect.y < 0 || rect.xMax > texture.width || rect.yMax > texture.height
                 || textureRect.x < 0 || textureRect.y < 0 || textureRect.xMax > texture.width || textureRect.yMax > texture.height))
@@ -219,8 +274,24 @@ namespace UnityEngine
             m_OwnSecondaryGuids = null;
             m_SecondaryBound = false;
             m_SecondaryProperties = null;
+            m_SerializedRenderDataKey = data.RenderDataKey;
             m_MeshData = null;
             m_Mesh = null;
+
+            // AssetBundle sprites packed into a SpriteAtlas store their page texture and atlas rect
+            // in the SpriteAtlas's `m_RenderDataMap`: bind directly when `m_SpriteAtlas` is present,
+            // otherwise register for late binding via `SpriteAtlasManager.atlasRequested`.
+            if (texture == null && data.RenderDataKey is { } rdKey)
+            {
+                bool bound = false;
+                if (!data.SpriteAtlas.IsNull && resolver != null
+                    && resolver.Resolve(data.SpriteAtlas, typeof(SpriteAtlas)) is SpriteAtlas directAtlas)
+                {
+                    bound = directAtlas.TryBindSerializedSprite(this, rdKey);
+                }
+                if (!bound && data.AtlasTags.Length > 0)
+                    SpriteAtlasPacking.BindOrQueueSerializedSprite(this, rdKey, data.AtlasTags);
+            }
         }
 
         static SpriteBone[] Bones(YNode[] items)

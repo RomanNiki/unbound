@@ -44,6 +44,7 @@ namespace UnityEngine
             internal (string Name, string Guid)[] m_SecondaryGuids;
             internal Dictionary<int, object> m_SecondaryProperties;
             internal (string Texture, long FileId)? m_AtlasBinding;
+            internal (string Guid, long InternalId)? m_SerializedRenderDataKey;
             internal Rect? m_AtlasRect;
             internal SpritePackingMode m_PackingMode = SpritePackingMode.Tight;
             internal SpritePackingRotation m_PackingRotation;
@@ -211,6 +212,9 @@ namespace UnityEngine
         /// <summary>The imported sprite's place in the Play-mode atlas set (its texture's GUID and
         /// file id), when a packed atlas holds it (see U2D/SpriteAtlasPacking.cs).</summary>
         internal (string Texture, long FileId)? m_AtlasBinding { get => m_State.m_AtlasBinding; set => m_State.m_AtlasBinding = value; }
+        /// <summary>The sprite's serialized `m_RenderDataKey` (`(GUID, internalID)`) used to bind
+        /// against AssetBundle `SpriteAtlas.m_RenderDataMap` entries.</summary>
+        internal (string Guid, long InternalId)? m_SerializedRenderDataKey { get => m_State.m_SerializedRenderDataKey; set => m_State.m_SerializedRenderDataKey = value; }
         /// <summary>Drawn from a packed atlas's page: its texture rect there.</summary>
         Rect? m_AtlasRect { get => m_State.m_AtlasRect; set => m_State.m_AtlasRect = value; }
         /// <summary>Tight outside any atlas, whatever the mesh type (matches the Unity 6000.0.71f1
