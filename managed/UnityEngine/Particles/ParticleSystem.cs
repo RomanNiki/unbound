@@ -1879,8 +1879,11 @@ namespace UnityEngine
                 if (culling == CullingState.SimulatedOffscreen && mode == ParticleSystemCullingMode.PauseAndCatchup) MissCullingTime();
                 return;
             }
-            float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
-            TrackEmitter(raw);
+            if (CullingSimulates)
+            {
+                float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
+                TrackEmitter(raw);
+            }
             m_CollisionEvents.Clear();
             ClearTriggerEvents();
             if (mode != ParticleSystemCullingMode.PauseAndCatchup)

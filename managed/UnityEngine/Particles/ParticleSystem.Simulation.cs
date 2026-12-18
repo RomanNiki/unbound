@@ -86,11 +86,11 @@ namespace UnityEngine
         /// collection (see CullingFrameUpdate).</summary>
         internal bool FrameUpdate(float catchUp = 0f)
         {
+            if (m_IsPaused) return false;
+            if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails) return false;
             float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
             if (m_BatchTracked) m_BatchTracked = false;
             else TrackEmitter(raw);
-            if (m_IsPaused) return false;
-            if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails) return false;
             if (WaitsForSubEmitterParent()) return false;
             float dt = raw * m_Main.simulationSpeed;
             if (dt <= 0f) return false;
