@@ -177,5 +177,59 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(lateShader);
             }
         }
+
+        [Fact]
+        public void BuiltinOpaqueGrabPassSortsAfterNonGrabInSameQueue()
+        {
+            Shader grabShader, plainShader;
+            using (ObjectRegistry.AsAssets())
+            {
+                grabShader = Shader.Create("Test/GrabOpaque", 2000);
+                plainShader = Shader.Create("Test/PlainOpaque", 2000);
+            }
+            var grabMat = new Material(grabShader) { renderQueue = 2000 };
+            var plainMatQ2000 = new Material(plainShader) { renderQueue = 2000 };
+            var plainMatQ2001 = new Material(plainShader) { renderQueue = 2001 };
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = req =>
+                {
+                    bool isGrab = req.Contains("Test/GrabOpaque", System.StringComparison.Ordinal);
+                    return isGrab
+                        ? "{\"shader\":\"Test/GrabOpaque\",\"found\":true,\"known\":true,\"has_grab_pass\":true,\"tags\":{},\"passes\":[]}"
+                        : "{\"shader\":\"Test/PlainOpaque\",\"found\":true,\"known\":true,\"has_grab_pass\":false,\"tags\":{},\"passes\":[]}";
+                };
+
+                foreach (var mode in new[]
+                {
+                    UnityEngine.Rendering.OpaqueSortMode.FrontToBack,
+                    UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort,
+                })
+                {
+                    // GrabPass draw is closer, lower shader ID, and earlier sequence than plain
+                    // queue-2000 draw; it must still sort after plain q=2000 and before plain q=2001.
+                    var items = new List<FrameBuilder.DrawItem>
+                    {
+                        new FrameBuilder.DrawItem { Queue = 2000, Distance = 3f, Material = grabMat, Sequence = 1, Color = new Color('G', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2001, Distance = 4f, Material = plainMatQ2001, Sequence = 2, Color = new Color('N', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2000, Distance = 5f, Material = plainMatQ2000, Sequence = 3, Color = new Color('P', 0, 0, 0) },
+                    };
+                    FrameBuilder.SortForCamera(items, mode);
+                    Assert.Equal('P', (char)items[0].Color.r);
+                    Assert.Equal('G', (char)items[1].Color.r);
+                    Assert.Equal('N', (char)items[2].Color.r);
+                }
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+                Object.DestroyImmediate(grabMat);
+                Object.DestroyImmediate(plainMatQ2000);
+                Object.DestroyImmediate(plainMatQ2001);
+                Object.DestroyImmediate(grabShader);
+                Object.DestroyImmediate(plainShader);
+            }
+        }
     }
 }

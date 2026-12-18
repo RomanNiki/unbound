@@ -3464,6 +3464,7 @@ namespace Unbound.Runtime
             internal bool HasPass;
             internal bool HasDisabled;
             internal bool IsVertexLit;
+            internal bool HasGrabPass;
             internal bool EnableInstancing;
             internal bool SupportsInstancing;
         }
@@ -4019,12 +4020,15 @@ namespace Unbound.Runtime
                             bool hd = mat.HasDisabledPasses;
                             var sh = mat.shader;
                             bool hp = sh == null || !sh.IsLodHidden;
-                            int pc = sh?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
+                            var passInfo = sh?.PassInfo;
+                            int pc = passInfo is { Found: true } ? passInfo.ForwardPasses.Count : 1;
+                            bool hasGrab = passInfo is { HasGrabPass: true };
                             int sid = sh != null ? sh.GetInstanceID() : 0;
                             int addPass = mat.PassDisabled("ForwardAdd") ? -1 : ForwardAddPass(sh);
                             bool isVl = ClassifyVertexLit(sh) != VertexLitKind.None;
                             if (hp != cm.HasPass || hd != cm.HasDisabled || q != cm.Queue || pc != cm.PassCount
-                                || sid != cm.ShaderId || addPass != cm.ForwardAddPass || isVl != cm.IsVertexLit)
+                                || sid != cm.ShaderId || addPass != cm.ForwardAddPass || isVl != cm.IsVertexLit
+                                || hasGrab != cm.HasGrabPass)
                             {
                                 reusable = false;
                                 break;
@@ -4140,13 +4144,16 @@ namespace Unbound.Runtime
             bool supportsInst = false;
             int addPass = -1;
             bool isVertexLit = false;
+            bool hasGrabPass = false;
             if (passMode == RenderWorldNative.PassModeBuiltinForward)
             {
                 queue = mat.QueueForDraw();
                 hasDisabled = mat.HasDisabledPasses;
                 var sh = mat.shader;
                 hasPass = sh == null || !sh.IsLodHidden;
-                passCount = sh?.PassInfo is { Found: true } info ? info.ForwardPasses.Count : 1;
+                var passInfo = sh?.PassInfo;
+                passCount = passInfo is { Found: true } ? passInfo.ForwardPasses.Count : 1;
+                hasGrabPass = passInfo is { HasGrabPass: true };
                 shaderId = sh != null ? sh.GetInstanceID() : 0;
                 addPass = mat.PassDisabled("ForwardAdd") ? -1 : ForwardAddPass(sh);
                 isVertexLit = ClassifyVertexLit(sh) != VertexLitKind.None;
@@ -4173,6 +4180,7 @@ namespace Unbound.Runtime
                 HasPass = hasPass,
                 HasDisabled = hasDisabled,
                 IsVertexLit = isVertexLit,
+                HasGrabPass = hasGrabPass,
                 EnableInstancing = enableInst,
                 SupportsInstancing = supportsInst,
             };
@@ -4352,7 +4360,7 @@ namespace Unbound.Runtime
                         SortingLayer = it.SortingLayer,
                         SortingOrder = it.SortingOrder,
                         GroupLevelCount = glCount,
-                        Pad0 = 0,
+                        SortFlags = 0,
                     };
                 }
                 if (needPerObjLights && keptOrderCount > 0)
@@ -5679,7 +5687,7 @@ namespace Unbound.Runtime
                     RenderingLayerMask = 0u,
                     Queue = cm.Queue,
                     PassCount = cm.PassCount,
-                    Flags = baseFlags,
+                    Flags = baseFlags | (cm.HasGrabPass ? RenderWorldNative.DrawEntryFlagHasGrabPass : 0u),
                     MaterialSlot = matSlot,
                     RendererSlot = (uint)slot,
                     ExplicitPass = -1,
@@ -8781,11 +8789,18 @@ namespace Unbound.Runtime
                 : RenderWorldNative.SortModeBuiltinCamera;
         }
 
+        static bool HasGrabPassForSort(Material mat)
+        {
+            if (mat == null || mat.m_Destroyed) return false;
+            var shader = mat.shader;
+            return shader != null && ShaderPassInfo.Of(shader) is { HasGrabPass: true };
+        }
+
         /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue,
-        /// optional quantized front-to-back distance (per <see cref="Camera.opaqueSortMode"/>),
-        /// shader/material/mesh state, then sequence; transparent by sorting layer, order in layer,
-        /// queue, then back to front. Delegates to <c>unbound-world::draw_table</c>'s unified Rust
-        /// sorter.</summary>
+        /// non-grab before GrabPass within the same queue, optional quantized front-to-back
+        /// distance (per <see cref="Camera.opaqueSortMode"/>), shader/material/mesh state, then
+        /// sequence; transparent by sorting layer, order in layer, queue, then back to front.
+        /// Delegates to <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
         internal static void SortForCamera(List<DrawItem> items, OpaqueSortMode opaqueSortMode = OpaqueSortMode.Default)
         {
             int n = items.Count;
@@ -8803,6 +8818,9 @@ namespace Unbound.Runtime
                     {
                         c = a.Queue.CompareTo(b.Queue);
                         if (c != 0) return c;
+                        bool aGrab = HasGrabPassForSort(a.Material);
+                        bool bGrab = HasGrabPassForSort(b.Material);
+                        if (aGrab != bGrab) return aGrab ? 1 : -1;
                         if (!noDist)
                         {
                             c = QuantizeOpaqueDistance(a.Distance).CompareTo(QuantizeOpaqueDistance(b.Distance));
@@ -8866,6 +8884,7 @@ namespace Unbound.Runtime
                 }
                 int shaderId = it.Material?.shader != null ? it.Material.shader.GetInstanceID() : 0;
                 int matId = it.Material != null ? it.Material.GetInstanceID() : 0;
+                ushort sortFlags = HasGrabPassForSort(it.Material) ? RenderWorldNative.SortKeyFlagGrabPass : (ushort)0;
                 s_FallbackNativeSortKeys[i] = new NativeSortKey
                 {
                     StateMat = (uint)matId ^ 0x80000000u,
@@ -8880,6 +8899,7 @@ namespace Unbound.Runtime
                     Distance = it.Distance,
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
+                    SortFlags = sortFlags,
                 };
             }
 
