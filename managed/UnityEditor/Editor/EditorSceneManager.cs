@@ -408,6 +408,7 @@ namespace UnityEditor.SceneManagement
         {
             if (!data.IsLoaded) return;
             data.DirtyID++;
+            if (!UnityEngine.Application.isPlaying) EditorSession.QueuePlayerLoopUpdate();
             if (data.IsDirty) return;
             data.IsDirty = true;
             sceneDirtied?.Invoke(new Scene(data.Handle));
@@ -420,6 +421,7 @@ namespace UnityEditor.SceneManagement
             if (data == null || !data.IsLoaded) return false;
             data.DirtyID++;
             data.IsDirty = true;
+            EditorSession.QueuePlayerLoopUpdate();
             sceneDirtied?.Invoke(scene);
             // A change of the scene (measured: tests/projects/scenesave prefab-writes reload.event,
             // published after the scene was reloaded, so for a scene no longer valid).

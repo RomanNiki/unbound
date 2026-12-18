@@ -456,6 +456,7 @@ namespace Unbound.Editor
                     long tAct = PlayPerfNow();
                     foreach (var roots in builtRoots.Values)
                         SceneLoader.ActivateRoots(roots);
+                    QueuePlayerLoopUpdate();
                     Undo.FlushDirtiness();
                     msActivate = PlayPerfMs(tAct);
                     foreach (var (scene, wasDirty, dirtyId) in restoredDirtyStates)

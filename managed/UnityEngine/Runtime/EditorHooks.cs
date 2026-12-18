@@ -88,6 +88,7 @@ namespace Unbound.Runtime
         object CaptureEditModeSnapshot(SceneData scene);
         void CaptureScenePrefabBaselines(SceneData scene);
         void BeginEditModeFrame();
+        void QueuePlayerLoopUpdate();
         void RunQueuedEditModeUpdate();
         void ApplySessionRequest();
         void PlayOpenScenes(bool reloaded);
@@ -387,6 +388,7 @@ namespace Unbound.Runtime
         public object CaptureEditModeSnapshot(SceneData scene) => null;
         public void CaptureScenePrefabBaselines(SceneData scene) { }
         public void BeginEditModeFrame() { }
+        public void QueuePlayerLoopUpdate() { }
         public void RunQueuedEditModeUpdate() { }
         public void ApplySessionRequest() { }
         public void PlayOpenScenes(bool reloaded) { }
@@ -645,6 +647,7 @@ namespace Unbound.Runtime
         internal static void NoteSingleSceneOpened() => EditorHooks.Current.NoteSingleSceneOpened();
         internal static object CaptureEditModeSnapshot(SceneData scene) => EditorHooks.Current.CaptureEditModeSnapshot(scene);
         internal static void BeginEditModeFrame() => EditorHooks.Current.BeginEditModeFrame();
+        internal static void QueuePlayerLoopUpdate() => EditorHooks.Current.QueuePlayerLoopUpdate();
         internal static void RunQueuedEditModeUpdate() => EditorHooks.Current.RunQueuedEditModeUpdate();
         internal static void ApplyRequest() => EditorHooks.Current.ApplySessionRequest();
         internal static void PlayOpenScenes(bool reloaded) => EditorHooks.Current.PlayOpenScenes(reloaded);

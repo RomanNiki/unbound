@@ -646,6 +646,7 @@ namespace Unbound.Runtime
                 {
                     SceneManagerInternal.LoadPath(firstScene);
                     EditorSession.NoteSingleSceneOpened();
+                    EditorSession.QueuePlayerLoopUpdate();
                     if (EditorSession.InteractiveEditMode)
                     {
                         // Clear any dirtiness recorded by [ExecuteAlways] Awake/OnEnable during
@@ -977,6 +978,15 @@ namespace Unbound.Runtime
             return false;
         }
 
+        /// <summary>Runs queued Edit-mode script updates, auto-queuing each interactive frame when
+        /// Scene View Always Refresh (<see cref="EditModeView.ShowAnimatedMaterials"/>) is enabled.</summary>
+        internal static void RunEditModeScriptUpdate()
+        {
+            if (EditorSession.InteractiveEditMode && EditModeView.ShowAnimatedMaterials)
+                EditorSession.QueuePlayerLoopUpdate();
+            EditorSession.RunQueuedEditModeUpdate();
+        }
+
         /// <summary>An Edit mode frame: the Editor's own updates and editor callbacks; no scene plays.</summary>
         static unsafe void EditModeFrame(FrameInput* input)
         {
@@ -990,7 +1000,7 @@ namespace Unbound.Runtime
             {
                 bool timed = Profiling.ProfilerCore.DetailedTimingEnabled;
                 long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                EditorSession.RunQueuedEditModeUpdate();
+                RunEditModeScriptUpdate();
                 EditorHooks.Current.RunEditorCallbacksNow();
                 if (timed)
                 {

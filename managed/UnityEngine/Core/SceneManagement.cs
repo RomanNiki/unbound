@@ -1124,6 +1124,7 @@ namespace UnityEngine.SceneManagement
             try { Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single), documents: documents, prepared: hasDocuments); }
             finally { t_EditorOpen = outer; }
             if (editor && !additive && data.IsLoaded) EditorSession.NoteSingleSceneOpened();
+            if (editor && data.IsLoaded) EditorSession.QueuePlayerLoopUpdate();
             return new Scene(data.Handle);
         }
 

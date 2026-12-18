@@ -1494,7 +1494,10 @@ namespace UnityEditor
             return lastActiveSceneView != null ? lastActiveSceneView.camera : null;
         }
 
-        public static void RepaintAll() { }
+        public static void RepaintAll()
+        {
+            if (!EditorSession.IsPlaying) EditorSession.QueuePlayerLoopUpdate();
+        }
 
         public static bool FrameLastActiveSceneView() => false;
 
