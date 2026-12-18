@@ -2,7 +2,11 @@
 //! `unbound-build` and loaded at runtime by mobile builds (`unbound-render` without the
 //! `runtime-shader-compile` feature, so no `shaderc` or `naga` compiler ships on device).
 
-use crate::{Compiled, Program, compute, shaderlab};
+use crate::{
+    BlockRange, BufferSlot, Compiled, InlineSampler, Program, SampleKind, Scalar,
+    StorageTextureSlot, TextureDim, TextureSlot, Uniform, UniformBinding, compute, shaderlab,
+    stages,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,7 +19,9 @@ use std::{
 pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 
 /// Binary envelope format version. Bumped whenever the `shaders.ushader` envelope changes.
-pub const BUNDLE_FORMAT_VERSION: u32 = 2;
+/// Version 3 encodes the LZ4 payload in a compact little-endian binary format instead of JSON
+/// so mobile cold boot skips multi-megabyte JSON parsing.
+pub const BUNDLE_FORMAT_VERSION: u32 = 3;
 
 /// Line prefix injected into stripped ShaderLab program blocks to identify the precompiled pass.
 pub const PRECOMPILED_MARKER: &str = "// __UNBOUND_PRECOMPILED__:";
@@ -133,10 +139,11 @@ pub fn strip_content_key_suffix(name: &str) -> Option<&str> {
 }
 
 impl PrecompiledShaderBundle {
-    /// Encodes this bundle into the versioned LZ4-compressed `shaders.ushader` binary format.
+    /// Encodes this bundle into the versioned LZ4-compressed binary `shaders.ushader` format.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_vec(self).context("serializing precompiled shader bundle")?;
-        let compressed = lz4_flex::compress_prepend_size(&json);
+        let mut writer = BinWriter::with_capacity(self.estimated_binary_size());
+        writer.write_bundle(self);
+        let compressed = lz4_flex::compress_prepend_size(&writer.buf);
         let mut out = Vec::with_capacity(8 + 4 + 4 + compressed.len());
         out.extend_from_slice(BUNDLE_MAGIC);
         out.extend_from_slice(&BUNDLE_FORMAT_VERSION.to_le_bytes());
@@ -169,11 +176,42 @@ impl PrecompiledShaderBundle {
                 crate::FORMAT_VERSION
             );
         }
-        let json = lz4_flex::decompress_size_prepended(&bytes[16..])
+        let payload = lz4_flex::decompress_size_prepended(&bytes[16..])
             .context("decompressing precompiled shader bundle")?;
-        let bundle: Self =
-            serde_json::from_slice(&json).context("deserializing precompiled shader bundle")?;
+        let mut reader = BinReader::new(&payload);
+        let bundle = reader
+            .read_bundle()
+            .context("decoding binary precompiled shader bundle")?;
+        if reader.remaining() != 0 {
+            bail!(
+                "precompiled shader bundle has {} trailing byte(s)",
+                reader.remaining()
+            );
+        }
         Ok(bundle)
+    }
+
+    fn estimated_binary_size(&self) -> usize {
+        let mut est = 64 + self.device.len() + self.unity_version.len();
+        for s in &self.shaders {
+            est += 32 + s.name.len() + s.virtual_path.len() + s.stripped_shaderlab.len();
+        }
+        for v in &self.variants {
+            est += 128
+                + v.shader_name.len()
+                + v.program_key.len()
+                + v.compiled.vertex.len()
+                + v.compiled.fragment.len()
+                + v.compiled
+                    .fragment_without_depth
+                    .as_ref()
+                    .map_or(0, |(a, b)| a.len() + b.len())
+                + v.compiled.uniforms.len() * 32;
+        }
+        for k in &self.compute_kernels {
+            est += 64 + k.file.len() + k.kernel.len() + k.compiled.wgsl.len();
+        }
+        est
     }
 
     /// Lists all shader names in this bundle plus base-name aliases for generated `#<hex16>`
@@ -261,13 +299,19 @@ impl PrecompiledShaderIndex {
     /// Indexes all precompiled variants and compute kernels in `bundle` for O(1) exact lookups.
     pub fn from_bundle(bundle: PrecompiledShaderBundle) -> Self {
         let mut exact = HashMap::with_capacity(bundle.variants.len());
-        let mut by_program: HashMap<String, Vec<IndexedVariant>> = HashMap::new();
-        let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> = HashMap::new();
+        let mut by_program: HashMap<String, Vec<IndexedVariant>> =
+            HashMap::with_capacity(bundle.shaders.len().saturating_mul(2));
+        let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> =
+            HashMap::with_capacity(bundle.shaders.len());
 
         for mut v in bundle.variants {
-            v.keywords.sort();
-            v.keywords.dedup();
-            v.uav_formats.sort();
+            if v.keywords.len() > 1 {
+                v.keywords.sort();
+                v.keywords.dedup();
+            }
+            if v.uav_formats.len() > 1 {
+                v.uav_formats.sort();
+            }
             let compiled = Arc::new(v.compiled);
             let key = (
                 v.program_key.clone(),
@@ -298,18 +342,28 @@ impl PrecompiledShaderIndex {
                     compiled: compiled.clone(),
                 });
             let base_alias = strip_content_key_suffix(&v.shader_name).map(str::to_string);
-            by_shader_name
-                .entry(v.shader_name)
-                .or_default()
-                .push(IndexedVariant {
-                    keywords: v.keywords.clone(),
-                    linear: v.linear,
-                    uav_formats: v.uav_formats.clone(),
-                    compiled: compiled.clone(),
-                });
             if let Some(base) = base_alias {
                 by_shader_name
+                    .entry(v.shader_name)
+                    .or_default()
+                    .push(IndexedVariant {
+                        keywords: v.keywords.clone(),
+                        linear: v.linear,
+                        uav_formats: v.uav_formats.clone(),
+                        compiled: compiled.clone(),
+                    });
+                by_shader_name
                     .entry(base)
+                    .or_default()
+                    .push(IndexedVariant {
+                        keywords: v.keywords,
+                        linear: v.linear,
+                        uav_formats: v.uav_formats,
+                        compiled,
+                    });
+            } else {
+                by_shader_name
+                    .entry(v.shader_name)
                     .or_default()
                     .push(IndexedVariant {
                         keywords: v.keywords,
@@ -732,6 +786,870 @@ fn pick_best_variant<'a>(
     })
 }
 
+// -----------------------------------------------------------------------------
+// Compact little-endian binary codec for `shaders.ushader` (format v3)
+// -----------------------------------------------------------------------------
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_len(&mut self, len: usize) {
+        self.write_u32(u32::try_from(len).expect("shader bundle sequence exceeds u32::MAX"));
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_len(s.len());
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.write_bool(true);
+                self.write_str(v);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_opt_u32(&mut self, v: Option<u32>) {
+        match v {
+            Some(n) => {
+                self.write_bool(true);
+                self.write_u32(n);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_str_slice(&mut self, items: &[String]) {
+        self.write_len(items.len());
+        for s in items {
+            self.write_str(s);
+        }
+    }
+
+    fn write_scalar(&mut self, s: Scalar) {
+        self.write_u8(match s {
+            Scalar::Float => 0,
+            Scalar::Int => 1,
+            Scalar::Uint => 2,
+        });
+    }
+
+    fn write_texture_dim(&mut self, d: TextureDim) {
+        self.write_u8(match d {
+            TextureDim::D2 => 0,
+            TextureDim::D2Array => 1,
+            TextureDim::Cube => 2,
+            TextureDim::D3 => 3,
+            TextureDim::CubeArray => 4,
+        });
+    }
+
+    fn write_sample_kind(&mut self, k: SampleKind) {
+        self.write_u8(match k {
+            SampleKind::Float => 0,
+            SampleKind::Sint => 1,
+            SampleKind::Uint => 2,
+            SampleKind::Depth => 3,
+        });
+    }
+
+    fn write_uniform(&mut self, u: &Uniform) {
+        let Uniform {
+            name,
+            offset,
+            scalar,
+            rows,
+            columns,
+            count,
+            stride,
+            unread,
+        } = u;
+        self.write_str(name);
+        self.write_u32(*offset);
+        self.write_scalar(*scalar);
+        self.write_u32(*rows);
+        self.write_u32(*columns);
+        self.write_u32(*count);
+        self.write_u32(*stride);
+        self.write_bool(*unread);
+    }
+
+    fn write_native_spirv(&mut self, s: &stages::NativeSpirv) {
+        let stages::NativeSpirv {
+            words,
+            entry_point,
+            gl_binding_remaps,
+        } = s;
+        self.write_len(words.len());
+        for &w in words {
+            self.write_u32(w);
+        }
+        self.write_str(entry_point);
+        self.write_len(gl_binding_remaps.len());
+        for &(word_idx, group, binding) in gl_binding_remaps {
+            self.write_u64(word_idx as u64);
+            self.write_u32(group);
+            self.write_u32(binding);
+        }
+    }
+
+    fn write_opt_native_spirv(&mut self, s: Option<&stages::NativeSpirv>) {
+        match s {
+            Some(v) => {
+                self.write_bool(true);
+                self.write_native_spirv(v);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_native_stages(&mut self, ns: &stages::NativeStages) {
+        let stages::NativeStages {
+            vertex,
+            hull,
+            domain,
+            geometry,
+            fragment,
+            patch_control_points,
+            geometry_input,
+            gl_sampler_pairs,
+        } = ns;
+        self.write_native_spirv(vertex);
+        self.write_opt_native_spirv(hull.as_ref());
+        self.write_opt_native_spirv(domain.as_ref());
+        self.write_opt_native_spirv(geometry.as_ref());
+        self.write_native_spirv(fragment);
+        self.write_u32(*patch_control_points);
+        match geometry_input {
+            None => self.write_u8(0),
+            Some(stages::GeometryInput::Points) => self.write_u8(1),
+            Some(stages::GeometryInput::Lines) => self.write_u8(2),
+            Some(stages::GeometryInput::Triangles) => self.write_u8(3),
+        }
+        self.write_len(gl_sampler_pairs.len());
+        for &(tg, tb, sg, sb) in gl_sampler_pairs {
+            self.write_u32(tg);
+            self.write_u32(tb);
+            self.write_u32(sg);
+            self.write_u32(sb);
+        }
+    }
+
+    fn write_compiled(&mut self, c: &Compiled) {
+        let Compiled {
+            vertex,
+            fragment,
+            vertex_entry,
+            fragment_entry,
+            uniforms,
+            instanced_properties,
+            mesh_instance_stride,
+            mesh_instance_uniform_scaling,
+            mesh_instance_max_count,
+            uniform_size,
+            uniform_bindings,
+            textures,
+            texture_dims,
+            main_texture,
+            keywords,
+            texture_slots,
+            texture_aliases,
+            blocks,
+            buffers,
+            storage_textures,
+            extra_vertex_inputs,
+            vertex_inputs,
+            framebuffer_fetch,
+            native_stages,
+            native_fragment_outputs,
+            native_fragment_output_kinds,
+            fragment_without_depth,
+        } = c;
+        self.write_str(vertex);
+        self.write_str(fragment);
+        self.write_str(vertex_entry);
+        self.write_str(fragment_entry);
+        self.write_len(uniforms.len());
+        for u in uniforms {
+            self.write_uniform(u);
+        }
+        self.write_str_slice(instanced_properties);
+        self.write_opt_u32(*mesh_instance_stride);
+        self.write_bool(*mesh_instance_uniform_scaling);
+        self.write_opt_u32(*mesh_instance_max_count);
+        self.write_u32(*uniform_size);
+        self.write_len(uniform_bindings.len());
+        for UniformBinding { offset, size } in uniform_bindings {
+            self.write_u32(*offset);
+            self.write_u32(*size);
+        }
+        self.write_str_slice(textures);
+        self.write_len(texture_dims.len());
+        for &d in texture_dims {
+            self.write_texture_dim(d);
+        }
+        self.write_bool(*main_texture);
+        self.write_str_slice(keywords);
+        self.write_len(texture_slots.len());
+        for TextureSlot {
+            sample,
+            multisampled,
+            comparison,
+            inline,
+            sampler,
+        } in texture_slots
+        {
+            self.write_sample_kind(*sample);
+            self.write_bool(*multisampled);
+            self.write_bool(*comparison);
+            match inline {
+                Some(InlineSampler {
+                    filter,
+                    wrap,
+                    aniso,
+                }) => {
+                    self.write_bool(true);
+                    self.write_i32(*filter);
+                    self.write_i32(wrap[0]);
+                    self.write_i32(wrap[1]);
+                    self.write_i32(wrap[2]);
+                    self.write_i32(*aniso);
+                }
+                None => self.write_bool(false),
+            }
+            self.write_bool(*sampler);
+        }
+        self.write_len(texture_aliases.len());
+        for &a in texture_aliases {
+            self.write_u32(a);
+        }
+        self.write_len(blocks.len());
+        for BlockRange { name, offset, size } in blocks {
+            self.write_str(name);
+            self.write_u32(*offset);
+            self.write_u32(*size);
+        }
+        self.write_len(buffers.len());
+        for BufferSlot {
+            name,
+            read_only,
+            register,
+        } in buffers
+        {
+            self.write_str(name);
+            self.write_bool(*read_only);
+            self.write_opt_u32(*register);
+        }
+        self.write_len(storage_textures.len());
+        for StorageTextureSlot {
+            name,
+            dim,
+            format,
+            write_only,
+            register,
+        } in storage_textures
+        {
+            self.write_str(name);
+            self.write_texture_dim(*dim);
+            self.write_str(format);
+            self.write_bool(*write_only);
+            self.write_u32(*register);
+        }
+        self.write_bool(*extra_vertex_inputs);
+        self.write_bool(*vertex_inputs);
+        self.write_u8(*framebuffer_fetch);
+        match native_stages {
+            Some(ns) => {
+                self.write_bool(true);
+                self.write_native_stages(ns);
+            }
+            None => self.write_bool(false),
+        }
+        self.write_u8(*native_fragment_outputs);
+        self.write_len(native_fragment_output_kinds.len());
+        for &(loc, sc) in native_fragment_output_kinds {
+            self.write_u32(loc);
+            self.write_scalar(sc);
+        }
+        match fragment_without_depth {
+            Some((src, entry)) => {
+                self.write_bool(true);
+                self.write_str(src);
+                self.write_str(entry);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_compiled_kernel(&mut self, k: &compute::CompiledKernel) {
+        let compute::CompiledKernel {
+            wgsl,
+            entry,
+            workgroup_size,
+            blocks,
+            resources,
+            keywords,
+        } = k;
+        self.write_str(wgsl);
+        self.write_str(entry);
+        self.write_u32(workgroup_size[0]);
+        self.write_u32(workgroup_size[1]);
+        self.write_u32(workgroup_size[2]);
+        self.write_len(blocks.len());
+        for compute::UniformBlock {
+            name,
+            binding,
+            size,
+            uniforms,
+        } in blocks
+        {
+            self.write_str(name);
+            self.write_u32(*binding);
+            self.write_u32(*size);
+            self.write_len(uniforms.len());
+            for u in uniforms {
+                self.write_uniform(u);
+            }
+        }
+        self.write_len(resources.len());
+        for compute::KernelResource {
+            name,
+            binding,
+            kind,
+        } in resources
+        {
+            self.write_str(name);
+            self.write_u32(*binding);
+            match kind {
+                compute::ResourceKind::Buffer { read_only } => {
+                    self.write_u8(0);
+                    self.write_bool(*read_only);
+                }
+                compute::ResourceKind::Texture {
+                    dim,
+                    sample,
+                    multisampled,
+                } => {
+                    self.write_u8(1);
+                    self.write_texture_dim(*dim);
+                    self.write_str(sample);
+                    self.write_bool(*multisampled);
+                }
+                compute::ResourceKind::StorageTexture {
+                    dim,
+                    format,
+                    write_only,
+                } => {
+                    self.write_u8(2);
+                    self.write_texture_dim(*dim);
+                    self.write_str(format);
+                    self.write_bool(*write_only);
+                }
+                compute::ResourceKind::Sampler {
+                    texture,
+                    comparison,
+                    unfiltered,
+                } => {
+                    self.write_u8(3);
+                    self.write_opt_str(texture.as_deref());
+                    self.write_bool(*comparison);
+                    self.write_bool(*unfiltered);
+                }
+            }
+        }
+        self.write_str_slice(keywords);
+    }
+
+    fn write_bundle(&mut self, bundle: &PrecompiledShaderBundle) {
+        let PrecompiledShaderBundle {
+            device,
+            unity_version,
+            shaders,
+            variants,
+            compute_kernels,
+        } = bundle;
+        self.write_str(device);
+        self.write_str(unity_version);
+        self.write_len(shaders.len());
+        for PackedShaderEntry {
+            name,
+            guid,
+            virtual_path,
+            stripped_shaderlab,
+        } in shaders
+        {
+            self.write_str(name);
+            self.write_opt_str(guid.as_deref());
+            self.write_str(virtual_path);
+            self.write_str(stripped_shaderlab);
+        }
+        self.write_len(variants.len());
+        for PrecompiledVariant {
+            shader_name,
+            program_key,
+            keywords,
+            linear,
+            uav_formats,
+            compiled,
+        } in variants
+        {
+            self.write_str(shader_name);
+            self.write_str(program_key);
+            self.write_str_slice(keywords);
+            self.write_bool(*linear);
+            self.write_len(uav_formats.len());
+            for (reg, fmt) in uav_formats {
+                self.write_u32(*reg);
+                self.write_str(fmt);
+            }
+            self.write_compiled(compiled);
+        }
+        self.write_len(compute_kernels.len());
+        for PrecompiledComputeKernel {
+            file,
+            kernel,
+            keywords,
+            compiled,
+        } in compute_kernels
+        {
+            self.write_str(file);
+            self.write_str(kernel);
+            self.write_str_slice(keywords);
+            self.write_compiled_kernel(compiled);
+        }
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("binary shader bundle offset overflow"))?;
+        if end > self.data.len() {
+            bail!(
+                "unexpected EOF in binary shader bundle (needed {n} bytes, {} remaining)",
+                self.remaining()
+            );
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => bail!("invalid bool byte {other} in binary shader bundle"),
+        }
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_len(&mut self) -> Result<usize> {
+        Ok(self.read_u32()? as usize)
+    }
+
+    fn read_str(&mut self) -> Result<String> {
+        let len = self.read_len()?;
+        let bytes = self.read_bytes(len)?;
+        let s =
+            std::str::from_utf8(bytes).context("invalid UTF-8 string in binary shader bundle")?;
+        Ok(s.to_owned())
+    }
+
+    fn read_opt_str(&mut self) -> Result<Option<String>> {
+        if self.read_bool()? {
+            Ok(Some(self.read_str()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_opt_u32(&mut self) -> Result<Option<u32>> {
+        if self.read_bool()? {
+            Ok(Some(self.read_u32()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_vec<T>(&mut self, mut read_item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let len = self.read_len()?;
+        let cap = len.min(self.remaining()).min(65_536);
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..len {
+            out.push(read_item(self)?);
+        }
+        Ok(out)
+    }
+
+    fn read_str_vec(&mut self) -> Result<Vec<String>> {
+        self.read_vec(Self::read_str)
+    }
+
+    fn read_scalar(&mut self) -> Result<Scalar> {
+        match self.read_u8()? {
+            0 => Ok(Scalar::Float),
+            1 => Ok(Scalar::Int),
+            2 => Ok(Scalar::Uint),
+            other => bail!("invalid Scalar tag {other}"),
+        }
+    }
+
+    fn read_texture_dim(&mut self) -> Result<TextureDim> {
+        match self.read_u8()? {
+            0 => Ok(TextureDim::D2),
+            1 => Ok(TextureDim::D2Array),
+            2 => Ok(TextureDim::Cube),
+            3 => Ok(TextureDim::D3),
+            4 => Ok(TextureDim::CubeArray),
+            other => bail!("invalid TextureDim tag {other}"),
+        }
+    }
+
+    fn read_sample_kind(&mut self) -> Result<SampleKind> {
+        match self.read_u8()? {
+            0 => Ok(SampleKind::Float),
+            1 => Ok(SampleKind::Sint),
+            2 => Ok(SampleKind::Uint),
+            3 => Ok(SampleKind::Depth),
+            other => bail!("invalid SampleKind tag {other}"),
+        }
+    }
+
+    fn read_uniform(&mut self) -> Result<Uniform> {
+        Ok(Uniform {
+            name: self.read_str()?,
+            offset: self.read_u32()?,
+            scalar: self.read_scalar()?,
+            rows: self.read_u32()?,
+            columns: self.read_u32()?,
+            count: self.read_u32()?,
+            stride: self.read_u32()?,
+            unread: self.read_bool()?,
+        })
+    }
+
+    fn read_native_spirv(&mut self) -> Result<stages::NativeSpirv> {
+        let words = self.read_vec(Self::read_u32)?;
+        let entry_point = self.read_str()?;
+        let gl_binding_remaps = self.read_vec(|r| {
+            let idx = usize::try_from(r.read_u64()?)
+                .map_err(|_| anyhow::anyhow!("gl_binding_remap index overflow"))?;
+            Ok((idx, r.read_u32()?, r.read_u32()?))
+        })?;
+        Ok(stages::NativeSpirv {
+            words,
+            entry_point,
+            gl_binding_remaps,
+        })
+    }
+
+    fn read_opt_native_spirv(&mut self) -> Result<Option<stages::NativeSpirv>> {
+        if self.read_bool()? {
+            Ok(Some(self.read_native_spirv()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_native_stages(&mut self) -> Result<stages::NativeStages> {
+        let vertex = self.read_native_spirv()?;
+        let hull = self.read_opt_native_spirv()?;
+        let domain = self.read_opt_native_spirv()?;
+        let geometry = self.read_opt_native_spirv()?;
+        let fragment = self.read_native_spirv()?;
+        let patch_control_points = self.read_u32()?;
+        let geometry_input = match self.read_u8()? {
+            0 => None,
+            1 => Some(stages::GeometryInput::Points),
+            2 => Some(stages::GeometryInput::Lines),
+            3 => Some(stages::GeometryInput::Triangles),
+            other => bail!("invalid GeometryInput tag {other}"),
+        };
+        let gl_sampler_pairs =
+            self.read_vec(|r| Ok((r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?)))?;
+        Ok(stages::NativeStages {
+            vertex,
+            hull,
+            domain,
+            geometry,
+            fragment,
+            patch_control_points,
+            geometry_input,
+            gl_sampler_pairs,
+        })
+    }
+
+    fn read_compiled(&mut self) -> Result<Compiled> {
+        let vertex = self.read_str()?;
+        let fragment = self.read_str()?;
+        let vertex_entry = self.read_str()?;
+        let fragment_entry = self.read_str()?;
+        let uniforms = self.read_vec(Self::read_uniform)?;
+        let instanced_properties = self.read_str_vec()?;
+        let mesh_instance_stride = self.read_opt_u32()?;
+        let mesh_instance_uniform_scaling = self.read_bool()?;
+        let mesh_instance_max_count = self.read_opt_u32()?;
+        let uniform_size = self.read_u32()?;
+        let uniform_bindings = self.read_vec(|r| {
+            Ok(UniformBinding {
+                offset: r.read_u32()?,
+                size: r.read_u32()?,
+            })
+        })?;
+        let textures = self.read_str_vec()?;
+        let texture_dims = self.read_vec(Self::read_texture_dim)?;
+        let main_texture = self.read_bool()?;
+        let keywords = self.read_str_vec()?;
+        let texture_slots = self.read_vec(|r| {
+            let sample = r.read_sample_kind()?;
+            let multisampled = r.read_bool()?;
+            let comparison = r.read_bool()?;
+            let inline = if r.read_bool()? {
+                Some(InlineSampler {
+                    filter: r.read_i32()?,
+                    wrap: [r.read_i32()?, r.read_i32()?, r.read_i32()?],
+                    aniso: r.read_i32()?,
+                })
+            } else {
+                None
+            };
+            let sampler = r.read_bool()?;
+            Ok(TextureSlot {
+                sample,
+                multisampled,
+                comparison,
+                inline,
+                sampler,
+            })
+        })?;
+        let texture_aliases = self.read_vec(Self::read_u32)?;
+        let blocks = self.read_vec(|r| {
+            Ok(BlockRange {
+                name: r.read_str()?,
+                offset: r.read_u32()?,
+                size: r.read_u32()?,
+            })
+        })?;
+        let buffers = self.read_vec(|r| {
+            Ok(BufferSlot {
+                name: r.read_str()?,
+                read_only: r.read_bool()?,
+                register: r.read_opt_u32()?,
+            })
+        })?;
+        let storage_textures = self.read_vec(|r| {
+            Ok(StorageTextureSlot {
+                name: r.read_str()?,
+                dim: r.read_texture_dim()?,
+                format: r.read_str()?,
+                write_only: r.read_bool()?,
+                register: r.read_u32()?,
+            })
+        })?;
+        let extra_vertex_inputs = self.read_bool()?;
+        let vertex_inputs = self.read_bool()?;
+        let framebuffer_fetch = self.read_u8()?;
+        let native_stages = if self.read_bool()? {
+            Some(self.read_native_stages()?)
+        } else {
+            None
+        };
+        let native_fragment_outputs = self.read_u8()?;
+        let native_fragment_output_kinds =
+            self.read_vec(|r| Ok((r.read_u32()?, r.read_scalar()?)))?;
+        let fragment_without_depth = if self.read_bool()? {
+            Some((self.read_str()?, self.read_str()?))
+        } else {
+            None
+        };
+        Ok(Compiled {
+            vertex,
+            fragment,
+            vertex_entry,
+            fragment_entry,
+            uniforms,
+            instanced_properties,
+            mesh_instance_stride,
+            mesh_instance_uniform_scaling,
+            mesh_instance_max_count,
+            uniform_size,
+            uniform_bindings,
+            textures,
+            texture_dims,
+            main_texture,
+            keywords,
+            texture_slots,
+            texture_aliases,
+            blocks,
+            buffers,
+            storage_textures,
+            extra_vertex_inputs,
+            vertex_inputs,
+            framebuffer_fetch,
+            native_stages,
+            native_fragment_outputs,
+            native_fragment_output_kinds,
+            fragment_without_depth,
+        })
+    }
+
+    fn read_compiled_kernel(&mut self) -> Result<compute::CompiledKernel> {
+        let wgsl = self.read_str()?;
+        let entry = self.read_str()?;
+        let workgroup_size = [self.read_u32()?, self.read_u32()?, self.read_u32()?];
+        let blocks = self.read_vec(|r| {
+            Ok(compute::UniformBlock {
+                name: r.read_str()?,
+                binding: r.read_u32()?,
+                size: r.read_u32()?,
+                uniforms: r.read_vec(Self::read_uniform)?,
+            })
+        })?;
+        let resources = self.read_vec(|r| {
+            let name = r.read_str()?;
+            let binding = r.read_u32()?;
+            let kind = match r.read_u8()? {
+                0 => compute::ResourceKind::Buffer {
+                    read_only: r.read_bool()?,
+                },
+                1 => compute::ResourceKind::Texture {
+                    dim: r.read_texture_dim()?,
+                    sample: r.read_str()?,
+                    multisampled: r.read_bool()?,
+                },
+                2 => compute::ResourceKind::StorageTexture {
+                    dim: r.read_texture_dim()?,
+                    format: r.read_str()?,
+                    write_only: r.read_bool()?,
+                },
+                3 => compute::ResourceKind::Sampler {
+                    texture: r.read_opt_str()?,
+                    comparison: r.read_bool()?,
+                    unfiltered: r.read_bool()?,
+                },
+                other => bail!("invalid ResourceKind tag {other}"),
+            };
+            Ok(compute::KernelResource {
+                name,
+                binding,
+                kind,
+            })
+        })?;
+        let keywords = self.read_str_vec()?;
+        Ok(compute::CompiledKernel {
+            wgsl,
+            entry,
+            workgroup_size,
+            blocks,
+            resources,
+            keywords,
+        })
+    }
+
+    fn read_bundle(&mut self) -> Result<PrecompiledShaderBundle> {
+        let device = self.read_str()?;
+        let unity_version = self.read_str()?;
+        let shaders = self.read_vec(|r| {
+            Ok(PackedShaderEntry {
+                name: r.read_str()?,
+                guid: r.read_opt_str()?,
+                virtual_path: r.read_str()?,
+                stripped_shaderlab: r.read_str()?,
+            })
+        })?;
+        let variants = self.read_vec(|r| {
+            Ok(PrecompiledVariant {
+                shader_name: r.read_str()?,
+                program_key: r.read_str()?,
+                keywords: r.read_str_vec()?,
+                linear: r.read_bool()?,
+                uav_formats: r.read_vec(|r2| Ok((r2.read_u32()?, r2.read_str()?)))?,
+                compiled: r.read_compiled()?,
+            })
+        })?;
+        let compute_kernels = self.read_vec(|r| {
+            Ok(PrecompiledComputeKernel {
+                file: r.read_str()?,
+                kernel: r.read_str()?,
+                keywords: r.read_str_vec()?,
+                compiled: r.read_compiled_kernel()?,
+            })
+        })?;
+        Ok(PrecompiledShaderBundle {
+            device,
+            unity_version,
+            shaders,
+            variants,
+            compute_kernels,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +2032,238 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lm.vertex, "// vs lightmap");
+    }
+
+    #[test]
+    fn binary_v3_round_trips_all_graphics_native_and_compute_fields() {
+        let mut rich = dummy_compiled("rich", &["_NORMALMAP", "INSTANCING_ON"]);
+        rich.uniforms = vec![
+            Uniform {
+                name: "_Color".into(),
+                offset: 0,
+                scalar: Scalar::Float,
+                rows: 4,
+                columns: 1,
+                count: 1,
+                stride: 16,
+                unread: false,
+            },
+            Uniform {
+                name: "_Count".into(),
+                offset: 16,
+                scalar: Scalar::Uint,
+                rows: 1,
+                columns: 1,
+                count: 4,
+                stride: 4,
+                unread: true,
+            },
+            Uniform {
+                name: "_Mode".into(),
+                offset: 32,
+                scalar: Scalar::Int,
+                rows: 1,
+                columns: 1,
+                count: 1,
+                stride: 4,
+                unread: false,
+            },
+        ];
+        rich.instanced_properties = vec!["_Color".into()];
+        rich.mesh_instance_stride = Some(64);
+        rich.mesh_instance_uniform_scaling = true;
+        rich.mesh_instance_max_count = Some(512);
+        rich.uniform_size = 64;
+        rich.uniform_bindings = vec![UniformBinding {
+            offset: 0,
+            size: 64,
+        }];
+        rich.textures = vec!["_MainTex".into(), "_ShadowMap".into(), "_Cube".into()];
+        rich.texture_dims = vec![TextureDim::D2, TextureDim::D2Array, TextureDim::CubeArray];
+        rich.main_texture = true;
+        rich.texture_slots = vec![
+            TextureSlot {
+                sample: SampleKind::Float,
+                multisampled: false,
+                comparison: false,
+                inline: Some(InlineSampler {
+                    filter: 2,
+                    wrap: [1, 2, 3],
+                    aniso: 8,
+                }),
+                sampler: true,
+            },
+            TextureSlot {
+                sample: SampleKind::Depth,
+                multisampled: true,
+                comparison: true,
+                inline: None,
+                sampler: true,
+            },
+            TextureSlot {
+                sample: SampleKind::Uint,
+                multisampled: false,
+                comparison: false,
+                inline: None,
+                sampler: false,
+            },
+        ];
+        rich.texture_aliases = vec![0, 2];
+        rich.blocks = vec![BlockRange {
+            name: "UnityPerMaterial".into(),
+            offset: 0,
+            size: 64,
+        }];
+        rich.buffers = vec![
+            BufferSlot {
+                name: "_Instances".into(),
+                read_only: true,
+                register: None,
+            },
+            BufferSlot {
+                name: "_OutBuf".into(),
+                read_only: false,
+                register: Some(1),
+            },
+        ];
+        rich.storage_textures = vec![StorageTextureSlot {
+            name: "_RWImg".into(),
+            dim: TextureDim::D3,
+            format: "Rgba16Float".into(),
+            write_only: true,
+            register: 2,
+        }];
+        rich.extra_vertex_inputs = true;
+        rich.vertex_inputs = false;
+        rich.framebuffer_fetch = 0b101;
+        rich.native_stages = Some(stages::NativeStages {
+            vertex: stages::NativeSpirv {
+                words: vec![0x0723_0203, 1, 2],
+                entry_point: "vs".into(),
+                gl_binding_remaps: vec![(1, 0, 2)],
+            },
+            hull: Some(stages::NativeSpirv {
+                words: vec![42],
+                entry_point: "hs".into(),
+                gl_binding_remaps: vec![],
+            }),
+            domain: Some(stages::NativeSpirv {
+                words: vec![43, 44],
+                entry_point: "ds".into(),
+                gl_binding_remaps: vec![],
+            }),
+            geometry: Some(stages::NativeSpirv {
+                words: vec![45],
+                entry_point: "gs".into(),
+                gl_binding_remaps: vec![],
+            }),
+            fragment: stages::NativeSpirv {
+                words: vec![99],
+                entry_point: "fs".into(),
+                gl_binding_remaps: vec![(0, 1, 3)],
+            },
+            patch_control_points: 3,
+            geometry_input: Some(stages::GeometryInput::Triangles),
+            gl_sampler_pairs: vec![(1, 0, 1, 1)],
+        });
+        rich.native_fragment_outputs = 0b11;
+        rich.native_fragment_output_kinds = vec![(0, Scalar::Float), (1, Scalar::Int)];
+        rich.fragment_without_depth = Some(("// fs_no_depth".into(), "fs_main_no_depth".into()));
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/Rich".into(),
+                guid: Some("0123456789abcdef".into()),
+                virtual_path: "precompiled/Rich.shader".into(),
+                stripped_shaderlab: "Shader \"Test/Rich\" {}".into(),
+            }],
+            variants: vec![PrecompiledVariant {
+                shader_name: "Test/Rich".into(),
+                program_key: "deadbeef:forwardbase".into(),
+                keywords: vec!["_NORMALMAP".into(), "INSTANCING_ON".into()],
+                linear: false,
+                uav_formats: vec![(2, "Rgba16Float".into())],
+                compiled: rich,
+            }],
+            compute_kernels: vec![PrecompiledComputeKernel {
+                file: "Assets/Shaders/Sim.compute".into(),
+                kernel: "CSMain".into(),
+                keywords: vec!["USE_FAST".into()],
+                compiled: compute::CompiledKernel {
+                    wgsl: "@compute @workgroup_size(8, 8, 1) fn cs_main() {}".into(),
+                    entry: "cs_main".into(),
+                    workgroup_size: [8, 8, 1],
+                    blocks: vec![compute::UniformBlock {
+                        name: "$Globals".into(),
+                        binding: 0,
+                        size: 16,
+                        uniforms: vec![Uniform {
+                            name: "_Dt".into(),
+                            offset: 0,
+                            scalar: Scalar::Float,
+                            rows: 1,
+                            columns: 1,
+                            count: 1,
+                            stride: 4,
+                            unread: false,
+                        }],
+                    }],
+                    resources: vec![
+                        compute::KernelResource {
+                            name: "_Buf".into(),
+                            binding: 1,
+                            kind: compute::ResourceKind::Buffer { read_only: false },
+                        },
+                        compute::KernelResource {
+                            name: "_Tex".into(),
+                            binding: 2,
+                            kind: compute::ResourceKind::Texture {
+                                dim: TextureDim::Cube,
+                                sample: "sint".into(),
+                                multisampled: false,
+                            },
+                        },
+                        compute::KernelResource {
+                            name: "_Out".into(),
+                            binding: 3,
+                            kind: compute::ResourceKind::StorageTexture {
+                                dim: TextureDim::D2,
+                                format: "Rgba8Unorm".into(),
+                                write_only: false,
+                            },
+                        },
+                        compute::KernelResource {
+                            name: "sampler_Tex".into(),
+                            binding: 4,
+                            kind: compute::ResourceKind::Sampler {
+                                texture: Some("_Tex".into()),
+                                comparison: false,
+                                unfiltered: true,
+                            },
+                        },
+                    ],
+                    keywords: vec!["USE_FAST".into()],
+                },
+            }],
+        };
+
+        let encoded = bundle.encode().expect("encode v3");
+        assert_eq!(&encoded[..8], BUNDLE_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            BUNDLE_FORMAT_VERSION
+        );
+        let decoded = PrecompiledShaderBundle::decode(&encoded).expect("decode v3");
+        assert_eq!(bundle, decoded);
+
+        // Old format version must be rejected cleanly.
+        let mut stale = encoded.clone();
+        stale[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(PrecompiledShaderBundle::decode(&stale).is_err());
+
+        // Truncated payload must be rejected cleanly.
+        assert!(PrecompiledShaderBundle::decode(&encoded[..encoded.len() - 4]).is_err());
     }
 }

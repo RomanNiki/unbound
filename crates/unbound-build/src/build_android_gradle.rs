@@ -2447,6 +2447,7 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
+        noCompress += ['ushader']
     }}
 }}
 
@@ -2805,6 +2806,7 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
+        noCompress += ['ushader']
     }}
 
     packaging {{

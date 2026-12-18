@@ -161,11 +161,14 @@ fn load_precompiled_shaders_from_apk(android_app: &AndroidApp) {
         crate::android_log_warn("Unbound: assets/unbound/shaders.ushader not found in APK");
         return;
     };
+    let t0 = std::time::Instant::now();
     match asset.buffer() {
         Ok(bytes) => match install_precompiled_bundle_bytes(bytes) {
             Ok((shaders, variants)) => {
                 crate::android_log_info(&format!(
-                    "Unbound: loaded precompiled shader bundle (shaders={shaders}, variants={variants})"
+                    "Unbound: loaded precompiled shader bundle (shaders={shaders}, variants={variants}, bytes={}) in {}ms",
+                    bytes.len(),
+                    t0.elapsed().as_millis(),
                 ));
             }
             Err(err) => {

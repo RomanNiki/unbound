@@ -4685,7 +4685,9 @@ fn package_apk(
         }
     }
 
-    // Add assets/**
+    // Add assets/** (store already-LZ4-compressed `.ushader` uncompressed so Android
+    // AAssetManager can mmap it directly without redundant zlib inflation on every launch).
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     for entry in WalkDir::new(assets_stage)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -4693,7 +4695,12 @@ fn package_apk(
         if entry.file_type().is_file() {
             let rel = entry.path().strip_prefix(assets_stage)?;
             let zip_path = format!("assets/{}", rel.to_string_lossy().replace('\\', "/"));
-            write_zip_file(&mut writer, &zip_path, entry.path(), deflated)?;
+            let opts = if zip_path.ends_with(".ushader") {
+                stored
+            } else {
+                deflated
+            };
+            write_zip_file(&mut writer, &zip_path, entry.path(), opts)?;
         }
     }
 
