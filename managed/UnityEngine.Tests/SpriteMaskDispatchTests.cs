@@ -381,6 +381,7 @@ namespace UnityEngine.Tests
             try
             {
                 // Control: no SpriteMask stencil written -> DrawOverlayCanvases emits no stencil clear.
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.identity, 0, 0.3f, 1000f, hasClipPlanes: true);
                 Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
                 var bytesClean = f.RecordRaw(() => FrameBuilder.DrawOverlayCanvases(cam, UnityEngine.Rendering.UISubset.UIToolkit_UGUI));
                 Assert.Empty(ClearFlags(bytesClean));
@@ -673,11 +674,15 @@ namespace UnityEngine.Tests
                     case 5: Skip(16); break; // Viewport
                     case 6: // Camera
                         Skip(128);
-                        int flags = input.ReadInt32();
-                        if ((flags & 16) != 0) Skip(8); // CameraClipPlanes
+                        uint flags = input.ReadUInt32();
+                        if ((flags & GfxStream.CameraClipPlanes) != 0) Skip(8);
                         break;
                     case 18: // StateOverride
                         if (input.ReadByte() != 0) Skip(4 + 7 + 1 + 4 + 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6);
+                        break;
+                    case 21: // SetTargets
+                        int colorCount = input.ReadByte();
+                        Skip(colorCount * 8 + 8 + 4 + 4);
                         break;
                     default: throw new InvalidOperationException($"Unexpected overlay command at {input.BaseStream.Position - 1}");
                 }
