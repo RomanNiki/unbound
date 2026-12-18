@@ -1770,9 +1770,183 @@ where
         .map_err(|e| anyhow!("reading SPIR-V: {e:?}"))
 }
 
+/// Rewrites `GLSL.std.450 SmoothStep(edge0, edge1, x)` to HLSL's explicit Hermite formula:
+/// `t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0); result = t * t * (3.0 - 2.0 * t)`.
+///
+/// HLSL/Cg `smoothstep(min, max, x)` is well-defined for inverted edges (`edge0 > edge1`,
+/// e.g. Toony Colors Pro specular `smoothstep(size + smooth, size - smooth, 1 - ndh)`), whereas
+/// WGSL/MSL/GLSL `smoothstep` declares `edge0 >= edge1` undefined behavior and Apple Metal's
+/// `metal::smoothstep` evaluates inverted edges to garbage/zero. Lowering in SPIR-V covers
+/// graphics and compute shaders uniformly without needing naga IR emit-range surgery.
+fn lower_hlsl_smoothstep(words: &[u32]) -> Result<Vec<u32>> {
+    const GLSL_STD_450_FCLAMP: u32 = 43;
+    const GLSL_STD_450_SMOOTHSTEP: u32 = 49;
+
+    let mut glsl_ext_id: Option<u32> = None;
+    let mut float_types: HashMap<u32, u32> = HashMap::new(); // type_id -> bit width
+    let mut vec_types: HashMap<u32, (u32, u32)> = HashMap::new(); // type_id -> (elem_type_id, count)
+    let mut used_types: HashSet<u32> = HashSet::new();
+
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        match parsed.op() {
+            spv_op::EXT_INST_IMPORT if i.len() >= 3 => {
+                if spirv::decode_string(&i[2..]) == "GLSL.std.450" {
+                    glsl_ext_id = Some(i[1]);
+                }
+            }
+            spv_op::TYPE_FLOAT if i.len() >= 3 => {
+                float_types.insert(i[1], i[2]);
+            }
+            spv_op::TYPE_VECTOR if i.len() >= 4 => {
+                vec_types.insert(i[1], (i[2], i[3]));
+            }
+            spv_op::EXT_INST
+                if i.len() >= 8 && glsl_ext_id == Some(i[3]) && i[4] == GLSL_STD_450_SMOOTHSTEP =>
+            {
+                let ty = i[1];
+                let width = float_types.get(&ty).copied().or_else(|| {
+                    vec_types
+                        .get(&ty)
+                        .and_then(|(s, _)| float_types.get(s).copied())
+                });
+                if width == Some(32) {
+                    used_types.insert(ty);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(ext_id) = glsl_ext_id else {
+        return Ok(words.to_vec());
+    };
+    if used_types.is_empty() {
+        return Ok(words.to_vec());
+    }
+
+    let mut out = spirv::ModuleBuilder::from_header(words, 64)?;
+    // Determine which f32 scalar type IDs need scalar constants (0, 1, 2, 3) and which vector
+    // types need composite constants.
+    let mut scalar_consts: HashMap<u32, [u32; 4]> = HashMap::new();
+    let mut type_consts: HashMap<u32, [u32; 4]> = HashMap::new();
+    let mut sorted_types: Vec<u32> = used_types.into_iter().collect();
+    sorted_types.sort_unstable();
+    for ty in sorted_types {
+        if let Some(&(scalar_ty, _)) = vec_types.get(&ty) {
+            let _ = *scalar_consts.entry(scalar_ty).or_insert_with(|| {
+                [
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                ]
+            });
+            type_consts.insert(
+                ty,
+                [
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                ],
+            );
+        } else {
+            let ids = *scalar_consts.entry(ty).or_insert_with(|| {
+                [
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                    out.fresh_id(),
+                ]
+            });
+            type_consts.insert(ty, ids);
+        }
+    }
+
+    // Emit constants right after the defining OpTypeFloat / OpTypeVector so every constant is
+    // declared in the global types-and-constants section before any function body.
+    let mut emitted_scalars: HashSet<u32> = HashSet::new();
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        let op = parsed.op();
+        if op == spv_op::TYPE_FLOAT
+            && i.len() >= 3
+            && let Some(&[c0, c1, c2, c3]) = scalar_consts.get(&i[1])
+            && emitted_scalars.insert(i[1])
+        {
+            out.push_raw(i);
+            let ty = i[1];
+            out.push_op(spv_op::CONSTANT, &[ty, c0, 0.0f32.to_bits()]);
+            out.push_op(spv_op::CONSTANT, &[ty, c1, 1.0f32.to_bits()]);
+            out.push_op(spv_op::CONSTANT, &[ty, c2, 2.0f32.to_bits()]);
+            out.push_op(spv_op::CONSTANT, &[ty, c3, 3.0f32.to_bits()]);
+            continue;
+        }
+        if op == spv_op::TYPE_VECTOR
+            && i.len() >= 4
+            && let Some(&[v0, v1, v2, v3]) = type_consts.get(&i[1])
+            && let Some(&(scalar_ty, count)) = vec_types.get(&i[1])
+            && let Some(&[s0, s1, s2, s3]) = scalar_consts.get(&scalar_ty)
+        {
+            out.push_raw(i);
+            let ty = i[1];
+            let count = count as usize;
+            let mut ops = Vec::with_capacity(2 + count);
+            for (vid, sid) in [(v0, s0), (v1, s1), (v2, s2), (v3, s3)] {
+                ops.clear();
+                ops.push(ty);
+                ops.push(vid);
+                ops.extend(std::iter::repeat_n(sid, count));
+                out.push_op(spv_op::CONSTANT_COMPOSITE, &ops);
+            }
+            continue;
+        }
+        if op == spv_op::EXT_INST
+            && i.len() >= 8
+            && i[3] == ext_id
+            && i[4] == GLSL_STD_450_SMOOTHSTEP
+            && let Some(&[c0, c1, c2, c3]) = type_consts.get(&i[1])
+        {
+            let ty = i[1];
+            let res = i[2];
+            let edge0 = i[5];
+            let edge1 = i[6];
+            let x = i[7];
+            let num = out.fresh_id();
+            let den = out.fresh_id();
+            let raw_t = out.fresh_id();
+            let t = out.fresh_id();
+            let t2 = out.fresh_id();
+            let two_t = out.fresh_id();
+            let three_minus_2t = out.fresh_id();
+            // num = x - edge0; den = edge1 - edge0; raw_t = num / den
+            out.push_op(spv_op::F_SUB, &[ty, num, x, edge0]);
+            out.push_op(spv_op::F_SUB, &[ty, den, edge1, edge0]);
+            out.push_op(spv_op::F_DIV, &[ty, raw_t, num, den]);
+            // t = clamp(raw_t, 0.0, 1.0)
+            out.push_op(
+                spv_op::EXT_INST,
+                &[ty, t, ext_id, GLSL_STD_450_FCLAMP, raw_t, c0, c1],
+            );
+            // res = (t * t) * (3.0 - 2.0 * t)
+            out.push_op(spv_op::F_MUL, &[ty, t2, t, t]);
+            out.push_op(spv_op::F_MUL, &[ty, two_t, c2, t]);
+            out.push_op(spv_op::F_SUB, &[ty, three_minus_2t, c3, two_t]);
+            out.push_op(spv_op::F_MUL, &[ty, res, t2, three_minus_2t]);
+            continue;
+        }
+        out.push_raw(i);
+    }
+    Ok(out.finish())
+}
+
 pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
     let switched = strip_redundant_switch_default_cases(words)?;
-    let widened = widen_image_writes(&switched)?;
+    let smoothed = lower_hlsl_smoothstep(&switched)?;
+    let widened = widen_image_writes(&smoothed)?;
     let fitted = image_coordinate_vectors(&pack_storage_vectors(&widened)?)?;
     let words = runtime_nans(&fitted)?;
     let made_nans = words.len() != fitted.len();

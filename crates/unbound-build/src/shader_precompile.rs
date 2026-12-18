@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 16;
+const PRECOMPILE_CACHE_VERSION: u32 = 17;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -526,7 +526,8 @@ fn build_compile_jobs(
     has_urp: bool,
 ) -> (Vec<PackedShaderEntry>, Vec<PassCompileJob>) {
     let mut entries = Vec::with_capacity(shader_sources.len());
-    let mut jobs_by_key: HashMap<(String, bool), PassCompileJob> = HashMap::new();
+    let mut jobs_by_key: HashMap<(String, bool), (PassCompileJob, HashSet<Vec<String>>)> =
+        HashMap::new();
     let renderer_name = device.pragma_renderer();
 
     for (idx, (name, path, guid, source)) in shader_sources.iter().enumerate() {
@@ -598,23 +599,26 @@ fn build_compile_jobs(
                 let key = qualify_program_key(&program_key(cg, &source), light_mode.as_deref());
                 let candidates =
                     build_candidate_keyword_sets(name, light_mode.as_deref(), &mat_sets, has_urp);
-                let entry =
-                    jobs_by_key
-                        .entry((key.clone(), linear))
-                        .or_insert_with(|| PassCompileJob {
-                            shader_name: name.clone(),
-                            program_key: key,
-                            program: Program {
-                                file: path.clone(),
-                                source,
-                                cg,
-                                light_mode,
+                let (entry, entry_seen) =
+                    jobs_by_key.entry((key.clone(), linear)).or_insert_with(|| {
+                        (
+                            PassCompileJob {
+                                shader_name: name.clone(),
+                                program_key: key,
+                                program: Program {
+                                    file: path.clone(),
+                                    source,
+                                    cg,
+                                    light_mode,
+                                },
+                                linear,
+                                candidate_keyword_sets: Vec::new(),
                             },
-                            linear,
-                            candidate_keyword_sets: Vec::new(),
-                        });
+                            HashSet::new(),
+                        )
+                    });
                 for set in candidates {
-                    if !entry.candidate_keyword_sets.contains(&set) {
+                    if entry_seen.insert(set.clone()) {
                         entry.candidate_keyword_sets.push(set);
                     }
                 }
@@ -622,7 +626,10 @@ fn build_compile_jobs(
         }
     }
 
-    (entries, jobs_by_key.into_values().collect())
+    (
+        entries,
+        jobs_by_key.into_values().map(|(job, _)| job).collect(),
+    )
 }
 
 fn build_candidate_keyword_sets(
@@ -641,7 +648,11 @@ fn build_candidate_keyword_sets(
         }
     };
 
-    // Always include base variant (`[]`) and every exact material keyword set.
+    // Always include base variant (`[]`) and every exact material keyword set. For up to the
+    // first 12 material keyword sets with 2..=6 normalized keywords, also include single-keyword
+    // removal subsets (covering runtime `material.DisableKeyword(...)` toggles such as
+    // screenshot/render-to-texture cameras temporarily disabling a feature keyword on a
+    // serialized material).
     push(Vec::new());
     for m in material_sets {
         push(m.clone());
@@ -654,9 +665,31 @@ fn build_candidate_keyword_sets(
         || shader_name.starts_with("Sprites/");
 
     let mut base_sets: Vec<Vec<String>> = vec![Vec::new()];
+    let mut base_seen: HashSet<Vec<String>> = HashSet::new();
+    base_seen.insert(Vec::new());
     for m in material_sets.iter().take(12) {
-        if !m.is_empty() {
-            base_sets.push(m.clone());
+        let mut norm = m.clone();
+        norm.sort();
+        norm.dedup();
+        if !norm.is_empty() && base_seen.insert(norm.clone()) {
+            base_sets.push(norm.clone());
+        }
+        // Single-keyword subsets for small material keyword sets (2..=6 keywords) so runtime
+        // `DisableKeyword` on a material with 2+ keywords still matches an exact precompiled
+        // variant instead of falling back to an unrelated variant.
+        if norm.len() >= 2 && norm.len() <= 6 {
+            for skip in 0..norm.len() {
+                let mut sub = Vec::with_capacity(norm.len() - 1);
+                for (i, kw) in norm.iter().enumerate() {
+                    if i != skip {
+                        sub.push(kw.clone());
+                    }
+                }
+                if base_seen.insert(sub.clone()) {
+                    push(sub.clone());
+                    base_sets.push(sub);
+                }
+            }
         }
     }
 
@@ -2493,5 +2526,81 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_keyword_sets_include_single_keyword_disable_subsets() {
+        let mat_sets = vec![vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()]];
+        let cands = build_candidate_keyword_sets(
+            "Custom/TestShader",
+            Some("ForwardBase"),
+            &mat_sets,
+            false,
+        );
+        assert!(
+            cands.contains(&vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()]),
+            "exact material keyword set must be present"
+        );
+        assert!(
+            cands.contains(&vec!["FEATURE_B".to_string()]),
+            "single-keyword DisableKeyword subset (without FEATURE_A) must be present"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "FEATURE_B".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+            ]),
+            "single-keyword subset must also combine with ForwardBase dynamic lighting keywords"
+        );
+
+        // Unsorted / duplicate input keywords are normalized before generating subsets.
+        let dup_mat_sets = vec![vec![
+            "KW_B".to_string(),
+            "KW_A".to_string(),
+            "KW_B".to_string(),
+        ]];
+        let dup_cands =
+            build_candidate_keyword_sets("Custom/TestShader", Some("Always"), &dup_mat_sets, false);
+        assert!(dup_cands.contains(&vec!["KW_A".to_string(), "KW_B".to_string()]));
+        assert!(dup_cands.contains(&vec!["KW_A".to_string()]));
+        assert!(dup_cands.contains(&vec!["KW_B".to_string()]));
+
+        // Boundary len == 1: exact + base `[]` present, no extra bogus subsets.
+        let one = vec![vec!["ONLY_ONE".to_string()]];
+        let one_cands =
+            build_candidate_keyword_sets("Custom/TestShader", Some("Always"), &one, false);
+        assert_eq!(one_cands.len(), 2);
+        assert!(one_cands.contains(&vec![]));
+        assert!(one_cands.contains(&vec!["ONLY_ONE".to_string()]));
+
+        // Boundary len == 6: single-keyword removal subsets ARE generated (1 base + 1 full + 6 subsets = 8).
+        let six: Vec<String> = (1..=6).map(|i| format!("K{i}")).collect();
+        let six_cands = build_candidate_keyword_sets(
+            "Custom/TestShader",
+            Some("Always"),
+            std::slice::from_ref(&six),
+            false,
+        );
+        assert_eq!(six_cands.len(), 8);
+        assert!(six_cands.contains(&vec![
+            "K1".to_string(),
+            "K2".to_string(),
+            "K3".to_string(),
+            "K4".to_string(),
+            "K5".to_string(),
+        ]));
+
+        // Boundary len == 7: above cap (<= 6), so only base `[]` and exact 7-keyword set are emitted.
+        let seven: Vec<String> = (1..=7).map(|i| format!("K{i}")).collect();
+        let seven_cands = build_candidate_keyword_sets(
+            "Custom/TestShader",
+            Some("Always"),
+            std::slice::from_ref(&seven),
+            false,
+        );
+        assert_eq!(seven_cands.len(), 2);
+        assert!(seven_cands.contains(&vec![]));
+        assert!(seven_cands.contains(&seven));
     }
 }
