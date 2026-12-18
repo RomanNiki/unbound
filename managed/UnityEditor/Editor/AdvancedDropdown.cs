@@ -263,6 +263,7 @@ namespace UnityEditor.IMGUI.Controls
 
         protected abstract AdvancedDropdownItem BuildRoot();
 
+        [Unbound.EditorFaithful("Unity's base AdvancedDropdown.ItemSelected virtual callback is a no-op (Unity 6000.0)")]
         protected virtual void ItemSelected(AdvancedDropdownItem item) { }
 
         public void Show(Rect rect)
