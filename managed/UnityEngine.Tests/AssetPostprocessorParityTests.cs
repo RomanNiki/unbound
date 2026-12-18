@@ -416,7 +416,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                AssetDatabase.SetRootsForTests();
+                AssetDatabase.SetRootsForTests(null);
                 ProjectInfo.ProjectPath = prevProject;
                 try { System.IO.Directory.Delete(tmp, true); } catch (Exception) { }
             }
