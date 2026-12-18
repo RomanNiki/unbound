@@ -642,14 +642,14 @@ namespace UnityEngine
             // A block-compressed texture uploads its blocks: its pixels need not be decoded.
             // A compact raw texture without mip regeneration uploads directly from m_Raw without
             // expanding to Color/Color32 arrays.
-            bool stayCompactRaw = !SourceBlocks && m_Raw != null && m_Pixels == null && m_Hdr == null
+            bool stayCompactRaw = !CanUploadSourceBlocks && m_Raw != null && m_Pixels == null && m_Hdr == null
                 && !CellStore && (!updateMipmaps || m_MipCount <= 1) && m_Raw.Length >= RawChainSize();
-            RequireReadable(pixels: !SourceBlocks, decodeRaw: !stayCompactRaw);
+            RequireReadable(pixels: !CanUploadSourceBlocks, decodeRaw: !stayCompactRaw);
             // A block-compressed texture's levels are its blocks: nothing regenerates them.
-            if (updateMipmaps && !SourceBlocks && m_MipCount > 1) GenerateMipChain();
+            if (updateMipmaps && !CanUploadSourceBlocks && m_MipCount > 1) GenerateMipChain();
             // The store, when views were handed out, is the raw data itself: kept, not copied.
             // Standalone players drop CPU copies when made unreadable to match Unity's memory model.
-            var rawCopy = makeNoLongerReadable && !SourceBlocks && KeepUnreadableCpuCopy
+            var rawCopy = makeNoLongerReadable && !CanUploadSourceBlocks && KeepUnreadableCpuCopy
                 ? m_Store ?? (stayCompactRaw ? RawExactOrSlice(m_Raw) : EncodeMipChain())
                 : null;
             // Unreadable by a script's Apply, it is not uploaded again: it keeps the mips this upload
@@ -1086,9 +1086,7 @@ namespace UnityEngine
                 m_PixelsDirty = false;
                 return;
             }
-            if (SourceBlocks
-                && (!SourceCrunch || (m_Raw == null && Native.IsReady && !CrunchArchive().IsEmpty))
-                && CurrentBlocks() != null)
+            if (CanUploadSourceBlocks && CurrentBlocks() != null)
             {
                 // A block-compressed texture uploads its blocks (also those written by scripts).
                 if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();

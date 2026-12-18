@@ -150,6 +150,12 @@ namespace UnityEngine.U2D
             return true;
         }
 
+        void EnsureSerializedSpriteBound(Sprite sprite)
+        {
+            if (sprite != null && sprite.texture == null && sprite.m_SerializedRenderDataKey is { } key)
+                TryBindSerializedSprite(sprite, key);
+        }
+
         public Sprite GetSprite(string name)
         {
             if (SpriteAtlasPacking.TryGetSprite(this, name, out var packedSprite))
@@ -158,9 +164,9 @@ namespace UnityEngine.U2D
             var list = Sprites();
             if (list.Count == 0) return null;
             EnsureUnpackedIndices(list);
-            return m_SpritesByName.TryGetValue(name, out var sprite)
-                ? SpriteAtlasPacking.Clone(this, sprite)
-                : null;
+            if (!m_SpritesByName.TryGetValue(name, out var sprite)) return null;
+            EnsureSerializedSpriteBound(sprite);
+            return SpriteAtlasPacking.Clone(this, sprite);
         }
 
         public int GetSprites(Sprite[] sprites) => GetSprites(sprites, null);
@@ -178,17 +184,24 @@ namespace UnityEngine.U2D
             {
                 EnsureUnpackedIndices(list);
                 if (!m_SpritesByName.TryGetValue(name, out var first)) return 0;
+                EnsureSerializedSpriteBound(first);
                 sprites[count++] = SpriteAtlasPacking.Clone(this, first);
                 if (count < sprites.Length && m_DuplicateSpritesByName != null
                     && m_DuplicateSpritesByName.TryGetValue(name, out var extras))
                 {
                     for (int i = 0; i < extras.Count && count < sprites.Length; i++)
+                    {
+                        EnsureSerializedSpriteBound(extras[i]);
                         sprites[count++] = SpriteAtlasPacking.Clone(this, extras[i]);
+                    }
                 }
                 return count;
             }
             for (int i = 0; i < list.Count && count < sprites.Length; i++)
+            {
+                EnsureSerializedSpriteBound(list[i]);
                 sprites[count++] = SpriteAtlasPacking.Clone(this, list[i]);
+            }
             return count;
         }
 

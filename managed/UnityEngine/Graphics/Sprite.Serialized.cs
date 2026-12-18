@@ -279,17 +279,22 @@ namespace UnityEngine
             m_Mesh = null;
 
             // AssetBundle sprites packed into a SpriteAtlas store their page texture and atlas rect
-            // in the SpriteAtlas's `m_RenderDataMap`: bind directly when `m_SpriteAtlas` is present,
-            // otherwise register for late binding via `SpriteAtlasManager.atlasRequested`.
+            // in the SpriteAtlas's `m_RenderDataMap`: bind directly when `m_SpriteAtlas` is present
+            // (deferring to `SpriteAtlas.ReadSerialized` if the referenced atlas has not yet
+            // deserialized), otherwise register for late binding via `SpriteAtlasManager.atlasRequested`.
             if (texture == null && data.RenderDataKey is { } rdKey)
             {
                 bool bound = false;
+                bool pendingDirectAtlas = false;
                 if (!data.SpriteAtlas.IsNull && resolver != null
                     && resolver.Resolve(data.SpriteAtlas, typeof(SpriteAtlas)) is SpriteAtlas directAtlas)
                 {
-                    bound = directAtlas.TryBindSerializedSprite(this, rdKey);
+                    if (directAtlas.HasSerializedRenderData)
+                        bound = directAtlas.TryBindSerializedSprite(this, rdKey);
+                    else
+                        pendingDirectAtlas = true;
                 }
-                if (!bound && data.AtlasTags.Length > 0)
+                if (!bound && !pendingDirectAtlas && data.AtlasTags.Length > 0)
                     SpriteAtlasPacking.BindOrQueueSerializedSprite(this, rdKey, data.AtlasTags);
             }
         }

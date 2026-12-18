@@ -635,12 +635,19 @@ namespace UnityEngine.U2D
                 if (string.IsNullOrEmpty(tag)) continue;
                 if (s_RegisteredSerializedByTag.TryGetValue(tag, out var registered))
                 {
-                    for (int j = 0; j < registered.Count; j++)
+                    for (int j = registered.Count - 1; j >= 0; j--)
                     {
                         var atlas = registered[j];
-                        if (atlas != null && atlas.TryBindSerializedSprite(sprite, key))
+                        if (atlas == null)
+                        {
+                            registered.RemoveAt(j);
+                            continue;
+                        }
+                        if (atlas.TryBindSerializedSprite(sprite, key))
                             return;
                     }
+                    if (registered.Count == 0)
+                        s_RegisteredSerializedByTag.Remove(tag);
                 }
             }
             for (int i = 0; i < tags.Length; i++)
@@ -659,6 +666,8 @@ namespace UnityEngine.U2D
             if (string.IsNullOrEmpty(tag)) return;
             if (!s_RegisteredSerializedByTag.TryGetValue(tag, out var list))
                 s_RegisteredSerializedByTag[tag] = list = new List<SpriteAtlas>(1);
+            for (int i = list.Count - 1; i >= 0; i--)
+                if (list[i] == null) list.RemoveAt(i);
             if (!list.Contains(spriteAtlas)) list.Add(spriteAtlas);
             if (!s_WaitingSerialized.TryGetValue(tag, out var waiting)) return;
             s_WaitingSerialized.Remove(tag);

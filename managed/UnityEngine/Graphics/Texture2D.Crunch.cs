@@ -9,6 +9,10 @@ namespace UnityEngine
     public sealed partial class Texture2D
     {
         bool SourceCrunch => m_SourceFormat is TextureFormat f && BlockFormats.IsCrunch(f);
+        // Mobile standalone hosts decode Crunch AssetBundle textures to RGBA32 on load and do not
+        // implement the desktop `texture-crunch-blocks` RPC; desktop hosts transcode Crunch blocks natively.
+        bool CanUploadSourceBlocks =>
+            SourceBlocks && (!SourceCrunch || (!Application.isMobilePlatform && Native.IsReady && !CrunchArchive().IsEmpty));
         byte[] m_CrunchBlocks { get => m_State.m_CrunchBlocks; set => m_State.m_CrunchBlocks = value; }
         ulong m_CrunchHash { get => m_State.m_CrunchHash; set => m_State.m_CrunchHash = value; }
         int m_CrunchArchiveLength { get => m_State.m_CrunchArchiveLength; set => m_State.m_CrunchArchiveLength = value; }
@@ -59,6 +63,7 @@ namespace UnityEngine
             // those lengths memory-safe; bytes beyond the archive are unmeasured and zero here.
             var store = new byte[Math.Max(raw.Length, offsets[^1])];
             raw.CopyTo(store, 0);
+            m_Raw = null;
             m_SourceRaw = store;
             m_Store = store;
             m_StoreOffsets = offsets;
@@ -85,6 +90,7 @@ namespace UnityEngine
         {
             var blocks = DecodeCrunchArchive(data);
             LeaveStore();
+            m_Raw = null;
             m_SourceRaw = data.ToArray();
             m_CrunchArchiveLength = data.Length;
             m_CrunchBlocks = blocks;
