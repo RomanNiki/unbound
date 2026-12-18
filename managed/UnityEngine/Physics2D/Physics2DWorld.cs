@@ -368,27 +368,54 @@ namespace Unbound.Runtime
             Physics2DJoints.Reset();
             Physics2DEffectors.Reset();
             s_IgnoredPairs.Clear();
-            foreach (var space in s_Locals) space.Released = true;
-            foreach (var space in s_Orphaned) space.Released = true;
+            DetachSpace(s_Default);
+            foreach (var space in s_Locals) { space.Released = true; DetachSpace(space); }
+            foreach (var space in s_Orphaned) { space.Released = true; DetachSpace(space); }
             s_Locals.Clear();
             s_Orphaned.Clear();
             s_ByScene.Clear();
             s_Space = s_Default;
             s_MembershipPending = false;
-            s_Rigidbodies.Clear();
-            s_Colliders.Clear();
-            s_Listener.Clear();
-            s_World = null;
-            s_StaticBody = null;
-            s_Default.Ground = null;
-            s_StructureDirty = false;
-            s_AttachmentDirty = false;
             s_Removing = s_SilentRemoval = s_Dispatching = s_Stepping = false;
-            s_ContactLayers = Physics2D.AllLayers;
             s_Held.Clear();
             s_MeasuredSimulation = MeasuredSlide = MeasuredCastContacts = false;
-            s_Default.SubStepCount = 0;
-            s_Default.SubStepLostTime = 0f;
+        }
+
+        /// <summary>Detaches every component registered in <paramref name="space"/> before dropping
+        /// its Box2D world, so destroying a surviving pre-reset component cannot call into a newer
+        /// world with stale bodies or broadphase proxy IDs.</summary>
+        static void DetachSpace(Space space)
+        {
+            for (int i = 0; i < space.Colliders.Count; i++)
+            {
+                var c = space.Colliders[i];
+                c.m_Registered = false;
+                c.m_Space = null;
+                c.m_Fixtures.Clear();
+                c.m_StaticBody = null;
+                c.m_ShapeHashCarried = false;
+                SetAttachedBody(c, null);
+            }
+            for (int i = 0; i < space.Rigidbodies.Count; i++)
+            {
+                var rb = space.Rigidbodies[i];
+                rb.m_Registered = false;
+                rb.m_Space = null;
+                rb.m_Body = null;
+                rb.m_AttachedColliderCount = 0;
+            }
+            space.Colliders.Clear();
+            space.Rigidbodies.Clear();
+            space.Listener.Clear();
+            space.World = null;
+            space.StaticBody = null;
+            space.Ground = null;
+            space.StructureDirty = false;
+            space.AttachmentDirty = false;
+            space.ContactLayers = Physics2D.AllLayers;
+            space.SubStepCount = 0;
+            space.SubStepLostTime = 0f;
+            space.RemovalsDeferred = false;
         }
 
         // ------------------------------------------------------------------ conversions

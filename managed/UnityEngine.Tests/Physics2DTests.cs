@@ -916,6 +916,7 @@ Physics2DSettings:
             // Collider-less StartAsleep body (prefab-like: configured before activation):
             // moving Transform + SyncTransforms updates pose without waking.
             var bare = new GameObject("bare");
+            m_Made.Add(bare);
             bare.SetActive(false);
             var bareRb = bare.AddComponent<Rigidbody2D>();
             bareRb.sleepMode = RigidbodySleepMode2D.StartAsleep;
@@ -939,6 +940,7 @@ Physics2DSettings:
 
             // Control: a StartAsleep body with an attached Collider2D DOES wake on Transform move + SyncTransforms.
             var solid = new GameObject("solid");
+            m_Made.Add(solid);
             solid.SetActive(false);
             var solidRb = solid.AddComponent<Rigidbody2D>();
             solidRb.sleepMode = RigidbodySleepMode2D.StartAsleep;
@@ -952,6 +954,31 @@ Physics2DSettings:
             Assert.False(solidRb.IsSleeping());
             for (int i = 0; i < 5; i++) Physics2D.Simulate(Dt);
             Assert.True(solid.transform.position.y < 20f);
+        }
+
+        [Fact]
+        public void ResetDetachesRegisteredBodiesAndCollidersSoLaterDestroyDoesNotCorruptNewWorld()
+        {
+            var stale = Make("stale", Vector2.zero);
+            stale.AddComponent<Rigidbody2D>();
+            stale.AddComponent<BoxCollider2D>();
+            Physics2D.Simulate(Dt);
+
+            Physics2DWorld.Reset();
+
+            var freshA = Make("freshA", new Vector2(0f, 10f));
+            freshA.AddComponent<Rigidbody2D>();
+            freshA.AddComponent<BoxCollider2D>();
+            var freshB = Make("freshB", new Vector2(5f, 10f));
+            freshB.AddComponent<Rigidbody2D>();
+            freshB.AddComponent<BoxCollider2D>();
+            Physics2D.Simulate(Dt);
+
+            // Destroying a GameObject that survived Physics2DWorld.Reset must not touch the new world's broadphase.
+            Object.DestroyImmediate(stale);
+            Physics2D.Simulate(Dt);
+            Assert.True(freshA.transform.position.y < 10f);
+            Assert.True(freshB.transform.position.y < 10f);
         }
 
     }

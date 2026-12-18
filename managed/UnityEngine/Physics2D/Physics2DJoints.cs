@@ -39,7 +39,17 @@ namespace Unbound.Runtime
             foreach (var joint in s_Joints)
                 if (joint.m_Joint != null && (joint.m_Joint.BodyA == body || joint.m_Joint.BodyB == body)) Release(joint, preserve: true);
         }
-        internal static void Reset() { s_Joints.Clear(); s_AfterStepPool.Clear(); }
+        internal static void Reset()
+        {
+            for (int i = 0; i < s_Joints.Count; i++)
+            {
+                s_Joints[i].m_Joint = null;
+                s_Joints[i].m_SuspendedJoint = null;
+                s_Joints[i].m_JointDirty = true;
+            }
+            s_Joints.Clear();
+            s_AfterStepPool.Clear();
+        }
 
         /// <summary>A local physics scene is released with its world: its joints are gone with it and
         /// are made again in the physics scene their bodies join.</summary>
