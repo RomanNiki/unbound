@@ -268,5 +268,28 @@
     <type fullname="UnityEngine.PlayerLoop.Update*" preserve="all" />
     <type fullname="UnityEngine.PlayerLoop.PreLateUpdate*" preserve="all" />
     <type fullname="UnityEngine.PlayerLoop.PostLateUpdate*" preserve="all" />
+    <!-- Preserve UnityEngine.CoreModule [NativeContainer] and internal IJob structs so
+         JobLayout.Scan (AtomicSafetyHandle patching, [DeallocateOnJobCompletion] m_Buffer /
+         m_AllocatorLabel offsets, min/max range restriction, deferred list patching) and
+         UnsafeUtility.ComputeSizeOfNoDynamicCode retain complete instance-field reflection
+         metadata under NativeAOT trimming. -->
+    <type fullname="Unity.Collections.NativeArray`1" preserve="fields" />
+    <type fullname="Unity.Collections.NativeArray`1/ReadOnly" preserve="fields" />
+    <type fullname="Unity.Collections.NativeSlice`1" preserve="fields" />
+    <type fullname="Unity.Collections.NativeArrayDispose" preserve="fields" />
+    <type fullname="Unity.Collections.NativeArrayDisposeJob" preserve="fields" />
+    <type fullname="Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle" preserve="fields" />
+    <type fullname="UnityEngine.Mesh/MeshData" preserve="fields" />
+    <type fullname="UnityEngine.Mesh/MeshDataArray" preserve="fields" />
+    <type fullname="UnityEngine.LightProbesQuery" preserve="fields" />
+    <type fullname="UnityEngine.Jobs.TransformAccess" preserve="fields" />
+    <type fullname="UnityEngine.Jobs.TransformAccessArray" preserve="fields" />
+    <type fullname="UnityEngine.Jobs.IJobParallelForTransformExtensions/TransformParallelForLoopStruct`1/TransformJobData" preserve="fields" />
+    <type fullname="Unity.Jobs.LowLevel.Unsafe.BatchQueryJob`2" preserve="fields" />
+    <type fullname="UnityEngine.ParticleSystemJobs.ParticleSystemNativeArray3" preserve="fields" />
+    <type fullname="UnityEngine.ParticleSystemJobs.ParticleSystemNativeArray4" preserve="fields" />
+    <type fullname="UnityEngine.ParticleSystemJobs.ParticleSystemJobData" preserve="fields" />
+    <type fullname="Unbound.Runtime.AsyncFileIO/RequestJob" preserve="fields" />
+    <type fullname="Unbound.Runtime.PhysicsBatchQueries/BatchJob`3" preserve="fields" />
   </assembly>
 </linker>

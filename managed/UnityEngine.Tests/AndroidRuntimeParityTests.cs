@@ -492,6 +492,30 @@ public static class HashShimProbe
             Assert.Equal("all", preserveModeByType["UnityEngine.Transform"]);
             Assert.Equal("all", preserveModeByType["UnityEngine.RectTransform"]);
             Assert.Equal("all", preserveModeByType["UnityEngine.CanvasGroup"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.NativeArray`1"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.NativeArray`1/ReadOnly"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.NativeSlice`1"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.NativeArrayDispose"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.NativeArrayDisposeJob"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle"]);
+            Assert.Equal("fields", preserveModeByType["UnityEngine.Mesh/MeshDataArray"]);
+            Assert.Equal("fields", preserveModeByType["UnityEngine.Jobs.TransformAccessArray"]);
+            Assert.Equal("fields", preserveModeByType["Unity.Jobs.LowLevel.Unsafe.BatchQueryJob`2"]);
+            Assert.Equal("fields", preserveModeByType["Unbound.Runtime.AsyncFileIO/RequestJob"]);
+            Assert.Equal("fields", preserveModeByType["Unbound.Runtime.PhysicsBatchQueries/BatchJob`3"]);
+
+            // Every non-wildcard preserve="fields" entry in UnityEngine.CoreModule must resolve to
+            // a real CLR type in UnityEngine.CoreModule so typos never silently skip ILLink roots.
+            var coreAsm = typeof(GameObject).Assembly;
+            foreach (var kv in preserveModeByType)
+            {
+                if (kv.Key.Contains('*') || !string.Equals(kv.Value, "fields", StringComparison.Ordinal))
+                    continue;
+                string clrName = kv.Key.Replace('/', '+');
+                Assert.True(
+                    coreAsm.GetType(clrName) != null,
+                    $"TrimRoots.xml UnityEngine.CoreModule preserve=\"fields\" type '{kv.Key}' (CLR '{clrName}') did not resolve");
+            }
         }
 
         [Fact]

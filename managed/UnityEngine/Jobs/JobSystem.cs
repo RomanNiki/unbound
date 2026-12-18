@@ -724,8 +724,22 @@ namespace Unbound.Runtime.Jobs
                         // the job itself holds (NativeList.AsArray scheduled with the job) keeps.
                         Safety.PatchForJob(ref *(AtomicSafetyHandle*)(record.Data + offset), record, container.Access, deny);
                         Safety.AddJobUse(handle, record, writes, container.Path);
+                    }
+                    // Register [DeallocateOnJobCompletion] once per checked container (matching
+                    // layout.Unchecked above), independent of whether the container exposes 0, 1,
+                    // or multiple AtomicSafetyHandle fields.
+                    foreach (var container in layout.Containers)
+                    {
                         if (container.DeallocateOnCompletion && container.BufferOffset >= 0 && container.AllocatorOffset >= 0)
-                            record.Deallocations.Add((*(IntPtr*)(source + container.BufferOffset), *(Allocator*)(source + container.AllocatorOffset), handle));
+                        {
+                            AtomicSafetyHandle firstHandle = container.Handles.Count > 0
+                                ? *(AtomicSafetyHandle*)(source + container.Handles[0])
+                                : default;
+                            var buffer = *(IntPtr*)(source + container.BufferOffset);
+                            var allocator = *(Allocator*)(source + container.AllocatorOffset);
+                            if (buffer != IntPtr.Zero && allocator > Allocator.None)
+                                record.Deallocations.Add((buffer, allocator, firstHandle));
+                        }
                     }
                     record.BufferRangePatchData = RangePatchData(layout, parallel || kind == Kind.Transform || kind == Kind.TransformReadOnly);
                     if (deferredList != null)

@@ -631,5 +631,161 @@ namespace UnityEngine.Tests
             Assert.Throws<InvalidOperationException>(() =>
                 Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new Action(() => { })));
         }
+
+        sealed class GenericJobHost<T> where T : struct
+        {
+            public struct NestedDeallocJob : IJob
+            {
+                [DeallocateOnJobCompletion] public NativeArray<ushort> Masks;
+                [DeallocateOnJobCompletion] public NativeArray<int> Indices;
+                public T Tag;
+
+                public void Execute()
+                {
+                    if (Masks.Length > 0) Masks[0] = 7;
+                    if (Indices.Length > 0) Indices[0] = 42;
+                }
+            }
+        }
+
+        [Fact]
+        public void GenericNestedJobDeallocatesMultipleContainersWithoutLeaking()
+        {
+            var prevMode = Unbound.Runtime.Allocation.LeakDetectionMode;
+            Unbound.Runtime.Allocation.LeakDetectionMode = NativeLeakDetectionMode.Enabled;
+            try
+            {
+                Unbound.Runtime.Allocation.CheckForLeaks(forgive: true);
+                var layout = Unbound.Runtime.Jobs.JobLayout.For(typeof(GenericJobHost<int>.NestedDeallocJob));
+                Assert.True(layout.HasDeallocateOnCompletion);
+                Assert.Equal(2, layout.Containers.Count);
+                foreach (var c in layout.Containers)
+                {
+                    Assert.True(c.DeallocateOnCompletion);
+                    Assert.True(c.BufferOffset >= 0);
+                    Assert.True(c.AllocatorOffset >= 0);
+                    Assert.Single(c.Handles);
+                }
+
+                for (int i = 0; i < 8; i++)
+                {
+                    var job = new GenericJobHost<int>.NestedDeallocJob
+                    {
+                        Masks = new NativeArray<ushort>(128, Allocator.TempJob),
+                        Indices = new NativeArray<int>(256, Allocator.TempJob),
+                        Tag = i,
+                    };
+                    job.Schedule().Complete();
+                }
+
+                Assert.Equal(0, Unbound.Runtime.Allocation.CheckForLeaks(forgive: false));
+            }
+            finally
+            {
+                Unbound.Runtime.Allocation.LeakDetectionMode = prevMode;
+            }
+        }
+
+        [NativeContainer]
+        [NativeContainerSupportsDeallocateOnJobCompletion]
+        unsafe struct ZeroHandleDeallocContainer
+        {
+            [NativeDisableUnsafePtrRestriction] internal void* m_Buffer;
+            internal Allocator m_AllocatorLabel;
+            internal int m_Length;
+
+            public ZeroHandleDeallocContainer(int length, Allocator allocator)
+            {
+                m_Buffer = UnsafeUtility.Malloc(length * sizeof(int), 4, allocator);
+                m_AllocatorLabel = allocator;
+                m_Length = length;
+            }
+        }
+
+        [NativeContainer]
+        [NativeContainerSupportsDeallocateOnJobCompletion]
+        unsafe struct TwoHandleDeallocContainer
+        {
+            [NativeDisableUnsafePtrRestriction] internal void* m_Buffer;
+            internal Allocator m_AllocatorLabel;
+            internal AtomicSafetyHandle m_Safety;
+            internal AtomicSafetyHandle m_SecondarySafety;
+            internal int m_Length;
+
+            public TwoHandleDeallocContainer(int length, Allocator allocator)
+            {
+                m_Buffer = UnsafeUtility.Malloc(length * sizeof(int), 4, allocator);
+                m_AllocatorLabel = allocator;
+                m_Safety = AtomicSafetyHandle.Create();
+                m_SecondarySafety = AtomicSafetyHandle.Create();
+                m_Length = length;
+            }
+
+            public void ReleaseSafetyHandles()
+            {
+                AtomicSafetyHandle.Release(m_Safety);
+                AtomicSafetyHandle.Release(m_SecondarySafety);
+            }
+        }
+
+        struct ZeroHandleDeallocJob : IJob
+        {
+            [DeallocateOnJobCompletion] public ZeroHandleDeallocContainer Data;
+            public unsafe void Execute()
+            {
+                if (Data.m_Length > 0) ((int*)Data.m_Buffer)[0] = 11;
+            }
+        }
+
+        struct TwoHandleDeallocJob : IJob
+        {
+            [DeallocateOnJobCompletion] public TwoHandleDeallocContainer Data;
+            public unsafe void Execute()
+            {
+                if (Data.m_Length > 0) ((int*)Data.m_Buffer)[0] = 22;
+            }
+        }
+
+        [Fact]
+        public void DeallocateOnJobCompletionHandlesZeroAndMultiHandleContainersOnceEach()
+        {
+            var prevMode = Unbound.Runtime.Allocation.LeakDetectionMode;
+            Unbound.Runtime.Allocation.LeakDetectionMode = NativeLeakDetectionMode.Enabled;
+            try
+            {
+                Unbound.Runtime.Allocation.CheckForLeaks(forgive: true);
+
+                var zeroLayout = Unbound.Runtime.Jobs.JobLayout.For(typeof(ZeroHandleDeallocJob));
+                Assert.True(zeroLayout.HasDeallocateOnCompletion);
+                Assert.Single(zeroLayout.Containers);
+                Assert.Empty(zeroLayout.Containers[0].Handles);
+
+                var twoLayout = Unbound.Runtime.Jobs.JobLayout.For(typeof(TwoHandleDeallocJob));
+                Assert.True(twoLayout.HasDeallocateOnCompletion);
+                Assert.Single(twoLayout.Containers);
+                Assert.Equal(2, twoLayout.Containers[0].Handles.Count);
+
+                for (int i = 0; i < 4; i++)
+                {
+                    var zJob = new ZeroHandleDeallocJob
+                    {
+                        Data = new ZeroHandleDeallocContainer(32, Allocator.TempJob),
+                    };
+                    zJob.Schedule().Complete();
+
+                    var two = new TwoHandleDeallocContainer(32, Allocator.TempJob);
+                    var tJob = new TwoHandleDeallocJob { Data = two };
+                    tJob.Schedule().Complete();
+                    two.ReleaseSafetyHandles();
+                }
+
+                // Zero leaks and zero double-free crashes for both 0-handle and 2-handle containers.
+                Assert.Equal(0, Unbound.Runtime.Allocation.CheckForLeaks(forgive: false));
+            }
+            finally
+            {
+                Unbound.Runtime.Allocation.LeakDetectionMode = prevMode;
+            }
+        }
     }
 }
