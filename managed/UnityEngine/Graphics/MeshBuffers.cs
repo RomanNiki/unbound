@@ -340,6 +340,7 @@ namespace UnityEngine
                 m_Layout = allocatedLayout ?? sorted.ToArray();
             m_HasPositionChannel = SpanHasAttribute(sorted, VertexAttribute.Position);
             m_PositionsVersion++;
+            m_StaticAttributesVersion++;
             ResizePackedChannels(vertexCount, m_Layout);
             Changed();
         }
@@ -484,6 +485,7 @@ namespace UnityEngine
                     WriteUnalignedVertices(bytes, offset, first, last, stride, streamAttrs.Slice(0, streamAttrCount));
             }
             ReleaseBoneWeightViews();
+            m_StaticAttributesVersion++;
             Changed(indices: false);
         }
 
