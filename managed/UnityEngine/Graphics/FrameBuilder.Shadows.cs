@@ -114,12 +114,12 @@ namespace Unbound.Runtime
                 if (item.Queue > 2500 || !IsLit(item)) continue;
                 if (!ShadowCaster(item.Material, out var material, out int pass)) continue;
                 if (ReferenceEquals(material, item.Material))
-                    EmitDraw(in item, material.Sync(), pass, false, false, reflectionProbes: false);
+                    EmitDraw(in item, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 else
                 {
                     var draw = item;
                     draw.Material = material;
-                    EmitDraw(in draw, material.Sync(), pass, false, false, reflectionProbes: false);
+                    EmitDraw(in draw, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 }
             }
             GfxStream.Keyword("SHADOWS_DEPTH", false);
@@ -649,12 +649,12 @@ namespace Unbound.Runtime
                     GfxStream.CullOverride(both ? CullMode.Off : (CullMode?)null);
                 }
                 if (ReferenceEquals(material, source.Material))
-                    EmitDraw(in source, material.Sync(), pass, false, false, reflectionProbes: false);
+                    EmitDraw(in source, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 else
                 {
                     var item = source;
                     item.Material = material;
-                    EmitDraw(in item, material.Sync(), pass, false, false, reflectionProbes: false);
+                    EmitDraw(in item, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 }
             }
             if (twoSided) GfxStream.CullOverride(null);

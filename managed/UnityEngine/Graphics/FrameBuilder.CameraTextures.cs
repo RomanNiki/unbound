@@ -132,7 +132,7 @@ namespace Unbound.Runtime
                     var draw = item;
                     draw.Material = material;
                     EmitDraw(in draw, material.Sync(), GfxStream.AllPasses, false, false,
-                        passes: replaced.Passes.Count, reflectionProbes: false);
+                        dispatch: RenderDispatchContext.NoSpriteMasking, passes: replaced.Passes.Count, reflectionProbes: false);
                 }
             }
             GfxStream.GlobalTexture("_CameraDepthNormalsTexture", TextureHandles.Of(texture));
@@ -213,14 +213,14 @@ namespace Unbound.Runtime
                 {
                     ulong material = item.Material.Sync();
                     GfxStream.NextDrawBuiltinMotion(previous, force);
-                    EmitDraw(in item, material, own, false, false, reflectionProbes: false);
+                    EmitDraw(in item, material, own, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 }
                 else
                 {
                     var draw = item;
                     draw.Material = motionVectors;
                     GfxStream.NextDrawBuiltinMotion(previous, force);
-                    EmitDraw(in draw, internalPass, 0, false, false, reflectionProbes: false);
+                    EmitDraw(in draw, internalPass, 0, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 }
             }
             GfxStream.GlobalTexture("_CameraMotionVectorsTexture", TextureHandles.Of(texture));

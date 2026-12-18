@@ -293,6 +293,123 @@ namespace UnityEngine.Tests
             Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
         }
 
+        [Fact]
+        public void NoSpriteMaskingDispatchSkipsMaskDrawsAndPreservesPendingMotion()
+        {
+            using var f = new Fixture();
+            var meshRenderer = f.Component<MeshRenderer>();
+            f.Item.Renderer = meshRenderer;
+            f.Item.Masked = null;
+            f.Item.Queue = (int)RenderQueue.Geometry;
+
+            // Even with an active covering SpriteMask and pending builtin motion state,
+            // non-color passes (motion vectors, shadows, depth, G-buffer) never emit mask draws
+            // and never steal the pending motion matrix from the renderer.
+            GfxStream.NextDrawBuiltinMotion(Matrix4x4.identity, forceNoMotion: true);
+            var meshDraw = Assert.Single(f.Emit(RenderDispatchContext.NoSpriteMasking));
+            Assert.Equal(f.Item.Mesh, meshDraw.Mesh);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+
+            // Also holds for renderers with MaskInteraction != None.
+            f.Item.Renderer = f.Renderer;
+            f.Item.Masked = f.Renderer;
+            var spriteDraw = Assert.Single(f.Emit(RenderDispatchContext.NoSpriteMasking));
+            Assert.Equal(f.Item.Mesh, spriteDraw.Mesh);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+        }
+
+        [Fact]
+        public void SrpDispatchContextClassifiesPassesAndSrpOpaqueGatesTransparentMasks()
+        {
+            Assert.Equal(RenderDispatchContext.NoSpriteMasking,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: true, isMotion: false, new List<string> { "ShadowCaster" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.NoSpriteMasking,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: true, new List<string> { "MotionVectors" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.NoSpriteMasking,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "DepthOnly" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.NoSpriteMasking,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "DepthNormals", "DepthNormalsOnly" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.NoSpriteMasking,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "UniversalGBuffer" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.SrpOpaque,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "UniversalForward" }, RenderQueueRange.opaque));
+            Assert.Equal(RenderDispatchContext.Unknown,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "UniversalForward" }, RenderQueueRange.transparent));
+            Assert.Equal(RenderDispatchContext.Unknown,
+                FrameBuilder.ComputeSrpDispatchContext(isShadows: false, isMotion: false, new List<string> { "Universal2D" }, RenderQueueRange.all));
+
+            using var f = new Fixture();
+            var meshRenderer = f.Component<MeshRenderer>();
+            f.Item.Renderer = meshRenderer;
+            f.Item.Masked = null;
+            f.Item.Queue = (int)RenderQueue.Geometry;
+
+            // Default SpriteMask (queue 3000) is excluded during SrpOpaque.
+            Assert.False(SpriteMasking.NeedsSync(in f.Item, meshRenderer, RenderDispatchContext.SrpOpaque));
+            var opaqueOnly = Assert.Single(f.Emit(RenderDispatchContext.SrpOpaque));
+            Assert.Equal(f.Item.Mesh, opaqueOnly.Mesh);
+            Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+
+            // An opaque-queue SpriteMask (<= 2500) is written during SrpOpaque.
+            f.Mask.sharedMaterial.renderQueue = (int)RenderQueue.Geometry;
+            Assert.True(SpriteMasking.NeedsSync(in f.Item, meshRenderer, RenderDispatchContext.SrpOpaque));
+            var withOpaqueMask = f.Emit(RenderDispatchContext.SrpOpaque);
+            Assert.Equal(2, withOpaqueMask.Count);
+            Assert.Equal(f.MaskMesh.m_Handle, withOpaqueMask[0].Mesh);
+            Assert.Equal(f.Item.Mesh, withOpaqueMask[1].Mesh);
+            Assert.True(SpriteMasking.HasStencilOnCurrentTarget());
+        }
+
+        [Fact]
+        public void ZeroRegisteredSpriteMasksShortCircuitsWithoutScanningRenderers()
+        {
+            using var f = new Fixture();
+            RenderRegistry.Renderers.Remove(f.Mask);
+            Assert.Equal(0, RenderRegistry.Renderers.SpriteMaskCount);
+            SpriteMasking.Begin(null, new FrameBuilder.CameraContext());
+            Assert.False(SpriteMasking.HasActiveMasks);
+            Assert.False(SpriteMasking.NeedsSync(in f.Item, f.Renderer));
+        }
+
+        [Fact]
+        public void DrawOverlayCanvasesClearsStencilOnlyWhenSpriteMaskStencilIsPresent()
+        {
+            using var f = new Fixture();
+            var cam = f.Component<Camera>();
+            var prevPanels = FrameBuilder.OverlayPanels;
+            FrameBuilder.OverlayPanels = new StubOverlayPanels();
+            try
+            {
+                // Control: no SpriteMask stencil written -> DrawOverlayCanvases emits no stencil clear.
+                Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+                var bytesClean = f.RecordRaw(() => FrameBuilder.DrawOverlayCanvases(cam, UnityEngine.Rendering.UISubset.UIToolkit_UGUI));
+                Assert.Empty(ClearFlags(bytesClean));
+
+                // After a SpriteMask writes stencil -> DrawOverlayCanvases emits ClearStencil and resets tracking.
+                var meshRenderer = f.Component<MeshRenderer>();
+                f.Item.Renderer = meshRenderer;
+                f.Item.Masked = null;
+                Assert.Equal(2, f.Emit().Count);
+                Assert.True(SpriteMasking.HasStencilOnCurrentTarget());
+
+                var bytesDirty = f.RecordRaw(() => FrameBuilder.DrawOverlayCanvases(cam, UnityEngine.Rendering.UISubset.UIToolkit_UGUI));
+                Assert.Equal(new[] { GfxStream.ClearStencil }, ClearFlags(bytesDirty));
+                Assert.False(SpriteMasking.HasStencilOnCurrentTarget());
+            }
+            finally
+            {
+                FrameBuilder.OverlayPanels = prevPanels;
+            }
+        }
+
+        sealed class StubOverlayPanels : FrameBuilder.IOverlayPanels
+        {
+            public bool Any => true;
+            public void Begin() { }
+            public void RenderBefore(float maxPriority, bool intoCurrentTarget) { }
+            public void SyncScreenLayout() { }
+        }
+
         static void AssertMaskThenRenderer(Fixture f, List<Draw> draws)
         {
             Assert.Equal(2, draws.Count);
@@ -334,9 +451,9 @@ namespace UnityEngine.Tests
                     Save(typeof(GfxStream), "s_Buffer", "s_Length", "s_State", "s_PassTags", "s_Properties", "<CurrentOverride>k__BackingField");
                     Save(typeof(FrameBuilder), "s_Items", "Sources", "s_DrawKeywords", "s_DrawDescriptions", "s_PassTagScratch");
                     Save(typeof(FrameBuilder), "s_MaterialHandles", "s_DrawCount");
-                    Save(typeof(SpriteMasking), "s_Camera", "s_Context", "s_Masks", "s_Stencil", "s_Wanted", "s_MaskProperties");
+                    Save(typeof(SpriteMasking), "s_Camera", "s_Context", "s_Masks", "s_MasksBuffer", "s_Stencil", "s_Wanted", "s_MaskProperties");
                     Save(typeof(Camera), "onPostRender");
-                    Save(RenderRegistry.Renderers, "m_Items", "m_Index", "m_Holes");
+                    Save(RenderRegistry.Renderers, "m_Items", "m_Index", "m_SpriteMasks", "m_Holes");
                     // No scene roots, OnAttached, lifecycle messages, player-loop steps or registrations.
                     Mask = Component<SpriteMask>();
                     Renderer = Component<SpriteRenderer>();
@@ -410,6 +527,13 @@ namespace UnityEngine.Tests
                 Field(typeof(GfxStream), "s_Length").SetValue(null, 0);
                 action();
                 return Draws(GfxStream.Recorded.ToArray());
+            }
+
+            internal byte[] RecordRaw(Action action)
+            {
+                Field(typeof(GfxStream), "s_Length").SetValue(null, 0);
+                action();
+                return GfxStream.Recorded.ToArray();
             }
 
             static void Invoke(string method, params object[] args) => typeof(FrameBuilder)
@@ -514,8 +638,11 @@ namespace UnityEngine.Tests
                         for (int i = 0; i < properties; i++)
                         {
                             Skip(4); // interned string id
-                            Assert.Equal(GfxStream.FloatKind, input.ReadByte()); // mask cutoff
-                            Skip(4);
+                            byte kind = input.ReadByte();
+                            if (kind == GfxStream.FloatKind) Skip(4);
+                            else if (kind == GfxStream.VectorKind) Skip(16);
+                            else if (kind == GfxStream.MatrixKind) Skip(64);
+                            else throw new InvalidOperationException($"Unexpected property kind {kind}");
                         }
                         draws.Add(new Draw(mesh, stencil));
                         break;
@@ -527,6 +654,35 @@ namespace UnityEngine.Tests
                 }
             }
             return draws;
+        }
+
+        static List<byte> ClearFlags(byte[] bytes)
+        {
+            using var input = new BinaryReader(new MemoryStream(bytes));
+            var clears = new List<byte>();
+            void Skip(int count) => input.ReadBytes(count);
+            while (input.BaseStream.Position < input.BaseStream.Length)
+            {
+                switch (input.ReadByte())
+                {
+                    case 3: Skip(24); break; // SetTarget
+                    case 4: // Clear
+                        clears.Add(input.ReadByte());
+                        Skip(24);
+                        break;
+                    case 5: Skip(16); break; // Viewport
+                    case 6: // Camera
+                        Skip(128);
+                        int flags = input.ReadInt32();
+                        if ((flags & 16) != 0) Skip(8); // CameraClipPlanes
+                        break;
+                    case 18: // StateOverride
+                        if (input.ReadByte() != 0) Skip(4 + 7 + 1 + 4 + 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6);
+                        break;
+                    default: throw new InvalidOperationException($"Unexpected overlay command at {input.BaseStream.Position - 1}");
+                }
+            }
+            return clears;
         }
     }
 }

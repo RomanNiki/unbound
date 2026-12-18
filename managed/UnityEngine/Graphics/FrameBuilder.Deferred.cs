@@ -191,7 +191,7 @@ namespace Unbound.Runtime
                     if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
                     // A probe-lit renderer writes its probes' occlusion (unity_ProbesOcclusion, from
                     // BakedLighting.Apply) as its mask.
-                    EmitDraw(in item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null);
+                    EmitDraw(in item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null, dispatch: RenderDispatchContext.NoSpriteMasking);
                 }
             }
             finally

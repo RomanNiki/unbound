@@ -2451,6 +2451,7 @@ namespace Unbound.Runtime
     {
         readonly List<UnityEngine.Renderer> m_Items = new List<UnityEngine.Renderer>();
         readonly Dictionary<UnityEngine.Renderer, int> m_Index = new Dictionary<UnityEngine.Renderer, int>();
+        readonly List<UnityEngine.SpriteMask> m_SpriteMasks = new List<UnityEngine.SpriteMask>();
         int m_Holes;
         int m_Generation;
         int m_SlotLayoutEpoch;
@@ -2461,6 +2462,8 @@ namespace Unbound.Runtime
         internal int Generation => m_Generation;
         internal int SlotLayoutEpoch => m_SlotLayoutEpoch;
         internal int SlotCapacity => m_Items.Count;
+        internal List<UnityEngine.SpriteMask> SpriteMasks => m_SpriteMasks;
+        internal int SpriteMaskCount => m_SpriteMasks.Count;
 
         internal UnityEngine.Renderer SlotAt(int slot) =>
             (uint)slot < (uint)m_Items.Count ? m_Items[slot] : null;
@@ -2523,6 +2526,7 @@ namespace Unbound.Runtime
             int slot = m_Items.Count;
             m_Index[renderer] = slot;
             m_Items.Add(renderer);
+            if (renderer is UnityEngine.SpriteMask spriteMask) m_SpriteMasks.Add(spriteMask);
             if (RenderWorldNative.HasNative && !m_NativeDesynced && m_NativeSlotCount == slot)
             {
                 if (RenderWorldNative.RegisterRenderer(renderer, slot) == slot)
@@ -2542,6 +2546,7 @@ namespace Unbound.Runtime
             if (!m_Index.Remove(renderer, out int at)) return false;
             m_Generation++;
             m_Items[at] = null;
+            if (renderer is UnityEngine.SpriteMask spriteMask) m_SpriteMasks.Remove(spriteMask);
             if (RenderWorldNative.HasNative && !m_NativeDesynced && m_NativeSlotCount == m_Items.Count && renderer.m_NativeRenderSlot == at)
             {
                 RenderWorldNative.UnregisterRenderer(renderer);

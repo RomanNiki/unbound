@@ -167,9 +167,11 @@ namespace UnityEngine
         /// sorting layer range.</summary>
         internal static bool HasSpriteMaskInLayerRange(UnityEngine.Rendering.SortingLayerRange range)
         {
-            foreach (var renderer in RenderRegistry.Renderers)
+            var masks = RenderRegistry.Renderers.SpriteMasks;
+            for (int i = 0; i < masks.Count; i++)
             {
-                if (!(renderer is SpriteMask mask) || !mask || !mask.m_Enabled || !mask.gameObject.activeInHierarchy) continue;
+                var mask = masks[i];
+                if (!mask || !mask.m_Enabled || !mask.gameObject.activeInHierarchy) continue;
                 int low, high;
                 if (mask.m_IsCustomRangeActive)
                 {
@@ -194,6 +196,8 @@ namespace Unbound.Runtime
     {
         Unknown,
         BuiltinForwardOpaque,
+        SrpOpaque,
+        NoSpriteMasking,
     }
 
     /// <summary>
@@ -210,7 +214,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class SpriteMasking
     {
-        sealed class MaskInfo
+        struct MaskInfo
         {
             internal SpriteMask Mask;
             internal FrameBuilder.SortLevel[] Groups;
@@ -222,6 +226,8 @@ namespace Unbound.Runtime
 
         static Camera s_Camera;
         static FrameBuilder.CameraContext s_Context;
+        static readonly List<MaskInfo> s_EmptyMasks = new List<MaskInfo>();
+        static readonly List<MaskInfo> s_MasksBuffer = new List<MaskInfo>();
         static List<MaskInfo> s_Masks;
         /// <summary>The masks in each target's stencil.</summary>
         static readonly Dictionary<(ulong, ulong), List<SpriteMask>> s_Stencil = new Dictionary<(ulong, ulong), List<SpriteMask>>();
@@ -247,6 +253,7 @@ namespace Unbound.Runtime
             s_Camera = null;
             s_Context = null;
             s_Masks = null;
+            s_MasksBuffer.Clear();
             s_Stencil.Clear();
             s_Wanted.Clear();
         }
@@ -257,13 +264,20 @@ namespace Unbound.Runtime
         static List<MaskInfo> Masks()
         {
             if (s_Masks != null) return s_Masks;
-            s_Masks = new List<MaskInfo>();
-            int cullingMask = s_Camera != null ? s_Camera.cullingMask : -1;
-            foreach (var renderer in RenderRegistry.Renderers)
+            var registered = RenderRegistry.Renderers.SpriteMasks;
+            if (registered.Count == 0)
             {
-                if (!(renderer is SpriteMask mask) || !mask || !mask.m_Enabled || !mask.gameObject.activeInHierarchy) continue;
+                s_Masks = s_EmptyMasks;
+                return s_Masks;
+            }
+            s_MasksBuffer.Clear();
+            int cullingMask = s_Camera != null ? s_Camera.cullingMask : -1;
+            for (int i = 0; i < registered.Count; i++)
+            {
+                var mask = registered[i];
+                if (!mask || !mask.m_Enabled || !mask.gameObject.activeInHierarchy) continue;
                 if ((cullingMask & (1 << mask.gameObject.layer)) == 0) continue;
-                s_Masks.Add(new MaskInfo
+                s_MasksBuffer.Add(new MaskInfo
                 {
                     Mask = mask,
                     Groups = s_Context != null ? FrameBuilder.GroupsOf(mask, s_Context) : null,
@@ -276,6 +290,7 @@ namespace Unbound.Runtime
                     FrontOrder = mask.m_FrontSortingOrder,
                 });
             }
+            s_Masks = s_MasksBuffer.Count == 0 ? s_EmptyMasks : s_MasksBuffer;
             return s_Masks;
         }
 
@@ -336,7 +351,8 @@ namespace Unbound.Runtime
 
         /// <summary>Whether any active, visible <see cref="SpriteMask"/> exists for the current camera,
         /// or the current render target still holds stencil marks from an earlier camera pass.</summary>
-        internal static bool HasActiveMasks => Masks().Count > 0 || HasStencilOnCurrentTarget();
+        internal static bool HasActiveMasks =>
+            (RenderRegistry.Renderers.SpriteMaskCount > 0 && Masks().Count > 0) || HasStencilOnCurrentTarget();
 
         /// <summary>Whether the current render target still holds active <see cref="SpriteMask"/> stencil marks.</summary>
         internal static bool HasStencilOnCurrentTarget()
@@ -348,7 +364,8 @@ namespace Unbound.Runtime
 
         static bool CanWriteMask(SpriteMask mask, RenderDispatchContext dispatch)
         {
-            if (dispatch != RenderDispatchContext.BuiltinForwardOpaque) return true;
+            if (dispatch == RenderDispatchContext.NoSpriteMasking) return false;
+            if (dispatch != RenderDispatchContext.BuiltinForwardOpaque && dispatch != RenderDispatchContext.SrpOpaque) return true;
             var material = mask.sharedMaterial != null ? mask.sharedMaterial : BuiltinObjects.SpritesMask;
             return material == null || material.renderQueue <= (int)RenderQueue.GeometryLast;
         }
@@ -358,6 +375,8 @@ namespace Unbound.Runtime
         internal static bool NeedsSync(in FrameBuilder.DrawItem item, Renderer renderer,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown)
         {
+            if (dispatch == RenderDispatchContext.NoSpriteMasking) return false;
+            if (RenderRegistry.Renderers.SpriteMaskCount == 0) return HasStencilOnCurrentTarget();
             var masks = Masks();
             if (masks.Count == 0) return HasStencilOnCurrentTarget();
             var state = GfxStream.Current;

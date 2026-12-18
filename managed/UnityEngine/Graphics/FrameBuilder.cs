@@ -2757,6 +2757,7 @@ namespace Unbound.Runtime
                     KeepObjectMotion(listItems);
                     if (s_PlayerLoopPipeline) s_MotionRendered = true;
                 }
+                var srpDispatch = ComputeSrpDispatchContext(shadows.HasValue, motion, passTags, range);
                 // The list's draws by their places in listItems (the draws stay where they were
                 // collected): those it keeps, in collection order, then sorted.
                 var items = CollectionsMarshal.AsSpan(listItems);
@@ -2903,7 +2904,7 @@ namespace Unbound.Runtime
                                 if (hasTagged) SelectTaggedState(tagged, item.Material, p, ref block);
                                 if (motion) NextDrawMotion(item);
                                 EmitRendererListDraw(in item, effectiveDrawMat, materialHandles[i], p, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                    measureDotsCrossFade, 1, profileDraw: true, srpBatcherSetPass, srpPassIndex: p, ref keywords);
+                                    measureDotsCrossFade, 1, profileDraw: true, srpBatcherSetPass, srpPassIndex: p, ref keywords, srpDispatch);
                             }
                             continue;
                         }
@@ -3118,14 +3119,14 @@ namespace Unbound.Runtime
                         if (notDots && allowCoalescing && drawnPasses == 1 && i + 1 < count
                             && TryEmitSrpSpriteBatch(emitItems, order, materialHandles, i, count, effectiveDrawMat, pass,
                                 hasOverride, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords, out int spriteConsumed))
+                                measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords, srpDispatch, out int spriteConsumed))
                         {
                             i += spriteConsumed - 1;
                             continue;
                         }
                         if (motion) NextDrawMotion(item);
                         EmitRendererListDraw(in item, effectiveDrawMat, materialHandles[i], pass, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                            measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
+                            measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords, srpDispatch);
                     }
                 }
                 finally
@@ -3354,7 +3355,7 @@ namespace Unbound.Runtime
             int start, int end, Material effectiveDrawMat, int pass, bool hasOverride,
             bool lightmaps, bool probes, bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees,
             bool measureDotsCrossFade, int drawnPasses, bool profileDraw, bool srpBatcherSetPass, int srpPassIndex,
-            ref DrawKeywordTracker keywords, out int consumed)
+            ref DrawKeywordTracker keywords, RenderDispatchContext dispatch, out int consumed)
         {
             consumed = 0;
             ref readonly var head = ref emitItems[order[start]];
@@ -3392,7 +3393,7 @@ namespace Unbound.Runtime
                     {
                         EmitRendererListDraw(in emitItems[order[k]], effectiveDrawMat, materialHandles[k], pass,
                             lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                            measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
+                            measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords, dispatch);
                     }
                 }
                 else
@@ -3400,7 +3401,7 @@ namespace Unbound.Runtime
                     var merged = MakeMergedSpriteDrawItem(in emitItems[order[first]], in chunk, bakeColor, mirrored);
                     EmitRendererListDraw(in merged, effectiveDrawMat, materialHandles[first], pass,
                         lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                        measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
+                        measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords, dispatch);
                 }
             }
             consumed = runLen;
@@ -3411,7 +3412,7 @@ namespace Unbound.Runtime
             ReadOnlySpan<ulong> materialHandles, int startSeg, int segCount,
             bool lightmaps, bool probes, bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees,
             bool measureDotsCrossFade, int drawnPasses, bool srpBatcherSetPass, int srpPassIndex,
-            ref DrawKeywordTracker keywords, out int consumed)
+            ref DrawKeywordTracker keywords, RenderDispatchContext dispatch, out int consumed)
         {
             consumed = 0;
             int headFi = segmentsPtr[startSeg].FallbackIndex;
@@ -3455,7 +3456,7 @@ namespace Unbound.Runtime
                         int fi = segmentsPtr[k].FallbackIndex;
                         EmitRendererListDraw(in emitItems[fi], emitItems[fi].Material, materialHandles[fi], GfxStream.TaggedPasses,
                             lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                            measureDotsCrossFade, drawnPasses, profileDraw: true, srpBatcherSetPass, srpPassIndex, ref keywords);
+                            measureDotsCrossFade, drawnPasses, profileDraw: true, srpBatcherSetPass, srpPassIndex, ref keywords, dispatch);
                     }
                 }
                 else
@@ -3463,7 +3464,7 @@ namespace Unbound.Runtime
                     var merged = MakeMergedSpriteDrawItem(in emitItems[firstFi], in chunk, bakeColor, mirrored);
                     EmitRendererListDraw(in merged, merged.Material, materialHandles[firstFi], GfxStream.TaggedPasses,
                         lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                        measureDotsCrossFade, drawnPasses, profileDraw: true, srpBatcherSetPass, srpPassIndex, ref keywords);
+                        measureDotsCrossFade, drawnPasses, profileDraw: true, srpBatcherSetPass, srpPassIndex, ref keywords, dispatch);
                 }
             }
             consumed = runLen;
@@ -4457,6 +4458,7 @@ namespace Unbound.Runtime
             if (mixRes.SegmentCount == 0) return;
 
             GfxStream.PassTags(PassTagArrayFor(passTags));
+            var mixedDispatch = ComputeSrpDispatchContext(isShadows, isMotion: false, passTags, range);
             bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
             bool measureDotsCrossFade = Compat.RenderingMeasured;
             DrawKeywordTracker keywords = anyFallback ? DrawKeywordTracker.Capture() : default;
@@ -4549,7 +4551,7 @@ namespace Unbound.Runtime
                             foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
                                 EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: lightmaps, probes: probes, proxyVolumes: proxyVolumes,
                                     checkReflectionProbes: pinProbes, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
-                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords);
+                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords, mixedDispatch);
                             continue;
                         }
                         // Coalesce consecutive fallback instanced Terrain patches (matches DrawRendererList Path 2).
@@ -4652,14 +4654,14 @@ namespace Unbound.Runtime
                         if (drawnPasses == 1 && si + 1 < segCount
                             && TryEmitMixedSpriteBatch(emitItems, mixRes.SegmentsPtr, scratch.MaterialHandles, si, segCount,
                                 lightmaps, probes, proxyVolumes, pinProbes, checkWindTrees, measureDotsCrossFade,
-                                drawnPasses, srpBatcherSetPass, srpPassIndex, ref keywords, out int mixedSpriteConsumed))
+                                drawnPasses, srpBatcherSetPass, srpPassIndex, ref keywords, mixedDispatch, out int mixedSpriteConsumed))
                         {
                             si += mixedSpriteConsumed - 1;
                             continue;
                         }
                         EmitRendererListDraw(in item, item.Material, matHandle, GfxStream.TaggedPasses, lightmaps: lightmaps, probes: probes, proxyVolumes: proxyVolumes,
                             checkReflectionProbes: pinProbes, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
-                            passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                            passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords, mixedDispatch);
                     }
                 }
                 int usedSlots = (int)mixRes.UsedMatSlotsCount;
@@ -4680,7 +4682,9 @@ namespace Unbound.Runtime
         static unsafe bool TryDrawVisibleListNative(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
             List<string> passTags, CameraContext context, CameraContext.RendererListScratch scratch)
         {
-            if (SpriteMasking.HasActiveMasks || !RenderRegistry.Renderers.EnsureNativeSynced()) return false;
+            if ((ComputeSrpDispatchContext(isShadows: false, isMotion: false, passTags, filtering.renderQueueRange) != RenderDispatchContext.NoSpriteMasking
+                    && SpriteMasking.HasActiveMasks)
+                || !RenderRegistry.Renderers.EnsureNativeSynced()) return false;
             int layerMask = filtering.layerMask;
             uint renderingLayerMask = filtering.renderingLayerMask;
             if ((data.Parameters.cullingMask & (uint)layerMask) == 0 || renderingLayerMask == 0) return true;
@@ -6400,11 +6404,49 @@ namespace Unbound.Runtime
             return h == 0 ? 1UL : h;
         }
 
+        static bool IsNonColorLightMode(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return false;
+            return tag.Equals("ShadowCaster", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("DepthOnly", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("DepthNormals", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("DepthNormalsOnly", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("MotionVectors", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("Meta", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("UniversalGBuffer", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("GBuffer", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("Deferred", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("SceneSelectionPass", StringComparison.OrdinalIgnoreCase)
+                || tag.Equals("Picking", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static RenderDispatchContext ComputeSrpDispatchContext(bool isShadows, bool isMotion, List<string> passTags, RenderQueueRange range)
+        {
+            if (isShadows || isMotion) return RenderDispatchContext.NoSpriteMasking;
+            if (passTags != null && passTags.Count > 0)
+            {
+                bool allNonColor = true;
+                for (int i = 0; i < passTags.Count; i++)
+                {
+                    if (!IsNonColorLightMode(passTags[i]))
+                    {
+                        allNonColor = false;
+                        break;
+                    }
+                }
+                if (allNonColor) return RenderDispatchContext.NoSpriteMasking;
+            }
+            return range.upperBound <= (int)RenderQueue.GeometryLast
+                ? RenderDispatchContext.SrpOpaque
+                : RenderDispatchContext.Unknown;
+        }
+
         /// <summary>Emits a single draw inside <see cref="DrawRendererList"/> with single-copy
         /// property assembly and coalesced draw-scoped keywords.</summary>
         static void EmitRendererListDraw(in DrawItem item, Material effectiveMat, ulong material, int pass, bool lightmaps, bool probes,
             bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees, bool measureDotsCrossFade,
-            int passes, bool profileDraw, bool srpBatcherSetPass, int srpPassIndex, ref DrawKeywordTracker keywords)
+            int passes, bool profileDraw, bool srpBatcherSetPass, int srpPassIndex, ref DrawKeywordTracker keywords,
+            RenderDispatchContext dispatch = RenderDispatchContext.Unknown)
         {
             bool needLighting = lightmaps || probes || checkReflectionProbes || checkWindTrees || s_ShadowmaskLight != null;
             var renderer = item.Renderer;
@@ -6464,13 +6506,14 @@ namespace Unbound.Runtime
                     else targetBits &= ~BakedLighting.KeywordLodFadeCrossFade;
                 }
                 var masked = item.Masked ?? renderer;
-                bool hasMaskInteraction = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
-                bool syncMasks = hasMaskInteraction || (!item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, RenderDispatchContext.Unknown));
+                bool allowSpriteMasks = dispatch != RenderDispatchContext.NoSpriteMasking;
+                bool hasMaskInteraction = allowSpriteMasks && masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+                bool syncMasks = hasMaskInteraction || (allowSpriteMasks && !item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, dispatch));
                 RenderStateBlock? previousState = null;
                 if (syncMasks)
                 {
                     keywords.RestoreGlobals();
-                    previousState = SpriteMasking.Before(item, masked, RenderDispatchContext.Unknown);
+                    previousState = SpriteMasking.Before(item, masked, dispatch);
                 }
                 keywords.Apply(targetBits);
                 if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
@@ -6640,7 +6683,7 @@ namespace Unbound.Runtime
             tr = item.Renderer as TerrainRenderer;
             if (tr == null || !item.Setup.HasValue || item.Dots.HasValue || item.Masked != null
                 || item.CanvasDraw || item.ClipEnabled || item.MainTexture != 0 || item.Tint != DrawTint.None
-                || tr.MaskInteraction != SpriteMaskInteraction.None)
+                || tr.MaskInteraction != SpriteMaskInteraction.None || SpriteMasking.HasActiveMasks)
                 return false;
             var setup = item.Setup.Value;
             if (setup.Instances != 1 || setup.MeshInstance != 0 || setup.MeshInstanceCount != 1 || setup.Args != 0)
@@ -6773,8 +6816,9 @@ namespace Unbound.Runtime
             for (int k = 0; k < s_DrawKeywords.Count; k++)
                 if (!Shader.s_GlobalKeywords.Contains(s_DrawKeywords[k])) GfxStream.Keyword(s_DrawKeywords[k], true);
             var masked = item.Masked ?? renderer;
-            bool hasMaskInteraction = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
-            bool syncMasks = hasMaskInteraction || (!item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, dispatch));
+            bool allowSpriteMasks = dispatch != RenderDispatchContext.NoSpriteMasking;
+            bool hasMaskInteraction = allowSpriteMasks && masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+            bool syncMasks = hasMaskInteraction || (allowSpriteMasks && !item.CanvasDraw && masked != null && SpriteMasking.NeedsSync(in item, masked, dispatch));
             var previousState = syncMasks ? SpriteMasking.Before(item, masked, dispatch) : null;
             if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
             bool restoreCanvasClip = item.CanvasDraw && Shader.s_GlobalKeywords.Contains("UNITY_UI_CLIP_RECT");
