@@ -36,6 +36,7 @@ pub mod scripted;
 pub mod shader_declarations;
 pub mod sprite_atlases;
 pub use unbound_graphics::stage_profile;
+mod asset_watch;
 pub mod state;
 pub mod video;
 pub mod view;

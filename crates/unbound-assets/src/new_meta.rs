@@ -662,9 +662,11 @@ fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
-struct MissingMeta {
-    path: PathBuf,
-    special_default: bool,
+/// A file or folder discovered without a sibling `.meta` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingMeta {
+    pub path: PathBuf,
+    pub special_default: bool,
 }
 
 /// Walks `dir` in parallel using `read_dir` + `d_type`, avoiding per-file `stat` calls when
@@ -816,6 +818,29 @@ pub fn import_new_with_guids(
 ) -> Imported {
     let missing = collect_missing_metas(root, &hidden);
     write_missing_metas_with_guids(missing, context, project, skip_builtin, guid_for)
+}
+
+/// Writes `.meta` files for a pre-collected list of [`MissingMeta`] entries (avoiding a second
+/// full directory walk when callers already scanned the roots), logging unsupported warnings when
+/// `warn` is true.
+pub fn import_missing_with_guids(
+    missing: Vec<MissingMeta>,
+    warn: bool,
+    context: &MetaContext,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+    guid_for: &mut dyn FnMut(&Path) -> Guid,
+) -> Imported {
+    let imported =
+        write_missing_metas_with_guids(missing, context, project, skip_builtin, guid_for);
+    if warn {
+        for problem in &imported.unsupported {
+            tracing::warn!(
+                "{problem}; the asset has no .meta file, so the asset database does not list it"
+            );
+        }
+    }
+    imported
 }
 
 fn write_missing_metas_with_guids(

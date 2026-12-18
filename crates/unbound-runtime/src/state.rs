@@ -154,10 +154,16 @@ pub struct RuntimeState {
     /// `refresh_assets()` call to detect in-place shader edits made since startup without reading
     /// shader files during startup.
     startup_time: std::time::SystemTime,
-    /// BLAKE3 fingerprint of shader/include source files under `scan_roots` observed at the most
-    /// recent `refresh_assets()` call, so in-place edits without `.meta` changes still invalidate
-    /// live shader caches while unrelated asset refreshes leave GPU shaders untouched.
-    shader_sources_fingerprint: RwLock<Option<[u8; 32]>>,
+    /// Stamp-validated per-shader BLAKE3 digests under `scan_roots`, updated incrementally during
+    /// `refresh_assets()` so unchanged shader files are neither re-read nor re-hashed while
+    /// in-place shader/include edits without `.meta` changes still invalidate live shader caches.
+    shader_file_cache: RwLock<Option<HashMap<String, CachedShaderDigest>>>,
+    /// Optional OS-backed dirty-path watcher over `scan_roots` for O(changed) `refresh_assets()`.
+    /// Falls back seamlessly to the single-pass parallel incremental scan when unavailable,
+    /// overflowed, read-only, or when symlinks exist under `scan_roots`.
+    asset_watcher: Option<crate::asset_watch::AssetRefreshWatcher>,
+    /// Whether any symlink has been observed under `scan_roots` (disables watcher-only fast path).
+    has_symlinks: AtomicBool,
     /// The folders of the release's built-in shader sources (`DefaultResources`, ...).
     builtin_shader_roots: Vec<PathBuf>,
     /// Built-in shader sources by declared name, built on first use.
@@ -199,6 +205,19 @@ pub struct RuntimeState {
     /// host-side `shader-passes` queries match the renderer without blocking on the render thread.
     render_pipeline: RwLock<String>,
 }
+
+/// Cached `(mtime_ns, len, ino, verified_at_ns, blake3_digest)` of a shader/include source file.
+#[derive(Debug, Clone, Copy)]
+struct CachedShaderDigest {
+    mtime_ns: u128,
+    len: u64,
+    ino: u64,
+    verified_at_ns: u128,
+    digest: [u8; 32],
+}
+
+/// Racy filesystem-tick window matching `unbound_project::assetdb::RACY_MTIME_MARGIN_NS`.
+const SHADER_RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 /// The key prefix of a texture a script generated: `generated:` and a GUID's 32 hex digits.
 pub const GENERATED_KEY_PREFIX: &str = "generated:";
@@ -687,6 +706,18 @@ impl RuntimeState {
         *self.db_fingerprint.write_or_recover() = None;
     }
 
+    /// Advances `.meta` verification timestamps on unchanged assets without invalidating caches.
+    fn mark_metas_verified(&self, reverified: &[(String, (u128, u64, u64), u128)]) {
+        if reverified.is_empty() {
+            return;
+        }
+        let mut db_guard = self.db.write_or_recover();
+        let db = Arc::make_mut(&mut db_guard);
+        for (path, stamp, verified_at_ns) in reverified {
+            db.mark_meta_verified(path, *stamp, *verified_at_ns);
+        }
+    }
+
     fn db_fingerprint(&self) -> [u8; 32] {
         if let Some(fp) = *self.db_fingerprint.read_or_recover() {
             return fp;
@@ -801,24 +832,27 @@ impl RuntimeState {
             .any(|(path, _)| path.to_ascii_lowercase().ends_with(".prefab"));
         let shaders_changed = entries.iter().any(|(path, _)| is_shader_source_path(path));
         let had_entries = !entries.is_empty();
-        self.update_db(resources, |db| {
-            let mut remembered = self.remembered_guids.lock_or_recover();
-            for (path, asset) in entries {
-                db.remove_path(&path);
-                if let Some(asset) = asset {
-                    remembered.insert(normalize_unity_asset_key(&asset.path), asset.guid);
-                    db.insert(asset);
-                }
-            }
-        });
-        if prefabs {
-            self.loader.invalidate(None);
-            crate::imported_prefabs::forget_preprocessed_prefab(None);
-        }
-        if shaders_changed {
-            self.invalidate_shaders();
-        }
+        // Release the local read-snapshot `Arc<AssetDb>` before acquiring the write lock so
+        // `Arc::make_mut` mutates in place instead of cloning the full database.
+        drop(db);
         if had_entries {
+            self.update_db(resources, |db| {
+                let mut remembered = self.remembered_guids.lock_or_recover();
+                for (path, asset) in entries {
+                    db.remove_path(&path);
+                    if let Some(asset) = asset {
+                        remembered.insert(normalize_unity_asset_key(&asset.path), asset.guid);
+                        db.insert(asset);
+                    }
+                }
+            });
+            if prefabs {
+                self.loader.invalidate(None);
+                crate::imported_prefabs::forget_preprocessed_prefab(None);
+            }
+            if shaders_changed {
+                self.invalidate_shaders();
+            }
             self.scene_prefetch.lock_or_recover().clear(0);
             *self.atlas_index.write_or_recover() = None;
             self.loaded_atlas_blobs.write_or_recover().clear();
@@ -1120,6 +1154,297 @@ impl RuntimeState {
             .collect()
     }
 
+    /// Writes `.meta` files for a pre-collected list of [`unbound_assets::new_meta::MissingMeta`]
+    /// entries, sharing GUID-reuse and `ScriptedImporter` tracking with [`Self::write_new_metas`].
+    fn write_missing_metas_from_list(
+        &self,
+        missing: Vec<unbound_assets::new_meta::MissingMeta>,
+        warn: bool,
+        extra_claimed: &HashMap<Guid, String>,
+        gone_paths: &HashSet<String>,
+    ) -> (Vec<PathBuf>, std::collections::HashSet<PathBuf>) {
+        if missing.is_empty() || !self.new_meta_measured || self.read_only {
+            return (Vec::new(), Default::default());
+        }
+        let own_sections = std::cell::RefCell::new(std::collections::HashSet::new());
+        let db = self.db();
+        let mut batch_taken: HashMap<Guid, String> = HashMap::new();
+        let mut guid_for = |file: &Path| {
+            let Some(asset_path) = self.asset_path_of(file) else {
+                return unbound_assets::new_meta::new_guid();
+            };
+            let guid =
+                self.guid_for_new_meta(&asset_path, &db, &batch_taken, extra_claimed, gone_paths);
+            batch_taken.insert(guid, normalize_unity_asset_key(&asset_path));
+            guid
+        };
+        let project = |file: &Path| {
+            let importer = project_new_importer(file);
+            if matches!(
+                importer,
+                Some(unbound_assets::new_meta::NewImporter::ProjectScripted { .. })
+            ) {
+                own_sections.borrow_mut().insert(file.to_path_buf());
+            }
+            importer
+        };
+        let skip_builtin = |file: &Path| is_rejected_uitk(self, file);
+        let written = unbound_assets::new_meta::import_missing_with_guids(
+            missing,
+            warn,
+            &self.new_meta,
+            &project,
+            &skip_builtin,
+            &mut guid_for,
+        )
+        .written;
+        let files = written.iter().map(|meta| meta.with_extension("")).collect();
+        (files, own_sections.into_inner())
+    }
+
+    /// Evaluates watcher-reported `dirty_paths` incrementally without walking unchanged subtrees.
+    /// Returns `None` when a full Tier 2 fallback scan is required (symlink detected, watched
+    /// directory deleted/renamed/recreated, or subtree watch attachment failed).
+    #[allow(clippy::type_complexity)]
+    fn try_incremental_refresh_delta(
+        &self,
+        watcher: &crate::asset_watch::AssetRefreshWatcher,
+        roots: &[unbound_project::assetdb::Root<'_>],
+        dirty_paths: HashSet<PathBuf>,
+    ) -> Option<(
+        Vec<String>,
+        Vec<unbound_project::assetdb::Asset>,
+        Vec<unbound_assets::new_meta::MissingMeta>,
+        Vec<(String, (u128, u64, u64), u128)>,
+        HashSet<String>,
+    )> {
+        if dirty_paths.is_empty() {
+            return Some((
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                HashSet::new(),
+            ));
+        }
+        let db = self.db();
+        let scan_started_ns = unbound_project::assetdb::now_unix_ns();
+        let mut changed_set: HashSet<String> = HashSet::new();
+        let mut gone_map: HashMap<String, unbound_project::assetdb::Asset> = HashMap::new();
+        let mut missing_map: HashMap<PathBuf, bool> = HashMap::new();
+        let mut reverified: Vec<(String, (u128, u64, u64), u128)> = Vec::new();
+        let mut dirty_shaders: HashSet<String> = HashSet::new();
+        let mut checked_pairs: HashSet<PathBuf> = HashSet::new();
+
+        for path in &dirty_paths {
+            let Some(root) = roots.iter().find(|r| path.starts_with(r.dir)) else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(root.dir) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                if !root.dir.is_dir() {
+                    return None;
+                }
+                continue;
+            }
+            let comps: Vec<&std::ffi::OsStr> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            if comps.is_empty()
+                || comps
+                    .iter()
+                    .any(|c| unbound_project::assetdb::is_hidden(&c.to_string_lossy()))
+            {
+                continue;
+            }
+            let mut ancestor = root.dir.to_path_buf();
+            let mut inside_plugin = false;
+            for comp in &comps[..comps.len() - 1] {
+                ancestor.push(comp);
+                if unbound_assets::new_meta::is_folder_plugin(&ancestor) {
+                    inside_plugin = true;
+                    break;
+                }
+            }
+            if inside_plugin {
+                continue;
+            }
+
+            let is_editable = !self.read_only && self.editable_roots.iter().any(|r| r == root.dir);
+            let is_meta = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta"));
+
+            match std::fs::symlink_metadata(path) {
+                Ok(lmeta) => {
+                    if lmeta.file_type().is_symlink() {
+                        self.has_symlinks.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    if lmeta.is_dir() {
+                        let dir_vpath =
+                            format!("{}/{}", root.virtual_path, unbound_project::unity_path(rel));
+                        if db.by_path(&dir_vpath).is_some_and(|a| a.is_folder) {
+                            // An existing folder itself received a filesystem event (e.g. removed
+                            // and recreated, or renamed): fall back to one clean Tier 2 scan and
+                            // resync watches so nested descendants are never missed.
+                            return None;
+                        }
+                        if !unbound_assets::new_meta::is_folder_plugin(path) {
+                            if !watcher.watch_subtree(path) {
+                                return None;
+                            }
+                            let (sub_metas, sub_missing, saw_sym) =
+                                unbound_project::assetdb::scan_subtree_entries(
+                                    root.dir,
+                                    &root.virtual_path,
+                                    path,
+                                    is_editable,
+                                    unbound_assets::new_meta::is_folder_plugin,
+                                );
+                            if saw_sym {
+                                self.has_symlinks.store(true, Ordering::Relaxed);
+                                return None;
+                            }
+                            for (sub_vpath, sub_meta, _sub_file) in sub_metas {
+                                let (is_chg, rev) = db.check_asset_meta_changed(
+                                    &sub_vpath,
+                                    &sub_meta,
+                                    true,
+                                    scan_started_ns,
+                                );
+                                if is_chg {
+                                    changed_set.insert(sub_vpath.clone());
+                                }
+                                if let Some((s, v)) = rev {
+                                    reverified.push((sub_vpath.clone(), s, v));
+                                }
+                                if is_shader_source_path(&sub_vpath) {
+                                    dirty_shaders.insert(sub_vpath);
+                                }
+                            }
+                            for (sub_file, special_default) in sub_missing {
+                                if let Some(sub_vpath) = self.asset_path_of(&sub_file)
+                                    && is_shader_source_path(&sub_vpath)
+                                {
+                                    dirty_shaders.insert(sub_vpath);
+                                }
+                                missing_map.insert(sub_file, special_default);
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_meta {
+                        let vpath =
+                            format!("{}/{}", root.virtual_path, unbound_project::unity_path(rel));
+                        if db.by_path(&vpath).is_some_and(|a| a.is_folder) {
+                            // A tracked directory was deleted or moved away; resync watches and
+                            // run one Tier 2 scan to drop all descendants cleanly.
+                            return None;
+                        }
+                    }
+                }
+                Err(_) => return None,
+            }
+
+            let (asset_file, meta_file) = if is_meta {
+                (path.with_extension(""), path.clone())
+            } else {
+                (path.clone(), unbound_assets::new_meta::meta_path(path))
+            };
+            if !checked_pairs.insert(asset_file.clone()) {
+                continue;
+            }
+            let Ok(asset_rel) = asset_file.strip_prefix(root.dir) else {
+                continue;
+            };
+            if asset_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let asset_vpath = format!(
+                "{}/{}",
+                root.virtual_path,
+                unbound_project::unity_path(asset_rel)
+            );
+            let asset_lmeta = std::fs::symlink_metadata(&asset_file);
+            if let Ok(ref m) = asset_lmeta
+                && m.file_type().is_symlink()
+            {
+                self.has_symlinks.store(true, Ordering::Relaxed);
+                return None;
+            }
+            let meta_lmeta = std::fs::symlink_metadata(&meta_file);
+            if let Ok(ref m) = meta_lmeta
+                && m.file_type().is_symlink()
+            {
+                self.has_symlinks.store(true, Ordering::Relaxed);
+                return None;
+            }
+
+            let asset_exists = asset_lmeta.is_ok();
+            let meta_exists = meta_lmeta.is_ok();
+
+            if !asset_exists {
+                if let Some(known) = db.by_path(&asset_vpath)
+                    && known.file == asset_file
+                {
+                    gone_map.insert(normalize_unity_asset_key(&known.path), known.clone());
+                }
+                if is_shader_source_path(&asset_vpath) {
+                    dirty_shaders.insert(asset_vpath);
+                }
+            } else if meta_exists {
+                let meta_was_dirty = dirty_paths.contains(&meta_file);
+                let (is_chg, rev) = db.check_asset_meta_changed(
+                    &asset_vpath,
+                    &meta_file,
+                    meta_was_dirty,
+                    scan_started_ns,
+                );
+                if is_chg {
+                    changed_set.insert(asset_vpath.clone());
+                }
+                if let Some((s, v)) = rev {
+                    reverified.push((asset_vpath.clone(), s, v));
+                }
+                if is_shader_source_path(&asset_vpath) {
+                    dirty_shaders.insert(asset_vpath);
+                }
+            } else {
+                if is_editable {
+                    let special_default =
+                        unbound_project::assetdb::is_special_default_imported_folder(&asset_vpath);
+                    missing_map.insert(asset_file, special_default);
+                }
+                if is_shader_source_path(&asset_vpath) {
+                    dirty_shaders.insert(asset_vpath);
+                }
+            }
+        }
+
+        let mut changed: Vec<String> = changed_set.into_iter().collect();
+        changed.sort();
+        let mut missing_metas: Vec<unbound_assets::new_meta::MissingMeta> = missing_map
+            .into_iter()
+            .map(
+                |(path, special_default)| unbound_assets::new_meta::MissingMeta {
+                    path,
+                    special_default,
+                },
+            )
+            .collect();
+        missing_metas.sort_by(|a, b| a.path.cmp(&b.path));
+        let gone: Vec<unbound_project::assetdb::Asset> = gone_map.into_values().collect();
+        Some((changed, gone, missing_metas, reverified, dirty_shaders))
+    }
+
     /// AssetDatabase.Refresh as the Editor refreshes: every new file and folder of the project's
     /// own assets imported (a `.meta` written), and what changed on disk without the
     /// AssetDatabase imported again (assets deleted, copied with their `.meta`, `.meta` files
@@ -1128,6 +1453,10 @@ impl RuntimeState {
     /// looked at. Returns each path that changed: what it is now, or for a gone asset its former
     /// GUID as `removed` (none when the GUID is listed again elsewhere: the asset moved).
     fn refresh_assets(&self) -> Vec<serde_json::Value> {
+        self.refresh_assets_impl(false)
+    }
+
+    fn refresh_assets_impl(&self, force_full: bool) -> Vec<serde_json::Value> {
         let roots: Vec<_> = self
             .asset_roots
             .iter()
@@ -1137,11 +1466,67 @@ impl RuntimeState {
                 virtual_path: path.clone(),
             })
             .collect();
-        let (mut changed, mut gone) = unbound_project::assetdb::changes(
-            &self.db(),
-            &roots,
-            unbound_assets::new_meta::is_folder_plugin,
-        );
+
+        // Tier 1: O(changed) watcher-backed incremental delta when healthy and symlink-free.
+        let incremental = if !force_full && !self.has_symlinks.load(Ordering::Relaxed) {
+            self.asset_watcher.as_ref().and_then(|watcher| {
+                let dirty = watcher.drain_dirty()?;
+                let res = self.try_incremental_refresh_delta(watcher, &roots, dirty);
+                if res.is_none() {
+                    watcher.mark_needs_full_scan();
+                }
+                res
+            })
+        } else {
+            None
+        };
+
+        let (mut changed, mut gone, missing_metas, reverified, dirty_shaders) = match incremental {
+            Some((changed, gone, missing_metas, reverified, dirty_shaders)) => (
+                changed,
+                gone,
+                missing_metas,
+                reverified,
+                Some(dirty_shaders),
+            ),
+            None => {
+                // Tier 2: single-pass parallel incremental scan (fallback for non-Linux, read-only,
+                // symlinks, watcher overflow, directory deletion/rename, or explicit full refresh).
+                if let Some(watcher) = &self.asset_watcher {
+                    let _ = watcher.resync_before_full_scan();
+                }
+                let db = self.db();
+                let delta = unbound_project::assetdb::scan_changes_and_missing(
+                    &db,
+                    &roots,
+                    |dir| !self.read_only && self.editable_roots.iter().any(|r| r == dir),
+                    unbound_assets::new_meta::is_folder_plugin,
+                );
+                self.has_symlinks
+                    .store(delta.saw_symlinks, Ordering::Relaxed);
+                let missing = delta
+                    .missing_metas
+                    .into_iter()
+                    .map(
+                        |(path, special_default)| unbound_assets::new_meta::MissingMeta {
+                            path,
+                            special_default,
+                        },
+                    )
+                    .collect();
+                (delta.changed, delta.gone, missing, delta.reverified, None)
+            }
+        };
+
+        // Fast no-op return when nothing changed on disk.
+        if changed.is_empty() && gone.is_empty() && missing_metas.is_empty() {
+            if !reverified.is_empty() {
+                self.mark_metas_verified(&reverified);
+            }
+            self.sync_shader_sources_after_refresh(false, dirty_shaders.as_ref());
+            return Vec::new();
+        }
+
         // Inspect GUIDs already claimed by new or modified `.meta` files on disk so recreated
         // assets never reuse a GUID that moved to another path outside the AssetDatabase.
         let mut extra_claimed: HashMap<Guid, String> = HashMap::new();
@@ -1158,26 +1543,27 @@ impl RuntimeState {
             .iter()
             .map(|asset| normalize_unity_asset_key(&asset.path))
             .collect();
-        let (new_files_vec, own_sections) = self.write_new_metas(true, &extra_claimed, &gone_paths);
+        let (new_files_vec, own_sections) =
+            self.write_missing_metas_from_list(missing_metas, true, &extra_claimed, &gone_paths);
         let new_files: std::collections::HashSet<PathBuf> = new_files_vec.iter().cloned().collect();
+        let mut changed_keys: HashSet<String> = changed
+            .iter()
+            .map(|p| normalize_unity_asset_key(p))
+            .collect();
         if !new_files_vec.is_empty() {
-            let mut changed_keys: HashSet<String> = changed
-                .iter()
-                .map(|p| normalize_unity_asset_key(p))
-                .collect();
-            let mut recreated_keys: HashSet<String> = HashSet::new();
             for file in &new_files_vec {
                 if let Some(path) = self.asset_path_of(file) {
                     let key = normalize_unity_asset_key(&path);
-                    recreated_keys.insert(key.clone());
                     if changed_keys.insert(key) {
                         changed.push(path);
                     }
                 }
             }
             changed.sort();
-            gone.retain(|asset| !recreated_keys.contains(&normalize_unity_asset_key(&asset.path)));
         }
+        // Drop `gone` entries whose normalized key is being imported/recreated (covers both
+        // recreated assets and case-only renames so `import_paths` never removes the new entry).
+        gone.retain(|asset| !changed_keys.contains(&normalize_unity_asset_key(&asset.path)));
         let requests: Vec<ImportPath> = changed
             .into_iter()
             .chain(gone.iter().map(|asset| asset.path.clone()))
@@ -1188,11 +1574,14 @@ impl RuntimeState {
             })
             .collect();
         let results = self.import_paths(&requests);
+        if !reverified.is_empty() {
+            self.mark_metas_verified(&reverified);
+        }
         let shaders_invalidated = requests
             .iter()
             .zip(&results)
             .any(|(req, res)| res.get("error").is_none() && is_shader_source_path(&req.path));
-        self.sync_shader_sources_after_refresh(shaders_invalidated);
+        self.sync_shader_sources_after_refresh(shaders_invalidated, dirty_shaders.as_ref());
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))
@@ -1308,15 +1697,25 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
             })
         })
         .collect();
+    let scan_roots: Vec<PathBuf> = project
+        .project_roots()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    let has_symlinks = db.has_symlinks();
+    let asset_watcher = if project.open_options.read_only || has_symlinks {
+        None
+    } else {
+        crate::asset_watch::AssetRefreshWatcher::new(
+            &scan_roots,
+            &unbound_project::unbound_dir(&project.root),
+        )
+    };
     let state = RuntimeState {
         project_root: project.root.clone(),
         unity_data: project.install.data.clone(),
         asset_roots,
-        scan_roots: project
-            .project_roots()
-            .into_iter()
-            .map(Path::to_path_buf)
-            .collect(),
+        scan_roots,
         editable_roots: project
             .editable_roots()
             .into_iter()
@@ -1397,7 +1796,9 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
-        shader_sources_fingerprint: RwLock::new(None),
+        shader_file_cache: RwLock::new(None),
+        asset_watcher,
+        has_symlinks: AtomicBool::new(has_symlinks),
         builtin_shader_roots: builtin_shader_roots(
             project.builtin_shaders().map(|b| b.shader_roots()),
             || {
@@ -5776,8 +6177,7 @@ fn model_documents(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
     ))
 }
 
-fn file_stamp(path: &Path) -> Option<(u128, u64, u64)> {
-    let stat = std::fs::metadata(path).ok()?;
+fn metadata_stamp(stat: &std::fs::Metadata) -> (u128, u64, u64) {
     let mtime_ns = stat
         .modified()
         .ok()
@@ -5785,10 +6185,15 @@ fn file_stamp(path: &Path) -> Option<(u128, u64, u64)> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&stat);
+    let ino = std::os::unix::fs::MetadataExt::ino(stat);
     #[cfg(not(unix))]
     let ino = 0;
-    Some((mtime_ns, stat.len(), ino))
+    (mtime_ns, stat.len(), ino)
+}
+
+fn file_stamp(path: &Path) -> Option<(u128, u64, u64)> {
+    let stat = std::fs::metadata(path).ok()?;
+    Some(metadata_stamp(&stat))
 }
 
 fn meta_summary(s: &RuntimeState, file: &Path) -> unbound_assets::meta::MetaSummary {
@@ -7309,57 +7714,144 @@ impl RuntimeState {
         self.backend.read_or_recover().invalidate_shaders();
     }
 
-    /// Computes a deterministic content fingerprint of all shader/include source files under
-    /// `scan_roots` and whether any of them was modified since [`Self::startup_time`].
-    fn compute_shader_sources_fingerprint(&self) -> ([u8; 32], bool) {
+    /// Updates the stored per-shader BLAKE3 digests after `refresh_assets()` and triggers
+    /// [`Self::invalidate_shaders`] when an existing shader/include file changed in place without
+    /// changing its `.meta`. When `dirty_shaders` is `Some` (watcher fast path) and the cache is
+    /// already seeded, only the listed dirty shader paths are inspected.
+    fn sync_shader_sources_after_refresh(
+        &self,
+        already_invalidated: bool,
+        dirty_shaders: Option<&HashSet<String>>,
+    ) {
+        // Fast path: watcher reported no dirty shaders and the cache is already seeded.
+        if let Some(dirty) = dirty_shaders
+            && dirty.is_empty()
+            && self.shader_file_cache.read_or_recover().is_some()
+        {
+            return;
+        }
+
+        let scan_started_ns = unbound_project::assetdb::now_unix_ns();
         let db = self.db();
-        let mut files: Vec<(&str, &Path)> = db
-            .iter()
-            .filter(|a| {
-                !a.is_folder
-                    && is_shader_source_path(&a.path)
-                    && self.scan_roots.iter().any(|root| a.file.starts_with(root))
-            })
-            .map(|a| (a.path.as_str(), a.file.as_path()))
-            .collect();
-        files.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"unbound-shader-sources-v1\0");
+
+        // Incremental dirty-only path when watcher gave exact dirty shader paths and cache exists.
+        if let Some(dirty) = dirty_shaders {
+            let mut guard = self.shader_file_cache.write_or_recover();
+            if let Some(cache) = guard.as_mut() {
+                let mut changed = false;
+                for path in dirty {
+                    let live = db.by_path(path).filter(|a| {
+                        !a.is_folder
+                            && is_shader_source_path(&a.path)
+                            && self.scan_roots.iter().any(|root| a.file.starts_with(root))
+                    });
+                    if let Some(asset) = live {
+                        let (mtime_ns, len, ino) = file_stamp(&asset.file).unwrap_or((0, 0, 0));
+                        let digest = std::fs::read(&asset.file)
+                            .map(|bytes| *blake3::hash(&bytes).as_bytes())
+                            .unwrap_or([0u8; 32]);
+                        let prev = cache.insert(
+                            asset.path.clone(),
+                            CachedShaderDigest {
+                                mtime_ns,
+                                len,
+                                ino,
+                                verified_at_ns: scan_started_ns,
+                                digest,
+                            },
+                        );
+                        if prev.is_none_or(|p| p.digest != digest) {
+                            changed = true;
+                        }
+                    } else if cache.remove(path).is_some() {
+                        changed = true;
+                    }
+                }
+                drop(guard);
+                if changed && !already_invalidated {
+                    self.invalidate_shaders();
+                }
+                return;
+            }
+        }
+
+        // Full incremental scan (first refresh seeding, or Tier 2 fallback): skip reading shader
+        // files whose `(mtime_ns, len, ino)` stamp matches and is outside the racy window.
         let cutoff = self
             .startup_time
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap_or(std::time::UNIX_EPOCH);
+        let mut guard = self.shader_file_cache.write_or_recover();
+        let is_initial = guard.is_none();
+        let cache = guard.get_or_insert_with(HashMap::new);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut changed = false;
         let mut modified_since_startup = false;
-        for (path, file) in files {
-            hasher.update(&(path.len() as u32).to_le_bytes());
-            hasher.update(path.as_bytes());
-            if let Ok(meta) = std::fs::metadata(file) {
-                if meta.modified().is_ok_and(|t| t >= cutoff) {
-                    modified_since_startup = true;
-                }
-                hasher.update(&meta.len().to_le_bytes());
+
+        for asset in db.iter() {
+            if asset.is_folder
+                || !is_shader_source_path(&asset.path)
+                || !self
+                    .scan_roots
+                    .iter()
+                    .any(|root| asset.file.starts_with(root))
+            {
+                continue;
             }
-            if let Ok(bytes) = std::fs::read(file) {
-                let digest = blake3::hash(&bytes);
-                hasher.update(digest.as_bytes());
+            seen.insert(asset.path.clone());
+            let meta = std::fs::metadata(&asset.file).ok();
+            if is_initial
+                && meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|t| t >= cutoff)
+            {
+                modified_since_startup = true;
+            }
+            let stamp = meta.as_ref().map(metadata_stamp);
+            if !is_initial
+                && let Some((mtime_ns, len, ino)) = stamp
+                && mtime_ns != 0
+                && let Some(entry) = cache.get(&asset.path)
+                && entry.mtime_ns == mtime_ns
+                && entry.len == len
+                && entry.ino == ino
+                && entry.verified_at_ns.saturating_sub(entry.mtime_ns)
+                    >= SHADER_RACY_MTIME_MARGIN_NS
+            {
+                continue;
+            }
+            let (mtime_ns, len, ino) = stamp.unwrap_or((0, 0, 0));
+            let digest = std::fs::read(&asset.file)
+                .map(|bytes| *blake3::hash(&bytes).as_bytes())
+                .unwrap_or([0u8; 32]);
+            let prev = cache.insert(
+                asset.path.clone(),
+                CachedShaderDigest {
+                    mtime_ns,
+                    len,
+                    ino,
+                    verified_at_ns: scan_started_ns,
+                    digest,
+                },
+            );
+            if !is_initial && prev.is_none_or(|p| p.digest != digest) {
+                changed = true;
             }
         }
-        (*hasher.finalize().as_bytes(), modified_since_startup)
-    }
-
-    /// Updates the stored shader source fingerprint after `refresh_assets()` and triggers
-    /// [`Self::invalidate_shaders`] when an existing shader/include file changed in place without
-    /// changing its `.meta`.
-    fn sync_shader_sources_after_refresh(&self, already_invalidated: bool) {
-        let (fp, modified_since_startup) = self.compute_shader_sources_fingerprint();
-        let mut guard = self.shader_sources_fingerprint.write_or_recover();
-        let changed = match *guard {
-            Some(prev) => prev != fp,
-            None => modified_since_startup,
-        };
-        *guard = Some(fp);
+        let prev_len = cache.len();
+        cache.retain(|k, _| seen.contains(k));
+        if !is_initial && cache.len() != prev_len {
+            changed = true;
+        }
         drop(guard);
-        if changed && !already_invalidated {
+
+        let should_invalidate = if is_initial {
+            modified_since_startup
+        } else {
+            changed
+        };
+        if should_invalidate && !already_invalidated {
             self.invalidate_shaders();
         }
     }
@@ -10116,11 +10608,21 @@ mod tests {
             virtual_path: "Assets".to_string(),
         }]));
         let resources = resources_of(&db);
+        let scan_roots = vec![assets.clone()];
+        let has_symlinks = db.has_symlinks();
+        let asset_watcher = if read_only || has_symlinks {
+            None
+        } else {
+            crate::asset_watch::AssetRefreshWatcher::new(
+                &scan_roots,
+                &unbound_project::unbound_dir(root),
+            )
+        };
         RuntimeState {
             project_root: root.to_path_buf(),
             unity_data: root.to_path_buf(),
             asset_roots: vec![(assets.clone(), "Assets".to_string())],
-            scan_roots: vec![assets.clone()],
+            scan_roots,
             editable_roots: if read_only { Vec::new() } else { vec![assets] },
             read_only,
             new_meta_measured: true,
@@ -10151,7 +10653,9 @@ mod tests {
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             startup_time: std::time::SystemTime::now(),
-            shader_sources_fingerprint: RwLock::new(None),
+            shader_file_cache: RwLock::new(None),
+            asset_watcher,
+            has_symlinks: AtomicBool::new(has_symlinks),
             builtin_shader_roots: Vec::new(),
             builtin_shaders: RwLock::new(None),
             audio_importer: RwLock::new(AudioImporter::default()),
@@ -11711,7 +12215,9 @@ mod tests {
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             startup_time: std::time::SystemTime::now(),
-            shader_sources_fingerprint: RwLock::new(None),
+            shader_file_cache: RwLock::new(None),
+            asset_watcher: None,
+            has_symlinks: AtomicBool::new(false),
             builtin_shader_roots: Vec::new(),
             builtin_shaders: RwLock::new(None),
             audio_importer: RwLock::new(AudioImporter::default()),
@@ -12587,6 +13093,296 @@ mod tests {
             .map(|a| a.guid.to_string())
             .unwrap();
         assert_ne!(new_session_guid, del_guid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_refresh_handles_add_edit_delete_rename_nested_dirs_symlinks_packages_and_fallback()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-incremental-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        let pkg_root = dir.join("Packages").join("com.local.demo");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&pkg_root).unwrap();
+
+        let script_guid = "10101010101010101010101010101010";
+        let meta_guid = "20202020202020202020202020202020";
+        let pkg_guid = "30303030303030303030303030303030";
+        std::fs::write(assets.join("Player.cs"), "class Player { int a = 1; }\n").unwrap();
+        std::fs::write(
+            assets.join("Player.cs.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {script_guid}\nMonoImporter:\n  executionOrder: 0\n  userData: \n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(assets.join("Labeled.txt"), "v1\n").unwrap();
+        std::fs::write(
+            assets.join("Labeled.txt.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {meta_guid}\nlabels:\n- Alpha\nTextScriptImporter:\n  userData: \n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(pkg_root.join("Pkg.txt"), "pkg-v1\n").unwrap();
+        std::fs::write(
+            pkg_root.join("Pkg.txt.meta"),
+            format!("fileFormatVersion: 2\nguid: {pkg_guid}\nTextScriptImporter:\n  userData: \n"),
+        )
+        .unwrap();
+
+        // Build a RuntimeState with BOTH `Assets` and an embedded package root in `scan_roots`.
+        let db = Arc::new(AssetDb::scan(&[
+            unbound_project::assetdb::Root {
+                dir: &assets,
+                virtual_path: "Assets".to_string(),
+            },
+            unbound_project::assetdb::Root {
+                dir: &pkg_root,
+                virtual_path: "Packages/com.local.demo".to_string(),
+            },
+        ]));
+        let resources = resources_of(&db);
+        let scan_roots = vec![assets.clone(), pkg_root.clone()];
+        let asset_watcher = crate::asset_watch::AssetRefreshWatcher::new(
+            &scan_roots,
+            &unbound_project::unbound_dir(&dir),
+        );
+        let state = RuntimeState {
+            project_root: dir.clone(),
+            unity_data: dir.clone(),
+            asset_roots: vec![
+                (assets.clone(), "Assets".to_string()),
+                (pkg_root.clone(), "Packages/com.local.demo".to_string()),
+            ],
+            scan_roots,
+            editable_roots: vec![assets.clone(), pkg_root.clone()],
+            read_only: false,
+            new_meta_measured: true,
+            guid_only_cubes: Default::default(),
+            scripted_extensions: RwLock::new(None),
+            release: "6000.0.71f1".to_string(),
+            startup_new_metas: Default::default(),
+            font_colr_native_hinting: true,
+            new_meta: unbound_assets::new_meta::MetaContext::default(),
+            remembered_guids: seed_remembered_guids(&db),
+            db: RwLock::new(db),
+            db_fingerprint: RwLock::new(None),
+            session_nonce: next_session_nonce(),
+            session_yaml_epoch: AtomicU64::new(0),
+            loader: DocumentLoader::new(Box::new(|_| None)),
+            resources: RwLock::new(resources),
+            texture_mip_biases: Default::default(),
+            backend: RwLock::new(Arc::new(NullBackend)),
+            imports: AssetCache::for_project(&dir),
+            texture_importer: RwLock::new(TextureImporter::default()),
+            model_importer: unbound_assets::ModelImporter::default(),
+            textures: RwLock::new(HashMap::new()),
+            texture_sources: RwLock::new(HashMap::new()),
+            texture_source_by_guid: RwLock::new(HashMap::new()),
+            texture_importer_rev: AtomicU64::new(0),
+            meta_summaries: RwLock::new(HashMap::new()),
+            yaml_main_ids: RwLock::new(HashMap::new()),
+            generated: RwLock::new(HashMap::new()),
+            shaders: RwLock::new(None),
+            startup_time: std::time::SystemTime::now(),
+            shader_file_cache: RwLock::new(None),
+            asset_watcher,
+            has_symlinks: AtomicBool::new(false),
+            builtin_shader_roots: Vec::new(),
+            builtin_shaders: RwLock::new(None),
+            audio_importer: RwLock::new(AudioImporter::default()),
+            audio_meta: Mutex::new(AudioMetaCache::load(
+                &unbound_project::unbound_dir(&dir).join("Imports"),
+            )),
+            loaded_audio_guids: Mutex::new(HashSet::new()),
+            scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
+            yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
+            loaded_atlas_blobs: RwLock::new(HashSet::new()),
+            models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+            models_non_empty: AtomicBool::new(false),
+            audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),
+            play_mode_atlases: None,
+            atlas_index: RwLock::new(None),
+            atlas_pack_lock: Mutex::new(()),
+            atlases: RwLock::new(None),
+            traced_texels: std::sync::Mutex::new(None),
+            shader_declarations: RwLock::new(None),
+            render_pipeline: RwLock::new(String::new()),
+        };
+
+        // 1. Editing an existing `.cs` file in place without touching its `.meta` produces zero
+        //    AssetDb changes AND preserves cached `db_fingerprint` without invalidating caches.
+        let fp_initial = state.db_fingerprint();
+        std::fs::write(assets.join("Player.cs"), "class Player { int a = 2; }\n").unwrap();
+        let edit_cs_res = state.refresh_assets();
+        assert!(
+            edit_cs_res.is_empty(),
+            "in-place .cs edit without .meta change should emit no AssetDb changes: {edit_cs_res:?}"
+        );
+        assert!(
+            state.db_fingerprint.read_or_recover().is_some(),
+            "no-op refresh must not clear db_fingerprint cache"
+        );
+        assert_eq!(state.db_fingerprint(), fp_initial);
+
+        // 2. Same-second, same-length in-place `.meta` edit ("Alpha" -> "Brav0") is detected!
+        std::fs::write(
+            assets.join("Labeled.txt.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {meta_guid}\nlabels:\n- Brav0\nTextScriptImporter:\n  userData: \n"
+            ),
+        )
+        .unwrap();
+        let meta_edit = state.refresh_assets();
+        assert!(
+            meta_edit
+                .iter()
+                .any(|r| r.get("path").and_then(|v| v.as_str()) == Some("Assets/Labeled.txt")),
+            "same-length in-place .meta edit must be detected: {meta_edit:?}"
+        );
+        assert_eq!(
+            state.db().by_path("Assets/Labeled.txt").unwrap().labels,
+            vec!["Brav0".to_string()]
+        );
+
+        // 3. Nested newly created directory tree (`mkdir -p` + file) without `.meta` files gets
+        //    `.meta`s and enters `AssetDb` even when created rapidly before new watches attach.
+        let deep = assets.join("Deep/Nested/Sub");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("Leaf.txt"), "leaf\n").unwrap();
+        let deep_res = state.refresh_assets();
+        for expected in [
+            "Assets/Deep",
+            "Assets/Deep/Nested",
+            "Assets/Deep/Nested/Sub",
+            "Assets/Deep/Nested/Sub/Leaf.txt",
+        ] {
+            assert!(
+                state.db().by_path(expected).is_some(),
+                "{expected} must be imported by incremental refresh: {deep_res:?}"
+            );
+        }
+
+        // 4. Subsequent edit inside the newly watched nested dir is caught incrementally.
+        let leaf_guid = state
+            .db()
+            .by_path("Assets/Deep/Nested/Sub/Leaf.txt")
+            .unwrap()
+            .guid;
+        std::fs::write(
+            deep.join("Leaf.txt.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {leaf_guid}\nlabels:\n- DeepTag\nTextScriptImporter:\n  userData: \n"
+            ),
+        )
+        .unwrap();
+        let _ = state.refresh_assets();
+        assert_eq!(
+            state
+                .db()
+                .by_path("Assets/Deep/Nested/Sub/Leaf.txt")
+                .unwrap()
+                .labels,
+            vec!["DeepTag".to_string()]
+        );
+
+        // 5. Rename a directory and verify old descendants leave `db` and new paths enter `db`.
+        std::fs::rename(assets.join("Deep"), assets.join("DeepRenamed")).unwrap();
+        std::fs::rename(assets.join("Deep.meta"), assets.join("DeepRenamed.meta")).unwrap();
+        let _ = state.refresh_assets();
+        assert!(state.db().by_path("Assets/Deep").is_none());
+        assert!(
+            state
+                .db()
+                .by_path("Assets/Deep/Nested/Sub/Leaf.txt")
+                .is_none()
+        );
+        assert_eq!(
+            state
+                .db()
+                .by_path("Assets/DeepRenamed/Nested/Sub/Leaf.txt")
+                .map(|a| a.guid),
+            Some(leaf_guid)
+        );
+
+        // 6. Delete asset alone leaving an orphan `.meta` removes it from `db`.
+        std::fs::remove_file(assets.join("Labeled.txt")).unwrap();
+        let del_res = state.refresh_assets();
+        assert!(state.db().by_path("Assets/Labeled.txt").is_none());
+        assert!(
+            del_res
+                .iter()
+                .any(|r| r.get("removed").and_then(|v| v.as_str()) == Some(meta_guid)),
+            "deleted asset with orphan .meta must report removed GUID: {del_res:?}"
+        );
+
+        // 7. Embedded package changes under `scan_roots` are detected incrementally.
+        std::fs::write(pkg_root.join("PkgNew.txt"), "new-pkg-file\n").unwrap();
+        let _ = state.refresh_assets();
+        assert!(
+            state
+                .db()
+                .by_path("Packages/com.local.demo/PkgNew.txt")
+                .is_some()
+        );
+
+        // 8. Forced overflow / Tier 2 fallback recovers cleanly and catches changes.
+        if let Some(watcher) = &state.asset_watcher {
+            watcher.mark_needs_full_scan();
+        }
+        std::fs::write(assets.join("AfterOverflow.txt"), "recovered\n").unwrap();
+        let _ = state.refresh_assets();
+        assert!(state.db().by_path("Assets/AfterOverflow.txt").is_some());
+
+        // 9. Explicit full refresh produces clean empty diff when steady.
+        assert!(state.refresh_assets_impl(true).is_empty());
+
+        // 10. Symlinked directory created at runtime falls back to Tier 2 and detects edits inside
+        //     the external symlink target.
+        #[cfg(unix)]
+        {
+            let ext_dir = dir.join("ExternalLinked");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            std::fs::write(ext_dir.join("Linked.txt"), "ext-v1\n").unwrap();
+            std::os::unix::fs::symlink(&ext_dir, assets.join("LinkedDir")).unwrap();
+            let _ = state.refresh_assets();
+            assert!(
+                state.has_symlinks.load(Ordering::Relaxed),
+                "creating a symlink must flag has_symlinks"
+            );
+            assert!(state.db().by_path("Assets/LinkedDir/Linked.txt").is_some());
+            let linked_guid = state
+                .db()
+                .by_path("Assets/LinkedDir/Linked.txt")
+                .unwrap()
+                .guid;
+            std::fs::write(
+                ext_dir.join("Linked.txt.meta"),
+                format!(
+                    "fileFormatVersion: 2\nguid: {linked_guid}\nlabels:\n- ExternalEdit\nTextScriptImporter:\n  userData: \n"
+                ),
+            )
+            .unwrap();
+            let _ = state.refresh_assets();
+            assert_eq!(
+                state
+                    .db()
+                    .by_path("Assets/LinkedDir/Linked.txt")
+                    .unwrap()
+                    .labels,
+                vec!["ExternalEdit".to_string()],
+                "edits inside external symlink target must be detected via Tier 2 fallback"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

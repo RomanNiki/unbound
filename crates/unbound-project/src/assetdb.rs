@@ -60,15 +60,24 @@ pub struct MetaHeader {
     pub info: MetaInfoFields,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MetaStamp {
+    mtime_ns: u128,
+    len: u64,
+    ino: u64,
+    /// Wall-clock nanoseconds (`UNIX_EPOCH`) when this `.meta` content was last verified.
+    verified_at_ns: u128,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AssetDb {
     assets: Vec<Asset>,
-    /// `(mtime_ns, len, ino)` of each asset's `.meta` file when recorded (parallel to `assets`),
-    /// used by [`changes`] to skip re-reading unchanged `.meta` files whose mtime is older than
-    /// the racy filesystem-tick window.
-    meta_stamps: Vec<Option<(u128, u64, u64)>>,
-    /// Wall-clock nanoseconds (`UNIX_EPOCH`) when this database snapshot was recorded.
-    recorded_at_ns: u128,
+    /// `(mtime_ns, len, ino, verified_at_ns)` of each asset's `.meta` file when verified
+    /// (parallel to `assets`), used by incremental refresh to skip re-reading unchanged `.meta`
+    /// files whose mtime is older than the racy filesystem-tick window.
+    meta_stamps: Vec<Option<MetaStamp>>,
+    /// Whether any symlink was observed under the project's mutable roots during the scan.
+    has_symlinks: bool,
     by_guid: HashMap<Guid, usize>,
     by_path: HashMap<String, usize>,
     /// Assets whose `.meta` has no readable GUID, or a GUID another asset has.
@@ -432,7 +441,7 @@ pub fn is_symlink_dir_cycle(
     }
 }
 
-pub(crate) fn now_unix_ns() -> u128 {
+pub fn now_unix_ns() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
@@ -455,13 +464,19 @@ pub(crate) fn meta_file_stamp(meta: &Path) -> Option<(u128, u64, u64)> {
     (mtime_ns != 0).then_some((mtime_ns, stat.len(), ino))
 }
 
-fn meta_stamp_for_asset(asset: &Asset) -> Option<(u128, u64, u64)> {
+fn meta_stamp_for_asset(asset: &Asset) -> Option<MetaStamp> {
     if asset.is_root() {
         return None;
     }
     let mut meta = asset.file.as_os_str().to_owned();
     meta.push(".meta");
-    meta_file_stamp(Path::new(&meta))
+    let (mtime_ns, len, ino) = meta_file_stamp(Path::new(&meta))?;
+    Some(MetaStamp {
+        mtime_ns,
+        len,
+        ino,
+        verified_at_ns: now_unix_ns(),
+    })
 }
 
 /// The GUID the Editor gives the project's `Assets` folder, which has no `.meta` (matches the
@@ -539,13 +554,14 @@ fn collect_metas_in_dir(
     root_dir: &Path,
     virtual_path: &str,
     dir: &Path,
-) -> Vec<(PathBuf, PathBuf, String, Option<bool>)> {
+) -> (Vec<(PathBuf, PathBuf, String, Option<bool>)>, bool) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut siblings: HashMap<OsString, bool> = HashMap::new();
     let mut raw_metas: Vec<(OsString, PathBuf)> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut saw_symlinks = false;
 
     for entry in read_dir.flatten() {
         let name = entry.file_name();
@@ -557,6 +573,7 @@ fn collect_metas_in_dir(
         };
         let path = entry.path();
         let (is_dir, is_file) = if ft.is_symlink() {
+            saw_symlinks = true;
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -592,18 +609,20 @@ fn collect_metas_in_dir(
     }
 
     if subdirs.len() > 1 {
-        let nested: Vec<Vec<_>> = subdirs
+        let nested: Vec<_> = subdirs
             .into_par_iter()
             .map(|sub| collect_metas_in_dir(root_dir, virtual_path, &sub))
             .collect();
-        for mut batch in nested {
+        for (mut batch, sub_sym) in nested {
+            saw_symlinks |= sub_sym;
             out.append(&mut batch);
         }
     } else if let Some(sub) = subdirs.into_iter().next() {
-        let mut batch = collect_metas_in_dir(root_dir, virtual_path, &sub);
+        let (mut batch, sub_sym) = collect_metas_in_dir(root_dir, virtual_path, &sub);
+        saw_symlinks |= sub_sym;
         out.append(&mut batch);
     }
-    out
+    (out, saw_symlinks)
 }
 
 impl AssetDb {
@@ -611,16 +630,18 @@ impl AssetDb {
         Self::scan_with_cache(roots, None)
     }
 
-    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v1.bin`
+    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v3.bin`
     /// to skip re-reading unchanged `.meta` files across warm launches.
     pub fn scan_with_cache(roots: &[Root<'_>], unbound_dir: Option<&Path>) -> Self {
         let recorded_at_ns = now_unix_ns();
-        let per_root: Vec<Vec<_>> = roots
+        let per_root: Vec<_> = roots
             .par_iter()
             .map(|root| collect_metas_in_dir(root.dir, &root.virtual_path, root.dir))
             .collect();
         let mut metas = Vec::new();
-        for mut batch in per_root {
+        let mut has_symlinks = false;
+        for (mut batch, root_sym) in per_root {
+            has_symlinks |= root_sym;
             metas.append(&mut batch);
         }
         let mut cache = unbound_dir.map(MetaHeaderCache::load);
@@ -677,7 +698,9 @@ impl AssetDb {
         {
             tracing::debug!("cannot save asset meta header cache: {err}");
         }
-        Self::from_scanned(roots, recorded_at_ns, entries)
+        let mut db = Self::from_scanned(roots, recorded_at_ns, entries);
+        db.has_symlinks = has_symlinks;
+        db
     }
 
     pub(crate) fn from_scanned(
@@ -691,10 +714,7 @@ impl AssetDb {
             String,
         )>,
     ) -> Self {
-        let mut db = AssetDb {
-            recorded_at_ns,
-            ..AssetDb::default()
-        };
+        let mut db = AssetDb::default();
         // The `Assets` folder is an asset of its own (GetAllAssetPaths lists it; it loads as a
         // folder), under a fixed GUID instead of one from a `.meta`.
         if let Some(root) = roots.iter().find(|r| r.virtual_path == ASSETS_ROOT_PATH) {
@@ -767,27 +787,99 @@ impl AssetDb {
                 execution_order,
                 info,
             });
-            db.meta_stamps.push(stamp);
+            db.meta_stamps
+                .push(stamp.map(|(mtime_ns, len, ino)| MetaStamp {
+                    mtime_ns,
+                    len,
+                    ino,
+                    verified_at_ns: recorded_at_ns,
+                }));
         }
         db
     }
 
-    fn meta_stamp_unchanged(&self, path: &str, meta: &Path) -> bool {
+    /// Whether any symlink was observed under the project's mutable roots during scanning.
+    pub fn has_symlinks(&self) -> bool {
+        self.has_symlinks
+    }
+
+    /// Records whether symlinks exist under the project's mutable roots.
+    pub fn set_has_symlinks(&mut self, value: bool) {
+        self.has_symlinks = value;
+    }
+
+    /// Whether `path`'s `.meta` on disk matches its verified `(mtime_ns, len, ino)` stamp and is
+    /// safely outside the racy filesystem-tick window.
+    pub fn meta_stamp_unchanged(&self, path: &str, meta: &Path) -> bool {
         let Some(&index) = self.by_path.get(&normalize_path_key(path)) else {
             return false;
         };
         if self.assets[index].path != path {
             return false;
         }
-        let Some((recorded_mtime, recorded_len, recorded_ino)) =
-            self.meta_stamps.get(index).copied().flatten()
-        else {
+        let Some(recorded) = self.meta_stamps.get(index).copied().flatten() else {
             return false;
         };
-        if self.recorded_at_ns.saturating_sub(recorded_mtime) < RACY_MTIME_MARGIN_NS {
+        if recorded.verified_at_ns.saturating_sub(recorded.mtime_ns) < RACY_MTIME_MARGIN_NS {
             return false;
         }
-        meta_file_stamp(meta) == Some((recorded_mtime, recorded_len, recorded_ino))
+        meta_file_stamp(meta) == Some((recorded.mtime_ns, recorded.len, recorded.ino))
+    }
+
+    /// Advances the recorded verification timestamp for `path`'s `.meta` stamp after its contents
+    /// were re-read and confirmed unchanged.
+    pub fn mark_meta_verified(
+        &mut self,
+        path: &str,
+        stamp: (u128, u64, u64),
+        verified_at_ns: u128,
+    ) {
+        let Some(&index) = self.by_path.get(&normalize_path_key(path)) else {
+            return;
+        };
+        if self.assets[index].path != path {
+            return;
+        }
+        if let Some(slot) = self.meta_stamps.get_mut(index) {
+            *slot = Some(MetaStamp {
+                mtime_ns: stamp.0,
+                len: stamp.1,
+                ino: stamp.2,
+                verified_at_ns,
+            });
+        }
+    }
+
+    /// Checks whether `path`'s `.meta` at `meta` differs from `self`.
+    /// When `force_reread` is false, skips reading the file if its stamp is unchanged and outside
+    /// the racy window. Returns `(changed, reverified_stamp)` where `reverified_stamp` is `Some`
+    /// when a file was re-read and confirmed unchanged so callers can advance `verified_at_ns`.
+    pub fn check_asset_meta_changed(
+        &self,
+        path: &str,
+        meta: &Path,
+        force_reread: bool,
+        scan_started_ns: u128,
+    ) -> (bool, Option<((u128, u64, u64), u128)>) {
+        if !force_reread && self.meta_stamp_unchanged(path, meta) {
+            return (false, None);
+        }
+        let stamp = meta_file_stamp(meta);
+        let header = read_meta_header(meta);
+        let same = self.by_path(path).is_some_and(|known| {
+            Some(known.guid) == header.guid
+                && known.labels == header.labels
+                && known.importer == header.importer
+                && known.bundle == header.bundle
+                && known.execution_order == header.execution_order
+                && known.info == header.info
+                && known.path == path
+        });
+        if same {
+            (false, stamp.map(|s| (s, scan_started_ns)))
+        } else {
+            (true, None)
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -872,70 +964,256 @@ fn normalize_path_key(path: &str) -> String {
     key
 }
 
-/// What changed on disk under `roots` since `db` was made: the asset paths whose `.meta` is new or
-/// says something else (a GUID, labels) than `db` has, and the assets of `db` under those roots
-/// whose file is gone. Hidden names and what is inside a folder plug-in (`is_folder_plugin`) are
-/// not assets; a `.meta` without its asset is no asset either.
-pub fn changes(
-    db: &AssetDb,
-    roots: &[Root<'_>],
-    is_folder_plugin: impl Fn(&Path) -> bool,
-) -> (Vec<String>, Vec<Asset>) {
-    // The walk lists the `.meta` files in name order; they are read in parallel, as `scan` does.
-    let mut metas = Vec::new();
-    for root in roots {
-        let mut walker = walkdir::WalkDir::new(root.dir)
-            .follow_links(true)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
-        while let Some(entry) = walker.next() {
-            let Ok(entry) = entry else { continue };
-            if entry.file_type().is_dir() && entry.depth() > 0 && is_folder_plugin(entry.path()) {
-                walker.skip_current_dir();
-            }
-            let name = entry.file_name().to_string_lossy();
-            if !entry.file_type().is_file() || !name.ends_with(".meta") {
+/// Result of a single-pass parallel incremental scan over project roots.
+#[derive(Debug, Default)]
+pub struct ScanDelta {
+    /// Asset paths whose `.meta` is new or differs from `db` (sorted).
+    pub changed: Vec<String>,
+    /// Assets in `db` under the scanned roots whose file no longer exists on disk.
+    pub gone: Vec<Asset>,
+    /// Files and folders under editable roots that lack a sibling `.meta` `(path, special_default)`.
+    pub missing_metas: Vec<(PathBuf, bool)>,
+    /// Unchanged `.meta` files re-read during the scan (e.g. previously inside the racy window)
+    /// whose verification timestamp can now advance: `(asset_path, stamp, verified_at_ns)`.
+    pub reverified: Vec<(String, (u128, u64, u64), u128)>,
+    /// Whether any symlink was encountered under the scanned roots.
+    pub saw_symlinks: bool,
+}
+
+#[derive(Default)]
+struct DirScanBatch {
+    /// Existing assets with a live sibling `.meta`: `(virtual_path, meta_path, asset_file)`.
+    live_metas: Vec<(String, PathBuf, PathBuf)>,
+    /// Existing assets lacking a sibling `.meta`: `(asset_file, special_default)`.
+    missing_metas: Vec<(PathBuf, bool)>,
+    /// Whether any symlink was encountered in this subtree.
+    saw_symlinks: bool,
+}
+
+fn is_meta_filename(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+}
+
+fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.eq_ignore_ascii_case("StreamingAssets")
+            || name.eq_ignore_ascii_case("WebGLTemplates")
+            || name.eq_ignore_ascii_case("WebPlayerTemplates")
+    })
+}
+
+fn scan_dir_for_delta(
+    root_dir: &Path,
+    virtual_path: &str,
+    dir: &Path,
+    depth: usize,
+    in_assets_root: bool,
+    special_default: bool,
+    collect_missing: bool,
+    is_folder_plugin: &(impl Fn(&Path) -> bool + Sync),
+) -> DirScanBatch {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return DirScanBatch::default();
+    };
+    let mut meta_files: HashMap<OsString, PathBuf> = HashMap::new();
+    let mut assets: Vec<(OsString, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
+    let mut batch = DirScanBatch::default();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        if is_hidden(&name.to_string_lossy()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let (is_dir, is_file) = if ft.is_symlink() {
+            batch.saw_symlinks = true;
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            if is_dir && is_symlink_dir_cycle(root_dir, &path, &meta) {
                 continue;
             }
-            let file = entry.path().with_extension("");
-            let relative = file.strip_prefix(root.dir).unwrap_or(&file);
-            let path = format!("{}/{}", root.virtual_path, crate::unity_path(relative));
-            metas.push((path, entry.into_path(), file));
+            (is_dir, meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+
+        if is_file && is_meta_filename(&name) {
+            meta_files.insert(name, path);
+            continue;
+        }
+        if is_dir && !is_folder_plugin(&path) {
+            let child_special = special_default
+                || (in_assets_root && depth == 0 && is_special_default_root_name(&name));
+            subdirs.push((path.clone(), child_special));
+        }
+        if is_dir || is_file {
+            assets.push((name, path));
         }
     }
-    let results: Vec<(Option<String>, Option<PathBuf>)> = metas
-        .into_par_iter()
-        .map(|(path, meta, file)| {
-            if !file.exists() {
-                return (None, None);
-            }
-            if db.meta_stamp_unchanged(&path, &meta) {
-                return (None, Some(file));
-            }
-            let header = read_meta_header(&meta);
-            let same = db.by_path(&path).is_some_and(|known| {
-                Some(known.guid) == header.guid
-                    && known.labels == header.labels
-                    && known.importer == header.importer
-                    && known.bundle == header.bundle
-                    && known.execution_order == header.execution_order
-                    && known.info == header.info
-                    && known.path == path
-            });
-            ((!same).then_some(path), Some(file))
+
+    let mut expected_meta = OsString::new();
+    for (name, file) in assets {
+        expected_meta.clear();
+        expected_meta.push(&name);
+        expected_meta.push(".meta");
+        if let Some(meta_path) = meta_files.get(&expected_meta) {
+            let relative = file.strip_prefix(root_dir).unwrap_or(&file);
+            let asset_virtual = format!("{virtual_path}/{}", crate::unity_path(relative));
+            batch
+                .live_metas
+                .push((asset_virtual, meta_path.clone(), file));
+        } else if collect_missing {
+            batch.missing_metas.push((file, special_default));
+        }
+    }
+
+    if subdirs.len() > 1 {
+        let nested: Vec<DirScanBatch> = subdirs
+            .into_par_iter()
+            .map(|(sub, child_special)| {
+                scan_dir_for_delta(
+                    root_dir,
+                    virtual_path,
+                    &sub,
+                    depth + 1,
+                    in_assets_root,
+                    child_special,
+                    collect_missing,
+                    is_folder_plugin,
+                )
+            })
+            .collect();
+        for mut sub in nested {
+            batch.saw_symlinks |= sub.saw_symlinks;
+            batch.live_metas.append(&mut sub.live_metas);
+            batch.missing_metas.append(&mut sub.missing_metas);
+        }
+    } else if let Some((sub, child_special)) = subdirs.into_iter().next() {
+        let mut sub_batch = scan_dir_for_delta(
+            root_dir,
+            virtual_path,
+            &sub,
+            depth + 1,
+            in_assets_root,
+            child_special,
+            collect_missing,
+            is_folder_plugin,
+        );
+        batch.saw_symlinks |= sub_batch.saw_symlinks;
+        batch.live_metas.append(&mut sub_batch.live_metas);
+        batch.missing_metas.append(&mut sub_batch.missing_metas);
+    }
+
+    batch
+}
+
+/// Scans a single subdirectory `dir` beneath `root_dir` (e.g. a newly created folder tree) in a
+/// single parallel pass, returning `(live_metas, missing_metas, saw_symlinks)`.
+pub fn scan_subtree_entries(
+    root_dir: &Path,
+    virtual_path: &str,
+    dir: &Path,
+    collect_missing: bool,
+    is_folder_plugin: impl Fn(&Path) -> bool + Sync,
+) -> (Vec<(String, PathBuf, PathBuf)>, Vec<(PathBuf, bool)>, bool) {
+    let in_assets_root = root_dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Assets"));
+    let rel = dir.strip_prefix(root_dir).unwrap_or(dir);
+    let depth = rel.components().count();
+    let dir_virtual = if depth == 0 {
+        virtual_path.to_string()
+    } else {
+        format!("{virtual_path}/{}/", crate::unity_path(rel))
+    };
+    let special_default = is_special_default_imported_folder(&dir_virtual);
+    let batch = scan_dir_for_delta(
+        root_dir,
+        virtual_path,
+        dir,
+        depth,
+        in_assets_root,
+        special_default,
+        collect_missing,
+        &is_folder_plugin,
+    );
+    (batch.live_metas, batch.missing_metas, batch.saw_symlinks)
+}
+
+/// Scans `roots` in a single parallel pass to find changed/new `.meta` files, deleted assets, and
+/// (for roots where `is_editable` returns true) files/folders lacking a `.meta` file.
+pub fn scan_changes_and_missing(
+    db: &AssetDb,
+    roots: &[Root<'_>],
+    is_editable: impl Fn(&Path) -> bool + Sync,
+    is_folder_plugin: impl Fn(&Path) -> bool + Sync,
+) -> ScanDelta {
+    let scan_started_ns = now_unix_ns();
+    let per_root: Vec<DirScanBatch> = roots
+        .par_iter()
+        .map(|root| {
+            let in_assets_root = root
+                .dir
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Assets"));
+            scan_dir_for_delta(
+                root.dir,
+                &root.virtual_path,
+                root.dir,
+                0,
+                in_assets_root,
+                false,
+                is_editable(root.dir),
+                &is_folder_plugin,
+            )
         })
         .collect();
+
+    let mut live_metas = Vec::new();
+    let mut missing_metas = Vec::new();
+    let mut saw_symlinks = false;
+    for mut batch in per_root {
+        saw_symlinks |= batch.saw_symlinks;
+        live_metas.append(&mut batch.live_metas);
+        missing_metas.append(&mut batch.missing_metas);
+    }
+    missing_metas.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let checked: Vec<_> = live_metas
+        .into_par_iter()
+        .map(|(path, meta, file)| {
+            let (is_changed, reverified) =
+                db.check_asset_meta_changed(&path, &meta, false, scan_started_ns);
+            (
+                is_changed.then_some(path.clone()),
+                file,
+                reverified.map(|(s, v)| (path, s, v)),
+            )
+        })
+        .collect();
+
     let mut changed = Vec::new();
-    let mut seen_existing = std::collections::HashSet::with_capacity(results.len());
-    for (chg, existing) in results {
+    let mut reverified = Vec::new();
+    let mut seen_existing = std::collections::HashSet::with_capacity(checked.len());
+    for (chg, file, rev) in checked {
         if let Some(p) = chg {
             changed.push(p);
         }
-        if let Some(f) = existing {
-            seen_existing.insert(f);
+        if let Some(r) = rev {
+            reverified.push(r);
         }
+        seen_existing.insert(file);
     }
+    changed.sort();
+
     let candidates: Vec<&Asset> = db
         .iter()
         .filter(|asset| {
@@ -948,7 +1226,27 @@ pub fn changes(
         .filter(|asset| !asset.file.exists())
         .cloned()
         .collect();
-    (changed, gone)
+
+    ScanDelta {
+        changed,
+        gone,
+        missing_metas,
+        reverified,
+        saw_symlinks,
+    }
+}
+
+/// What changed on disk under `roots` since `db` was made: the asset paths whose `.meta` is new or
+/// says something else (a GUID, labels) than `db` has, and the assets of `db` under those roots
+/// whose file is gone. Hidden names and what is inside a folder plug-in (`is_folder_plugin`) are
+/// not assets; a `.meta` without its asset is no asset either.
+pub fn changes(
+    db: &AssetDb,
+    roots: &[Root<'_>],
+    is_folder_plugin: impl Fn(&Path) -> bool + Sync,
+) -> (Vec<String>, Vec<Asset>) {
+    let delta = scan_changes_and_missing(db, roots, |_| false, is_folder_plugin);
+    (delta.changed, delta.gone)
 }
 
 /// The `guid:`, the `labels:`, the importer section's name and its AssetBundle name and variant
@@ -1696,14 +1994,19 @@ mod db_tests {
         assert_eq!(db.by_path("Assets/Mover.cs").unwrap().execution_order, -100);
         assert!(!db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
 
-        // Once the snapshot timestamp is past the racy-mtime window, an untouched `.meta` hits
-        // the fast stamp skip path.
-        db.recorded_at_ns = db
-            .recorded_at_ns
-            .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
+        // Once the verification timestamp advances past the racy-mtime window, an untouched `.meta`
+        // hits the fast stamp skip path.
+        for stamp in db.meta_stamps.iter_mut().flatten() {
+            stamp.verified_at_ns = stamp
+                .verified_at_ns
+                .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
+        }
         assert!(db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
-        let (changed, gone) = changes(&db, &roots, |_| false);
-        assert!(changed.is_empty() && gone.is_empty());
+        let delta = scan_changes_and_missing(&db, &roots, |_| true, |_| false);
+        assert!(
+            delta.changed.is_empty() && delta.gone.is_empty() && delta.missing_metas.is_empty()
+        );
+        assert!(delta.reverified.is_empty());
 
         // Editing executionOrder (even with a different length) invalidates the stamp and reports
         // the asset as changed.

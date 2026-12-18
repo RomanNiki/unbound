@@ -512,6 +512,7 @@ struct RootScanBatch {
     dlls: Vec<(PathBuf, String, bool)>,
     metas: Vec<(PathBuf, PathBuf, String, bool, Option<bool>)>,
     scripts: Vec<assemblies::ScannedScript>,
+    has_symlinks: bool,
 }
 
 fn scan_root_dir(
@@ -541,6 +542,9 @@ fn scan_root_dir(
         };
         let path = entry.path();
         let (is_dir, is_file) = if ft.is_symlink() {
+            if mutable {
+                batch.has_symlinks = true;
+            }
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -628,6 +632,7 @@ fn scan_root_dir(
             })
             .collect();
         for mut child in nested {
+            batch.has_symlinks |= child.has_symlinks;
             batch.dlls.append(&mut child.dlls);
             batch.metas.append(&mut child.metas);
             batch.scripts.append(&mut child.scripts);
@@ -642,6 +647,7 @@ fn scan_root_dir(
             child_inside,
             is_folder_plugin,
         );
+        batch.has_symlinks |= child.has_symlinks;
         batch.dlls.append(&mut child.dlls);
         batch.metas.append(&mut child.metas);
         batch.scripts.append(&mut child.scripts);
@@ -952,7 +958,9 @@ impl Project {
         let mut dlls = Vec::new();
         let mut metas = Vec::new();
         let mut scripts = Vec::new();
+        let mut has_symlinks = false;
         for mut batch in per_root {
+            has_symlinks |= batch.has_symlinks;
             dlls.append(&mut batch.dlls);
             metas.append(&mut batch.metas);
             scripts.append(&mut batch.scripts);
@@ -1043,7 +1051,8 @@ impl Project {
             tracing::debug!("cannot save asset meta header cache: {err}");
         }
 
-        let db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
+        let mut db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
+        db.set_has_symlinks(has_symlinks);
         ProjectScan {
             db,
             plugins,
