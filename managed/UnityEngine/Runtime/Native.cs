@@ -437,6 +437,49 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Attempts to load a single self-contained standalone sub-asset document
+        /// (<c>Mesh</c>, <c>AnimationClip</c>, <c>Avatar</c>, <c>Material</c>) from a model or
+        /// document file without decoding its full hierarchy. Returns null when the host does not
+        /// support <c>subdoc:</c>, the fileID is absent/stripped, or the document is not a
+        /// standalone sub-asset.</summary>
+        internal static YDocument TryLoadSingleDocument(string guid, long fileId)
+        {
+            if (string.IsNullOrEmpty(guid) || fileId == 0) return null;
+            var loader = DocumentLoaderOverride;
+            if (loader != null)
+            {
+                try
+                {
+                    var docs = loader($"subdoc:{fileId}:{guid}");
+                    return docs != null && docs.Count == 1 ? docs[0] : null;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+            var fn = s_Api.LoadDocuments;
+            if (!s_Ready || fn == null) return null;
+            var key = Encoding.UTF8.GetBytes($"subdoc:{fileId}:{guid}");
+            NativeBuffer buffer;
+            int status;
+            fixed (byte* k = key) status = fn(k, key.Length, &buffer);
+            try
+            {
+                if (status != 0 || buffer.Length == 0 || buffer.Data == null) return null;
+                var docs = YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                return docs != null && docs.Count == 1 ? docs[0] : null;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                Free(buffer);
+            }
+        }
+
         /// <summary>Attempts to load and decode a YAML scene/asset's resolved documents off the
         /// main thread without invoking any main-thread managed callbacks. Returns null when a
         /// main-thread callback is still required or the file cannot be read off-thread.</summary>

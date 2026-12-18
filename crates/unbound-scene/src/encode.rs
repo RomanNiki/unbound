@@ -19,6 +19,7 @@
 //! strings on the LOH.
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::sync::Arc;
 use unbound_yaml::{Document, Map, Value};
 
 /// Magic header of the `YBinary` wire format (`encode_documents`).
@@ -334,6 +335,381 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
     Ok(docs)
 }
 
+/// Unity class IDs for self-contained model sub-assets that carry no local GameObject/Component
+/// references inside the model file (`Material`, `Mesh`, `AnimationClip`, `Avatar`).
+pub const STANDALONE_MODEL_SUBASSET_CLASSES: [i32; 4] = [21, 43, 74, 90];
+
+#[inline]
+pub const fn is_standalone_model_subasset_class(class_id: i32) -> bool {
+    matches!(class_id, 21 | 43 | 74 | 90)
+}
+
+/// Parses a selective single-document request key of the form `subdoc:<fileId>:<targetKey>`.
+pub fn parse_subdoc_key(key: &str) -> Option<(i64, &str)> {
+    let rest = key.strip_prefix("subdoc:")?;
+    let colon = rest.find(':')?;
+    let file_id = rest[..colon].parse::<i64>().ok()?;
+    let target = &rest[colon + 1..];
+    if target.is_empty() {
+        return None;
+    }
+    Some((file_id, target))
+}
+
+/// Minimal valid `UYB2` payload representing zero documents.
+pub fn empty_uyb2() -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(BINARY_MAGIC);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Uyb2DocSpan {
+    class_id: i32,
+    stripped: bool,
+    type_idx: u32,
+    body_start: usize,
+    body_end: usize,
+}
+
+/// Byte-range index over a raw `UYB2` buffer enabling O(1) single-document extraction without
+/// decoding unrelated documents or allocating UTF-8/UTF-16 strings for skipped entries.
+pub struct Uyb2DocIndex {
+    bytes: Vec<u8>,
+    strings: Vec<(u32, u32)>,
+    docs: HashMap<i64, Uyb2DocSpan>,
+}
+
+impl Uyb2DocIndex {
+    const MAX_DEPTH: usize = 128;
+
+    /// Scans `bytes` once to record string-table byte spans and per-document byte ranges.
+    pub fn build(bytes: Vec<u8>) -> Result<Self> {
+        let mut pos = 0usize;
+        if bytes.get(0..4) != Some(BINARY_MAGIC.as_slice()) {
+            bail!("invalid UYB2 magic");
+        }
+        pos += 4;
+        let string_count = read_u32_at(&bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if string_count > remaining / 4 {
+            bail!("UYB2 string count {string_count} exceeds remaining bytes");
+        }
+        let mut strings = Vec::with_capacity(string_count);
+        for _ in 0..string_count {
+            let len = read_u32_at(&bytes, &mut pos)? as usize;
+            let start = pos;
+            let end = pos
+                .checked_add(len)
+                .context("UYB2 string offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB2 string table");
+            }
+            strings.push((start as u32, len as u32));
+            pos = end;
+        }
+        let doc_count = read_u32_at(&bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if doc_count > remaining / 17 {
+            bail!("UYB2 document count {doc_count} exceeds remaining bytes");
+        }
+        let mut docs = HashMap::with_capacity(doc_count);
+        for _ in 0..doc_count {
+            let class_id = read_i32_at(&bytes, &mut pos)?;
+            let file_id = read_i64_at(&bytes, &mut pos)?;
+            let stripped = read_u8_at(&bytes, &mut pos)? != 0;
+            let type_idx = read_u32_at(&bytes, &mut pos)?;
+            if (type_idx as usize) >= strings.len() {
+                bail!("UYB2 type name index {type_idx} out of range");
+            }
+            let body_start = pos;
+            skip_value_at(&bytes, &mut pos, 0, Self::MAX_DEPTH)?;
+            let body_end = pos;
+            docs.entry(file_id).or_insert(Uyb2DocSpan {
+                class_id,
+                stripped,
+                type_idx,
+                body_start,
+                body_end,
+            });
+        }
+        Ok(Self {
+            bytes,
+            strings,
+            docs,
+        })
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Extracts a single non-stripped document matching `file_id` (and optional `allowed_classes`)
+    /// into a self-contained 1-document `UYB2` payload with a minimal remapped string table.
+    /// Returns `Ok(None)` when `file_id` is absent, stripped, or outside `allowed_classes`.
+    pub fn extract_single_document(
+        &self,
+        file_id: i64,
+        allowed_classes: Option<&[i32]>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(&span) = self.docs.get(&file_id) else {
+            return Ok(None);
+        };
+        if span.stripped {
+            return Ok(None);
+        }
+        if let Some(allowed) = allowed_classes
+            && !allowed.contains(&span.class_id)
+        {
+            return Ok(None);
+        }
+
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(32);
+        let mut used_strings: Vec<(u32, u32)> = Vec::with_capacity(32);
+        let mut used_string_bytes = 0usize;
+        let mut intern = |old_idx: u32| -> Result<u32> {
+            if let Some(&new_idx) = remap.get(&old_idx) {
+                return Ok(new_idx);
+            }
+            let &(start, len) = self
+                .strings
+                .get(old_idx as usize)
+                .with_context(|| format!("UYB2 string index {old_idx} out of range"))?;
+            let new_idx = used_strings.len() as u32;
+            used_strings.push((start, len));
+            used_string_bytes += 4 + len as usize;
+            remap.insert(old_idx, new_idx);
+            Ok(new_idx)
+        };
+
+        let mut body_out = Vec::with_capacity(span.body_end.saturating_sub(span.body_start) + 24);
+        body_out.extend_from_slice(&span.class_id.to_le_bytes());
+        body_out.extend_from_slice(&file_id.to_le_bytes());
+        body_out.push(0u8);
+        let new_type_idx = intern(span.type_idx)?;
+        body_out.extend_from_slice(&new_type_idx.to_le_bytes());
+
+        let mut pos = span.body_start;
+        remap_value_at(
+            &self.bytes,
+            &mut pos,
+            span.body_end,
+            &mut body_out,
+            &mut intern,
+            0,
+            Self::MAX_DEPTH,
+        )?;
+
+        let mut out = Vec::with_capacity(12 + used_string_bytes + body_out.len());
+        out.extend_from_slice(BINARY_MAGIC);
+        out.extend_from_slice(&(used_strings.len() as u32).to_le_bytes());
+        for (start, len) in used_strings {
+            out.extend_from_slice(&len.to_le_bytes());
+            let s = start as usize;
+            out.extend_from_slice(&self.bytes[s..s + len as usize]);
+        }
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&body_out);
+        Ok(Some(out))
+    }
+}
+
+/// Bounded MRU cache of [`Uyb2DocIndex`] tables so repeated selective sub-asset lookups into the
+/// same `.umesh` / `.udoc` (for example loading dozens of `Mesh` sub-assets from a multi-mesh
+/// model) avoid re-reading, re-decompressing, and re-scanning the underlying `UYB2` payload.
+pub struct Uyb2DocIndexCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: Vec<(String, Arc<Uyb2DocIndex>)>,
+}
+
+impl Uyb2DocIndexCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            total_bytes: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<Arc<Uyb2DocIndex>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let idx = Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(idx)
+    }
+
+    pub fn insert(&mut self, key: String, index: Arc<Uyb2DocIndex>) {
+        let sz = index.byte_len();
+        if sz > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            let removed = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.1.byte_len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || self.total_bytes + sz > self.max_bytes)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.1.byte_len());
+        }
+        self.total_bytes += sz;
+        self.entries.push((key, index));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[inline]
+fn read_u8_at(bytes: &[u8], pos: &mut usize) -> Result<u8> {
+    let b = *bytes.get(*pos).context("unexpected EOF in UYB2 buffer")?;
+    *pos += 1;
+    Ok(b)
+}
+
+#[inline]
+fn read_u32_at(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let end = pos.checked_add(4).context("UYB2 offset overflow")?;
+    let slice = bytes
+        .get(*pos..end)
+        .context("unexpected EOF in UYB2 buffer")?;
+    *pos = end;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+#[inline]
+fn read_i32_at(bytes: &[u8], pos: &mut usize) -> Result<i32> {
+    Ok(read_u32_at(bytes, pos)? as i32)
+}
+
+#[inline]
+fn read_i64_at(bytes: &[u8], pos: &mut usize) -> Result<i64> {
+    let end = pos.checked_add(8).context("UYB2 offset overflow")?;
+    let slice = bytes
+        .get(*pos..end)
+        .context("unexpected EOF in UYB2 buffer")?;
+    *pos = end;
+    Ok(i64::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn skip_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) -> Result<()> {
+    if depth > max_depth {
+        bail!("UYB2 value nesting exceeds maximum depth ({max_depth})");
+    }
+    match read_u8_at(bytes, pos)? {
+        0 => Ok(()),
+        1 => {
+            let _ = read_u32_at(bytes, pos)?;
+            Ok(())
+        }
+        2 => {
+            let count = read_u32_at(bytes, pos)? as usize;
+            let remaining = bytes.len().saturating_sub(*pos);
+            if count > remaining {
+                bail!("UYB2 sequence count {count} exceeds remaining bytes {remaining}");
+            }
+            for _ in 0..count {
+                skip_value_at(bytes, pos, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        3 => {
+            let count = read_u32_at(bytes, pos)? as usize;
+            let remaining = bytes.len().saturating_sub(*pos);
+            if count > remaining / 5 {
+                bail!("UYB2 map count {count} exceeds remaining bytes {remaining}");
+            }
+            for _ in 0..count {
+                let _ = read_u32_at(bytes, pos)?;
+                skip_value_at(bytes, pos, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        4 | 5 => {
+            let len = read_u32_at(bytes, pos)? as usize;
+            let end = pos.checked_add(len).context("UYB2 offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB2 inline value");
+            }
+            *pos = end;
+            Ok(())
+        }
+        tag => bail!("unknown UYB2 value tag {tag}"),
+    }
+}
+
+fn remap_value_at<F>(
+    bytes: &[u8],
+    pos: &mut usize,
+    limit: usize,
+    out: &mut Vec<u8>,
+    intern: &mut F,
+    depth: usize,
+    max_depth: usize,
+) -> Result<()>
+where
+    F: FnMut(u32) -> Result<u32>,
+{
+    if depth > max_depth {
+        bail!("UYB2 value nesting exceeds maximum depth ({max_depth})");
+    }
+    if *pos >= limit {
+        bail!("unexpected EOF in UYB2 document span");
+    }
+    let tag = read_u8_at(bytes, pos)?;
+    out.push(tag);
+    match tag {
+        0 => Ok(()),
+        1 => {
+            let old_idx = read_u32_at(bytes, pos)?;
+            let new_idx = intern(old_idx)?;
+            out.extend_from_slice(&new_idx.to_le_bytes());
+            Ok(())
+        }
+        2 => {
+            let count = read_u32_at(bytes, pos)?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for _ in 0..count {
+                remap_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        3 => {
+            let count = read_u32_at(bytes, pos)?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for _ in 0..count {
+                let old_key = read_u32_at(bytes, pos)?;
+                let new_key = intern(old_key)?;
+                out.extend_from_slice(&new_key.to_le_bytes());
+                remap_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        4 | 5 => {
+            let len = read_u32_at(bytes, pos)? as usize;
+            let end = pos.checked_add(len).context("UYB2 offset overflow")?;
+            if end > limit {
+                bail!("unexpected EOF in UYB2 inline payload");
+            }
+            out.extend_from_slice(&(len as u32).to_le_bytes());
+            out.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+            Ok(())
+        }
+        other => bail!("unknown UYB2 value tag {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +761,94 @@ mod tests {
         );
         let decoded = decode_documents(&encoded).unwrap();
         assert_eq!(decoded, docs);
+    }
+
+    #[test]
+    fn uyb2_doc_index_extracts_single_standalone_document_and_remaps_strings() {
+        let hex_blob = "0123456789abcdef".repeat(8);
+        let long_scalar = "z".repeat(96);
+        let docs = vec![
+            Document {
+                class_id: 1,
+                file_id: 100000,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("RigRoot".into())),
+                    ("m_TagString".into(), Value::Scalar("Untagged".into())),
+                ])),
+            },
+            Document {
+                class_id: 43,
+                file_id: 4300000,
+                stripped: false,
+                type_name: "Mesh".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("RoadMesh".into())),
+                    ("_typelessdata".into(), Value::Scalar(hex_blob)),
+                    ("m_Extra".into(), Value::Scalar(long_scalar)),
+                    (
+                        "m_Sub".into(),
+                        Value::Seq(vec![Value::Null, Value::Scalar("42".into())]),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 74,
+                file_id: 7400000,
+                stripped: true,
+                type_name: "AnimationClip".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Stripped".into()),
+                )])),
+            },
+        ];
+        let encoded = encode_documents(&docs);
+        let index = Uyb2DocIndex::build(encoded).unwrap();
+
+        // GameObject (class 1) is rejected by standalone model sub-asset filter.
+        assert!(
+            index
+                .extract_single_document(100000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                .unwrap()
+                .is_none()
+        );
+        // Stripped documents are never returned.
+        assert!(
+            index
+                .extract_single_document(7400000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                .unwrap()
+                .is_none()
+        );
+        // Missing file_id returns None.
+        assert!(
+            index
+                .extract_single_document(9999999, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                .unwrap()
+                .is_none()
+        );
+        // Mesh (class 43) extracts cleanly and round-trips identically with a minimal string table.
+        let extracted = index
+            .extract_single_document(4300000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+            .unwrap()
+            .expect("mesh document should extract");
+        let decoded = decode_documents(&extracted).unwrap();
+        assert_eq!(decoded, vec![docs[1].clone()]);
+    }
+
+    #[test]
+    fn parse_subdoc_key_parses_valid_and_rejects_malformed() {
+        assert_eq!(
+            parse_subdoc_key("subdoc:4300000:abcdef0123456789abcdef0123456789"),
+            Some((4300000, "abcdef0123456789abcdef0123456789"))
+        );
+        assert_eq!(
+            parse_subdoc_key("subdoc:-123:Assets/Foo.fbx"),
+            Some((-123, "Assets/Foo.fbx"))
+        );
+        assert_eq!(parse_subdoc_key("subdoc:notanint:abc"), None);
+        assert_eq!(parse_subdoc_key("subdoc:4300000:"), None);
+        assert_eq!(parse_subdoc_key("other:4300000:abc"), None);
     }
 }

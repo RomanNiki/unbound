@@ -470,6 +470,57 @@ const UMESH_MRU_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 static LAST_UMESH_BYTES: OnceLock<Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>> =
     OnceLock::new();
 
+static SUBDOC_INDEX_CACHE: OnceLock<Mutex<unbound_scene::Uyb2DocIndexCache>> = OnceLock::new();
+
+fn subdoc_index_cache() -> &'static Mutex<unbound_scene::Uyb2DocIndexCache> {
+    SUBDOC_INDEX_CACHE
+        .get_or_init(|| Mutex::new(unbound_scene::Uyb2DocIndexCache::new(8, 8 * 1024 * 1024)))
+}
+
+fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<Vec<u8>> {
+    let cache_key = target.to_ascii_lowercase();
+    let cached = subdoc_index_cache()
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(&cache_key));
+    let index = if let Some(idx) = cached {
+        idx
+    } else {
+        let raw_uyb2 = if let Some((pack_path, local_file)) = resolve_document_candidate(target) {
+            if local_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+            {
+                read_umesh_docs_fast(&pack_path, &local_file)?
+            } else if local_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
+            {
+                let bytes = read_asset_bytes(&pack_path, &local_file)
+                    .ok_or_else(|| anyhow::anyhow!("missing .udoc asset {pack_path}"))?;
+                unbound_bundle::udoc::decode(&bytes)?
+            } else {
+                return Ok(unbound_scene::empty_uyb2());
+            }
+        } else {
+            return Ok(unbound_scene::empty_uyb2());
+        };
+        let built = std::sync::Arc::new(unbound_scene::Uyb2DocIndex::build(raw_uyb2)?);
+        if let Ok(mut cache) = subdoc_index_cache().lock() {
+            cache.insert(cache_key, std::sync::Arc::clone(&built));
+        }
+        built
+    };
+    Ok(index
+        .extract_single_document(
+            file_id,
+            Some(&unbound_scene::STANDALONE_MODEL_SUBASSET_CLASSES),
+        )?
+        .unwrap_or_else(unbound_scene::empty_uyb2))
+}
+
 fn read_umesh_bytes_cached(
     pack_path: &str,
     local_file: &std::path::Path,
@@ -2236,6 +2287,19 @@ pub unsafe extern "C" fn unbound_android_load_documents(
     }
     let slice = unsafe { std::slice::from_raw_parts(path, length as usize) };
     let req = String::from_utf8_lossy(slice);
+    if let Some((file_id, target)) = unbound_scene::parse_subdoc_key(&req) {
+        match load_android_subdoc_standalone(file_id, target) {
+            Ok(encoded) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+                return 0;
+            }
+            Err(e) => {
+                let err = format!("failed loading subdoc {req}: {e:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+        }
+    }
     if let Some(bundle_key) = req.strip_prefix("bundle:") {
         match crate::bundles::documents(bundle_key) {
             Ok(encoded) => {

@@ -865,11 +865,41 @@ fn handle_builtin_resources() -> String {
     }
 }
 
-/// Loads `YBinary` documents for `bundle:*`, `umesh:*`, `raw:*`, packed asset GUIDs, scene paths,
-/// or direct `.udoc` relative paths.
+static SUBDOC_INDEX_CACHE: OnceLock<Mutex<unbound_scene::Uyb2DocIndexCache>> = OnceLock::new();
+
+fn subdoc_index_cache() -> &'static Mutex<unbound_scene::Uyb2DocIndexCache> {
+    SUBDOC_INDEX_CACHE
+        .get_or_init(|| Mutex::new(unbound_scene::Uyb2DocIndexCache::new(8, 8 * 1024 * 1024)))
+}
+
+/// Loads `YBinary` documents for `bundle:*`, `umesh:*`, `subdoc:*`, `raw:*`, packed asset GUIDs,
+/// scene paths, or direct `.udoc` relative paths.
 pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
     if path_or_guid.is_empty() {
         bail!("empty document key");
+    }
+    if let Some((file_id, target)) = unbound_scene::parse_subdoc_key(path_or_guid) {
+        let cache_key = target.to_ascii_lowercase();
+        let cached = subdoc_index_cache()
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&cache_key));
+        let index = if let Some(idx) = cached {
+            idx
+        } else {
+            let raw_uyb2 = load_documents(target)?;
+            let built = std::sync::Arc::new(unbound_scene::Uyb2DocIndex::build(raw_uyb2)?);
+            if let Ok(mut cache) = subdoc_index_cache().lock() {
+                cache.insert(cache_key, std::sync::Arc::clone(&built));
+            }
+            built
+        };
+        return Ok(index
+            .extract_single_document(
+                file_id,
+                Some(&unbound_scene::STANDALONE_MODEL_SUBASSET_CLASSES),
+            )?
+            .unwrap_or_else(unbound_scene::empty_uyb2));
     }
     if path_or_guid.starts_with("bundle:") || path_or_guid.starts_with("umesh:") {
         return crate::bundles::load_documents(path_or_guid);

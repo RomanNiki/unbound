@@ -3588,6 +3588,26 @@ fn resolve_document_key(db: &AssetDb, key: &str) -> Option<(PathBuf, Option<Guid
 /// absolute path, encoded for the managed side.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
     let s = state();
+    if let Some((file_id, target)) = unbound_scene::parse_subdoc_key(key) {
+        let (file, guid) =
+            resolve_document_key(&s.db(), target).with_context(|| format!("no asset {target}"))?;
+        if let Some(guid) = guid
+            && file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                unbound_assets::model::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+            })
+        {
+            use unbound_scene::PrefabSource;
+            let docs = s.loader.prefab(guid, &mut Vec::new())?;
+            if let Some(doc) = docs.iter().find(|d| {
+                !d.stripped
+                    && d.file_id == file_id
+                    && unbound_scene::is_standalone_model_subasset_class(d.class_id)
+            }) {
+                return Ok(unbound_scene::encode_documents(std::slice::from_ref(doc)));
+            }
+        }
+        return Ok(unbound_scene::empty_uyb2());
+    }
     if let Some(inner) = key.strip_prefix("offmain:") {
         return load_documents_off_main(s, inner);
     }

@@ -47,6 +47,11 @@ namespace Unbound.Runtime
         /// <summary>A ScriptedImporter's objects: their file ids are derived (ScriptedImports.Import),
         /// no document of the file holds them; a reference no object answers to is empty.</summary>
         internal bool UnknownFileIds;
+        /// <summary>True when only standalone sub-assets (<c>Mesh</c>, <c>AnimationClip</c>,
+        /// <c>Avatar</c>, <c>Material</c>) of an imported model were loaded selectively; accessing
+        /// the model's hierarchy (<c>GameObject</c>/components, <c>LoadMain</c>, <c>LoadAll</c>)
+        /// upgrades this file in place while preserving existing sub-asset identities.</summary>
+        internal bool HasDeferredModelHierarchy;
         /// <summary>What the import's postprocessors changed, for the native expansion (a model or
         /// prefab whose import they change: UnityEditor.HierarchyPostprocessing).</summary>
         internal string PostprocessAnswer;
@@ -58,6 +63,8 @@ namespace Unbound.Runtime
             {
                 if (!Objects.TryGetValue(reference.FileId, out var local))
                 {
+                    if (HasDeferredModelHierarchy)
+                        return AssetDatabaseRuntime.ResolveDeferredModelObject(this, reference.FileId, expected);
                     if (UnloadedObjects != null && UnloadedObjects.ContainsKey(reference.FileId))
                         return AssetDatabaseRuntime.ReloadUnloadedObject(this, reference.FileId);
                     if (DomainEvictedSubAssets != null && DomainEvictedSubAssets.Contains(reference.FileId))
@@ -195,9 +202,20 @@ namespace Unbound.Runtime
 
         /// <param name="created">Called once every object exists, before any data is read: assets
         /// referencing each other in a cycle resolve to these objects, filled in afterwards.</param>
-        internal static LoadedFile Build(List<YDocument> documents, string path, string guid, Kind kind, SceneData scene, Action<LoadedFile> created = null, bool deferScriptableCallbacks = false)
+        internal static LoadedFile Build(
+            List<YDocument> documents,
+            string path,
+            string guid,
+            Kind kind,
+            SceneData scene,
+            Action<LoadedFile> created = null,
+            bool deferScriptableCallbacks = false,
+            LoadedFile targetFile = null,
+            Dictionary<long, Object> existingObjects = null)
         {
-            var file = new LoadedFile { Path = path, Guid = guid };
+            var file = targetFile ?? new LoadedFile { Path = path, Guid = guid };
+            file.Path = path;
+            file.Guid = guid;
             var gameObjects = new Dictionary<long, (GameObject Go, YDocument Doc)>();
             var components = new List<(Component Component, YDocument Doc)>();
             var assets = new List<(Object Asset, YDocument Doc)>();
@@ -222,7 +240,15 @@ namespace Unbound.Runtime
                     if (doc.Stripped || doc.ClassId != EngineTypes.GameObjectId) continue;
                     var body = doc.Body;
                     using var ids = copies != null && copies.Contains(doc) ? ObjectRegistry.AsRuntime() : (ObjectRegistry.AssetIdScope?)null;
-                    var go = ReadGameObject(body, kind, scene, instances);
+                    GameObject go;
+                    if (existingObjects != null && existingObjects.TryGetValue(doc.FileId, out var existingObj) && existingObj is GameObject existingGo)
+                    {
+                        go = HydrateExistingGameObject(existingGo, body, kind, scene, instances);
+                    }
+                    else
+                    {
+                        go = ReadGameObject(body, kind, scene, instances);
+                    }
                     gameObjects[doc.FileId] = (go, doc);
                     file.Objects[doc.FileId] = go;
                 }
@@ -309,6 +335,11 @@ namespace Unbound.Runtime
                             }
                         }
                         components.Add((c, doc));
+                        continue;
+                    }
+                    if (existingObjects != null && existingObjects.TryGetValue(doc.FileId, out var existingAsset) && existingAsset is not null)
+                    {
+                        file.Objects[doc.FileId] = existingAsset;
                         continue;
                     }
                     Object asset;
@@ -475,13 +506,17 @@ namespace Unbound.Runtime
 
         internal static GameObject ReadGameObject(YNode body, Kind kind, SceneData scene, Dictionary<long, PrefabInstanceData> instances)
         {
-            var go = new GameObject(body.Str("m_Name"), bare: true)
-            {
-                m_IsActive = body.Bool("m_IsActive", true),
-                m_Layer = body.Int("m_Layer"),
-                m_IsPrefabAsset = kind == Kind.PrefabAsset || kind == Kind.Bundle,
-                IsPersistentAsset = kind != Kind.Scene,
-            };
+            var go = new GameObject(body.Str("m_Name"), bare: true);
+            return HydrateExistingGameObject(go, body, kind, scene, instances);
+        }
+
+        internal static GameObject HydrateExistingGameObject(GameObject go, YNode body, Kind kind, SceneData scene, Dictionary<long, PrefabInstanceData> instances)
+        {
+            go.m_Name = body.Str("m_Name");
+            go.m_IsActive = body.Bool("m_IsActive", true);
+            go.m_Layer = body.Int("m_Layer");
+            go.m_IsPrefabAsset = kind == Kind.PrefabAsset || kind == Kind.Bundle;
+            go.IsPersistentAsset = kind != Kind.Scene;
             go.AssignSerializedTag(body.Str("m_TagString", "Untagged"));
             go.m_StaticEditorFlags = (uint)body.Long("m_StaticEditorFlags");
             go.m_NavMeshLayer = (uint)body.Long("m_NavMeshLayer");
@@ -1955,6 +1990,23 @@ namespace Unbound.Runtime
                 if (builtin != null || !EditorHooks.Current.AssetDatabaseLists(guid)) return Builtin(builtin, guid, fileId);
             }
             if (s_Objects.TryGetValue((guid, fileId), out var cached) && !cached.m_Destroyed) return Reloaded(cached);
+            if (s_Files.TryGetValue(guid, out var existingFile))
+            {
+                if (existingFile == null) return null;
+                if (existingFile.Objects.TryGetValue(fileId, out var existingObj)) return Reloaded(existingObj);
+                if (existingFile.UnloadedObjects != null && existingFile.UnloadedObjects.ContainsKey(fileId))
+                    return Reloaded(ReloadUnloadedObject(existingFile, fileId));
+                if (existingFile.HasDeferredModelHierarchy)
+                {
+                    var resolved = ResolveDeferredModelObject(existingFile, fileId, expected);
+                    if (resolved != null) return Reloaded(resolved);
+                    if (existingFile.Objects.TryGetValue(fileId, out existingObj)) return Reloaded(existingObj);
+                }
+            }
+            else if (fileId != 0 && TryLoadSelectiveModelSubAsset(guid, fileId, expected, out var selectiveObj))
+            {
+                return Reloaded(selectiveObj);
+            }
             var file = LoadFile(guid);
             if (file == null) return null;
             if (file.Objects.TryGetValue(fileId, out var obj)) return Reloaded(obj);
@@ -1980,6 +2032,7 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return null;
+            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
             if (file.MainObject == null && file.MainFileId != 0
                 && file.UnloadedObjects != null
                 && file.UnloadedObjects.TryGetValue(file.MainFileId, out var mainType)
@@ -2030,6 +2083,7 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return Array.Empty<Object>();
+            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
             if (file.UnloadedObjects is { Count: > 0 })
                 foreach (var unloadedId in new List<long>(file.UnloadedObjects.Keys))
                     ReloadUnloadedObject(file, unloadedId);
@@ -2216,6 +2270,162 @@ namespace Unbound.Runtime
         {
             if (s_PrefetchDepth > 0) s_PrefetchDepth--;
             if (generation != 0 && Native.IsReady) Native.ClearScenePrefetch(generation);
+        }
+
+        static bool IsStandaloneModelClass(int classId) =>
+            classId == 21 || classId == 43 || classId == 74 || classId == 90;
+
+        static bool IsStandaloneModelSubAssetRequest(Type expected, long fileId, long mainFileId)
+        {
+            if (fileId == 0 || (mainFileId != 0 && fileId == mainFileId)) return false;
+            if (expected == null || expected == typeof(Object)) return true;
+            return expected == typeof(Mesh)
+                || expected == typeof(AnimationClip)
+                || expected == typeof(Motion)
+                || expected == typeof(Avatar)
+                || expected == typeof(Material);
+        }
+
+        static bool TryLoadSelectiveModelSubAsset(string guid, long fileId, Type expected, out Object asset)
+        {
+            asset = null;
+            if (Importers.ContainsKey("model") || EditorHooks.Current.HasHierarchyPostprocessors(true))
+                return false;
+            if (s_InImportCallbacks.Contains(guid) || s_Loading.Contains(guid))
+                return false;
+            if (!TryInfoCore(guid, out var info, out _) || info == null)
+                return false;
+            if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+                info = info.WithKind(info.ListedKind);
+            if (info.Kind != "model" || !IsStandaloneModelSubAssetRequest(expected, fileId, info.MainFileId))
+                return false;
+            if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
+                EditorHooks.Current.RecordObservedScriptedAsset(guid);
+
+            if (!s_Loading.Add(guid)) return false;
+            try
+            {
+                using (ImportMessages(guid))
+                {
+                    EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "model", guid);
+                    var doc = Native.TryLoadSingleDocument(guid, fileId);
+                    if (doc == null || doc.Stripped || !IsStandaloneModelClass(doc.ClassId))
+                        return false;
+                    LogModelImportErrors(guid);
+                    var file = new LoadedFile
+                    {
+                        Path = info.Path,
+                        Guid = guid,
+                        MainFileId = info.MainFileId,
+                        HasDeferredModelHierarchy = true,
+                    };
+                    s_Files[guid] = file;
+                    asset = MaterializeStandaloneModelDoc(file, guid, doc);
+                    if (asset == null)
+                    {
+                        s_Files.Remove(guid);
+                        return false;
+                    }
+                    EditorHooks.Current.EndAssetPostprocessSession(info.Path);
+                    NotifyFileRead(file);
+                    return true;
+                }
+            }
+            finally
+            {
+                s_Loading.Remove(guid);
+            }
+        }
+
+        static Object MaterializeStandaloneModelDoc(LoadedFile file, string guid, YDocument doc)
+        {
+            Object asset;
+            using (ObjectRegistry.AsAssets())
+                asset = ObjectGraphBuilder.CreateAsset(doc, guid, ObjectGraphBuilder.Kind.PrefabAsset);
+            if ((object)asset == null) return null;
+            asset.IsPersistentAsset = true;
+            file.Objects[doc.FileId] = asset;
+            RegisterObject(guid, doc.FileId, asset);
+            try
+            {
+                ObjectGraphBuilder.ReadAsset(asset, doc, file);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading {doc.TypeName} {doc.FileId} in {file.Path}: {e}");
+            }
+            if (asset is Material)
+                EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
+            RecordFileRoles(file);
+            return asset;
+        }
+
+        internal static Object ResolveDeferredModelObject(LoadedFile file, long fileId, Type expected)
+        {
+            if (file == null || !file.HasDeferredModelHierarchy || string.IsNullOrEmpty(file.Guid))
+                return null;
+            if (file.Objects.TryGetValue(fileId, out var already))
+                return already;
+            if (IsStandaloneModelSubAssetRequest(expected, fileId, file.MainFileId))
+            {
+                var doc = Native.TryLoadSingleDocument(file.Guid, fileId);
+                if (doc != null && !doc.Stripped && IsStandaloneModelClass(doc.ClassId))
+                {
+                    var created = MaterializeStandaloneModelDoc(file, file.Guid, doc);
+                    if (created != null) return created;
+                }
+            }
+            UpgradePartialModel(file, file.Guid);
+            return file.Objects.TryGetValue(fileId, out var obj) ? obj : null;
+        }
+
+        internal static void UpgradePartialModel(LoadedFile file, string guid)
+        {
+            if (file == null || !file.HasDeferredModelHierarchy || string.IsNullOrEmpty(guid)) return;
+            if (!s_Loading.Add(guid)) return;
+            file.HasDeferredModelHierarchy = false;
+            try
+            {
+                var existing = new Dictionary<long, Object>(file.Objects);
+                using (ImportMessages(guid))
+                {
+                    var documents = Native.LoadDocuments(guid);
+                    void PublishUpgraded(LoadedFile f)
+                    {
+                        f.Guid = guid;
+                        foreach (var pair in f.Objects)
+                            if (!existing.ContainsKey(pair.Key))
+                                RegisterObject(guid, pair.Key, pair.Value);
+                        RecordFileRoles(f);
+                    }
+                    ObjectGraphBuilder.Build(
+                        documents,
+                        file.Path,
+                        guid,
+                        ObjectGraphBuilder.Kind.PrefabAsset,
+                        null,
+                        PublishUpgraded,
+                        deferScriptableCallbacks: false,
+                        targetFile: file,
+                        existingObjects: existing);
+                    EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
+                    EditorHooks.Current.EndAssetPostprocessSession(file.Path);
+                }
+                foreach (var pair in file.Objects)
+                {
+                    if (!existing.ContainsKey(pair.Key))
+                        RegisterObject(guid, pair.Key, pair.Value);
+                    pair.Value.m_InNativeFile = false;
+                    if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !EditorHooks.Current.IsDefaultAsset(pair.Value))
+                        pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                }
+                RecordFileRoles(file);
+                NotifyFileRead(file);
+            }
+            finally
+            {
+                s_Loading.Remove(guid);
+            }
         }
 
         internal static LoadedFile LoadFile(string guid)
@@ -2484,7 +2694,9 @@ namespace Unbound.Runtime
                 canonical = found;
             }
             if (guid == null || canonical == null || !s_Files.TryGetValue(guid, out var file) || file == null) return false;
-            bool aloneInFile = file.Objects.Count == 1 && (file.UnloadedObjects == null || file.UnloadedObjects.Count == 0);
+            bool aloneInFile = !file.HasDeferredModelHierarchy
+                && file.Objects.Count == 1
+                && (file.UnloadedObjects == null || file.UnloadedObjects.Count == 0);
             switch (canonical)
             {
                 case ScriptableObject when aloneInFile:
