@@ -1457,6 +1457,15 @@ namespace UnityEditor
                 case "folder":
                     index.ByKind.TryGetValue("folder", out bucket);
                     return true;
+                case "stylesheet":
+                    index.ByExt.TryGetValue(".uss", out bucket);
+                    return true;
+                case "themestylesheet":
+                    index.ByExt.TryGetValue(".tss", out bucket);
+                    return true;
+                case "visualtreeasset":
+                    index.ByExt.TryGetValue(".uxml", out bucket);
+                    return true;
                 case "gameobject":
                 case "spriteatlas":
                 case "defaultasset":
@@ -1481,7 +1490,9 @@ namespace UnityEditor
             {
                 var fileName = e.FileName;
                 for (int i = 0; i < names.Length; i++)
-                    if (fileName.IndexOf(names[i], StringComparison.OrdinalIgnoreCase) < 0) return false;
+                {
+                    if (!MatchesNameToken(fileName, e.RawFileName, names[i])) return false;
+                }
             }
             if (labels != null)
             {
@@ -1521,6 +1532,45 @@ namespace UnityEditor
                 }
             }
             return true;
+        }
+
+        static bool MatchesNameToken(string fileName, string rawFileName, string token)
+        {
+            if (string.IsNullOrEmpty(token)) return true;
+            if (token.IndexOf('*') < 0 && token.IndexOf('?') < 0)
+                return fileName.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
+            return WildcardMatch(fileName, token)
+                || (!string.IsNullOrEmpty(rawFileName) && WildcardMatch(rawFileName, token));
+        }
+
+        static bool WildcardMatch(string text, string pattern)
+        {
+            int ti = 0, pi = 0, starIdx = -1, matchIdx = 0;
+            while (ti < text.Length)
+            {
+                if (pi < pattern.Length && (pattern[pi] == '?'
+                    || char.ToUpperInvariant(pattern[pi]) == char.ToUpperInvariant(text[ti])))
+                {
+                    ti++;
+                    pi++;
+                }
+                else if (pi < pattern.Length && pattern[pi] == '*')
+                {
+                    starIdx = pi++;
+                    matchIdx = ti;
+                }
+                else if (starIdx >= 0)
+                {
+                    pi = starIdx + 1;
+                    ti = ++matchIdx;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            while (pi < pattern.Length && pattern[pi] == '*') pi++;
+            return pi == pattern.Length;
         }
 
         /// <summary>A `glob:` pattern: `**` any path, `*` any name characters, `?` one; a pattern
@@ -1582,6 +1632,9 @@ namespace UnityEditor
                     return e.Kind == "folder" || e.Kind == "unknown" || e.Kind == "plugin" || e.Kind == "scene"
                         || (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind && IsCorruptSpeedTree7(e));
                 case "folder": return e.Kind == "folder";
+                case "stylesheet": return ext == ".uss";
+                case "themestylesheet": return ext == ".tss";
+                case "visualtreeasset": return ext == ".uxml";
                 case "object": return true;
             }
             if (ext != ".asset") return false;
