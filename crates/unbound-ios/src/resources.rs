@@ -22,6 +22,7 @@ struct PackedAsset {
     path: String,
     kind: String,
     main_file_id: i64,
+    main_name: Option<String>,
     doc_path: String,
     raw_path: String,
 }
@@ -197,6 +198,10 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                         .unwrap_or("")
                         .to_string(),
                     main_file_id: v.get("main_file_id").and_then(Value::as_i64).unwrap_or(0),
+                    main_name: v
+                        .get("main_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     doc_path: v
                         .get("doc_path")
                         .and_then(Value::as_str)
@@ -672,6 +677,7 @@ fn handle_asset_info(request: &str) -> Result<String> {
                 "file": file_on_disk,
                 "kind": entry.kind,
                 "mainFileId": entry.main_file_id,
+                "mainName": entry.main_name,
                 "importer": Value::Null,
                 "importerFileId": 0,
                 "listedKind": entry.kind,
@@ -733,6 +739,7 @@ fn handle_asset_info(request: &str) -> Result<String> {
                 "file": file_on_disk,
                 "kind": entry.kind,
                 "mainFileId": entry.main_file_id,
+                "mainName": entry.main_name,
                 "importer": Value::Null,
                 "importerFileId": 0,
                 "listedKind": entry.kind,

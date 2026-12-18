@@ -585,6 +585,8 @@ struct PackedAssetEntry {
     #[serde(skip_serializing_if = "is_zero_i64")]
     main_file_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    main_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     shader_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     texture: Option<PackedTextureMeta>,
@@ -3072,6 +3074,7 @@ fn pack_reachable_scenes_and_assets(
                 pack_path: pack_rel.clone(),
                 kind: kind.to_string(),
                 main_file_id,
+                main_name: None,
                 shader_name,
                 texture,
             });
@@ -3448,7 +3451,7 @@ fn bake_android_yaml_documents(
         .collect();
 
     // 2. Pre-flatten & encode YAML assets and prefabs in parallel while all sources remain intact.
-    let asset_jobs: Vec<(usize, String, PathBuf)> = asset_index
+    let asset_jobs: Vec<(usize, String, String, String, PathBuf)> = asset_index
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
@@ -3465,13 +3468,28 @@ fn bake_android_yaml_documents(
             if !src.is_file() {
                 return None;
             }
-            Some((idx, entry.pack_path.clone(), src))
+            Some((
+                idx,
+                entry.kind.clone(),
+                entry.unity_path.clone(),
+                entry.pack_path.clone(),
+                src,
+            ))
         })
         .collect();
 
-    let asset_results: Vec<Option<(usize, String, String, Vec<u8>)>> = asset_jobs
+    struct BakedAssetResult {
+        idx: usize,
+        old_pack: String,
+        new_pack: String,
+        bytes: Vec<u8>,
+        prefab_root_id: i64,
+        prefab_root_name: Option<String>,
+    }
+
+    let asset_results: Vec<Option<BakedAssetResult>> = asset_jobs
         .into_par_iter()
-        .map(|(idx, old_pack, src)| {
+        .map(|(idx, kind, unity_path, old_pack, src)| {
             let docs = loader
                 .load(&src)
                 .ok()
@@ -3488,10 +3506,32 @@ fn bake_android_yaml_documents(
             }) {
                 return None;
             }
+            let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
+                if let Some((fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
+                    let stem = Path::new(&unity_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let custom_name =
+                        (!root_name.is_empty() && root_name != stem).then(|| root_name.to_string());
+                    (fid, custom_name)
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
             let encoded =
                 unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
             let new_pack = format!("{old_pack}.udoc");
-            Some((idx, old_pack, new_pack, encoded))
+            Some(BakedAssetResult {
+                idx,
+                old_pack,
+                new_pack,
+                bytes: encoded,
+                prefab_root_id,
+                prefab_root_name,
+            })
         })
         .collect();
 
@@ -3512,16 +3552,19 @@ fn bake_android_yaml_documents(
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     let mut baked_assets = 0usize;
     for item in asset_results.into_iter().flatten() {
-        let (idx, old_pack, new_pack, bytes) = item;
-        let old_file = unbound_assets.join(&old_pack);
-        let new_file = unbound_assets.join(&new_pack);
+        let old_file = unbound_assets.join(&item.old_pack);
+        let new_file = unbound_assets.join(&item.new_pack);
         if let Some(parent) = new_file.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&new_file, &bytes)?;
+        fs::write(&new_file, &item.bytes)?;
         let _ = fs::remove_file(&old_file);
-        asset_index[idx].pack_path = new_pack.clone();
-        replaced.insert(old_pack, new_pack);
+        asset_index[item.idx].pack_path = item.new_pack.clone();
+        if item.prefab_root_id != 0 {
+            asset_index[item.idx].main_file_id = item.prefab_root_id;
+            asset_index[item.idx].main_name = item.prefab_root_name;
+        }
+        replaced.insert(item.old_pack, item.new_pack);
         baked_assets += 1;
     }
     if !replaced.is_empty() {
@@ -5367,6 +5410,7 @@ mod tests {
             pack_path: "assets/Assets/Hero.tga".to_string(),
             kind: "texture".to_string(),
             main_file_id: 0,
+            main_name: None,
             shader_name: None,
             texture: None,
         }];
@@ -5490,6 +5534,7 @@ mod tests {
                 pack_path: "assets/Assets/Gradient.psd".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5499,6 +5544,7 @@ mod tests {
                 pack_path: "assets/Assets/Ramp.psd".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5508,6 +5554,7 @@ mod tests {
                 pack_path: "assets/Assets/Probe.exr".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5595,6 +5642,7 @@ mod tests {
                 pack_path: "assets/Assets/Gradient.psd".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5604,6 +5652,7 @@ mod tests {
                 pack_path: "assets/Assets/Misnamed.png".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5613,6 +5662,7 @@ mod tests {
                 pack_path: "assets/Assets/ProbeSrgb.exr".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: Some(PackedTextureMeta {
                     srgb: true,
@@ -5635,6 +5685,7 @@ mod tests {
                 pack_path: "assets/Assets/ProbeLinear.exr".to_string(),
                 kind: "texture".to_string(),
                 main_file_id: 0,
+                main_name: None,
                 shader_name: None,
                 texture: Some(PackedTextureMeta {
                     srgb: false,
@@ -5929,6 +5980,7 @@ mod tests {
                 pack_path: "assets/Assets/Data/Config.asset".into(),
                 kind: "yaml".into(),
                 main_file_id: 11400000,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5938,6 +5990,7 @@ mod tests {
                 pack_path: "assets/Assets/Data/LightingData.asset".into(),
                 kind: "yaml".into(),
                 main_file_id: 11200000,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },
@@ -5947,6 +6000,7 @@ mod tests {
                 pack_path: "assets/Assets/StreamingAssets/Raw.asset".into(),
                 kind: "yaml".into(),
                 main_file_id: 11400000,
+                main_name: None,
                 shader_name: None,
                 texture: None,
             },

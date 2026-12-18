@@ -15,12 +15,14 @@ namespace UnityEngine
         const byte GoFlagIsPrefabAsset = 1 << 4;
         const byte GoFlagHasRareData = 1 << 5;
         const byte GoFlagInActivationTransition = 1 << 6;
+        const byte GoFlagDeferredPrefab = 1 << 7;
 
         sealed class RareData
         {
             internal Texture2D Icon;
             internal uint NavMeshLayer;
             internal int MissingScriptCount;
+            internal string DeferredPrefabGuid;
         }
 
         static ConditionalWeakTable<GameObject, RareData> s_RareData;
@@ -304,12 +306,52 @@ namespace UnityEngine
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void EnsurePrefabHydrated()
+        {
+            if ((m_GoFlags & GoFlagDeferredPrefab) != 0)
+                HydrateDeferredPrefab();
+        }
+
+        internal void MarkDeferredPrefab(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            GetOrCreateRareData().DeferredPrefabGuid = guid;
+            m_GoFlags |= GoFlagDeferredPrefab;
+        }
+
+        internal void ClearDeferredPrefabMarker()
+        {
+            if ((m_GoFlags & GoFlagDeferredPrefab) == 0) return;
+            m_GoFlags &= unchecked((byte)~GoFlagDeferredPrefab);
+            var rare = GetRareData();
+            if (rare != null) rare.DeferredPrefabGuid = null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void HydrateDeferredPrefab()
+        {
+            m_GoFlags &= unchecked((byte)~GoFlagDeferredPrefab);
+            var rare = GetRareData();
+            string guid = rare?.DeferredPrefabGuid;
+            if (rare != null) rare.DeferredPrefabGuid = null;
+            if (!string.IsNullOrEmpty(guid))
+                AssetDatabaseRuntime.HydrateDeferredPrefab(guid, this);
+        }
+
+        internal override void SetName(string value)
+        {
+            EnsurePrefabHydrated();
+            base.SetName(value);
+        }
+
         public Transform transform
         {
             get
             {
                 MainThreadCheck.Check("get_transform");
                 ThrowIfDestroyed();
+                EnsurePrefabHydrated();
                 return m_Transform;
             }
         }
@@ -321,11 +363,13 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_layer");
+                EnsurePrefabHydrated();
                 return m_Layer;
             }
             set
             {
                 MainThreadCheck.Check("set_layer");
+                EnsurePrefabHydrated();
                 if (value < 0 || value > 31)
                 {
                     Debug.LogError("A game object can only be in one layer. The layer needs to be in the range [0...31]");
@@ -349,6 +393,7 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_tag");
+                EnsurePrefabHydrated();
                 if (Compat.EditorDialogsTagsMeasured)
                 {
                     string name = TagManager.TagToString(ResolveTagIndex());
@@ -359,6 +404,7 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("set_tag");
+                EnsurePrefabHydrated();
                 // An undefined or empty tag is logged and leaves the tag as it was
                 // (tests/projects/objecterrors).
                 var error = ObjectErrors.TagError(value);
@@ -387,6 +433,7 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("get_activeSelf");
                 ThrowIfDestroyed();
+                EnsurePrefabHydrated();
                 return m_IsActive;
             }
         }
@@ -422,9 +469,14 @@ namespace UnityEngine
 
         public bool isStatic
         {
-            get => m_StaticEditorFlags != 0;
+            get
+            {
+                EnsurePrefabHydrated();
+                return m_StaticEditorFlags != 0;
+            }
             set
             {
+                EnsurePrefabHydrated();
                 m_StaticEditorFlags = value ? int.MaxValue : 0u;
                 EditorHooks.Current.MarkObjectDirty(this);
             }
@@ -486,6 +538,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("SetActive");
             ThrowIfDestroyed();
+            EnsurePrefabHydrated();
             if (m_IsActive == value) return;
             bool wasActive = ActiveInHierarchyNoThrow;
             m_IsActive = value;
@@ -510,6 +563,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("CompareTag_Internal");
             ThrowIfDestroyed();
+            EnsurePrefabHydrated();
             if (Compat.EditorDialogsTagsMeasured)
             {
                 var err = ObjectErrors.TagError(tag);
@@ -529,6 +583,7 @@ namespace UnityEngine
         public bool CompareTag(TagHandle tag)
         {
             MainThreadCheck.Check("CompareTagHandle_Internal");
+            EnsurePrefabHydrated();
             if (Compat.EditorDialogsTagsMeasured)
             {
                 ThrowIfDestroyed();
@@ -548,6 +603,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("Internal_AddComponentWithType");
             ThrowIfDestroyed();
+            EnsurePrefabHydrated();
             var component = ComponentFactory.Add(this, componentType);
             if (component != null && IsPersistentAsset && !EditorHooks.Current.IsScriptedImporting && InPrefabFile()) EditorHooks.Current.SetDirty(this);
             return component;
@@ -588,6 +644,7 @@ namespace UnityEngine
         internal Component FindComponent(Type type)
         {
             if (type == null) return null;
+            EnsurePrefabHydrated();
             var comps = m_Components;
             for (int i = 0; i < comps.Count; i++)
             {
@@ -600,6 +657,7 @@ namespace UnityEngine
 
         internal T FindComponent<T>()
         {
+            EnsurePrefabHydrated();
             var comps = m_Components;
             for (int i = 0; i < comps.Count; i++)
             {
@@ -615,6 +673,7 @@ namespace UnityEngine
         public Component GetComponent(string type)
         {
             ThrowIfDestroyed();
+            EnsurePrefabHydrated();
             var comps = m_Components;
             for (int i = 0; i < comps.Count; i++)
             {
@@ -647,6 +706,7 @@ namespace UnityEngine
         public Component GetComponentInChildren(Type type, bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             return ComponentQueries.InChildren(this, type, includeInactive);
         }
 
@@ -655,6 +715,7 @@ namespace UnityEngine
         public T GetComponentInChildren<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             return ComponentQueries.InChildren<T>(this, includeInactive);
         }
 
@@ -663,6 +724,7 @@ namespace UnityEngine
         public Component GetComponentInParent(Type type, bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             return ComponentQueries.InParent(this, type, includeInactive);
         }
 
@@ -671,6 +733,7 @@ namespace UnityEngine
         public T GetComponentInParent<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             return ComponentQueries.InParent<T>(this, includeInactive);
         }
 
@@ -678,6 +741,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("GetComponentsInternal");
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.OnSelf(this, type, list);
             return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
@@ -687,6 +751,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("GetComponentsInternal");
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
             ComponentQueries.OnSelf(this, list);
             return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
@@ -696,6 +761,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("GetComponentsInternal");
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             if (results == null) return;
             results.Clear();
             ComponentQueries.OnSelf(this, type, results);
@@ -706,6 +772,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("GetComponentsInternal");
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             if (results == null) return;
             results.Clear();
             ComponentQueries.OnSelf(this, results);
@@ -716,6 +783,7 @@ namespace UnityEngine
         public Component[] GetComponentsInChildren(Type type, [UnityEngine.Internal.DefaultValue("false")] bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.AllInChildren(this, type, includeInactive, list);
             return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
@@ -726,6 +794,7 @@ namespace UnityEngine
         public T[] GetComponentsInChildren<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
             ComponentQueries.AllInChildren(this, includeInactive, list);
             return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
@@ -736,6 +805,7 @@ namespace UnityEngine
         public void GetComponentsInChildren<T>(bool includeInactive, List<T> results)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             if (results == null) return;
             results.Clear();
             ComponentQueries.AllInChildren(this, includeInactive, results);
@@ -746,6 +816,7 @@ namespace UnityEngine
         public Component[] GetComponentsInParent(Type type, [UnityEngine.Internal.DefaultValue("false")] bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.AllInParent(this, type, includeInactive, list);
             return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
@@ -756,6 +827,7 @@ namespace UnityEngine
         public T[] GetComponentsInParent<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
             ComponentQueries.AllInParent(this, includeInactive, list);
             return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
@@ -764,6 +836,7 @@ namespace UnityEngine
         public void GetComponentsInParent<T>(bool includeInactive, List<T> results)
         {
             ObjectErrors.CheckComponentQuery<T>();
+            EnsurePrefabHydrated();
             if (results == null) return;
             results.Clear();
             ComponentQueries.AllInParent(this, includeInactive, results);
@@ -779,10 +852,15 @@ namespace UnityEngine
                 m_ProfilerComponentCapacity = Math.Max(m_Components.Count, m_ProfilerComponentCapacity * 2);
         }
 
-        public int GetComponentCount() => m_Components.Count;
+        public int GetComponentCount()
+        {
+            EnsurePrefabHydrated();
+            return m_Components.Count;
+        }
 
         public Component GetComponentAtIndex(int index)
         {
+            EnsurePrefabHydrated();
             if (index < 0 || index >= m_Components.Count)
                 throw new ArgumentOutOfRangeException(nameof(index), "Valid range is 0 to GetComponentCount() - 1.");
             return m_Components[index];
@@ -790,12 +868,17 @@ namespace UnityEngine
 
         public T GetComponentAtIndex<T>(int index) where T : Component => (T)GetComponentAtIndex(index);
 
-        public int GetComponentIndex(Component component) => Unbound.Runtime.IdentityLists.IndexOf(m_Components, component);
+        public int GetComponentIndex(Component component)
+        {
+            EnsurePrefabHydrated();
+            return Unbound.Runtime.IdentityLists.IndexOf(m_Components, component);
+        }
 
         // ------------------------------------------------------------------ messages
 
         public void SendMessageUpwards(string methodName, [UnityEngine.Internal.DefaultValue("null")] object value, [UnityEngine.Internal.DefaultValue("SendMessageOptions.RequireReceiver")] SendMessageOptions options)
         {
+            EnsurePrefabHydrated();
             for (var t = m_Transform; t != null; t = t.m_Parent)
                 Messaging.Send(t.m_GameObject, methodName, value, SendMessageOptions.DontRequireReceiver, out _);
         }
@@ -804,15 +887,21 @@ namespace UnityEngine
         public void SendMessageUpwards(string methodName) => SendMessageUpwards(methodName, null, SendMessageOptions.RequireReceiver);
         public void SendMessageUpwards(string methodName, SendMessageOptions options) => SendMessageUpwards(methodName, null, options);
 
-        public void SendMessage(string methodName, [UnityEngine.Internal.DefaultValue("null")] object value, [UnityEngine.Internal.DefaultValue("SendMessageOptions.RequireReceiver")] SendMessageOptions options) =>
+        public void SendMessage(string methodName, [UnityEngine.Internal.DefaultValue("null")] object value, [UnityEngine.Internal.DefaultValue("SendMessageOptions.RequireReceiver")] SendMessageOptions options)
+        {
+            EnsurePrefabHydrated();
             Messaging.Send(this, methodName, value, options, out _);
+        }
 
         public void SendMessage(string methodName, object value) => SendMessage(methodName, value, SendMessageOptions.RequireReceiver);
         public void SendMessage(string methodName) => SendMessage(methodName, null, SendMessageOptions.RequireReceiver);
         public void SendMessage(string methodName, SendMessageOptions options) => SendMessage(methodName, null, options);
 
-        public void BroadcastMessage(string methodName, [UnityEngine.Internal.DefaultValue("null")] object parameter, [UnityEngine.Internal.DefaultValue("SendMessageOptions.RequireReceiver")] SendMessageOptions options) =>
+        public void BroadcastMessage(string methodName, [UnityEngine.Internal.DefaultValue("null")] object parameter, [UnityEngine.Internal.DefaultValue("SendMessageOptions.RequireReceiver")] SendMessageOptions options)
+        {
+            EnsurePrefabHydrated();
             Messaging.Broadcast(this, methodName, parameter, options);
+        }
 
         public void BroadcastMessage(string methodName, object parameter) => BroadcastMessage(methodName, parameter, SendMessageOptions.RequireReceiver);
         public void BroadcastMessage(string methodName) => BroadcastMessage(methodName, null, SendMessageOptions.RequireReceiver);

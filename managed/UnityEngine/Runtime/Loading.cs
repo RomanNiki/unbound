@@ -52,6 +52,10 @@ namespace Unbound.Runtime
         /// the model's hierarchy (<c>GameObject</c>/components, <c>LoadMain</c>, <c>LoadAll</c>)
         /// upgrades this file in place while preserving existing sub-asset identities.</summary>
         internal bool HasDeferredModelHierarchy;
+        /// <summary>Lightweight root <c>GameObject</c> stub for a standalone-player <c>.prefab</c>
+        /// whose full hierarchy is deferred until first instantiation or component/hierarchy
+        /// inspection (<see cref="GameObject.EnsurePrefabHydrated"/>).</summary>
+        internal GameObject DeferredPrefabRoot;
         /// <summary>What the import's postprocessors changed, for the native expansion (a model or
         /// prefab whose import they change: UnityEditor.HierarchyPostprocessing).</summary>
         internal string PostprocessAnswer;
@@ -63,6 +67,15 @@ namespace Unbound.Runtime
             {
                 if (!Objects.TryGetValue(reference.FileId, out var local))
                 {
+                    if (DeferredPrefabRoot != null)
+                    {
+                        DeferredPrefabRoot.EnsurePrefabHydrated();
+                        if (Objects.TryGetValue(reference.FileId, out local))
+                        {
+                            if (local is { m_Destroyed: true }) MissingScripts.Reached(local);
+                            return local;
+                        }
+                    }
                     if (HasDeferredModelHierarchy)
                         return AssetDatabaseRuntime.ResolveDeferredModelObject(this, reference.FileId, expected);
                     if (UnloadedObjects != null && UnloadedObjects.ContainsKey(reference.FileId))
@@ -1684,6 +1697,7 @@ namespace Unbound.Runtime
             public string File { get; set; }
             public string Kind { get; set; }
             public long MainFileId { get; set; }
+            public string MainName { get; set; }
             /// <summary>The script GUID of the asset's ScriptedImporter, for kind "scripted".</summary>
             public string Importer { get; set; }
             /// <summary>The file id of that script (11500000 for a project's script; the Editor's
@@ -1703,6 +1717,7 @@ namespace Unbound.Runtime
                 File = File,
                 Kind = kind,
                 MainFileId = MainFileId,
+                MainName = MainName,
                 Importer = Importer,
                 ImporterFileId = ImporterFileId,
                 Managed = Managed,
@@ -1962,6 +1977,7 @@ namespace Unbound.Runtime
                 File = root.TryGetProperty("file", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null,
                 Kind = root.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null,
                 MainFileId = root.TryGetProperty("mainFileId", out var m) && m.TryGetInt64(out var mv) ? mv : 0,
+                MainName = root.TryGetProperty("mainName", out var mn) && mn.ValueKind == JsonValueKind.String ? mn.GetString() : null,
                 Importer = root.TryGetProperty("importer", out var imp) && imp.ValueKind == JsonValueKind.String ? imp.GetString() : null,
                 ImporterFileId = root.TryGetProperty("importerFileId", out var ifid) && ifid.TryGetInt64(out var ifv) ? ifv : 0,
                 Managed = root.TryGetProperty("managed", out var mg) && mg.ValueKind == JsonValueKind.True,
@@ -1996,6 +2012,11 @@ namespace Unbound.Runtime
                 if (existingFile.Objects.TryGetValue(fileId, out var existingObj)) return Reloaded(existingObj);
                 if (existingFile.UnloadedObjects != null && existingFile.UnloadedObjects.ContainsKey(fileId))
                     return Reloaded(ReloadUnloadedObject(existingFile, fileId));
+                if (existingFile.DeferredPrefabRoot != null)
+                {
+                    existingFile.DeferredPrefabRoot.EnsurePrefabHydrated();
+                    if (existingFile.Objects.TryGetValue(fileId, out existingObj)) return Reloaded(existingObj);
+                }
                 if (existingFile.HasDeferredModelHierarchy)
                 {
                     var resolved = ResolveDeferredModelObject(existingFile, fileId, expected);
@@ -2003,9 +2024,12 @@ namespace Unbound.Runtime
                     if (existingFile.Objects.TryGetValue(fileId, out existingObj)) return Reloaded(existingObj);
                 }
             }
-            else if (fileId != 0 && TryLoadSelectiveModelSubAsset(guid, fileId, expected, out var selectiveObj))
+            else if (fileId != 0)
             {
-                return Reloaded(selectiveObj);
+                if (TryCreateDeferredPrefabRoot(guid, fileId, expected, out var deferredPrefab))
+                    return Reloaded(deferredPrefab);
+                if (TryLoadSelectiveModelSubAsset(guid, fileId, expected, out var selectiveObj))
+                    return Reloaded(selectiveObj);
             }
             var file = LoadFile(guid);
             if (file == null) return null;
@@ -2030,9 +2054,22 @@ namespace Unbound.Runtime
 
         static Object LoadMainObject(string guid, Type expected)
         {
+            if (!s_Files.ContainsKey(guid)
+                && (expected == null || expected == typeof(GameObject) || expected == typeof(Object))
+                && TryInfoCore(guid, out var info, out _)
+                && info != null && info.MainFileId != 0
+                && TryCreateDeferredPrefabRoot(guid, info.MainFileId, expected, out var deferredRoot))
+            {
+                return deferredRoot;
+            }
             var file = LoadFile(guid);
             if (file == null) return null;
             if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
+            if (file.DeferredPrefabRoot != null
+                && expected != null && expected != typeof(GameObject) && expected != typeof(Object))
+            {
+                file.DeferredPrefabRoot.EnsurePrefabHydrated();
+            }
             if (file.MainObject == null && file.MainFileId != 0
                 && file.UnloadedObjects != null
                 && file.UnloadedObjects.TryGetValue(file.MainFileId, out var mainType)
@@ -2084,6 +2121,7 @@ namespace Unbound.Runtime
             var file = LoadFile(guid);
             if (file == null) return Array.Empty<Object>();
             if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
+            if (file.DeferredPrefabRoot != null) file.DeferredPrefabRoot.EnsurePrefabHydrated();
             if (file.UnloadedObjects is { Count: > 0 })
                 foreach (var unloadedId in new List<long>(file.UnloadedObjects.Keys))
                     ReloadUnloadedObject(file, unloadedId);
@@ -2270,6 +2308,120 @@ namespace Unbound.Runtime
         {
             if (s_PrefetchDepth > 0) s_PrefetchDepth--;
             if (generation != 0 && Native.IsReady) Native.ClearScenePrefetch(generation);
+        }
+
+        internal static bool s_AllowDeferredPrefabsForTests;
+
+        static bool DeferredPrefabHydrationActive =>
+            s_AllowDeferredPrefabsForTests
+            || (Application.IsPlayingRuntime && !Application.isEditor);
+
+        static bool TryCreateDeferredPrefabRoot(string guid, long fileId, Type expected, out GameObject stub)
+        {
+            stub = null;
+            if (!DeferredPrefabHydrationActive) return false;
+            if (expected != null && expected != typeof(GameObject) && expected != typeof(Object))
+                return false;
+            if (EditorHooks.Current.HasHierarchyPostprocessors(false))
+                return false;
+            if (s_InImportCallbacks.Contains(guid) || s_Loading.Contains(guid))
+                return false;
+            if (!TryInfoCore(guid, out var info, out _) || info == null)
+                return false;
+            if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+                info = info.WithKind(info.ListedKind);
+            if (info.Kind != "prefab" || info.MainFileId == 0 || fileId != info.MainFileId)
+                return false;
+            if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
+                EditorHooks.Current.RecordObservedScriptedAsset(guid);
+
+            string rootName = !string.IsNullOrEmpty(info.MainName)
+                ? info.MainName
+                : (!string.IsNullOrEmpty(info.Path) ? System.IO.Path.GetFileNameWithoutExtension(info.Path) : "");
+            using (ObjectRegistry.AsAssets())
+            {
+                stub = new GameObject(rootName, bare: true)
+                {
+                    m_IsPrefabAsset = true,
+                    IsPersistentAsset = true,
+                };
+            }
+            stub.MarkDeferredPrefab(guid);
+            var file = new LoadedFile
+            {
+                Path = info.Path,
+                Guid = guid,
+                MainFileId = fileId,
+                MainObject = stub,
+                DeferredPrefabRoot = stub,
+            };
+            file.Objects[fileId] = stub;
+            RegisterObject(guid, fileId, stub);
+            s_Files[guid] = file;
+            return true;
+        }
+
+        internal static void HydrateDeferredPrefab(string guid, GameObject stub)
+        {
+            if (string.IsNullOrEmpty(guid) || stub == null) return;
+            if (!s_Files.TryGetValue(guid, out var file) || file == null) return;
+            if (!ReferenceEquals(file.DeferredPrefabRoot, stub)) return;
+            if (!s_Loading.Add(guid)) return;
+            file.DeferredPrefabRoot = null;
+            stub.ClearDeferredPrefabMarker();
+            bool read = false;
+            try
+            {
+                var existing = new Dictionary<long, Object>(1) { [file.MainFileId] = stub };
+                var documents = Native.LoadDocuments(guid);
+                void PublishHydrated(LoadedFile f)
+                {
+                    f.Guid = guid;
+                    f.Path = file.Path;
+                    foreach (var pair in f.Objects)
+                        if (!existing.ContainsKey(pair.Key))
+                            RegisterObject(guid, pair.Key, pair.Value);
+                    RecordFileRoles(f);
+                }
+                ObjectGraphBuilder.Build(
+                    documents,
+                    file.Path,
+                    guid,
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    null,
+                    PublishHydrated,
+                    deferScriptableCallbacks: true,
+                    targetFile: file,
+                    existingObjects: existing);
+                foreach (var pair in file.Objects)
+                {
+                    if (!existing.ContainsKey(pair.Key))
+                        RegisterObject(guid, pair.Key, pair.Value);
+                    pair.Value.m_InNativeFile = false;
+                    if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !EditorHooks.Current.IsDefaultAsset(pair.Value))
+                        pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
+                }
+                RecordFileRoles(file);
+                RunPostLoadCallbacks(file, "prefab", runDeferredScriptableCallbacks: true);
+                read = true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: hydrating deferred prefab '{file.Path}': {e.Message}");
+            }
+            finally
+            {
+                if (stub.m_Transform == null && !stub.m_Destroyed)
+                    stub.AddTransform(typeof(Transform));
+                s_Loading.Remove(guid);
+                if (s_WhenLoaded.Remove(guid, out var pending) && read)
+                    foreach (var action in pending)
+                    {
+                        try { action(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                if (read) NotifyFileRead(file);
+            }
         }
 
         static bool IsStandaloneModelClass(int classId) =>
@@ -4650,6 +4802,14 @@ namespace Unbound.Runtime
         /// <summary>Forgets every loaded asset (a domain reload or a content change).</summary>
         internal static void Clear()
         {
+            foreach (var f in s_Files.Values)
+            {
+                if (f?.DeferredPrefabRoot != null)
+                {
+                    f.DeferredPrefabRoot.ClearDeferredPrefabMarker();
+                    f.DeferredPrefabRoot = null;
+                }
+            }
             s_Files.Clear();
             ClearCachedObjects();
             s_AssetIds.Clear();
@@ -4927,6 +5087,8 @@ namespace Unbound.Runtime
             {
                 if (file != null)
                 {
+                    file.DeferredPrefabRoot?.ClearDeferredPrefabMarker();
+                    file.DeferredPrefabRoot = null;
                     if (file.MainObject is Shader mainShader) Shader.Unregister(mainShader);
                     foreach (var obj in file.Objects.Values)
                         if (obj is Shader shader) Shader.Unregister(shader);

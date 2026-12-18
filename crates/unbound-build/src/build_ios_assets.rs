@@ -176,6 +176,8 @@ pub struct PackedIosAssetEntry {
     pub path: String,
     pub kind: String,
     pub main_file_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_name: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -687,6 +689,7 @@ pub fn pack_ios_assets_with_scenes(
             .get("mainObjectFileID")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        let mut main_name: Option<String> = None;
         let resource_path = extract_resources_subpath(&rel_str);
         let mut packed_kind: Option<&'static str> = None;
         let mut doc_rel = String::new();
@@ -810,6 +813,16 @@ pub fn pack_ios_assets_with_scenes(
             if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
                 && !docs.is_empty()
             {
+                if let Some((root_fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
+                    main_file_id = root_fid;
+                    let stem = Path::new(&rel_str)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !root_name.is_empty() && root_name != stem {
+                        main_name = Some(root_name.to_string());
+                    }
+                }
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
                 let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 let out_file = docs_out.join(format!("{guid}.udoc"));
@@ -903,6 +916,7 @@ pub fn pack_ios_assets_with_scenes(
                     path: rel_str.clone(),
                     kind: kind.to_string(),
                     main_file_id,
+                    main_name,
                     doc_path: doc_rel,
                     raw_path: raw_rel,
                 },
@@ -987,6 +1001,7 @@ pub fn pack_ios_assets_with_scenes(
                     path: rel_str,
                     kind: "shader".to_string(),
                     main_file_id: 4_800_000,
+                    main_name: None,
                     doc_path: String::new(),
                     raw_path: String::new(),
                 },
@@ -1050,6 +1065,7 @@ pub fn pack_ios_assets_with_scenes(
                         path: rel_str.clone(),
                         kind: kind.to_string(),
                         main_file_id,
+                        main_name: None,
                         doc_path: doc_rel,
                         raw_path: raw_rel,
                     },

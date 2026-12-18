@@ -409,6 +409,7 @@ struct IndexedAsset {
     local_file: PathBuf,
     kind: String,
     main_file_id: i64,
+    main_name: Option<String>,
     texture: Option<PackedTextureMeta>,
 }
 
@@ -761,6 +762,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 local_file: local,
                 kind: entry.kind.clone(),
                 main_file_id,
+                main_name: entry.main_name.clone(),
                 texture: entry.texture.clone(),
             };
             if let Some(key) = resources_key_from_unity_path(&entry.unity_path) {
@@ -1467,6 +1469,7 @@ pub unsafe extern "C" fn unbound_android_call(
                     "file": a.local_file.to_string_lossy(),
                     "kind": a.kind,
                     "mainFileId": a.main_file_id,
+                    "mainName": a.main_name,
                     "importer": serde_json::Value::Null,
                     "importerFileId": 0,
                     "listedKind": a.kind,
@@ -4294,6 +4297,7 @@ mod tests {
                     local_file: utex_path.clone(),
                     kind: "texture".into(),
                     main_file_id: 0,
+                    main_name: None,
                     texture: None,
                 },
             );
@@ -4848,6 +4852,7 @@ mod tests {
                     pack_path: "assets/Assets/Data/Settings.asset".into(),
                     kind: "yaml".into(),
                     main_file_id: 11400000,
+                    main_name: None,
                     shader_name: None,
                     texture: None,
                 },
@@ -4857,6 +4862,7 @@ mod tests {
                     pack_path: "assets/Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/Bloom.shader".into(),
                     kind: "shader".into(),
                     main_file_id: 0,
+                    main_name: None,
                     shader_name: Some("Hidden/Universal Render Pipeline/Bloom".into()),
                     texture: None,
                 },

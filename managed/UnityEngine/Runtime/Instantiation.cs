@@ -247,6 +247,7 @@ namespace Unbound.Runtime
         /// components, references inside it remapped to the copies. Nothing is placed or woken.</summary>
         internal static Prepared Prepare(Object original, GameObject sourceGo, SceneHandle scene, string suffix, bool initNativeHierarchy = true)
         {
+            sourceGo.EnsurePrefabHydrated();
             var source = sourceGo.m_Transform;
             int estimatedNodes = Math.Max(1, source.SubtreeNodeCount);
             var map = new Dictionary<Object, Object>(estimatedNodes * 4, ReferenceEqualityComparer.Instance);

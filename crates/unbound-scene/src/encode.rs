@@ -356,6 +356,51 @@ pub fn parse_subdoc_key(key: &str) -> Option<(i64, &str)> {
     Some((file_id, target))
 }
 
+/// Identifies the root `GameObject` (`class_id == 1`) of an expanded prefab document list,
+/// returning `(file_id, m_Name)`. Prefers the `GameObject` whose `Transform`/`RectTransform` has
+/// `m_Father.fileID == 0`, falling back to the first non-stripped `GameObject`.
+pub fn prefab_root_game_object(docs: &[Document]) -> Option<(i64, &str)> {
+    let mut game_objects: HashMap<i64, &str> = HashMap::new();
+    let mut first_go: Option<(i64, &str)> = None;
+    for d in docs {
+        if d.stripped || d.class_id != 1 {
+            continue;
+        }
+        let name = d.body.get("m_Name").and_then(Value::as_str).unwrap_or("");
+        if first_go.is_none() {
+            first_go = Some((d.file_id, name));
+        }
+        game_objects.insert(d.file_id, name);
+    }
+    if game_objects.len() <= 1 {
+        return first_go;
+    }
+    for d in docs {
+        if d.stripped || (d.class_id != 4 && d.class_id != 224) {
+            continue;
+        }
+        let father_id = d
+            .body
+            .get("m_Father")
+            .and_then(|v| v.get("fileID"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if father_id != 0 {
+            continue;
+        }
+        let owner_id = d
+            .body
+            .get("m_GameObject")
+            .and_then(|v| v.get("fileID"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if let Some(&name) = game_objects.get(&owner_id) {
+            return Some((owner_id, name));
+        }
+    }
+    first_go
+}
+
 /// Minimal valid `UYB2` payload representing zero documents.
 pub fn empty_uyb2() -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
@@ -850,5 +895,76 @@ mod tests {
         assert_eq!(parse_subdoc_key("subdoc:notanint:abc"), None);
         assert_eq!(parse_subdoc_key("subdoc:4300000:"), None);
         assert_eq!(parse_subdoc_key("other:4300000:abc"), None);
+    }
+
+    #[test]
+    fn prefab_root_game_object_picks_unparented_transform_owner() {
+        let docs = vec![
+            Document {
+                class_id: 1,
+                file_id: 10,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Child".into()),
+                )])),
+            },
+            Document {
+                class_id: 1,
+                file_id: 20,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Root".into()),
+                )])),
+            },
+            Document {
+                class_id: 4,
+                file_id: 11,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("10".into()),
+                        )])),
+                    ),
+                    (
+                        "m_Father".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("21".into()),
+                        )])),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 4,
+                file_id: 21,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("20".into()),
+                        )])),
+                    ),
+                    (
+                        "m_Father".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                ])),
+            },
+        ];
+        assert_eq!(prefab_root_game_object(&docs), Some((20, "Root")));
     }
 }

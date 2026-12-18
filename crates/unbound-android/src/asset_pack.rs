@@ -116,9 +116,13 @@ pub struct PackedAssetEntry {
     pub unity_path: String,
     pub pack_path: String,
     pub kind: String,
-    /// Precomputed main YAML/model fileID so startup never opens every packed asset to scan headers.
+    /// Precomputed main YAML/model/prefab fileID so startup never opens every packed asset to scan headers.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub main_file_id: i64,
+    /// Optional root GameObject `m_Name` for `"prefab"` assets when it differs from the file stem,
+    /// allowing deferred prefab root stubs to report exact `GameObject.name` without hydrating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_name: Option<String>,
     /// Declared `Shader "<name>"` (or `Shader Graphs/<stem>`) for `"shader"` assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shader_name: Option<String>,
