@@ -2386,7 +2386,9 @@ impl Importer for TextureImporter {
     //     maxTextureSize so sub-texel HDR peaks (such as solar disks) are filtered instead of missed.
     // 72: clamp downscaled sprite texture_rect to imported texture bounds in f64 to avoid float32
     //     overshoot (e.g. 990 * (512f/990f) = 512.00003 > 512).
-    const VERSION: u32 = 72;
+    // 73: downscaled sprite texture_pixels_per_unit uses min(scale_x, scale_y) matching Unity 6000.0
+    //     so rounding a narrow odd axis at maxTextureSize does not skew sprite world dimensions.
+    const VERSION: u32 = 73;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

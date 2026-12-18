@@ -353,7 +353,10 @@ pub fn read_sprites(
             pivot: alignment_pivot(alignment, pivot),
             border,
             pixels_per_unit: settings.pixels_per_unit,
-            texture_pixels_per_unit: settings.pixels_per_unit * scale[0],
+            // Unity scales a downscaled sprite's pixelsPerUnit by the smaller axis ratio
+            // `min(imported_w / original_w, imported_h / original_h)` so rounding the narrower side
+            // (e.g. 33x1024 -> 17x512 at maxTextureSize 512) does not distort the sprite's PPU.
+            texture_pixels_per_unit: settings.pixels_per_unit * scale[0].min(scale[1]),
             mesh_type: settings.mesh_type,
             extrude: settings.extrude,
             generate_physics_shape: settings.generate_physics_shape,
@@ -714,5 +717,25 @@ TextureImporter:
         );
         assert_eq!(tr.width, 512.0);
         assert_eq!(tr.height, 416.0);
+    }
+
+    #[test]
+    fn downscaled_narrow_odd_sprite_uses_min_axis_scale_for_pixels_per_unit() {
+        let meta =
+            "TextureImporter:\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  textureType: 8\n";
+        // Narrow odd width downscaled to maxTextureSize 512: 33x1024 -> 17x512.
+        // scale_x = 17/33 (~0.51515), scale_y = 512/1024 (0.5) -> PPU uses min(scale_x, scale_y) = 50.
+        let tall = sprites_of(meta, (33, 1024), (17, 512));
+        assert_eq!(tall.len(), 1);
+        assert_eq!(tall[0].texture_pixels_per_unit, 50.0);
+
+        // Transposed orientation: 1024x33 -> 512x17 -> still min(0.5, 17/33) = 0.5 -> PPU 50.
+        let wide = sprites_of(meta, (1024, 33), (512, 17));
+        assert_eq!(wide.len(), 1);
+        assert_eq!(wide[0].texture_pixels_per_unit, 50.0);
+
+        // Control: unscaled texture keeps authored PPU.
+        let unscaled = sprites_of(meta, (33, 1024), (33, 1024));
+        assert_eq!(unscaled[0].texture_pixels_per_unit, 100.0);
     }
 }
