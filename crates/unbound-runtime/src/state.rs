@@ -141,8 +141,6 @@ pub struct RuntimeState {
     meta_summaries: RwLock<HashMap<PathBuf, (u128, u64, u64, unbound_assets::meta::MetaSummary)>>,
     /// Cached YAML fallback main object file IDs keyed by asset path and `(mtime_ns, size, ino)`.
     yaml_main_ids: RwLock<HashMap<PathBuf, (u128, u64, u64, i64)>>,
-    /// Cached plain-prefab root `(file_id, custom_name)` keyed by asset path and `(mtime_ns, size, ino)`.
-    prefab_main_infos: RwLock<HashMap<PathBuf, (u128, u64, u64, Option<(i64, Option<String>)>)>>,
     texture_mip_biases: RwLock<HashMap<u64, f32>>,
     /// Project shaders by declared name, built on first use.
     shaders: RwLock<Option<HashMap<String, Guid>>>,
@@ -660,7 +658,6 @@ impl RuntimeState {
         }
         self.meta_summaries.write_or_recover().clear();
         self.yaml_main_ids.write_or_recover().clear();
-        self.prefab_main_infos.write_or_recover().clear();
         self.texture_source_by_guid.write_or_recover().clear();
         *self.db_fingerprint.write_or_recover() = None;
     }
@@ -1276,7 +1273,6 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
         texture_importer_rev: AtomicU64::new(0),
         meta_summaries: RwLock::new(HashMap::new()),
         yaml_main_ids: RwLock::new(HashMap::new()),
-        prefab_main_infos: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
@@ -1447,8 +1443,6 @@ fn asset_info_json(s: &RuntimeState, request: &str) -> Result<String> {
         file: &'a Path,
         kind: &'static str,
         main_file_id: i64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        main_name: Option<String>,
         importer: Option<&'a str>,
         importer_file_id: i64,
         listed_kind: &'static str,
@@ -1470,16 +1464,13 @@ fn asset_info_json(s: &RuntimeState, request: &str) -> Result<String> {
     })?;
     let summary = (!asset.is_folder).then(|| meta_summary(s, &asset.file));
     let (kind, importer) = effective_kind_with_summary(s, asset, summary.as_ref());
-    let (main, main_name) = if kind == "yaml" {
-        let id = summary
+    let main = if kind == "yaml" {
+        summary
             .as_ref()
             .and_then(|m| m.main_object_file_id)
-            .unwrap_or_else(|| yaml_fallback_main_file_id(s, &asset.file));
-        (id, None)
-    } else if kind == "prefab" {
-        prefab_main_info(s, &asset.file, &asset.path).unwrap_or((0, None))
+            .unwrap_or_else(|| yaml_fallback_main_file_id(s, &asset.file))
     } else {
-        (0, None)
+        0
     };
     let importer_override = summary.as_ref().is_some_and(|m| m.has_importer_override);
     let resp = AssetInfoResponse {
@@ -1488,7 +1479,6 @@ fn asset_info_json(s: &RuntimeState, request: &str) -> Result<String> {
         file: &asset.file,
         kind,
         main_file_id: main,
-        main_name,
         importer: importer.as_ref().map(|(guid, _)| guid.as_str()),
         importer_file_id: importer.as_ref().map_or(0, |(_, id)| *id),
         // What the asset is without its ScriptedImporter, and whether its .meta sets an
@@ -1552,9 +1542,8 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
             } else {
                 0
             };
-            let info_complete = effective_kind != "plugin"
-                && effective_kind != "prefab"
-                && (effective_kind != "yaml" || main_file_id != 0);
+            let info_complete =
+                effective_kind != "plugin" && (effective_kind != "yaml" || main_file_id != 0);
             AssetListEntry {
                 guid: a.guid.to_string(),
                 path: &a.path,
@@ -4807,11 +4796,10 @@ fn prefetch_scene_assets(
         .scene_prefetch
         .lock_or_recover()
         .begin_generation_with_token();
-    let discovered = crate::scene_prefetch::discover_referenced_guids_from_roots_with_options(
+    let discovered = crate::scene_prefetch::discover_referenced_guids_from_roots_cached(
         std::slice::from_ref(&scene_file),
         Some(&s.yaml_guid_cache),
         true,
-        pack_atlases,
         |g| db.by_guid(g).map(|a| a.file.clone()),
     );
 
@@ -4890,7 +4878,7 @@ fn prefetch_scene_assets(
                     large_yaml_files.push(asset.file.clone());
                 }
             }
-            "prefab" if discovered.direct.contains(&guid) && !pack_atlases => {
+            "prefab" if discovered.direct.contains(&guid) => {
                 if large_yaml_files.len() < 64
                     && seen_yaml.insert(asset.file.clone())
                     && should_cache_yaml_file(&asset.file)
@@ -5737,169 +5725,6 @@ fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
             .insert(file.to_path_buf(), (mtime_ns, size, ino, id));
     }
     id
-}
-
-/// Scans a plain (non-variant) `.prefab` YAML file for its unique unparented root `GameObject`'s
-/// `(file_id, custom_name)` without expanding nested `PrefabInstance`s or parsing full YAML trees.
-/// Returns `None` for binary assets, Prefab Variants (a `PrefabInstance` with `m_TransformParent:
-/// {fileID: 0}`), multi-root prefabs, or quoted/escaped `m_Name` values so callers fall back to
-/// eager full loading.
-fn scan_plain_prefab_root(text: &str, unity_path: &str) -> Option<(i64, Option<String>)> {
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if !trimmed.starts_with("%YAML") {
-        return None;
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DocKind {
-        Other,
-        GameObject(i64),
-        Transform,
-        PrefabInstance,
-    }
-
-    let mut kind = DocKind::Other;
-    let mut game_objects: HashMap<i64, &str> = HashMap::new();
-    let mut tr_owner: i64 = 0;
-    let mut tr_father: i64 = -1;
-    let mut root_owner: Option<i64> = None;
-    let mut root_count: usize = 0;
-
-    let finish_transform =
-        |tr_owner: i64, tr_father: i64, root_owner: &mut Option<i64>, root_count: &mut usize| {
-            if tr_father == 0 && tr_owner != 0 {
-                *root_owner = Some(tr_owner);
-                *root_count += 1;
-            }
-        };
-
-    fn parse_inline_file_id(rest: &str) -> Option<i64> {
-        let idx = rest.find("fileID:")?;
-        let after = rest[idx + "fileID:".len()..].trim_start();
-        let end = after
-            .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-            .unwrap_or(after.len());
-        if end == 0 {
-            return None;
-        }
-        after[..end].parse::<i64>().ok()
-    }
-
-    for raw_line in trimmed.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(hdr) = line.strip_prefix("--- !u!") {
-            if kind == DocKind::Transform {
-                finish_transform(tr_owner, tr_father, &mut root_owner, &mut root_count);
-            }
-            kind = DocKind::Other;
-            tr_owner = 0;
-            tr_father = -1;
-            if hdr.trim_end().ends_with("stripped") {
-                continue;
-            }
-            let Some((cid_s, rest)) = hdr.split_once(' ') else {
-                continue;
-            };
-            let Ok(class_id) = cid_s.parse::<i32>() else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            let Some(fid_part) = rest.strip_prefix('&') else {
-                continue;
-            };
-            let fid_end = fid_part
-                .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-                .unwrap_or(fid_part.len());
-            let Ok(file_id) = fid_part[..fid_end].parse::<i64>() else {
-                continue;
-            };
-            kind = match class_id {
-                1 => {
-                    game_objects.insert(file_id, "");
-                    DocKind::GameObject(file_id)
-                }
-                4 | 224 => DocKind::Transform,
-                1001 => DocKind::PrefabInstance,
-                _ => DocKind::Other,
-            };
-            continue;
-        }
-        match kind {
-            DocKind::GameObject(fid) => {
-                if let Some(val) = line.strip_prefix("  m_Name:") {
-                    let v = val.trim();
-                    if v.starts_with('"') || v.starts_with('\'') {
-                        return None;
-                    }
-                    game_objects.insert(fid, v);
-                }
-            }
-            DocKind::Transform => {
-                if let Some(rest) = line.strip_prefix("  m_GameObject:") {
-                    if let Some(id) = parse_inline_file_id(rest) {
-                        tr_owner = id;
-                    }
-                } else if let Some(rest) = line.strip_prefix("  m_Father:") {
-                    if let Some(id) = parse_inline_file_id(rest) {
-                        tr_father = id;
-                    }
-                }
-            }
-            DocKind::PrefabInstance => {
-                if let Some(rest) = line.strip_prefix("    m_TransformParent:")
-                    && parse_inline_file_id(rest) == Some(0)
-                {
-                    return None;
-                }
-            }
-            DocKind::Other => {}
-        }
-    }
-    if kind == DocKind::Transform {
-        finish_transform(tr_owner, tr_father, &mut root_owner, &mut root_count);
-    }
-    if root_count != 1 {
-        return None;
-    }
-    let owner = root_owner?;
-    let &name = game_objects.get(&owner)?;
-    let stem = Path::new(unity_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let custom_name = (!name.is_empty() && name != stem).then(|| name.to_string());
-    Some((owner, custom_name))
-}
-
-fn prefab_main_info(
-    s: &RuntimeState,
-    file: &Path,
-    unity_path: &str,
-) -> Option<(i64, Option<String>)> {
-    let (mtime_ns, size, ino) = file_stamp(file)?;
-    if mtime_ns != 0
-        && let Some((cached_mtime, cached_size, cached_ino, info)) =
-            s.prefab_main_infos.read_or_recover().get(file)
-        && *cached_mtime == mtime_ns
-        && *cached_size == size
-        && *cached_ino == ino
-    {
-        return info.clone();
-    }
-    let info = (|| -> Option<(i64, Option<String>)> {
-        let (file_size, head, n) = read_header_prefix(file).ok()?;
-        if unbound_assets::serialized::looks_like_binary_header(&head[..n], file_size) {
-            return None;
-        }
-        let text = std::fs::read_to_string(file).ok()?;
-        scan_plain_prefab_root(&text, unity_path)
-    })();
-    if mtime_ns != 0 {
-        s.prefab_main_infos
-            .write_or_recover()
-            .insert(file.to_path_buf(), (mtime_ns, size, ino, info.clone()));
-    }
-    info
 }
 
 /// How an asset loads (`asset-info`'s kind): "scripted" when a ScriptedImporter imports it
@@ -10201,7 +10026,6 @@ mod tests {
             texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
             yaml_main_ids: RwLock::new(HashMap::new()),
-            prefab_main_infos: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             startup_time: std::time::SystemTime::now(),
@@ -11761,7 +11585,6 @@ mod tests {
             texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
             yaml_main_ids: RwLock::new(HashMap::new()),
-            prefab_main_infos: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             startup_time: std::time::SystemTime::now(),
@@ -12479,52 +12302,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn scan_plain_prefab_root_identifies_root_and_rejects_variants() {
-        let plain = concat!(
-            "%YAML 1.1\n",
-            "--- !u!1 &10\n",
-            "GameObject:\n",
-            "  m_Name: Child\n",
-            "--- !u!1 &20\n",
-            "GameObject:\n",
-            "  m_Name: EnemyBoss\n",
-            "--- !u!4 &11\n",
-            "Transform:\n",
-            "  m_GameObject: {fileID: 10}\n",
-            "  m_Father: {fileID: 21}\n",
-            "--- !u!4 &21\n",
-            "Transform:\n",
-            "  m_GameObject: {fileID: 20}\n",
-            "  m_Father: {fileID: 0}\n",
-        );
-        assert_eq!(
-            super::scan_plain_prefab_root(plain, "Assets/Prefabs/Boss_v2.prefab"),
-            Some((20, Some("EnemyBoss".to_string())))
-        );
-        assert_eq!(
-            super::scan_plain_prefab_root(plain, "Assets/Prefabs/EnemyBoss.prefab"),
-            Some((20, None))
-        );
-
-        // Nested child PrefabInstance (non-zero m_TransformParent) is still a plain prefab.
-        let with_nested = format!(
-            "{plain}--- !u!1001 &30\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 21}}\n"
-        );
-        assert_eq!(
-            super::scan_plain_prefab_root(&with_nested, "Assets/Prefabs/EnemyBoss.prefab"),
-            Some((20, None))
-        );
-
-        // Prefab Variant (m_TransformParent: {fileID: 0}) must return None to fall back to eager load.
-        let variant = format!(
-            "{plain}--- !u!1001 &40\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n"
-        );
-        assert_eq!(
-            super::scan_plain_prefab_root(&variant, "Assets/Prefabs/EnemyVariant.prefab"),
-            None
-        );
     }
 }

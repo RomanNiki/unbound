@@ -641,21 +641,6 @@ pub(crate) fn discover_referenced_guids_from_roots_cached(
     classify: bool,
     locate: impl Fn(Guid) -> Option<PathBuf>,
 ) -> DiscoveredGuids {
-    discover_referenced_guids_from_roots_with_options(roots, cache, classify, false, locate)
-}
-
-/// Discovers transitive external asset GUIDs reachable from one or more root YAML files.
-/// When `skip_direct_prefab_descent` is `true`, `.prefab` files referenced solely through direct
-/// component/asset fields (rather than `m_SourcePrefab:` embedded instances) are recorded in
-/// `all`/`direct` without descending into their transitive dependencies, avoiding eager prefetch
-/// of assets owned only by deferred prefab references.
-pub(crate) fn discover_referenced_guids_from_roots_with_options(
-    roots: &[PathBuf],
-    cache: Option<&YamlGuidCache>,
-    classify: bool,
-    skip_direct_prefab_descent: bool,
-    locate: impl Fn(Guid) -> Option<PathBuf>,
-) -> DiscoveredGuids {
     let mut seen_guids: FxHashSet<Guid> = FxHashSet::default();
     let mut seen_files: FxHashSet<PathBuf> = FxHashSet::default();
     let mut discovered = Vec::new();
@@ -723,21 +708,13 @@ pub(crate) fn discover_referenced_guids_from_roots_with_options(
         }
         scanned_files += 1;
         for &(g, flags) in entry.refs.iter() {
-            let is_new = seen_guids.insert(g);
-            if is_new {
+            if seen_guids.insert(g) {
                 discovered.push(g);
-            }
-            if depth < MAX_SCAN_DEPTH
-                && let Some(dep_file) = locate(g)
-                && is_scannable_yaml_extension(&dep_file)
-            {
-                let is_deferred_direct_prefab = skip_direct_prefab_descent
-                    && (flags & REF_SOURCE_PREFAB) == 0
-                    && dep_file
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("prefab"));
-                if !is_deferred_direct_prefab && seen_files.insert(dep_file.clone()) {
+                if depth < MAX_SCAN_DEPTH
+                    && let Some(dep_file) = locate(g)
+                    && is_scannable_yaml_extension(&dep_file)
+                    && seen_files.insert(dep_file.clone())
+                {
                     queue.push_back((dep_file, depth + 1));
                 }
             }
@@ -1142,74 +1119,5 @@ mod tests {
         cache.finish_generation(g1);
         cache.finish_generation(g2);
         assert!(cache.in_flight.is_empty());
-    }
-
-    #[test]
-    fn skip_direct_prefab_descent_keeps_source_prefabs_and_skips_direct_prefab_children() {
-        let dir = std::env::temp_dir().join(format!(
-            "unbound_prefetch_defer_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let direct_prefab_guid = Guid::parse("11111111111111111111111111111111").unwrap();
-        let source_prefab_guid = Guid::parse("22222222222222222222222222222222").unwrap();
-        let direct_only_tex = Guid::parse("33333333333333333333333333333333").unwrap();
-        let embedded_tex = Guid::parse("44444444444444444444444444444444").unwrap();
-
-        let scene = dir.join("Main.unity");
-        let direct_prefab = dir.join("UnusedLevel.prefab");
-        let source_prefab = dir.join("EmbeddedProp.prefab");
-        let tex1 = dir.join("unused.png");
-        let tex2 = dir.join("embedded.png");
-        std::fs::write(&tex1, b"png1").unwrap();
-        std::fs::write(&tex2, b"png2").unwrap();
-        std::fs::write(
-            &direct_prefab,
-            format!("%YAML 1.1\n  m_Tex: {{fileID: 2800000, guid: {direct_only_tex}, type: 3}}\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            &source_prefab,
-            format!("%YAML 1.1\n  m_Tex: {{fileID: 2800000, guid: {embedded_tex}, type: 3}}\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            &scene,
-            format!(
-                "%YAML 1.1\n\
-                 MonoBehaviour:\n\
-                   m_LevelPrefab: {{fileID: 100001, guid: {direct_prefab_guid}, type: 3}}\n\
-                 PrefabInstance:\n\
-                   m_SourcePrefab: {{fileID: 100100000, guid: {source_prefab_guid}, type: 3}}\n"
-            ),
-        )
-        .unwrap();
-
-        let mut map = HashMap::new();
-        map.insert(direct_prefab_guid, direct_prefab);
-        map.insert(source_prefab_guid, source_prefab);
-        map.insert(direct_only_tex, tex1);
-        map.insert(embedded_tex, tex2);
-
-        let found = discover_referenced_guids_from_roots_with_options(
-            std::slice::from_ref(&scene),
-            None,
-            true,
-            true,
-            |g| map.get(&g).cloned(),
-        );
-        assert!(found.all.contains(&direct_prefab_guid));
-        assert!(found.all.contains(&source_prefab_guid));
-        assert!(found.all.contains(&embedded_tex));
-        assert!(
-            !found.all.contains(&direct_only_tex),
-            "should not descend into deferred direct-only prefab"
-        );
-        assert!(found.source_prefabs.contains(&source_prefab_guid));
-        assert!(!found.source_prefabs.contains(&direct_prefab_guid));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
