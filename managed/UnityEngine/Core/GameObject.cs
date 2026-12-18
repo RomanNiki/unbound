@@ -297,6 +297,7 @@ namespace UnityEngine
         internal override void OnHideFlagsChanged(HideFlags previous)
         {
             if (!Compat.HideFlagsRootOwnershipMeasured) return;
+            EnsurePrefabHydrated();
             var flags = hideFlags;
             // The Transform can send callbacks before later components receive their flags.
             for (int i = 0; i < m_Components.Count; i++)

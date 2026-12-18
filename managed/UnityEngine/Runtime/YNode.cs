@@ -354,7 +354,7 @@ namespace Unbound.Runtime
                 "m_ImportantGI", "m_StitchLightmapSeams", "m_SelectedEditorRenderState", "m_MinimumChartSize",
                 "m_AutoUVMaxDistance", "m_AutoUVMaxAngle", "m_LightmapParameters",
                 "m_SortingLayerID", "m_SortingLayer", "m_SortingOrder", "m_AdditionalVertexStreams",
-                "m_ProbeAnchor", "m_LightProbeVolumeOverride", "m_StitchLightmapSeams",
+                "m_ProbeAnchor", "m_LightProbeVolumeOverride",
                 "m_Bones", "m_RootBone", "m_AABB", "m_Center", "m_Extent", "m_Quality",
                 "m_UpdateWhenOffscreen", "m_SkinnedMotionVectors", "m_BlendShapeWeights",
                 "m_Controller", "m_Avatar", "m_ApplyRootMotion", "m_LinearVelocityBlending",

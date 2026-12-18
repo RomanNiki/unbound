@@ -472,13 +472,15 @@ impl Uyb2DocIndex {
             let body_start = pos;
             skip_value_at(&bytes, &mut pos, 0, Self::MAX_DEPTH)?;
             let body_end = pos;
-            docs.entry(file_id).or_insert(Uyb2DocSpan {
-                class_id,
-                stripped,
-                type_idx,
-                body_start,
-                body_end,
-            });
+            if !stripped {
+                docs.entry(file_id).or_insert(Uyb2DocSpan {
+                    class_id,
+                    stripped: false,
+                    type_idx,
+                    body_start,
+                    body_end,
+                });
+            }
         }
         Ok(Self {
             bytes,
@@ -591,13 +593,13 @@ impl Uyb2DocIndexCache {
     }
 
     pub fn insert(&mut self, key: String, index: Arc<Uyb2DocIndex>) {
-        let sz = index.byte_len();
-        if sz > self.max_bytes {
-            return;
-        }
         if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
             let removed = self.entries.remove(pos);
             self.total_bytes = self.total_bytes.saturating_sub(removed.1.byte_len());
+        }
+        let sz = index.byte_len();
+        if sz > self.max_bytes {
+            return;
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries || self.total_bytes + sz > self.max_bytes)

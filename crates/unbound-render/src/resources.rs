@@ -340,7 +340,6 @@ pub fn write_mesh_soa_to_mapped(
         const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
         const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
         let src = &mesh.uv[src_ch];
-        let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
         let copy_n = src.len().min(n);
         let copy_bytes = copy_n * size_of::<Uv0Vertex>();
         // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
@@ -351,7 +350,6 @@ pub fn write_mesh_soa_to_mapped(
         if uv0_start + copy_bytes < nt_start {
             dst.slice(uv0_start + copy_bytes..nt_start).fill(0);
         }
-        let _ = uv0_end;
     } else if nt_start > uv0_start {
         dst.slice(uv0_start..nt_start).fill(0);
     }

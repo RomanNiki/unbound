@@ -2526,8 +2526,14 @@ namespace Unbound.Runtime
                 var doc = Native.TryLoadSingleDocument(file.Guid, fileId);
                 if (doc != null && !doc.Stripped && IsStandaloneModelClass(doc.ClassId))
                 {
-                    var created = MaterializeStandaloneModelDoc(file, file.Guid, doc);
-                    if (created != null) return created;
+                    Object created;
+                    using (ImportMessages(file.Guid))
+                        created = MaterializeStandaloneModelDoc(file, file.Guid, doc);
+                    if (created != null)
+                    {
+                        NotifyFileRead(file);
+                        return created;
+                    }
                 }
             }
             UpgradePartialModel(file, file.Guid);
@@ -2539,6 +2545,7 @@ namespace Unbound.Runtime
             if (file == null || !file.HasDeferredModelHierarchy || string.IsNullOrEmpty(guid)) return;
             if (!s_Loading.Add(guid)) return;
             file.HasDeferredModelHierarchy = false;
+            bool read = false;
             try
             {
                 var existing = new Dictionary<long, Object>(file.Objects);
@@ -2575,11 +2582,18 @@ namespace Unbound.Runtime
                         pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
                 }
                 RecordFileRoles(file);
-                NotifyFileRead(file);
+                read = true;
             }
             finally
             {
                 s_Loading.Remove(guid);
+                if (s_WhenLoaded.Remove(guid, out var pending) && read)
+                    foreach (var action in pending)
+                    {
+                        try { action(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                if (read) NotifyFileRead(file);
             }
         }
 
