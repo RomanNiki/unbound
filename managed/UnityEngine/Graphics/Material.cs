@@ -2294,6 +2294,20 @@ namespace UnityEngine
             _ => 0,
         };
 
+        /// <summary>True when two finite, non-zero, same-sign IEEE-754 floats differ by at most
+        /// 4 ULPs, covering cross-runtime float32 vs double-intermediate evaluation differences
+        /// (such as TextMeshPro <c>ShaderUtilities.UpdateShaderRatios</c>) without suppressing real
+        /// edits.</summary>
+        internal static bool IsWithinCrossRuntimeFloatDrift(float held, float value)
+        {
+            if (held == value) return true;
+            if (held == 0f || value == 0f || !float.IsFinite(held) || !float.IsFinite(value)) return false;
+            int a = BitConverter.SingleToInt32Bits(held);
+            int b = BitConverter.SingleToInt32Bits(value);
+            if ((a ^ b) < 0) return false;
+            return Math.Abs((long)a - (long)b) <= 4;
+        }
+
         public void SetFloat(int nameID, float value)
         {
             MainThreadCheck.Check("SetFloatImpl");
@@ -2301,9 +2315,15 @@ namespace UnityEngine
             // The value the material's data holds, written again, leaves an asset clean (matches the
             // Unity 6000.0.71f1 Editor, tests/projects/urpwrites same.LitCleanSame); a variant's
             // value it takes from its parent is no data of its own: the write makes it an override.
-            bool same = m_Floats.TryGetValue(nameID, out var held) && held == value && !m_RawBindings.Contains(nameID)
+            // On persistent assets, a 1-4 ULP drift on an already-stored non-zero float (for example
+            // CoreCLR strict float32 vs Mono double-intermediate evaluation in ShaderUtilities) also
+            // keeps the stored value so the asset is not spuriously dirtied on open.
+            bool ownHeld = m_Floats.TryGetValue(nameID, out var held) && !m_RawBindings.Contains(nameID)
                 && m_State.m_ValidatedFloats?.ContainsKey(nameID) != true
                 && (m_Parent == null || m_Own?.Contains(nameID) == true);
+            if (ownHeld && IsPersistentAsset && held != value && IsWithinCrossRuntimeFloatDrift(held, value))
+                value = held;
+            bool same = ownHeld && held == value;
             bool gpuSame = same && FloatBits.Same(held, value) && PendingEditorValidation == PendingValidation.None && !m_Dirty && m_Handle != 0;
             m_RawBindings.Remove(nameID);
             m_Floats[nameID] = value;
