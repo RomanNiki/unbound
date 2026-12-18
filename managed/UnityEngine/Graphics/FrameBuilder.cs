@@ -1920,7 +1920,7 @@ namespace Unbound.Runtime
             {
                 var canvasToWorld = items[runStart].Model;
                 int runEnd = runStart + 1;
-                while (runEnd < to && items[runEnd].Model == canvasToWorld)
+                while (runEnd < to && items[runEnd].Model.Equals(canvasToWorld))
                     runEnd++;
                 for (int j = runStart; j < runEnd; j++)
                     items[j].Model = Matrix4x4.identity;
