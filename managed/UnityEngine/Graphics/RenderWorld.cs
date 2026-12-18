@@ -426,7 +426,7 @@ namespace Unbound.Runtime
         internal int SortingLayer;
         internal int SortingOrder;
         internal ushort GroupLevelCount;
-        internal ushort Pad0;
+        internal ushort SortFlags;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -853,6 +853,8 @@ namespace Unbound.Runtime
         internal const uint DrawEntryFlagAutoInstancing = 1u << 3;
         internal const uint DrawEntryFlagReceivesShadows = 1u << 4;
         internal const uint DrawEntryFlagIsLit = 1u << 5;
+        internal const uint DrawEntryFlagHasGrabPass = 1u << 6;
+        internal const ushort SortKeyFlagGrabPass = 1;
 
         internal const uint SortModeBuiltinCamera = 1u << 16;
         internal const uint SortModeBuiltinNoDistanceSort = 1u << 17;

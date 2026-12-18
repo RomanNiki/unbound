@@ -43,6 +43,10 @@ pub const ENTRY_FLAG_ROOTLESS_STATIC: u32 = 1 << 2;
 pub const ENTRY_FLAG_AUTO_INSTANCING: u32 = 1 << 3;
 pub const ENTRY_FLAG_RECEIVES_SHADOWS: u32 = 1 << 4;
 pub const ENTRY_FLAG_IS_LIT: u32 = 1 << 5;
+pub const ENTRY_FLAG_HAS_GRAB_PASS: u32 = 1 << 6;
+
+/// `NativeSortKey::sort_flags` bit: draw's shader declares a `GrabPass`.
+pub const SORT_KEY_FLAG_GRAB_PASS: u16 = 1 << 0;
 
 // Unity `SortingCriteria` bitflags + Built-in camera sort mode.
 pub const SORT_CRITERIA_NONE: u32 = 0;
@@ -798,7 +802,7 @@ pub struct NativeSortKey {
     pub sorting_layer: i32,
     pub sorting_order: i32,
     pub group_level_count: u16,
-    pub _pad0: u16,
+    pub sort_flags: u16,
 }
 
 impl NativeSortKey {
@@ -1136,12 +1140,24 @@ pub(crate) fn compare_for_list(
 
 /// Built-in opaque comparator matching Unity's `Camera.opaqueSortMode` (`FrontToBack` uses
 /// quantized distance buckets followed by shader/material/mesh state; `NoDistanceSort` skips
-/// distance sorting).
+/// distance sorting). Within the same render queue, draws whose shader declares a `GrabPass`
+/// render after non-grab draws of that queue so `_GrabTexture` captures all opaque geometry
+/// at that queue (measured on Unity 6000.0.71f1 Metal under both `FrontToBack` and
+/// `NoDistanceSort`).
 #[inline]
 fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: bool) -> Ordering {
     let c = a.queue.cmp(&b.queue);
     if c != Ordering::Equal {
         return c;
+    }
+    let a_grab = (a.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0;
+    let b_grab = (b.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0;
+    if a_grab != b_grab {
+        return if a_grab {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
     }
     if !no_dist {
         let c = quantize_opaque_distance(a.distance).cmp(&quantize_opaque_distance(b.distance));
@@ -1169,8 +1185,8 @@ fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: 
 
 /// Built-in camera comparator matching `FrameBuilder.SortForCamera`:
 /// opaque (`queue <= 2500`) before transparent (`queue > 2500`);
-/// opaque by `queue asc -> [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
-/// shader/material/mesh state asc -> sequence asc`;
+/// opaque by `queue asc -> grab-pass asc -> [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
+/// shader/material/mesh state asc -> [exact distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] -> sequence asc`;
 /// transparent by `compare_transparent`.
 #[inline]
 pub(crate) fn compare_builtin_camera(
@@ -2945,6 +2961,8 @@ fn sort_builtin_camera_opaque_subset_append(
     let f = &keys[subset[0] as usize];
     let mut min_q = i32_to_u32_asc(f.queue);
     let mut max_q = min_q;
+    let mut min_grab = u32::from((f.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
+    let mut max_grab = min_grab;
     let mut min_qd = if no_dist {
         0u32
     } else {
@@ -2971,6 +2989,7 @@ fn sort_builtin_camera_opaque_subset_append(
     for &idx in &subset[1..] {
         let k = &keys[idx as usize];
         let q = i32_to_u32_asc(k.queue);
+        let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
         let qd = if no_dist {
             0u32
         } else {
@@ -2984,6 +3003,8 @@ fn sort_builtin_camera_opaque_subset_append(
         let mat = k.state_mat as u32;
         min_q = min_q.min(q);
         max_q = max_q.max(q);
+        min_grab = min_grab.min(grab);
+        max_grab = max_grab.max(grab);
         min_qd = min_qd.min(qd);
         max_qd = max_qd.max(qd);
         min_sh = min_sh.min(k.shader_id);
@@ -3007,13 +3028,14 @@ fn sort_builtin_camera_opaque_subset_append(
     }
 
     let b_q = bits_for_u32_span(max_q - min_q);
+    let b_grab = bits_for_u32_span(max_grab - min_grab);
     let b_qd = bits_for_u32_span(max_qd - min_qd);
     let b_sh = bits_for_u32_span(max_sh - min_sh);
     let b_mat = bits_for_u32_span(max_mat - min_mat);
     let b_mesh = bits_for_u64_span(max_mesh - min_mesh);
     let b_sub = bits_for_u32_span(max_sub - min_sub);
     let b_ed = bits_for_u32_span(max_ed - min_ed);
-    let total_bits = b_q + b_qd + b_sh + b_mat + b_mesh + b_sub + b_ed;
+    let total_bits = b_q + b_grab + b_qd + b_sh + b_mat + b_mesh + b_sub + b_ed;
 
     if total_bits == 0 {
         for &idx in subset.iter() {
@@ -3025,6 +3047,7 @@ fn sort_builtin_camera_opaque_subset_append(
     if total_bits <= 31 {
         let in_b = build_and_radix_sort_key32(subset, scratch, |idx| {
             let k = &keys[idx as usize];
+            let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
             let qd = if no_dist {
                 0u32
             } else {
@@ -3036,6 +3059,7 @@ fn sort_builtin_camera_opaque_subset_append(
                 f32_to_u32_asc(k.distance)
             };
             let mut acc = i32_to_u32_asc(k.queue) - min_q;
+            acc = (acc << b_grab) | (grab - min_grab);
             acc = (acc << b_qd) | (qd - min_qd);
             acc = (acc << b_sh) | (k.shader_id - min_sh);
             acc = (acc << b_mat) | (k.state_mat as u32 - min_mat);
@@ -3051,6 +3075,7 @@ fn sort_builtin_camera_opaque_subset_append(
     if total_bits <= 64 {
         let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
             let k = &keys[idx as usize];
+            let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
             let qd = if no_dist {
                 0u32
             } else {
@@ -3062,6 +3087,7 @@ fn sort_builtin_camera_opaque_subset_append(
                 f32_to_u32_asc(k.distance)
             };
             let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u64;
+            acc = (acc << b_grab) | ((grab - min_grab) as u64);
             acc = (acc << b_qd) | ((qd - min_qd) as u64);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
             acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u64);
@@ -3077,6 +3103,7 @@ fn sort_builtin_camera_opaque_subset_append(
     if total_bits <= 128 {
         let in_b = build_and_radix_sort_key128(subset, scratch, |idx| {
             let k = &keys[idx as usize];
+            let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
             let qd = if no_dist {
                 0u32
             } else {
@@ -3088,6 +3115,7 @@ fn sort_builtin_camera_opaque_subset_append(
                 f32_to_u32_asc(k.distance)
             };
             let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u128;
+            acc = (acc << b_grab) | ((grab - min_grab) as u128);
             acc = (acc << b_qd) | ((qd - min_qd) as u128);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u128);
             acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u128);
@@ -3692,7 +3720,11 @@ impl DrawTable {
                             sorting_layer: e.sorting_layer,
                             sorting_order: e.sorting_order,
                             group_level_count,
-                            _pad0: 0,
+                            sort_flags: if (e.flags & ENTRY_FLAG_HAS_GRAB_PASS) != 0 {
+                                SORT_KEY_FLAG_GRAB_PASS
+                            } else {
+                                0
+                            },
                         });
                     }
                 }
@@ -4900,7 +4932,11 @@ pub unsafe fn cull_and_emit_shadow_split(
                                 sorting_layer: e.sorting_layer,
                                 sorting_order: e.sorting_order,
                                 group_level_count: 0,
-                                _pad0: 0,
+                                sort_flags: if (e.flags & ENTRY_FLAG_HAS_GRAB_PASS) != 0 {
+                                    SORT_KEY_FLAG_GRAB_PASS
+                                } else {
+                                    0
+                                },
                             });
                         }
                     }
@@ -5122,7 +5158,11 @@ pub unsafe fn collect_and_emit_visible(
                                 sorting_layer: e.sorting_layer,
                                 sorting_order: e.sorting_order,
                                 group_level_count: gl_count,
-                                _pad0: 0,
+                                sort_flags: if (e.flags & ENTRY_FLAG_HAS_GRAB_PASS) != 0 {
+                                    SORT_KEY_FLAG_GRAB_PASS
+                                } else {
+                                    0
+                                },
                             });
                         }
                     }
@@ -6768,6 +6808,7 @@ mod tests {
         assert_eq!(offset_of!(NativeSortKey, index), 56);
         assert_eq!(offset_of!(NativeSortKey, distance), 64);
         assert_eq!(offset_of!(NativeSortKey, group_level_count), 84);
+        assert_eq!(offset_of!(NativeSortKey, sort_flags), 86);
 
         assert_eq!(size_of::<NativeShadowEmitParams>(), 56);
         assert_eq!(offset_of!(NativeShadowEmitParams, stamp), 8);
@@ -7162,7 +7203,7 @@ mod tests {
                 sorting_layer: layer,
                 sorting_order: order,
                 group_level_count: 0,
-                _pad0: 0,
+                sort_flags: 0,
             });
         }
         out
@@ -8086,6 +8127,9 @@ mod tests {
                         // Set key_mirrored bit 32 to verify it never shifts the opaque sort bucket.
                         k.state_mat |= 1u64 << 32;
                     }
+                    if i % 5 == 0 {
+                        k.sort_flags = SORT_KEY_FLAG_GRAB_PASS;
+                    }
                 }
                 let mut skewed_exp = skewed.clone();
                 sort_keys_introsort(&mut skewed_exp, &[], crit);
@@ -8125,5 +8169,125 @@ mod tests {
             mirrored.iter().map(|k| k.index).collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn builtin_opaque_grab_pass_sorts_after_non_grab_in_same_queue() {
+        let mut scratch = SortScratch::default();
+        let crit_no_dist = SORT_MODE_BUILTIN_CAMERA | SORT_MODE_BUILTIN_NO_DISTANCE_SORT;
+        for &crit in &[SORT_MODE_BUILTIN_CAMERA, crit_no_dist] {
+            // GrabPass object is closer (z=3), lower shader_id, and earlier sequence than
+            // plain opaque background (z=5), both at queue 2000; plus a queue-2001 non-grab
+            // object that must still draw after queue-2000 GrabPass (measured on Unity 6000.0.71f1).
+            let mut keys = vec![
+                NativeSortKey {
+                    queue: 2000,
+                    distance: 3.0,
+                    shader_id: 1,
+                    state_mat: 1,
+                    mesh: 1,
+                    sequence: 1,
+                    index: 10, // GrabPass q=2000
+                    sort_flags: SORT_KEY_FLAG_GRAB_PASS,
+                    ..Default::default()
+                },
+                NativeSortKey {
+                    queue: 2001,
+                    distance: 4.0,
+                    shader_id: 2,
+                    state_mat: 2,
+                    mesh: 2,
+                    sequence: 2,
+                    index: 20, // Plain opaque q=2001
+                    sort_flags: 0,
+                    ..Default::default()
+                },
+                NativeSortKey {
+                    queue: 2000,
+                    distance: 5.0,
+                    shader_id: 99,
+                    state_mat: 99,
+                    mesh: 99,
+                    sequence: 3,
+                    index: 30, // Plain opaque q=2000
+                    sort_flags: 0,
+                    ..Default::default()
+                },
+            ];
+            let mut expected = keys.clone();
+            sort_keys_introsort(&mut expected, &[], crit);
+            sort_keys_vec_with_scratch(&mut keys, &[], crit, &mut scratch);
+            assert_eq!(
+                keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+                vec![30, 10, 20],
+                "crit={crit:#x}: non-grab q=2000 must precede grab q=2000, which precedes q=2001"
+            );
+            assert_eq!(
+                keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+                expected.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "radix fast path must match introsort comparator"
+            );
+
+            // Large partitions (n = 96 > RADIX_SMALL_THRESHOLD) spanning Key32 (total_bits <= 31),
+            // Key64 (32..=64), and Key128 (65..=128) radix fast paths.
+            for (tier, (mesh_step, shader_step, mat_step, dist_scale)) in [
+                ("key32", (1u64, 1u32, 1u64, 0.0f32)),
+                ("key64", (1u64 << 18, 1u32 << 10, 1u64 << 10, 1.0f32)),
+                ("key128", (1u64 << 42, 1u32 << 20, 1u64 << 20, 13.7f32)),
+            ] {
+                let mut rng = Lcg(0x00ab_cd12_3456_7890 ^ (mesh_step.wrapping_mul(31)));
+                let mut large = Vec::with_capacity(96);
+                for i in 0..96u32 {
+                    let queue = match rng.next_u32() % 3 {
+                        0 => 2000,
+                        1 => 2001,
+                        _ => 2450,
+                    };
+                    let is_grab = (rng.next_u32() & 1) != 0;
+                    // Make grab draws intentionally closer / lower shader_id so any missing
+                    // grab bit in Key32/Key64/Key128 packing immediately mis-orders them.
+                    let dist = if dist_scale == 0.0 {
+                        10.0
+                    } else if is_grab {
+                        1.0 + (rng.next_u32() % 5) as f32 * dist_scale
+                    } else {
+                        500.0 + (rng.next_u32() % 50) as f32 * dist_scale
+                    };
+                    let sh = ((rng.next_u32() % 7) + if is_grab { 1 } else { 8 })
+                        .wrapping_mul(shader_step);
+                    let mat = (((rng.next_u32() % 11) + 1) as u64).wrapping_mul(mat_step);
+                    let mesh = (((rng.next_u32() % 13) + 1) as u64).wrapping_mul(mesh_step);
+                    large.push(NativeSortKey {
+                        queue,
+                        distance: dist,
+                        shader_id: sh,
+                        state_mat: mat,
+                        mesh,
+                        submesh_or_index_start: rng.next_u32() % 3,
+                        sequence: (96 - i) as i64,
+                        index: i as i32,
+                        sort_flags: if is_grab { SORT_KEY_FLAG_GRAB_PASS } else { 0 },
+                        ..Default::default()
+                    });
+                }
+                let mut expected_large = large.clone();
+                sort_keys_introsort(&mut expected_large, &[], crit);
+                sort_keys_vec_with_scratch(&mut large, &[], crit, &mut scratch);
+                assert_eq!(
+                    large.iter().map(|k| k.index).collect::<Vec<_>>(),
+                    expected_large.iter().map(|k| k.index).collect::<Vec<_>>(),
+                    "tier={tier} crit={crit:#x}: radix fast path must match introsort"
+                );
+                // Verify monotonic (queue, grab) ordering across the entire sorted output.
+                for w in large.windows(2) {
+                    let a_key = (w[0].queue, (w[0].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
+                    let b_key = (w[1].queue, (w[1].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
+                    assert!(
+                        a_key <= b_key,
+                        "tier={tier} crit={crit:#x}: out-of-order (queue, grab): {a_key:?} > {b_key:?}"
+                    );
+                }
+            }
+        }
     }
 }
