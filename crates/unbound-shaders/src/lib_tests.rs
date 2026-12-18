@@ -5862,6 +5862,32 @@ float4 frag() : SV_Target { return SAME_VAL + RVS_VAL + PKG_VAL + RCG_VAL; }
         );
     }
 
+    // D. Containment with relative `.` project root and bare filename `program.file` (`parent() == ""`):
+    let rel_includes = Includes {
+        project: PathBuf::from("."),
+        packages: Vec::new(),
+        cg_includes: None,
+    };
+    assert_eq!(
+        join_relative_checked(Path::new(""), "Modules/Sub/Inc.cginc", &rel_includes),
+        None,
+        "empty parent dir from bare filename must not probe process CWD"
+    );
+    assert_eq!(
+        join_relative_checked(Path::new("Assets/Main"), "../../../Outside.cginc", &rel_includes),
+        None,
+        "relative `.` project root must still block `..` escapes"
+    );
+    assert_eq!(
+        join_relative_checked(Path::new("."), "../Outside.cginc", &rel_includes),
+        None,
+        "base `.` with project `.` must still block `..` escapes"
+    );
+    assert_eq!(
+        join_relative_checked(Path::new("Assets/Main"), "../Sub/Inc.cginc", &rel_includes),
+        Some(PathBuf::from("Assets/Sub/Inc.cginc"))
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

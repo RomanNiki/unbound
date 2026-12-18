@@ -489,6 +489,19 @@ pub(crate) fn normalize_contained_relative(name: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
+/// Returns whether `candidate` (already lexically normalized) stays within `norm_root` (also
+/// lexically normalized). When `norm_root` is empty (e.g. `Path::new(".")` after normalization),
+/// `candidate` must be non-empty, relative, and must not start with `..`.
+pub(crate) fn path_within_root(candidate: &Path, norm_root: &Path) -> bool {
+    use std::path::Component;
+    if norm_root.as_os_str().is_empty() {
+        return !candidate.as_os_str().is_empty()
+            && !candidate.is_absolute()
+            && !matches!(candidate.components().next(), Some(Component::ParentDir));
+    }
+    candidate.starts_with(norm_root)
+}
+
 /// Finds an included file: `(including file's directory, name)` → its path and text.
 pub type Resolve<'a> = dyn Fn(Option<&Path>, &str) -> Option<(PathBuf, String)> + 'a;
 

@@ -134,10 +134,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lookup_const(&self, name: &str) -> Option<i64> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.consts.get(name).copied())
+        for scope in self.scopes.iter().rev() {
+            if let Some(&val) = scope.consts.get(name) {
+                return Some(val);
+            }
+            if scope.vars.contains_key(name) {
+                return None;
+            }
+        }
+        None
     }
 
     fn insert_var(&mut self, global: bool, name: &'a str, info: VarInfo<'a>) {
@@ -246,7 +251,24 @@ impl<'a> Lowerer<'a> {
                     let semi = self.find_statement_end(k, end);
                     return (semi + 1).min(end);
                 }
-                _ => {}
+                _ => {
+                    // Qualifier-prefixed inline struct declaration:
+                    // `static struct Foo { ... } a;` or `static struct { ... } arr[4];`
+                    let mut q = k;
+                    while let Some(qw) = self.word_at(q, end) {
+                        if is_type_qualifier(qw) {
+                            q += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if q > k
+                        && self.is_word(q, end, "struct")
+                        && let Some(next) = self.try_walk_struct(q, end, declare_in_global)
+                    {
+                        return next;
+                    }
+                }
             }
         }
 
@@ -352,6 +374,7 @@ impl<'a> Lowerer<'a> {
                             m = b_close + 1;
                             continue;
                         }
+                        self.scan_expr(name_idx + 2, p_close);
                         m = (body + 1).min(close);
                         continue;
                     }
@@ -380,9 +403,9 @@ impl<'a> Lowerer<'a> {
         }
         self.scopes.pop();
 
-        if let Some(name) = struct_name {
-            self.structs.insert(name, members.clone());
-        }
+        let type_key =
+            struct_name.unwrap_or(&self.source[self.toks[k].start..self.toks[close].end]);
+        self.structs.insert(type_key, members.clone());
 
         // Second pass: walk member function bodies with struct members and `this` in scope.
         for (p_open, p_close, b_open, b_close) in member_funcs {
@@ -394,33 +417,31 @@ impl<'a> Lowerer<'a> {
                 for (&n, &v) in &member_consts {
                     scope.consts.insert(n, v);
                 }
-                if let Some(name) = struct_name {
-                    scope.vars.insert(
-                        "this",
-                        VarInfo {
-                            dims: Vec::new(),
-                            type_name: name,
-                        },
-                    );
-                }
+                scope.vars.insert(
+                    "this",
+                    VarInfo {
+                        dims: Vec::new(),
+                        type_name: type_key,
+                    },
+                );
             }
             self.parse_param_list(p_open + 1, p_close);
             self.walk_range(b_open + 1, b_close, false);
             self.scopes.pop();
         }
 
-        // Optional inline variable declarators after `}` before `;` (e.g. `struct S { ... } a[2];`).
+        // Optional inline variable declarators after `}` before `;`
+        // (e.g. `struct S { ... } a[2];` or anonymous `struct { float Length; } a;`).
         let after = close + 1;
         if self.is_punct(after, end, ";") {
             return Some(after + 1);
         }
-        if let Some(name) = struct_name
-            && self
-                .word_at(after, end)
-                .is_some_and(|w| !is_control_keyword(w))
+        if self
+            .word_at(after, end)
+            .is_some_and(|w| !is_control_keyword(w))
         {
             let next =
-                self.parse_declarators(after, end, name, false, |this, var_name, info, _| {
+                self.parse_declarators(after, end, type_key, false, |this, var_name, info, _| {
                     this.insert_var(declare_in_global, var_name, info);
                 });
             return Some(next);
@@ -578,6 +599,7 @@ impl<'a> Lowerer<'a> {
                 return Some(b_close + 1);
             }
             if self.is_punct(cur, end, ";") {
+                self.scan_expr(name_idx + 2, p_close);
                 return Some(cur + 1);
             }
             return None;
@@ -613,7 +635,7 @@ impl<'a> Lowerer<'a> {
                     && !is_control_keyword(name)
                 {
                     let (mut dims, had_unsized_outer, after_dims) =
-                        self.parse_array_dims(name_idx + 1, comma, parsed.type_name);
+                        self.parse_array_dims(name_idx + 1, comma);
                     if had_unsized_outer {
                         dims.clear();
                     }
@@ -704,8 +726,7 @@ impl<'a> Lowerer<'a> {
                 break;
             };
             k += 1;
-            let (mut dims, had_unsized_outer, after_dims) =
-                self.parse_array_dims(k, end, type_name);
+            let (mut dims, had_unsized_outer, after_dims) = self.parse_array_dims(k, end);
             k = after_dims;
 
             // Skip optional `: SEMANTIC` or `: register(...)` or `: packoffset(...)`
@@ -769,12 +790,7 @@ impl<'a> Lowerer<'a> {
     /// Returns `(dims, had_unsized_outer, next_index)`. When `had_unsized_outer` is true, `dims`
     /// holds the explicit inner dimensions (if any) and the caller prepends the inferred outer
     /// length from the initializer.
-    fn parse_array_dims(
-        &mut self,
-        start: usize,
-        end: usize,
-        _type_name: &'a str,
-    ) -> (Vec<usize>, bool, usize) {
+    fn parse_array_dims(&mut self, start: usize, end: usize) -> (Vec<usize>, bool, usize) {
         let mut k = start;
         let mut dims = Vec::new();
         let mut had_unsized_outer = false;
@@ -850,21 +866,31 @@ impl<'a> Lowerer<'a> {
         let inner_product: usize = inner_dims
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+        let width = builtin_component_count(type_name);
+        let is_composite = width > 1
+            || matches!(type_name, "vector" | "matrix")
+            || self.structs.contains_key(type_name);
+
         if inner_dims.is_empty() {
             // 1D array: check whether HLSL flattened scalar literals into vector/matrix elements
             // (e.g. `float2 k[] = { 1, 2, 3, 4 };` -> 2 elements).
-            let width = builtin_component_count(type_name);
             if width > 1
                 && items
                     .iter()
                     .all(|&(s, e)| self.is_plain_scalar_literal(s, e))
             {
-                if items.len() % width == 0 {
-                    return Some(items.len() / width);
-                }
-                return None;
+                return (items.len() % width == 0).then(|| items.len() / width);
             }
-            return Some(items.len());
+            if !is_composite
+                || items
+                    .iter()
+                    .all(|&(s, e)| self.is_whole_element_init(s, e, type_name))
+            {
+                return Some(items.len());
+            }
+            // Conservatively refuse ambiguous flat initializers for composite types rather than
+            // emitting a wrong out-of-bounds `.Length`.
+            return None;
         }
 
         // Multidimensional array (`T m[][N] = { ... }`):
@@ -872,7 +898,6 @@ impl<'a> Lowerer<'a> {
             return Some(items.len());
         }
         if items.iter().all(|&(s, e)| !self.is_punct(s, e, "{")) {
-            let width = builtin_component_count(type_name);
             let elem_count = if width > 1
                 && items
                     .iter()
@@ -882,14 +907,42 @@ impl<'a> Lowerer<'a> {
                     return None;
                 }
                 items.len() / width
-            } else {
+            } else if !is_composite
+                || items
+                    .iter()
+                    .all(|&(s, e)| self.is_whole_element_init(s, e, type_name))
+            {
                 items.len()
+            } else {
+                return None;
             };
             if elem_count % inner_product == 0 && elem_count > 0 {
                 return Some(elem_count / inner_product);
             }
         }
         None
+    }
+
+    /// Returns true when `toks[start..end]` is unambiguously a single whole element initializer
+    /// for `type_name`: `{ ... }`, `type_name(...)`, or `(type_name)...`.
+    fn is_whole_element_init(&self, start: usize, end: usize, type_name: &str) -> bool {
+        if start >= end {
+            return false;
+        }
+        if self.is_punct(start, end, "{") {
+            return matching(self.source, self.toks, start) == Some(end - 1);
+        }
+        if self.is_word(start, end, type_name) && self.is_punct(start + 1, end, "(") {
+            return matching(self.source, self.toks, start + 1) == Some(end - 1);
+        }
+        if self.is_punct(start, end, "(")
+            && start + 3 < end
+            && self.is_word(start + 1, end, type_name)
+            && self.is_punct(start + 2, end, ")")
+        {
+            return true;
+        }
+        false
     }
 
     fn is_plain_scalar_literal(&self, start: usize, end: usize) -> bool {
@@ -900,12 +953,25 @@ impl<'a> Lowerer<'a> {
         if k >= end {
             return false;
         }
-        // Integer or float literal: `1`, `1.0`, `1.0f`, `.5`, `1e-3`
+        // Leading-dot float literal: `.5`, `.5f`, `.5e-3` -> `.`, `5e`, `-`, `3`
         if self.is_punct(k, end, ".") {
-            return k + 2 == end
-                && self
+            if k + 2 == end {
+                return self
                     .word_at(k + 1, end)
                     .is_some_and(is_numeric_literal_word);
+            }
+            if k + 4 == end
+                && self.word_at(k + 1, end).is_some_and(|w| {
+                    is_numeric_literal_word(w) && (w.ends_with('e') || w.ends_with('E'))
+                })
+                && (self.is_punct(k + 2, end, "+") || self.is_punct(k + 2, end, "-"))
+                && self
+                    .word_at(k + 3, end)
+                    .is_some_and(is_numeric_literal_word)
+            {
+                return true;
+            }
+            return false;
         }
         let Some(first) = self.word_at(k, end) else {
             return false;
@@ -1130,8 +1196,10 @@ impl<'a> Lowerer<'a> {
     fn match_angle(&self, open: usize, end: usize) -> Option<usize> {
         let mut depth = 0usize;
         for k in open..end {
-            if self.toks[k].kind == Kind::Punct {
-                match self.tok_text(k) {
+            match self.toks[k].kind {
+                Kind::Word => {}
+                Kind::Text => return None,
+                Kind::Punct => match self.tok_text(k) {
                     "<" => depth += 1,
                     ">" => {
                         depth -= 1;
@@ -1139,9 +1207,9 @@ impl<'a> Lowerer<'a> {
                             return Some(k);
                         }
                     }
-                    ";" | "{" | "}" => return None,
-                    _ => {}
-                }
+                    "," | "+" | "-" | "*" | "/" | "(" | ")" | "::" => {}
+                    _ => return None,
+                },
             }
         }
         None
@@ -1856,5 +1924,74 @@ float4 frag(int mode : TEXCOORD0) : SV_Target {
         // Separate unsized parameter check: never rewrites `m.Length` to inner dimension `3`.
         let unsized_check = "int f(float m[][3]) { return m.Length; }";
         assert_eq!(array_length(unsized_check), unsized_check);
+    }
+
+    #[test]
+    fn review_edge_cases_composite_inferred_anonymous_struct_angles_prototypes_and_const_shadowing()
+    {
+        // 1. Flat vector with `.5e-3` literal infers length 2; ambiguous non-literal flat
+        //    vector or brace-elided struct array conservatively refuses rather than emitting 4.
+        let flat_sci =
+            "static const float2 k[] = { .5e-3, 0.0, 0.0, .5e-3 }; int f() { return k.Length; }";
+        assert_eq!(
+            array_length(flat_sci),
+            "static const float2 k[] = { .5e-3, 0.0, 0.0, .5e-3 }; int f() { return 2; }"
+        );
+        let flat_ambig = "static const float2 k[] = { 1.0 / 2.0, 0.0, 0.0, 1.0 / 2.0 }; int f() { return k.Length; }";
+        assert_eq!(array_length(flat_ambig), flat_ambig);
+
+        let struct_elided = "struct Pair { float a; float b; }; static const Pair k[] = { 1.0, 2.0, 3.0, 4.0 }; int f() { return k.Length; }";
+        assert_eq!(array_length(struct_elided), struct_elided);
+
+        let struct_braced = "struct Pair { float a; float b; }; static const Pair k[] = { {1.0, 2.0}, {3.0, 4.0} }; int f() { return k.Length; }";
+        assert!(array_length(struct_braced).contains("return 2;"));
+
+        // 2. Anonymous struct and qualifier-prefixed struct inline declarators shadow globals
+        //    and resolve member/array lengths.
+        let anon = r#"
+static const float a[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+static struct { float w[4]; } g_s;
+static struct { float x; } g_arr[3];
+float f() {
+    struct { float Length; } a;
+    a.Length = 1.0;
+    return a.Length + g_s.w.Length + g_arr.Length;
+}
+"#;
+        let anon_out = array_length(anon);
+        assert!(anon_out.contains("a.Length = 1.0;"), "{anon_out}");
+        assert!(anon_out.contains("return a.Length + 4 + 3;"), "{anon_out}");
+
+        // 3. `< ... >` in boolean comparison is NOT misparsed as a template variable declaration.
+        let cmp = r#"
+static const float arr[5] = { 1, 2, 3, 4, 5 };
+void f(int a, int c, int d) {
+    a < arr.Length && c > d;
+}
+"#;
+        assert!(array_length(cmp).contains("a < 5 && c > d;"));
+
+        // 4. Function forward declarations scan their parameter lists for `.Length`.
+        let proto = r#"
+static const float kOffsets[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+void helper(float x[kOffsets.Length]);
+float f() { return kOffsets.Length; }
+"#;
+        let proto_out = array_length(proto);
+        assert!(
+            proto_out.contains("void helper(float x[8]);"),
+            "{proto_out}"
+        );
+
+        // 5. Inner non-const variable shadows outer `const int N = 4;`.
+        let const_shadow = r#"
+static const int N = 4;
+int f() {
+    int N = 2;
+    float arr[N];
+    return arr.Length;
+}
+"#;
+        assert_eq!(array_length(const_shadow), const_shadow);
     }
 }

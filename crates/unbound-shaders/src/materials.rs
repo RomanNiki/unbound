@@ -921,7 +921,7 @@ fn is_builtin_rp_cginclude_without_sprite_color(inc: &str) -> bool {
 
 fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     use crate::preprocess::{
-        is_absolute_include_path, lexical_normalize, normalize_contained_relative,
+        is_absolute_include_path, lexical_normalize, normalize_contained_relative, path_within_root,
     };
     let rel = inc.replace('\\', "/");
     if rel.is_empty() || is_absolute_include_path(&rel) {
@@ -934,7 +934,7 @@ fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Op
         let candidate = lexical_normalize(&norm_dir.join(&rel));
         let enclosing = roots.iter().find_map(|root| {
             let norm_root = lexical_normalize(root);
-            if norm_dir.starts_with(&norm_root) {
+            if norm_dir == norm_root || path_within_root(&norm_dir, &norm_root) {
                 return Some(
                     norm_root
                         .parent()
@@ -944,7 +944,8 @@ fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Op
             }
             None
         });
-        if enclosing.is_none_or(|bound| candidate.starts_with(&bound)) && candidate.is_file() {
+        if enclosing.is_none_or(|bound| path_within_root(&candidate, &bound)) && candidate.is_file()
+        {
             return Some(candidate);
         }
     }

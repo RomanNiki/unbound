@@ -3383,8 +3383,8 @@ fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
 /// the resolved path inside whichever known root (`includes.project`, a package root, or
 /// `includes.cg_includes`) encloses `base`.
 fn join_relative_checked(base: &Path, name: &str, includes: &Includes) -> Option<PathBuf> {
-    use preprocess::{is_absolute_include_path, lexical_normalize};
-    if name.is_empty() || is_absolute_include_path(name) {
+    use preprocess::{is_absolute_include_path, lexical_normalize, path_within_root};
+    if base.as_os_str().is_empty() || name.is_empty() || is_absolute_include_path(name) {
         return None;
     }
     let norm_base = lexical_normalize(base);
@@ -3396,7 +3396,7 @@ fn join_relative_checked(base: &Path, name: &str, includes: &Includes) -> Option
     let mut enclosing: Option<PathBuf> = None;
     if !includes.project.as_os_str().is_empty() {
         let norm_project = lexical_normalize(&includes.project);
-        if norm_base.starts_with(&norm_project) {
+        if norm_base == norm_project || path_within_root(&norm_base, &norm_project) {
             enclosing = Some(norm_project);
         }
     }
@@ -3406,7 +3406,7 @@ fn join_relative_checked(base: &Path, name: &str, includes: &Includes) -> Option
                 continue;
             }
             let norm_root = lexical_normalize(pkg_root);
-            if norm_base.starts_with(&norm_root) {
+            if norm_base == norm_root || path_within_root(&norm_base, &norm_root) {
                 enclosing = Some(norm_root);
                 break;
             }
@@ -3417,12 +3417,12 @@ fn join_relative_checked(base: &Path, name: &str, includes: &Includes) -> Option
         && !cg.as_os_str().is_empty()
     {
         let norm_cg = lexical_normalize(cg);
-        if norm_base.starts_with(&norm_cg) {
+        if norm_base == norm_cg || path_within_root(&norm_base, &norm_cg) {
             enclosing = Some(norm_cg);
         }
     }
     if let Some(enclosing_root) = enclosing
-        && !candidate.starts_with(&enclosing_root)
+        && !path_within_root(&candidate, &enclosing_root)
     {
         return None;
     }
