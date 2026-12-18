@@ -671,24 +671,32 @@ namespace UnityEngine.Tilemaps
         void RefreshRequested(RefreshRequests requests, int changedCount, SortedSet<Vector3Int> changed)
         {
             var order = requests.Order;
+            if (changedCount <= CellByCellRefreshLimit) order.Sort(CellOrder.Instance);
+            RefreshPositions(order, changedCount, changed, includePreview: true);
+        }
+
+        /// <summary>Refreshes <paramref name="order"/> cell by cell when <paramref name="changedCount"/>
+        /// is at most <see cref="CellByCellRefreshLimit"/>, otherwise runs every cell's GetTileData
+        /// before applying StartUp and animation data.</summary>
+        void RefreshPositions(List<Vector3Int> order, int changedCount, SortedSet<Vector3Int> changed, bool includePreview)
+        {
             if (changedCount <= CellByCellRefreshLimit)
             {
-                order.Sort(CellOrder.Instance);
                 foreach (var position in order)
                 {
-                    RefreshPreviewCell(position);
-                    if (RefreshCell(position)) changed.Add(position);
+                    if (includePreview) RefreshPreviewCell(position);
+                    if (RefreshCell(position) && changed != null) changed.Add(position);
                 }
                 return;
             }
             var asked = new List<(Vector3Int Position, TileBase Tile, TileData Data)>(order.Count);
             foreach (var position in order)
             {
-                RefreshPreviewCell(position);
+                if (includePreview) RefreshPreviewCell(position);
                 if (AskData(position, out var data)) asked.Add((position, CellAt(position).Tile, data));
             }
             foreach (var (position, tile, data) in asked)
-                if (CellAt(position)?.Tile == tile && ApplyCell(position, data)) changed.Add(position);
+                if (CellAt(position)?.Tile == tile && ApplyCell(position, data) && changed != null) changed.Add(position);
         }
 
         /// <summary>Lets a changed cell's old tile, then its new tile, ask for refreshes; a tile that
@@ -1443,12 +1451,23 @@ namespace UnityEngine.Tilemaps
         /// <summary>False for tilemaps loaded or copied with tiles, until their first frame.</summary>
         internal bool m_StartedUp = true;
 
-        /// <summary>The first frame of a loaded tilemap: its cells' objects are instantiated and
-        /// their tiles' StartUp runs (before the frame's Start messages, measured).</summary>
+        /// <summary>The first frame of a loaded tilemap (before the frame's Start messages,
+        /// measured). In the Editor, loaded tilemaps validate and refresh their tiles from the
+        /// tile assets (running GetTileData, prefab instantiation, StartUp, and animation data so
+        /// tiles that vary between Edit and Play mode update on load); in a standalone player,
+        /// serialized cell data is kept as-is and only prefab instantiation and StartUp run.</summary>
         internal void StartUpTiles()
         {
             if (m_StartedUp) return;
             m_StartedUp = true;
+            if (m_Cells.Count == 0) return;
+            if (Application.isEditor)
+            {
+                // m_Cells is already ordered by CellOrder.Instance.
+                var positions = new List<Vector3Int>(m_Cells.Keys);
+                RefreshPositions(positions, positions.Count, changed: null, includePreview: false);
+                return;
+            }
             var itilemap = Itilemap;
             foreach (var pair in new List<KeyValuePair<Vector3Int, Cell>>(m_Cells))
             {

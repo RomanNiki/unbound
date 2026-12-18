@@ -616,5 +616,199 @@ namespace UnityEngine.Tests
             // The cell keeps the data the destroyed tile gave.
             Assert.Equal(Color.blue, map.GetEditorPreviewColor(Vector3Int.zero));
         }
+
+        /// <summary>An authoring tile that shows a preview sprite in Edit mode and clears its
+        /// sprite to null while playing, logging GetTileData and StartUp calls.</summary>
+        public class PlayHiddenTile : TileBase
+        {
+            public Sprite previewSprite;
+            public Color lockedColor = Color.white;
+            public TileFlags flags = TileFlags.None;
+            public readonly List<string> log = new List<string>();
+
+            public override void GetTileData(Vector3Int position, ITilemap tilemap, ref TileData tileData)
+            {
+                log.Add($"Data {position.x},{position.y}");
+                tileData.sprite = !Application.isPlaying ? previewSprite : null;
+                tileData.color = lockedColor;
+                tileData.flags = flags;
+            }
+
+            public override bool StartUp(Vector3Int position, ITilemap tilemap, GameObject go)
+            {
+                log.Add($"StartUp {position.x},{position.y}");
+                return true;
+            }
+        }
+
+        Sprite MakeSprite(string name)
+        {
+            var tex = new Texture2D(4, 4);
+            m_Made.Add(tex);
+            var sprite = Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f));
+            sprite.name = name;
+            m_Made.Add(sprite);
+            return sprite;
+        }
+
+        [Fact]
+        public void LoadedTilemapInEditorModeRefreshesTileDataAndClearsEditPreviewSpriteInPlayMode()
+        {
+            var preview = MakeSprite("EditPreview");
+            var authoringTile = Tile<PlayHiddenTile>("Authoring");
+            authoringTile.previewSprite = preview;
+            authoringTile.flags = TileFlags.None;
+
+            var lockedTile = Tile<PlayHiddenTile>("Locked");
+            lockedTile.previewSprite = preview;
+            lockedTile.lockedColor = Color.cyan;
+            lockedTile.flags = TileFlags.LockColor;
+
+            // Author the tilemap while not playing so both cells hold the edit-time preview sprite
+            // and per-cell colors (as serialized in a scene asset).
+            bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                Unbound.Runtime.EditorSession.IsPlaying = false;
+
+                var template = NewTilemap();
+                var p0 = new Vector3Int(0, 0, 0);
+                var p1 = new Vector3Int(1, 0, 0);
+                template.SetTile(p0, authoringTile);
+                template.SetColor(p0, Color.green);
+                template.SetTile(p1, lockedTile);
+                Assert.Same(preview, template.GetSprite(p0));
+                Assert.Same(preview, template.GetSprite(p1));
+
+                // Clone simulates a freshly loaded tilemap (m_StartedUp == false) entering Play mode.
+                Unbound.Runtime.EditorSession.IsPlaying = true;
+                var loadedGo = Object.Instantiate(template.gameObject);
+                m_Made.Add(loadedGo);
+                var loaded = loadedGo.GetComponent<Tilemap>();
+                Assert.False(loaded.m_StartedUp);
+                Assert.Same(preview, loaded.GetSprite(p0));
+
+                authoringTile.log.Clear();
+                lockedTile.log.Clear();
+                int renderBefore = loaded.m_RenderVersion;
+                int shapeBefore = loaded.m_ShapeVersion;
+
+                loaded.StartUpTiles();
+
+                Assert.True(loaded.m_StartedUp);
+                Assert.Null(loaded.GetSprite(p0));
+                Assert.Null(loaded.GetSprite(p1));
+                Assert.Equal(Color.green, loaded.GetColor(p0));
+                Assert.Equal(Color.cyan, loaded.GetColor(p1));
+                Assert.True(loaded.m_RenderVersion > renderBefore);
+                Assert.True(loaded.m_ShapeVersion > shapeBefore);
+                Assert.Equal(new[] { "Data 0,0", "StartUp 0,0" }, authoringTile.log);
+                Assert.Equal(new[] { "Data 1,0", "StartUp 1,0" }, lockedTile.log);
+
+                // Calling StartUpTiles a second time is a no-op.
+                authoringTile.log.Clear();
+                lockedTile.log.Clear();
+                loaded.StartUpTiles();
+                Assert.Empty(authoringTile.log);
+                Assert.Empty(lockedTile.log);
+            }
+            finally
+            {
+                Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
+        public void LoadedTilemapInStandalonePlayerKeepsSerializedSpriteWithoutGetTileData()
+        {
+            var preview = MakeSprite("EditPreview");
+            var authoringTile = Tile<PlayHiddenTile>("Authoring");
+            authoringTile.previewSprite = preview;
+
+            bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                Unbound.Runtime.EditorSession.IsPlaying = false;
+
+                var template = NewTilemap();
+                var p0 = new Vector3Int(0, 0, 0);
+                template.SetTile(p0, authoringTile);
+                Assert.Same(preview, template.GetSprite(p0));
+
+                // In a standalone player (!Application.isEditor), loaded tilemaps keep serialized
+                // sprite data and only run StartUp until RefreshAllTiles is explicitly called.
+                ProjectInfo.IsAndroidPlayer = true;
+                var loadedGo = Object.Instantiate(template.gameObject);
+                m_Made.Add(loadedGo);
+                var loaded = loadedGo.GetComponent<Tilemap>();
+                authoringTile.log.Clear();
+
+                loaded.StartUpTiles();
+
+                Assert.Same(preview, loaded.GetSprite(p0));
+                Assert.Equal(new[] { "StartUp 0,0" }, authoringTile.log);
+
+                // Explicit RefreshAllTiles clears the sprite as in a built player.
+                authoringTile.log.Clear();
+                loaded.RefreshAllTiles();
+                Assert.Null(loaded.GetSprite(p0));
+                Assert.Equal(new[] { "Data 0,0", "StartUp 0,0" }, authoringTile.log);
+            }
+            finally
+            {
+                Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
+        public void LoadedLargeTilemapInEditorModeRunsAllGetTileDataBeforeStartUpInCellOrder()
+        {
+            var tile = Tile<CallLogTile>("Bulk");
+            bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                Unbound.Runtime.EditorSession.IsPlaying = false;
+
+                var template = NewTilemap();
+                // Insert > 4 cells out of CellOrder to verify deterministic z, y, x sorting and
+                // two-phase (all GetTileData then all StartUp) refresh.
+                var positions = new[]
+                {
+                    new Vector3Int(2, 1, 0),
+                    new Vector3Int(0, 0, 0),
+                    new Vector3Int(1, 0, 0),
+                    new Vector3Int(0, 1, 0),
+                    new Vector3Int(1, 1, 0),
+                };
+                foreach (var pos in positions) template.SetTile(pos, tile);
+
+                Unbound.Runtime.EditorSession.IsPlaying = true;
+                var loadedGo = Object.Instantiate(template.gameObject);
+                m_Made.Add(loadedGo);
+                var loaded = loadedGo.GetComponent<Tilemap>();
+                tile.log.Clear();
+
+                loaded.StartUpTiles();
+
+                Assert.Equal(new[]
+                {
+                    "Bulk.Data 0,0", "Bulk.Data 1,0", "Bulk.Data 0,1", "Bulk.Data 1,1", "Bulk.Data 2,1",
+                    "Bulk.StartUp 0,0", "Bulk.StartUp 1,0", "Bulk.StartUp 0,1", "Bulk.StartUp 1,1", "Bulk.StartUp 2,1",
+                }, tile.log);
+            }
+            finally
+            {
+                Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
     }
 }
