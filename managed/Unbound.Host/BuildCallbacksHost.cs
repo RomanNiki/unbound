@@ -858,8 +858,8 @@ public static class BuildCallbacksHost
                 {
                     meta.IdentityName = Path.GetFileNameWithoutExtension(fileName);
                 }
-                response.AssemblyMetadata[fileName] = meta;
 
+                var dllTypes = new List<(string FileName, string ClrFullName, string Namespace, string SimpleName, string? BaseClrFullName, bool IsAbstract, bool IsInterface, bool IsNested, bool IsGenericDef, bool FromPlugin)>();
                 foreach (var handle in reader.TypeDefinitions)
                 {
                     var td = reader.GetTypeDefinition(handle);
@@ -873,8 +873,12 @@ public static class BuildCallbacksHost
                     bool isNested = !td.GetDeclaringType().IsNil;
                     bool isGenericDef = HasAnyGenericParameters(reader, handle);
                     string ns = reader.GetString(td.Namespace);
-                    parsedTypes.Add((fileName, clrFullName, ns, simpleName, baseClr, isAbstract, isInterface, isNested, isGenericDef, fromPlugin));
+                    dllTypes.Add((fileName, clrFullName, ns, simpleName, baseClr, isAbstract, isInterface, isNested, isGenericDef, fromPlugin));
                 }
+                // Commit assembly metadata & parsed types only after the entire DLL scanned cleanly
+                // so any partial read error leaves the assembly absent and triggers runtime fallback.
+                parsedTypes.AddRange(dllTypes);
+                response.AssemblyMetadata[fileName] = meta;
             }
             catch
             {
@@ -923,6 +927,7 @@ public static class BuildCallbacksHost
 
         // Pass 2: collect all static parameterless non-generic methods carrying
         // [RuntimeInitializeOnLoadMethod] (or any subclass of it).
+        bool pass2Clean = true;
         foreach (string dllPath in dllFiles)
         {
             string fileName = Path.GetFileName(dllPath);
@@ -981,11 +986,15 @@ public static class BuildCallbacksHost
             }
             catch
             {
-                // Skip unreadable DLLs; runtime falls back cleanly if needed.
+                // Any unreadable non-reference DLL invalidates the pre-baked runtime-init manifest
+                // so the runtime falls back cleanly to a full dynamic scan.
+                pass2Clean = false;
             }
         }
 
-        response.HasBootMetadata = true;
+        if (!pass2Clean)
+            response.RuntimeInitMethods.Clear();
+        response.HasBootMetadata = pass2Clean;
     }
 
     static bool HasAnyGenericParameters(MetadataReader reader, TypeDefinitionHandle handle)
@@ -1077,10 +1086,7 @@ public static class BuildCallbacksHost
         if (ctor.Kind == HandleKind.MemberReference)
         {
             var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
-            if (parent.Kind == HandleKind.TypeReference)
-                return GetClrFullTypeRefName(reader, (TypeReferenceHandle)parent);
-            if (parent.Kind == HandleKind.TypeDefinition)
-                return GetClrFullTypeName(reader, (TypeDefinitionHandle)parent);
+            return ResolveClrBaseTypeName(reader, parent);
         }
         else if (ctor.Kind == HandleKind.MethodDefinition)
         {

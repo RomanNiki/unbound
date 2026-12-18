@@ -785,23 +785,18 @@ public static unsafe class AndroidEntry
             Native.Initialize(&api);
 
             var swTotal = System.Diagnostics.Stopwatch.StartNew();
-            AndroidBootConfig cfg;
-            if (configPtr != IntPtr.Zero && configLen >= 4)
+            if (configPtr == IntPtr.Zero || configLen < 4)
             {
-                var span = new ReadOnlySpan<byte>((byte*)configPtr, configLen);
-                if (span[0] == (byte)'U' && span[1] == (byte)'B' && span[2] == (byte)'C' && span[3] == (byte)'1')
-                {
-                    cfg = ParseBootConfigBinary(span);
-                }
-                else
-                {
-                    cfg = ParseBootConfig(Encoding.UTF8.GetString(span));
-                }
+                LogError("Unbound.AndroidHost: missing UBC1 binary boot config buffer");
+                return 1;
             }
-            else
+            var span = new ReadOnlySpan<byte>((byte*)configPtr, configLen);
+            if (span[0] != (byte)'U' || span[1] != (byte)'B' || span[2] != (byte)'C' || span[3] != (byte)'1')
             {
-                cfg = new AndroidBootConfig();
+                LogError("Unbound.AndroidHost: expected UBC1 binary boot config magic");
+                return 1;
             }
+            AndroidBootConfig cfg = ParseBootConfigBinary(span);
             long msParse = swTotal.ElapsedMilliseconds;
 
             ProjectInfo.IsAndroidPlayer = true;
@@ -912,10 +907,15 @@ public static unsafe class AndroidEntry
 
             GameDomain.SetExecutionOrders(executionOrders);
 
-            string facadeDir = Directory.Exists(cfg.FacadeDir) ? cfg.FacadeDir : cfg.ManagedDir;
+            string? facadeDir = !string.IsNullOrEmpty(cfg.FacadeDir) && Directory.Exists(cfg.FacadeDir)
+                ? cfg.FacadeDir
+                : null;
             Unbound.MonoTypeNames.FacadeDir = facadeDir;
             if (cfg.FacadeNames.Count > 0)
+            {
                 GameDomain.ConfigureAndroidFacadeLoader(cfg.FacadeNames, ReadFacadeDllBytes);
+                Unbound.MonoTypeNames.ConfigureAndroidFacadeLoader(cfg.FacadeNames, ReadFacadeDllBytes);
+            }
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
             long msDomain = swTotal.ElapsedMilliseconds;
@@ -1399,9 +1399,12 @@ public static unsafe class AndroidEntry
 
     static void EnsureLazyBclResolverInstalled()
     {
-        if (s_LazyBclHooked) return;
-        s_LazyBclHooked = true;
-        System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += ResolveLazyBclAssembly;
+        lock (s_LazyBclLock)
+        {
+            if (s_LazyBclHooked) return;
+            s_LazyBclHooked = true;
+            System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += ResolveLazyBclAssembly;
+        }
     }
 
     static System.Reflection.Assembly? ResolveLazyBclAssembly(
@@ -1773,216 +1776,6 @@ public static unsafe class AndroidEntry
             ScreenWidth = r.ReadI32(),
             ScreenHeight = r.ReadI32(),
         };
-    }
-
-    static AndroidBootConfig ParseBootConfig(string json)
-    {
-        var cfg = new AndroidBootConfig();
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
-        static string Str(JsonElement e, string prop, string fallback = "") =>
-            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? fallback) : fallback;
-        static string? OptStr(JsonElement e, string prop) =>
-            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-        static int Int(JsonElement e, string prop, int fallback) =>
-            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) ? n : fallback;
-        static float Flt(JsonElement e, string prop, float fallback) =>
-            e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f) ? f : fallback;
-        static bool Bool(JsonElement e, string prop, bool fallback = false) =>
-            e.TryGetProperty(prop, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False) ? v.GetBoolean() : fallback;
-
-        cfg.DataDir = Str(root, "dataDir");
-        cfg.ManagedDir = Str(root, "managedDir");
-        cfg.FacadeDir = Str(root, "facadeDir");
-        cfg.ProductName = Str(root, "productName", cfg.ProductName);
-        cfg.CompanyName = Str(root, "companyName", cfg.CompanyName);
-        cfg.PackageName = Str(root, "packageName", cfg.PackageName);
-        cfg.VersionName = Str(root, "versionName", cfg.VersionName);
-        cfg.UnityVersion = Str(root, "unityVersion", cfg.UnityVersion);
-        cfg.GraphicsDevice = Str(root, "graphicsDevice", cfg.GraphicsDevice);
-        cfg.GraphicsDeviceName = Str(root, "graphicsDeviceName");
-        cfg.GraphicsDeviceVendor = Str(root, "graphicsDeviceVendor");
-        cfg.GraphicsDeviceVersion = Str(root, "graphicsDeviceVersion");
-        cfg.GraphicsDeviceVendorId = Int(root, "graphicsDeviceVendorId", 0);
-        cfg.GraphicsDeviceId = Int(root, "graphicsDeviceId", 0);
-        cfg.GraphicsDeviceMemoryMb = Int(root, "graphicsDeviceMemoryMb", 0);
-        cfg.OperatingSystem = Str(root, "operatingSystem");
-        cfg.DeviceModel = Str(root, "deviceModel");
-        cfg.FirstScene = Str(root, "firstScene");
-        cfg.ScreenWidth = Int(root, "screenWidth", cfg.ScreenWidth);
-        cfg.ScreenHeight = Int(root, "screenHeight", cfg.ScreenHeight);
-        cfg.FixedDeltaTime = Flt(root, "fixedDeltaTime", cfg.FixedDeltaTime);
-        cfg.MaximumDeltaTime = Flt(root, "maximumDeltaTime", cfg.MaximumDeltaTime);
-        cfg.TimeScale = Flt(root, "timeScale", cfg.TimeScale);
-        cfg.ColorSpace = Int(root, "colorSpace", 0);
-        cfg.TransparencySortMode = Int(root, "transparencySortMode", 0);
-
-        if (root.TryGetProperty("transparencySortAxis", out var axis) && axis.ValueKind == JsonValueKind.Array)
-        {
-            var vals = new List<float>(3);
-            foreach (var v in axis.EnumerateArray())
-                if (v.ValueKind == JsonValueKind.Number && v.TryGetSingle(out float f)) vals.Add(f);
-            if (vals.Count == 3) cfg.TransparencySortAxis = vals.ToArray();
-        }
-        if (root.TryGetProperty("tierUseHdr", out var tierHdr) && tierHdr.ValueKind == JsonValueKind.Array)
-        {
-            var vals = new List<bool>(3);
-            foreach (var v in tierHdr.EnumerateArray())
-                if (v.ValueKind is JsonValueKind.True or JsonValueKind.False) vals.Add(v.GetBoolean());
-            if (vals.Count == 3) cfg.TierUseHdr = vals.ToArray();
-        }
-        if (root.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var v in tags.EnumerateArray())
-                if (v.ValueKind == JsonValueKind.String) cfg.Tags.Add(v.GetString() ?? "");
-        }
-        if (root.TryGetProperty("layers", out var layers) && layers.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var v in layers.EnumerateArray())
-                if (v.ValueKind == JsonValueKind.String) cfg.Layers.Add(v.GetString() ?? "");
-        }
-        if (root.TryGetProperty("sortingLayers", out var slayers) && slayers.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var s in slayers.EnumerateArray())
-            {
-                cfg.SortingLayers.Add(new AndroidSortingLayerEntry
-                {
-                    Name = Str(s, "name"),
-                    Id = Int(s, "id", 0),
-                    Locked = Bool(s, "locked"),
-                });
-            }
-        }
-        if (root.TryGetProperty("buildScenes", out var scenes) && scenes.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var s in scenes.EnumerateArray())
-            {
-                cfg.BuildScenes.Add(new AndroidSceneEntry
-                {
-                    Path = Str(s, "path"),
-                    PackPath = Str(s, "packPath"),
-                });
-            }
-        }
-        if (root.TryGetProperty("assemblies", out var asms) && asms.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var a in asms.EnumerateArray())
-            {
-                var entry = new AndroidAssemblyEntry
-                {
-                    Name = Str(a, "name"),
-                    Dll = Str(a, "dll"),
-                    PluginGuid = OptStr(a, "pluginGuid"),
-                };
-                if (a.TryGetProperty("scripts", out var scripts) && scripts.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var sc in scripts.EnumerateArray())
-                    {
-                        entry.Scripts.Add(new AndroidScriptEntry
-                        {
-                            FileName = Str(sc, "fileName"),
-                            ClassName = OptStr(sc, "className"),
-                            Guid = Str(sc, "guid"),
-                            Namespace = OptStr(sc, "namespace"),
-                            ExecutionOrder = Int(sc, "executionOrder", 0),
-                        });
-                    }
-                }
-                cfg.Assemblies.Add(entry);
-            }
-        }
-        if (root.TryGetProperty("preloadedAssets", out var preloaded) && preloaded.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var p in preloaded.EnumerateArray())
-            {
-                string guid = Str(p, "guid");
-                long fileId = p.TryGetProperty("fileId", out var fid) && fid.ValueKind == JsonValueKind.Number && fid.TryGetInt64(out long idVal) ? idVal : 0;
-                if (!string.IsNullOrEmpty(guid) && fileId != 0)
-                {
-                    cfg.PreloadedAssets.Add(new AndroidPreloadedAssetEntry
-                    {
-                        Guid = guid,
-                        FileId = fileId,
-                    });
-                }
-            }
-        }
-        if (root.TryGetProperty("builtins", out var builtins) && builtins.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var tableProp in builtins.EnumerateObject())
-            {
-                if (tableProp.Value.ValueKind != JsonValueKind.Object) continue;
-                var table = new Dictionary<long, AndroidBuiltinEntry>();
-                foreach (var itemProp in tableProp.Value.EnumerateObject())
-                {
-                    if (itemProp.Value.ValueKind != JsonValueKind.Object) continue;
-                    if (!long.TryParse(itemProp.Name, out var fid)) continue;
-                    table[fid] = new AndroidBuiltinEntry
-                    {
-                        Class = Int(itemProp.Value, "class", 0),
-                        Name = Str(itemProp.Value, "name"),
-                        Path = Str(itemProp.Value, "path"),
-                    };
-                }
-                cfg.Builtins[tableProp.Name] = table;
-            }
-        }
-        if (root.TryGetProperty("features", out var features) && features.ValueKind == JsonValueKind.Array)
-        {
-            cfg.HasFeatures = true;
-            foreach (var v in features.EnumerateArray())
-                if (v.ValueKind == JsonValueKind.String) cfg.Features.Add(v.GetString() ?? "");
-        }
-        if (root.TryGetProperty("inputAxes", out var inputAxes) && inputAxes.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var a in inputAxes.EnumerateArray())
-            {
-                if (a.ValueKind != JsonValueKind.Object) continue;
-                string name = Str(a, "name");
-                if (string.IsNullOrEmpty(name)) continue;
-                cfg.InputAxes.Add(new AndroidInputAxisEntry
-                {
-                    Name = name,
-                    Negative = Str(a, "negative"),
-                    Positive = Str(a, "positive"),
-                    AltNegative = Str(a, "altNegative"),
-                    AltPositive = Str(a, "altPositive"),
-                    Gravity = Flt(a, "gravity", 0f),
-                    Dead = Flt(a, "dead", 0f),
-                    Sensitivity = Flt(a, "sensitivity", 0f),
-                    Snap = Bool(a, "snap"),
-                    Invert = Bool(a, "invert"),
-                    Type = Int(a, "type", 0),
-                    Axis = Int(a, "axis", 0),
-                    JoyNum = Int(a, "joyNum", 0),
-                });
-            }
-        }
-        if (root.TryGetProperty("shaderGuids", out var shaderGuids) && shaderGuids.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var prop in shaderGuids.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == JsonValueKind.String)
-                {
-                    string sn = prop.Value.GetString() ?? "";
-                    if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(sn))
-                        cfg.ShaderGuids[prop.Name] = sn;
-                }
-            }
-        }
-        if (root.TryGetProperty("shaderHeaders", out var shaderHeaders) && shaderHeaders.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var prop in shaderHeaders.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == JsonValueKind.String)
-                {
-                    string hdr = prop.Value.GetString() ?? "";
-                    if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(hdr))
-                        cfg.ShaderHeaders[prop.Name] = hdr;
-                }
-            }
-        }
-        return cfg;
     }
 
     static void ApplyShaderHeaderState(Shader shader, string name)

@@ -853,18 +853,16 @@ namespace Unbound.Runtime
             if (s_Generation > 1) Unbound.Runtime.Playables.PlayableGraphData.ForgetAll();
             if (s_FacadeContext == null)
             {
-                s_FacadeContext = new FacadeLoadContext(facadeDir);
-                if (s_AndroidApkFacadeLoader != null)
-                    s_FacadeContext.SetAndroidApkFacadeLoader(s_AndroidApkFacadeNames, s_AndroidApkFacadeLoader);
+                s_FacadeContext = new FacadeLoadContext(facadeDir, s_AndroidApkFacadeNames, s_AndroidApkFacadeLoader);
                 if (!ProjectInfo.IsAndroidPlayer)
                     LoadModuleFacades(facadeDir);
             }
             else
             {
-                if (!string.IsNullOrEmpty(facadeDir))
-                    s_FacadeContext.SetFacadeDir(facadeDir);
                 if (s_AndroidApkFacadeLoader != null)
                     s_FacadeContext.SetAndroidApkFacadeLoader(s_AndroidApkFacadeNames, s_AndroidApkFacadeLoader);
+                if (!string.IsNullOrEmpty(facadeDir))
+                    s_FacadeContext.SetFacadeDir(facadeDir);
             }
             s_Context = null;
             long msFacades = swLoad?.ElapsedMilliseconds ?? 0;
@@ -1687,7 +1685,8 @@ namespace Unbound.Runtime
                 try
                 {
                     var direct = pending.Assembly.GetType(fullName, throwOnError: false, ignoreCase: false);
-                    if (direct != null && !direct.IsNested && !direct.IsGenericTypeDefinition)
+                    if (direct != null && !direct.IsNested && !direct.IsGenericTypeDefinition
+                        && (pending.Namespace != null || IsScriptClass(direct)))
                     {
                         s_ScriptsByGuid[guid] = direct;
                         if (string.Equals(pending.FileName, direct.Name, StringComparison.Ordinal))
@@ -2141,8 +2140,13 @@ namespace Unbound.Runtime
             /// gets Mono's full one, which is what it was compiled against.</summary>
             static readonly HashSet<string> s_MonoOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "System.Web" };
 
-            internal FacadeLoadContext(string facadeDir) : base("Unbound.Facades", isCollectible: false)
+            internal FacadeLoadContext(
+                string facadeDir,
+                IReadOnlyList<string> apkFacadeNames = null,
+                Func<string, byte[]> apkFacadeLoader = null) : base("Unbound.Facades", isCollectible: false)
             {
+                if (apkFacadeLoader != null)
+                    SetAndroidApkFacadeLoader(apkFacadeNames, apkFacadeLoader);
                 SetFacadeDir(facadeDir);
                 Resolving += ResolveFrameworkAssembly;
             }
@@ -2150,7 +2154,7 @@ namespace Unbound.Runtime
             internal void SetFacadeDir(string facadeDir)
             {
                 m_FacadeDir = facadeDir;
-                if (m_ApkFacadeLoader != null && m_FacadeNames != null)
+                if (m_ApkFacadeLoader != null)
                     return;
                 if (!string.IsNullOrEmpty(facadeDir) && Directory.Exists(facadeDir))
                 {
@@ -2168,15 +2172,22 @@ namespace Unbound.Runtime
             internal void SetAndroidApkFacadeLoader(IReadOnlyList<string> facadeNames, Func<string, byte[]> loader)
             {
                 m_ApkFacadeLoader = loader;
-                if (facadeNames != null && facadeNames.Count > 0)
+                if (loader != null)
                 {
-                    var names = new HashSet<string>(facadeNames.Count, StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < facadeNames.Count; i++)
+                    var names = new HashSet<string>(facadeNames?.Count ?? 0, StringComparer.OrdinalIgnoreCase);
+                    if (facadeNames != null)
                     {
-                        var n = facadeNames[i];
-                        if (!string.IsNullOrEmpty(n)) names.Add(n);
+                        for (int i = 0; i < facadeNames.Count; i++)
+                        {
+                            var n = facadeNames[i];
+                            if (!string.IsNullOrEmpty(n)) names.Add(n);
+                        }
                     }
                     m_FacadeNames = names;
+                }
+                else
+                {
+                    m_FacadeNames = null;
                 }
             }
 
@@ -2215,16 +2226,19 @@ namespace Unbound.Runtime
                 if (EditorHooks.Current.EditorAssembly is { } editorAsm && name == editorAsm.GetName().Name) return editorAsm;
                 if (GeneratedAssemblies.TryGetValue(name, out var generate))
                     return LoadGeneratedAssembly(name, generate);
-                if (m_ApkFacadeLoader != null && (m_FacadeNames == null || m_FacadeNames.Contains(name)))
+                if (m_ApkFacadeLoader != null)
                 {
-                    var apkBytes = m_ApkFacadeLoader(name);
-                    if (apkBytes != null && apkBytes.Length > 0)
+                    if (m_FacadeNames != null && m_FacadeNames.Contains(name))
                     {
-                        using var ms = new MemoryStream(apkBytes, writable: false);
-                        return LoadFromStream(ms);
+                        var apkBytes = m_ApkFacadeLoader(name);
+                        if (apkBytes != null && apkBytes.Length > 0)
+                        {
+                            using var ms = new MemoryStream(apkBytes, writable: false);
+                            return LoadFromStream(ms);
+                        }
                     }
                 }
-                if (m_FacadeDir != null)
+                else if (m_FacadeDir != null && (m_FacadeNames == null || m_FacadeNames.Contains(name)))
                 {
                     var facade = Path.Combine(m_FacadeDir, name + ".dll");
                     if (File.Exists(facade)) return LoadFromFile(this, facade, pdbPath: null, pdbPreResolved: true, out _);

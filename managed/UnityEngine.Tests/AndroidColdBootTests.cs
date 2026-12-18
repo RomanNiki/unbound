@@ -1,13 +1,22 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
+using System.Runtime.Loader;
 using System.Text;
+using Unbound;
 using Unbound.Runtime;
 using UnityEngine;
 using Xunit;
 
+internal sealed class ColdBootAmbiguousScript { }
+
 namespace UnityEngine.Tests
 {
+    internal sealed class ColdBootAmbiguousScript : MonoBehaviour { }
     internal sealed class CustomRuntimeInitAttribute : RuntimeInitializeOnLoadMethodAttribute
     {
         public CustomRuntimeInitAttribute(RuntimeInitializeLoadType loadType) : base(loadType) { }
@@ -209,6 +218,164 @@ namespace UnityEngine.Tests
             var h2 = Md4.Hash(longInput);
             Assert.Equal(h1, h2);
             Assert.Equal(16, h1.Length);
+        }
+
+        static byte[] BuildSyntheticFacadeDll(string facadeAssemblyName, Type forwardedType)
+        {
+            var md = new MetadataBuilder();
+            md.AddModule(
+                0,
+                md.GetOrAddString(facadeAssemblyName + ".dll"),
+                md.GetOrAddGuid(Guid.NewGuid()),
+                default,
+                default);
+            md.AddAssembly(
+                md.GetOrAddString(facadeAssemblyName),
+                new Version(0, 0, 0, 0),
+                default,
+                default,
+                0,
+                AssemblyHashAlgorithm.Sha1);
+
+            var targetAsmName = forwardedType.Assembly.GetName();
+            var targetAsmRef = md.AddAssemblyReference(
+                md.GetOrAddString(targetAsmName.Name!),
+                targetAsmName.Version ?? new Version(0, 0, 0, 0),
+                default,
+                default,
+                0,
+                default);
+
+            md.AddExportedType(
+                TypeAttributes.Public | (TypeAttributes)0x00200000, // TypeForwarder
+                md.GetOrAddString(forwardedType.Namespace ?? ""),
+                md.GetOrAddString(forwardedType.Name),
+                targetAsmRef,
+                0);
+
+            var peBuilder = new ManagedPEBuilder(
+                PEHeaderBuilder.CreateLibraryHeader(),
+                new MetadataRootBuilder(md),
+                new BlobBuilder());
+            var peBlob = new BlobBuilder();
+            peBuilder.Serialize(peBlob);
+            return peBlob.ToArray();
+        }
+
+        [Fact]
+        public void FacadeLoadContext_ApkLoader_LoadsDeclaredFacadeAndDoesNotDuplicateBclFromDisk()
+        {
+            const string facadeName = "UnityEngine.TestApkFacadeModule";
+            byte[] facadeBytes = BuildSyntheticFacadeDll(facadeName, typeof(Rigidbody));
+
+            // Create a directory with a copy of System.Runtime.dll to simulate the dangerous
+            // fallback case where facadeDir erroneously points at managed/.
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-facade-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string bclSource = typeof(Uri).Assembly.Location;
+                string bclName = typeof(Uri).Assembly.GetName().Name!;
+                File.Copy(bclSource, Path.Combine(tempDir, bclName + ".dll"));
+
+                int apkReads = 0;
+                var ctx = new GameDomain.FacadeLoadContext(
+                    tempDir,
+                    new[] { facadeName },
+                    name =>
+                    {
+                        apkReads++;
+                        return string.Equals(name, facadeName, StringComparison.OrdinalIgnoreCase)
+                            ? facadeBytes
+                            : null;
+                    });
+
+                Assert.True(ctx.Handles(facadeName));
+                Assert.False(ctx.Handles(bclName));
+
+                // Loading the declared facade reads from the APK byte loader into FacadeLoadContext.
+                var loadedFacade = ctx.LoadFromAssemblyName(new AssemblyName(facadeName));
+                Assert.Equal(facadeName, loadedFacade.GetName().Name);
+                Assert.Same(ctx, AssemblyLoadContext.GetLoadContext(loadedFacade));
+                Assert.Equal(1, apkReads);
+
+                // Resolving a BCL assembly present in tempDir MUST delegate to AssemblyLoadContext.Default
+                // rather than loading a duplicate copy into FacadeLoadContext.
+                var resolvedBcl = ctx.LoadFromAssemblyName(new AssemblyName(bclName));
+                Assert.Same(typeof(Uri).Assembly, resolvedBcl);
+                Assert.Same(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(resolvedBcl));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void MonoTypeNames_ApkFacadeLoader_MapsForwardedEngineTypeWithoutDiskFacades()
+        {
+            const string facadeName = "UnityEngine.TestApkPhysicsModule";
+            byte[] facadeBytes = BuildSyntheticFacadeDll(facadeName, typeof(Rigidbody));
+
+            var prevDir = MonoTypeNames.FacadeDir;
+            try
+            {
+                MonoTypeNames.FacadeDir = null;
+                MonoTypeNames.Reset();
+                MonoTypeNames.ConfigureAndroidFacadeLoader(
+                    new[] { facadeName },
+                    name => string.Equals(name, facadeName, StringComparison.OrdinalIgnoreCase)
+                        ? facadeBytes
+                        : null);
+
+                string aqn = MonoTypeNames.get_AssemblyQualifiedName(typeof(Rigidbody));
+                Assert.Contains(facadeName, aqn);
+            }
+            finally
+            {
+                MonoTypeNames.FacadeDir = prevDir;
+                MonoTypeNames.Reset();
+            }
+        }
+
+        [Fact]
+        public void GameDomain_LazySourceScript_NullNamespacePrefersNamespacedMonoBehaviourOverGlobalNonScript()
+        {
+            var probeAsm = typeof(ColdBootAmbiguousScript).Assembly;
+            var registerLazy = typeof(GameDomain).GetMethod(
+                "RegisterLazyScripts",
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+            const string guid = "aaaa1111bbbb2222cccc3333dddd4444";
+
+            var flags = BindingFlags.Static | BindingFlags.NonPublic;
+            var scriptsByGuid = (Dictionary<string, Type>)typeof(GameDomain).GetField("s_ScriptsByGuid", flags)!.GetValue(null)!;
+            var guidByScript = (Dictionary<Type, string>)typeof(GameDomain).GetField("s_GuidByScript", flags)!.GetValue(null)!;
+            var pendingSrcByGuid = typeof(GameDomain).GetField("s_PendingSourceScriptsByGuid", flags)!.GetValue(null)!;
+            var pendingSrcAsms = typeof(GameDomain).GetField("s_PendingSourceAssemblies", flags)!.GetValue(null)!;
+
+            var savedSrc = new Dictionary<string, Type>(scriptsByGuid, StringComparer.OrdinalIgnoreCase);
+            var savedGuid = new Dictionary<Type, string>(guidByScript);
+
+            try
+            {
+                var srcInfo = new GameAssembly { Name = probeAsm.GetName().Name };
+                // Namespace == null ("unknown"): must NOT resolve to global non-MonoBehaviour
+                // ::ColdBootAmbiguousScript when UnityEngine.Tests.ColdBootAmbiguousScript exists.
+                srcInfo.Scripts.Add((nameof(ColdBootAmbiguousScript), guid, null, nameof(ColdBootAmbiguousScript)));
+                registerLazy.Invoke(null, new object[] { probeAsm, srcInfo });
+
+                var resolved = GameDomain.ResolveScript(guid, 11500000);
+                Assert.Equal(typeof(ColdBootAmbiguousScript), resolved);
+            }
+            finally
+            {
+                scriptsByGuid.Clear();
+                foreach (var kv in savedSrc) scriptsByGuid[kv.Key] = kv.Value;
+                guidByScript.Clear();
+                foreach (var kv in savedGuid) guidByScript[kv.Key] = kv.Value;
+                pendingSrcByGuid.GetType().GetMethod("Clear")!.Invoke(pendingSrcByGuid, null);
+                pendingSrcAsms.GetType().GetMethod("Clear")!.Invoke(pendingSrcAsms, null);
+            }
         }
     }
 }

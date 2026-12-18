@@ -44,11 +44,35 @@ namespace Unbound
         /// directory, set before game code runs.</summary>
         internal static string FrameworkDir => Runtime.GameDomain.FrameworkDir;
         internal static string FacadeDir;
+        static IReadOnlyList<string> s_ApkFacadeNames;
+        static Func<string, byte[]> s_ApkFacadeLoader;
+
+        /// <summary>Configures lazy APK-backed reading for Unity module facade forwarders on Android
+        /// when facade DLLs are kept inside the APK rather than extracted to disk.</summary>
+        internal static void ConfigureAndroidFacadeLoader(IReadOnlyList<string> facadeNames, Func<string, byte[]> loader)
+        {
+            lock (s_Lock)
+            {
+                s_ApkFacadeNames = facadeNames;
+                s_ApkFacadeLoader = loader;
+                s_Modules = null;
+                s_HasFacades = false;
+            }
+        }
 
         /// <summary>Forgets the maps (tests that point the directories elsewhere).</summary>
         internal static void Reset()
         {
-            lock (s_Lock) { s_ClassLibrary = null; s_Modules = null; s_HasFacades = false; s_MonoAssemblies.Clear(); s_ReferencedAssemblies.Clear(); }
+            lock (s_Lock)
+            {
+                s_ClassLibrary = null;
+                s_Modules = null;
+                s_HasFacades = false;
+                s_ApkFacadeNames = null;
+                s_ApkFacadeLoader = null;
+                s_MonoAssemblies.Clear();
+                s_ReferencedAssemblies.Clear();
+            }
         }
 
         /// <summary>Registers an assembly's static ECMA-335 references for standalone NativeAOT
@@ -359,6 +383,20 @@ namespace Unbound
                             hasFacades = true;
                         }
                 }
+                else if (s_ApkFacadeLoader != null && s_ApkFacadeNames != null && s_ApkFacadeNames.Count > 0)
+                {
+                    foreach (var facadeName in s_ApkFacadeNames.OrderBy(n => n, StringComparer.Ordinal))
+                    {
+                        if (string.IsNullOrEmpty(facadeName) || facadeName is "UnityEngine" or "UnityEditor")
+                            continue;
+                        var bytes = s_ApkFacadeLoader(facadeName);
+                        if (bytes == null || bytes.Length == 0)
+                            continue;
+                        using var ms = new MemoryStream(bytes, writable: false);
+                        AddForwardersFromStream(ms, map);
+                        hasFacades = true;
+                    }
+                }
                 s_HasFacades = hasFacades;
                 return s_Modules = map;
             }
@@ -369,6 +407,15 @@ namespace Unbound
             try
             {
                 using var stream = File.OpenRead(file);
+                AddForwardersFromStream(stream, map);
+            }
+            catch (IOException) { }
+        }
+
+        static void AddForwardersFromStream(Stream stream, Dictionary<string, string> map)
+        {
+            try
+            {
                 using var pe = new PEReader(stream);
                 if (!pe.HasMetadata) return;
                 var md = pe.GetMetadataReader();

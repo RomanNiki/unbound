@@ -577,6 +577,10 @@ mod app_loop {
             manifest.native_plugins.len(),
         ));
 
+        if !manifest.managed_assemblies.is_empty() {
+            crate::managed_host::configure_android_process_env(&app);
+        }
+
         let prefetched_managed = (!manifest.managed_assemblies.is_empty())
             .then(|| crate::managed_host::spawn_managed_preboot(app.clone(), manifest.clone()));
         let prefetched_audio = (!manifest.managed_assemblies.is_empty())

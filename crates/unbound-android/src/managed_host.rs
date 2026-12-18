@@ -2750,13 +2750,13 @@ pub unsafe extern "C" fn unbound_android_ensure_managed_dll(
     if name.is_null() || name_len <= 0 {
         return 0;
     }
-    let key =
+    let key_lower =
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name, name_len as usize) })
-            .trim_end_matches(".dll")
             .to_ascii_lowercase();
+    let key = key_lower.trim_end_matches(".dll");
     let (data_dir, rel) = {
         let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rel) = reg.managed_by_lower.get(&key).cloned() else {
+        let Some(rel) = reg.managed_by_lower.get(key).cloned() else {
             return 0;
         };
         (reg.data_dir.clone(), rel)
@@ -2807,13 +2807,13 @@ pub unsafe extern "C" fn unbound_android_read_facade_dll(
     if name.is_null() || name_len <= 0 {
         return 0;
     }
-    let key =
+    let key_lower =
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name, name_len as usize) })
-            .trim_end_matches(".dll")
             .to_ascii_lowercase();
+    let key = key_lower.trim_end_matches(".dll");
     let (data_dir, rel) = {
         let reg = lazy_dlls().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rel) = reg.facades_by_lower.get(&key).cloned() else {
+        let Some(rel) = reg.facades_by_lower.get(key).cloned() else {
             return 0;
         };
         (reg.data_dir.clone(), rel)
@@ -3564,11 +3564,11 @@ mod android_coreclr {
         Ok(data_dir)
     }
 
-    fn preboot_managed_host(
-        app: &AndroidApp,
-        manifest: &AndroidPackManifest,
-    ) -> Result<AndroidManagedPreboot> {
-        prepare_thread();
+    /// Configures process-wide environment variables (`SSL_CERT_DIR`, `DOTNET_*`, `MONO_DEBUG`,
+    /// `TMPDIR`) synchronously on `android_main` BEFORE any background preboot/audio/shader
+    /// threads or `winit`/`wgpu` drivers are spawned so `libc::setenv` never races with concurrent
+    /// `getenv` calls.
+    pub fn configure_android_process_env(app: &AndroidApp) {
         configure_android_tls_certs();
         unsafe {
             libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
@@ -3576,15 +3576,6 @@ mod android_coreclr {
             // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
             libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
         }
-
-        // Start APK payload extraction while preloading native shared libraries (`libcoreclr.so`,
-        // `libunbound_physx.so`, OpenSSL).
-        let extract_handle = {
-            let app_clone = app.clone();
-            let manifest_clone = manifest.clone();
-            std::thread::spawn(move || extract_apk_payload(&app_clone, &manifest_clone))
-        };
-
         let native_dir = detect_native_lib_dir()
             .map(|p| {
                 let _ = NATIVE_LIB_DIR.set(p.clone());
@@ -3601,6 +3592,51 @@ mod android_coreclr {
         if !is_coreclr {
             configure_mono_explicit_null_checks();
         }
+        let base_dir = app
+            .internal_data_path()
+            .unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
+        let cache_dir = base_dir.join("unbound").join("cache");
+        let _ = fs::create_dir_all(&cache_dir);
+        if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
+            unsafe {
+                libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
+            }
+        }
+    }
+
+    fn preboot_managed_host(
+        app: &AndroidApp,
+        manifest: &AndroidPackManifest,
+    ) -> Result<AndroidManagedPreboot> {
+        prepare_thread();
+
+        // Start APK payload extraction while preloading native shared libraries (`libcoreclr.so`,
+        // `libunbound_physx.so`, OpenSSL).
+        let extract_handle = {
+            let app_clone = app.clone();
+            let manifest_clone = manifest.clone();
+            std::thread::spawn(move || extract_apk_payload(&app_clone, &manifest_clone))
+        };
+
+        let native_dir = NATIVE_LIB_DIR
+            .get()
+            .cloned()
+            .or_else(|| {
+                let detected = detect_native_lib_dir();
+                if let Some(ref p) = detected {
+                    let _ = NATIVE_LIB_DIR.set(p.clone());
+                }
+                detected
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let has_extracted_coreclr =
+            !native_dir.is_empty() && Path::new(&native_dir).join("libcoreclr.so").is_file();
+        let is_coreclr = if has_extracted_coreclr {
+            Path::new(&native_dir).join("libclrjit.so").is_file()
+        } else {
+            cfg!(target_pointer_width = "64")
+        };
         preload_android_openssl(&native_dir);
         preload_android_physx(&native_dir);
         let native_search = if native_dir.is_empty() {
@@ -3641,11 +3677,6 @@ mod android_coreclr {
 
         let cache_dir = data_dir.join("cache");
         let _ = fs::create_dir_all(&cache_dir);
-        if let Ok(c_tmp) = CString::new(cache_dir.to_string_lossy().as_bytes()) {
-            unsafe {
-                libc::setenv(c"TMPDIR".as_ptr(), c_tmp.as_ptr(), 0);
-            }
-        }
 
         let corelib = managed_dir.join("System.Private.CoreLib.dll");
         if !corelib.is_file() {
@@ -3931,9 +3962,9 @@ mod android_coreclr {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use android_coreclr::spawn_managed_preboot;
-#[cfg(target_os = "android")]
 pub use android_coreclr::{AndroidManagedHost, AndroidManagedPreboot};
+#[cfg(target_os = "android")]
+pub(crate) use android_coreclr::{configure_android_process_env, spawn_managed_preboot};
 
 #[cfg(test)]
 mod tests {
