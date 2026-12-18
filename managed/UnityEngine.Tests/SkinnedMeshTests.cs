@@ -533,5 +533,128 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(s.root); Object.DestroyImmediate(s.mesh);
             }
         }
+
+        [Fact]
+        public void SharedMeshSetUVsAndColorsPropagateToCachedSkinnedOutput()
+        {
+            var s = OneBoneSkin();
+            try
+            {
+                // Initial skin creates m_Skinned before runtime SetUVs(3, ...) runs.
+                NextSkinningFrame();
+                var first = s.renderer.DrawGeometry(out _);
+                Assert.NotNull(first);
+                var uv3Before = new System.Collections.Generic.List<Vector3>();
+                first.GetUVs(3, uv3Before);
+                Assert.Empty(uv3Before);
+
+                // Runtime script writes UV3 (e.g. rest-pose normals) and vertex colors onto sharedMesh.
+                var restNormals = new[] { Vector3.up, Vector3.right, Vector3.forward };
+                s.mesh.SetUVs(3, restNormals);
+                var colors = new[] { Color.red, Color.green, Color.blue };
+                s.mesh.colors = colors;
+
+                // Next pass with unchanged bone pose must still propagate UV3 and colors into m_Skinned.
+                NextSkinningFrame();
+                var updated = s.renderer.DrawGeometry(out _);
+                var uv3After = new System.Collections.Generic.List<Vector3>();
+                updated.GetUVs(3, uv3After);
+                Assert.Equal(3, uv3After.Count);
+                Assert.Equal(Vector3.up, uv3After[0]);
+                Assert.Equal(Vector3.right, uv3After[1]);
+                Assert.Equal(Vector3.forward, uv3After[2]);
+                Assert.Equal(3, updated.colors.Length);
+                Assert.Equal((Color32)Color.green, updated.colors32[1]);
+
+                // Changed pose on the same frame as static UV3 + dimension change (Vector3 -> Vector4)
+                // exercises CommitNativeSkinResult and verifies m_Skinned's cached m_Layout updates.
+                s.bone.localPosition = new Vector3(2f, 0f, 0f);
+                var uv3Vec4 = new[]
+                {
+                    new Vector4(1f, 2f, 3f, 4f),
+                    new Vector4(5f, 6f, 7f, 8f),
+                    new Vector4(9f, 10f, 11f, 12f),
+                };
+                s.mesh.SetUVs(3, uv3Vec4);
+                NextSkinningFrame();
+                var afterPoseAndDim = s.renderer.DrawGeometry(out _);
+                var uv3Vec4Out = new System.Collections.Generic.List<Vector4>();
+                afterPoseAndDim.GetUVs(3, uv3Vec4Out);
+                Assert.Equal(uv3Vec4, uv3Vec4Out);
+                var attrsAfterDim = afterPoseAndDim.GetVertexAttributes();
+                Assert.Contains(attrsAfterDim, d =>
+                    d.attribute == UnityEngine.Rendering.VertexAttribute.TexCoord3 &&
+                    d.dimension == 4 &&
+                    d.stream == 1);
+
+                // SetVertexBufferParams + SetVertexBufferData with Float32 Color format (and skinning
+                // streams so IsSkinned remains true and DrawGeometry returns m_Skinned) must update
+                // both the color values and the Color/TexCoord3 attribute descriptors in m_Skinned.
+                var customLayout = new[]
+                {
+                    new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.Position, UnityEngine.Rendering.VertexAttributeFormat.Float32, 3, stream: 0),
+                    new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.Color, UnityEngine.Rendering.VertexAttributeFormat.Float32, 4, stream: 0),
+                    new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.TexCoord3, UnityEngine.Rendering.VertexAttributeFormat.Float32, 2, stream: 0),
+                    new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.BlendWeight, UnityEngine.Rendering.VertexAttributeFormat.Float32, 4, stream: 1),
+                    new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.BlendIndices, UnityEngine.Rendering.VertexAttributeFormat.UInt32, 4, stream: 1),
+                };
+                s.mesh.SetVertexBufferParams(3, customLayout);
+                var rawStream0 = new float[3 * 9];
+                for (int i = 0; i < 3; i++)
+                {
+                    int o = i * 9;
+                    rawStream0[o + 0] = i; rawStream0[o + 1] = 0f; rawStream0[o + 2] = 0f;
+                    rawStream0[o + 3] = 0.25f; rawStream0[o + 4] = 0.5f; rawStream0[o + 5] = 0.75f; rawStream0[o + 6] = 1f;
+                    rawStream0[o + 7] = 0.1f * (i + 1); rawStream0[o + 8] = 0.2f * (i + 1);
+                }
+                s.mesh.SetVertexBufferData(rawStream0, 0, 0, rawStream0.Length, stream: 0);
+                var rawStream1 = new uint[3 * 8];
+                uint oneBits = System.BitConverter.SingleToUInt32Bits(1f);
+                for (int i = 0; i < 3; i++)
+                {
+                    rawStream1[i * 8 + 0] = oneBits; // weight0 = 1.0, boneIndex0 = 0
+                }
+                s.mesh.SetVertexBufferData(rawStream1, 0, 0, rawStream1.Length, stream: 1);
+                NextSkinningFrame();
+                var afterRaw = s.renderer.DrawGeometry(out _);
+                Assert.NotSame(s.mesh, afterRaw);
+                var attrsAfterRaw = afterRaw.GetVertexAttributes();
+                Assert.Contains(attrsAfterRaw, d =>
+                    d.attribute == UnityEngine.Rendering.VertexAttribute.Color &&
+                    d.format == UnityEngine.Rendering.VertexAttributeFormat.Float32 &&
+                    d.dimension == 4 &&
+                    d.stream == 1);
+                Assert.Contains(attrsAfterRaw, d =>
+                    d.attribute == UnityEngine.Rendering.VertexAttribute.TexCoord3 &&
+                    d.dimension == 2 &&
+                    d.stream == 1);
+                var uv3Vec2Out = new System.Collections.Generic.List<Vector2>();
+                afterRaw.GetUVs(3, uv3Vec2Out);
+                Assert.Equal(3, uv3Vec2Out.Count);
+                Assert.Equal(0.2f, uv3Vec2Out[1].x, 4);
+                Assert.Equal(0.4f, uv3Vec2Out[1].y, 4);
+
+                // Mesh.Clear(false) must clear static attributes and drop them from m_Skinned's layout
+                // even on the vertCount == 0 path (force Deform via vertexBufferTarget/GetVertexBuffer).
+                using (var _vb = s.renderer.GetVertexBuffer())
+                {
+                    s.mesh.Clear(false);
+                    NextSkinningFrame();
+                    var afterClear = s.renderer.DrawGeometry(out _);
+                    Assert.NotSame(s.mesh, afterClear);
+                    var uv3AfterClear = new System.Collections.Generic.List<Vector4>();
+                    afterClear.GetUVs(3, uv3AfterClear);
+                    Assert.Empty(uv3AfterClear);
+                    Assert.Empty(afterClear.colors);
+                    Assert.DoesNotContain(afterClear.GetVertexAttributes(), d =>
+                        d.attribute == UnityEngine.Rendering.VertexAttribute.Color ||
+                        d.attribute == UnityEngine.Rendering.VertexAttribute.TexCoord3);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(s.root); Object.DestroyImmediate(s.mesh);
+            }
+        }
     }
 }

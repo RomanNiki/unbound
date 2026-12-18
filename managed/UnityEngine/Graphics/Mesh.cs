@@ -110,6 +110,72 @@ namespace UnityEngine
                 m_Vertices, m_Normals, m_Tangents, out _);
         }
 
+        /// <summary>Copies non-deformed vertex attributes (colors and UV0..UV7, plus any packed
+        /// formats for them) from <paramref name="source"/> into this deformed skin mesh and
+        /// forces a full GPU vertex upload on the next <see cref="Sync"/>.</summary>
+        internal void SyncStaticAttributesFrom(Mesh source)
+        {
+            source.EnsureModelLoaded();
+            m_Colors = CopyOf(source.m_Colors, m_Colors, reuse: true);
+            for (int i = 0; i < 8; i++)
+            {
+                m_UVs[i] = CopyOf(source.m_UVs[i], m_UVs[i], reuse: true);
+                m_UVDimensions[i] = source.m_UVDimensions[i];
+            }
+            Array.Copy(source.m_UVMetrics, m_UVMetrics, m_UVMetrics.Length);
+            CopyStaticPackedChannelsFrom(source);
+            SyncStaticLayoutFrom(source);
+            m_StaticAttributesVersion++;
+            m_ContentVersion++;
+            m_Dirty = true;
+            m_DeformedOnlyDirty = false;
+            m_GraphicsBuffersDirty = true;
+            m_GraphicsVerticesDirty = true;
+        }
+
+        void SyncStaticLayoutFrom(Mesh source)
+        {
+            if (m_Layout == null && source.m_Layout == null) return;
+            Span<VertexAttributeDescriptor> own = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int ownCount = FillLayout(own);
+            Span<VertexAttributeDescriptor> src = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int srcCount = source.FillLayout(src);
+            Span<VertexAttributeDescriptor> merged = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int mergedCount = 0;
+            for (var attr = VertexAttribute.Position; attr <= VertexAttribute.BlendIndices; attr++)
+            {
+                bool isStatic = attr >= VertexAttribute.Color && attr <= VertexAttribute.TexCoord7;
+                if (isStatic)
+                {
+                    for (int i = 0; i < srcCount; i++)
+                        if (src[i].attribute == attr) { merged[mergedCount++] = src[i]; break; }
+                }
+                else
+                {
+                    for (int i = 0; i < ownCount; i++)
+                        if (own[i].attribute == attr) { merged[mergedCount++] = own[i]; break; }
+                }
+            }
+            m_Layout = mergedCount > 0 ? merged.Slice(0, mergedCount).ToArray() : null;
+        }
+
+        void CopyStaticPackedChannelsFrom(Mesh source)
+        {
+            const int firstStatic = (int)VertexAttribute.Color;
+            const int lastStatic = (int)VertexAttribute.TexCoord7;
+            if (source.m_PackedChannels == null)
+            {
+                if (m_PackedChannels != null)
+                {
+                    for (int i = firstStatic; i <= lastStatic; i++)
+                        m_PackedChannels[i] = null;
+                }
+                return;
+            }
+            for (int i = firstStatic; i <= lastStatic; i++)
+                CopyPackedChannelFrom(source, (VertexAttribute)i);
+        }
+
         internal void MarkIndicesDirtyForFullUpload()
         {
             m_ContentVersion++;
@@ -129,6 +195,10 @@ namespace UnityEngine
         /// <summary>Changes whenever submesh indices or topology change, including in-place writes
         /// into reused index arrays.</summary>
         internal int m_IndicesVersion;
+        /// <summary>Changes whenever non-deformed vertex attributes (colors, UV0..UV7, or raw
+        /// vertex buffer params/data) change so <see cref="SkinnedMeshRenderer"/> propagates
+        /// runtime <c>sharedMesh.SetUVs</c> / <c>colors</c> updates into its deformed mesh.</summary>
+        internal int m_StaticAttributesVersion;
         /// <summary>Changes whenever vertex data, bone weights, or blend shapes change so cached
         /// deformed meshes (e.g. SkinnedMeshRenderer) know when the source mesh was edited.</summary>
         internal int m_DeformVersion;
@@ -231,6 +301,7 @@ namespace UnityEngine
             m_Colors = CopyOf(source.m_Colors, m_Colors, reuseArrays);
             m_PositionsVersion++;
             m_IndicesVersion++;
+            m_StaticAttributesVersion++;
             for (int i = 0; i < 8; i++)
             {
                 m_UVs[i] = CopyOf(source.m_UVs[i], m_UVs[i], reuseArrays);
@@ -833,6 +904,7 @@ namespace UnityEngine
                 m_Colors = null;
                 InvalidatePackedChannel(VertexAttribute.Color);
                 m_PositionsVersion++;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return;
             }
@@ -842,6 +914,7 @@ namespace UnityEngine
                 m_Colors = null;
                 InvalidatePackedChannel(VertexAttribute.Color);
                 m_PositionsVersion++;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return;
             }
@@ -850,6 +923,7 @@ namespace UnityEngine
             m_Colors = dst;
             KeepFloatColors(value);
             m_PositionsVersion++;
+            m_StaticAttributesVersion++;
             Changed(indices: false);
         }
 
@@ -874,6 +948,7 @@ namespace UnityEngine
                 InvalidatePackedChannel(VertexAttribute.Color);
                 SetColorFormat(VertexAttributeFormat.UNorm8);
                 m_PositionsVersion++;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return;
             }
@@ -884,6 +959,7 @@ namespace UnityEngine
                 InvalidatePackedChannel(VertexAttribute.Color);
                 SetColorFormat(VertexAttributeFormat.UNorm8);
                 m_PositionsVersion++;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return;
             }
@@ -893,6 +969,7 @@ namespace UnityEngine
             InvalidatePackedChannel(VertexAttribute.Color);
             SetColorFormat(VertexAttributeFormat.UNorm8);
             m_PositionsVersion++;
+            m_StaticAttributesVersion++;
             Changed(indices: false);
         }
 
@@ -1044,6 +1121,7 @@ namespace UnityEngine
                 InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
                 m_UVs[channel] = null;
                 m_UVDimensions[channel] = 0;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return false;
             }
@@ -1069,6 +1147,7 @@ namespace UnityEngine
             InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
             m_UVs[channel] = dst;
             m_UVDimensions[channel] = dimension;
+            m_StaticAttributesVersion++;
             return true;
         }
 
@@ -1114,6 +1193,7 @@ namespace UnityEngine
                 InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
                 m_UVs[channel] = null;
                 m_UVDimensions[channel] = 0;
+                m_StaticAttributesVersion++;
                 Changed(indices: false);
                 return;
             }
@@ -1125,6 +1205,7 @@ namespace UnityEngine
             InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
             m_UVs[channel] = values;
             m_UVDimensions[channel] = dimension;
+            m_StaticAttributesVersion++;
             Changed(indices: false);
         }
 
@@ -1590,6 +1671,7 @@ namespace UnityEngine
             if (!keepVertexLayout) m_Layout = null;
             m_PositionsVersion++;
             m_IndicesVersion++;
+            m_StaticAttributesVersion++;
             // The mesh's bounds stay (matches the Unity 6000.0.71f1 Editor, tests/projects/meshreadable
             // `write.*.Clear`, readable or not; tests/projects/scenesave mesh-bounds clear, Clear(false)).
             Changed();
@@ -2036,6 +2118,7 @@ namespace UnityEngine
             m_UVs[0] = uvs;
             m_UVDimensions[0] = 2;
             m_Colors = colors;
+            m_StaticAttributesVersion++;
             subMeshCount = Math.Max(1, submeshes.Count);
             for (int i = 0; i < submeshes.Count; i++) SetTriangles(submeshes[i], i);
             UpdateBounds();
@@ -2456,6 +2539,7 @@ namespace UnityEngine
                     EnsureTexCoord1Layout();
                     m_UVs[1] = oldCount == 0 ? Array.Empty<Vector4>() : new Vector4[oldCount];
                     m_UVDimensions[1] = 2;
+                    m_StaticAttributesVersion++;
                     Changed(vertices: true, indices: false);
                     return true;
                 }
@@ -2635,6 +2719,7 @@ namespace UnityEngine
 
                 m_UVs[1] = uv2Out.ToArray();
                 m_UVDimensions[1] = 2;
+                m_StaticAttributesVersion++;
                 Changed(vertices: true, indices: topologyChanged);
                 return true;
             }

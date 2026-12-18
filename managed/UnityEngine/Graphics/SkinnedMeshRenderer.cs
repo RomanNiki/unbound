@@ -408,6 +408,7 @@ namespace UnityEngine
             internal int DeformVersion;
             internal int BindposeVersion;
             internal int IndicesVersion;
+            internal int StaticAttributesVersion;
             internal int OutputPositionsVersion;
             internal bool Rooted;
             internal bool IsSkinned;
@@ -1055,6 +1056,12 @@ namespace UnityEngine
                     m_Skinned.MarkIndicesDirtyForFullUpload();
                     m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
                 }
+                if (m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion)
+                {
+                    m_Skinned.SyncStaticAttributesFrom(mesh);
+                    m_Skinned.SetSkinOutputLayout();
+                    m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
+                }
                 // A renderer whose GPU skin buffer was handed out (GetVertexBuffer / EffectSkin) may
                 // have had its GPU buffer modified by a compute shader; refresh the GPU vertex stream
                 // on each skinning pass even when the CPU pose did not change (tests/projects/renderapi
@@ -1079,13 +1086,17 @@ namespace UnityEngine
             bool layoutChanged = prevHasNormals != hasNormals || prevHasTangents != hasTangents;
             if (!m_SkinCache.Valid || m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
                 m_Skinned.ShareDrawIndices(mesh);
+            bool staticChanged = !m_SkinCache.Valid || m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion;
+            if (staticChanged)
+                m_Skinned.SyncStaticAttributesFrom(mesh);
             m_Skinned.AdoptNativeDeformedGeometry(outputId, vertexCount, hasNormals, hasTangents, bounds);
-            if (layoutChanged) m_Skinned.SetSkinOutputLayout();
+            if (layoutChanged || staticChanged) m_Skinned.SetSkinOutputLayout();
 
             m_SkinCache.Valid = true;
             m_SkinCache.DeformVersion = mesh.m_DeformVersion;
             m_SkinCache.BindposeVersion = mesh.BindposeVersion;
             m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+            m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
             m_SkinCache.OutputPositionsVersion = m_Skinned.m_PositionsVersion;
             m_SkinCache.Rooted = rooted;
             m_SkinCache.IsSkinned = isSkinned;
@@ -1113,11 +1124,17 @@ namespace UnityEngine
             {
                 if (!m_SkinCache.Valid || m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
                     m_Skinned.ShareDrawIndices(mesh);
+                bool staticChanged = !m_SkinCache.Valid || m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion;
+                if (staticChanged)
+                    m_Skinned.SyncStaticAttributesFrom(mesh);
                 m_Skinned.AdoptDeformedGeometry(Array.Empty<Vector3>(), null, null, default);
+                if (staticChanged)
+                    m_Skinned.SetSkinOutputLayout();
                 m_SkinCache.Valid = true;
                 m_SkinCache.DeformVersion = mesh.m_DeformVersion;
                 m_SkinCache.BindposeVersion = mesh.BindposeVersion;
                 m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+                m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
                 m_SkinCache.OutputPositionsVersion = m_Skinned.m_PositionsVersion;
                 m_SkinCache.Rooted = rooted;
                 m_SkinCache.IsSkinned = isSkinned;
