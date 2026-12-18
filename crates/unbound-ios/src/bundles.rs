@@ -31,17 +31,12 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
             let uploaded = serde_json::from_str::<UploadModelMeshReq>(request)
                 .map_err(anyhow::Error::from)
                 .and_then(|r| {
-                    let mesh_req = serde_json::json!({
-                        "guid": r.guid,
-                        "index": r.index,
-                    })
-                    .to_string();
-                    let mesh_json = unbound_mobile_runtime::bundles::model_mesh_request(
-                        &mesh_req,
-                        &models_dir,
-                    )?;
-                    let owned = unbound_render::ffi::parse_umesh_json_to_owned_mesh(
-                        mesh_json.as_bytes(),
+                    let guid = r.guid.to_ascii_lowercase();
+                    let umesh_path = models_dir.join(format!("{guid}.umesh"));
+                    let payload =
+                        unbound_bundle::umesh::read_mesh_payload_from_file(&umesh_path, r.index)?;
+                    let owned = unbound_render::ffi::parse_umesh_payload_to_owned_mesh(
+                        &payload,
                         unbound_mobile_runtime::bundles::decode_base64,
                     )?;
                     crate::unified_render::upload_imported_mesh(r.handle, owned);

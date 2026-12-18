@@ -554,6 +554,20 @@ fn read_umesh_docs_fast(pack_path: &str, local_file: &std::path::Path) -> anyhow
     unbound_bundle::umesh::read_docs_blob(&bytes)
 }
 
+/// Reads an indexed raw mesh payload (`UMB1` binary or legacy JSON) from a `.umesh` directly
+/// from disk (if extracted) or in-memory from the APK without copying the `.umesh` onto `/data`.
+fn read_umesh_payload_fast(
+    pack_path: &str,
+    local_file: &std::path::Path,
+    index: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if local_file.is_file() {
+        return unbound_bundle::umesh::read_mesh_payload_from_file(local_file, index);
+    }
+    let bytes = read_umesh_bytes_cached(pack_path, local_file)?;
+    unbound_bundle::umesh::read_mesh_payload(&bytes, index)
+}
+
 /// Reads an indexed mesh JSON payload from a `.umesh` directly from disk (if extracted) or
 /// in-memory from the APK without copying the `.umesh` onto `/data`.
 fn read_umesh_json_fast(
@@ -568,12 +582,12 @@ fn read_umesh_json_fast(
     unbound_bundle::umesh::read_mesh_json(&bytes, index)
 }
 
-/// Converts a `.umesh` mesh JSON payload directly into an `unbound_render::protocol::owned::Mesh`
-/// via the shared `unbound_render::ffi::parse_umesh_json_to_owned_mesh` helper.
-fn parse_umesh_json_to_owned_mesh(
-    json_bytes: &[u8],
+/// Converts a `.umesh` mesh payload (`UMB1` binary or legacy JSON) directly into an
+/// `unbound_render::protocol::owned::Mesh` via `unbound_render::ffi`.
+fn parse_umesh_payload_to_owned_mesh(
+    payload: &[u8],
 ) -> anyhow::Result<unbound_render::protocol::owned::Mesh> {
-    unbound_render::ffi::parse_umesh_json_to_owned_mesh(json_bytes, crate::bundles::decode_base64)
+    unbound_render::ffi::parse_umesh_payload_to_owned_mesh(payload, crate::bundles::decode_base64)
 }
 
 /// Ensures `local_file` exists on disk, lazily extracting `"unbound/{pack_path}"` from the APK on
@@ -1805,8 +1819,8 @@ pub unsafe extern "C" fn unbound_android_call(
                                 .map(|a| (a.pack_path.clone(), a.local_file.clone()))
                         })
                         .ok_or_else(|| anyhow::anyhow!("upload-model-mesh: no asset {guid}"))?;
-                    let json_bytes = read_umesh_json_fast(&pack, &local, r.index)?;
-                    let owned = parse_umesh_json_to_owned_mesh(&json_bytes)?;
+                    let payload = read_umesh_payload_fast(&pack, &local, r.index)?;
+                    let owned = parse_umesh_payload_to_owned_mesh(&payload)?;
                     crate::unified_render::upload_imported_mesh(r.handle, owned);
                     Ok(())
                 }) {
@@ -5165,7 +5179,8 @@ mod tests {
             ],
             "submeshes": [b64_u32(&[0, 1, 2]), b64_u32(&[2, 1, 0])],
         });
-        let mesh = parse_umesh_json_to_owned_mesh(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        let mesh =
+            parse_umesh_payload_to_owned_mesh(&serde_json::to_vec(&payload).unwrap()).unwrap();
         assert_eq!(mesh.positions.len(), 3);
         assert_eq!(mesh.normals.len(), 3);
         assert!(

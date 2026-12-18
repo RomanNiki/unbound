@@ -161,10 +161,16 @@ pub struct GpuMesh {
 /// (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`) and rewrites its submeshes' indices.
 /// Packs `positions` into Section 0 (`PositionVertex`, 12 B/vert) of `out`.
 pub fn write_positions_section(positions: &[crate::protocol::Vector3], out: &mut [u8]) {
-    let pos_dst: &mut [PositionVertex] = bytemuck::cast_slice_mut(out);
-    for (dst, p) in pos_dst.iter_mut().zip(positions) {
-        dst.position = [p.x, p.y, p.z];
-    }
+    const _: () = assert!(size_of::<crate::protocol::Vector3>() == size_of::<PositionVertex>());
+    const _: () = assert!(align_of::<crate::protocol::Vector3>() == align_of::<PositionVertex>());
+    // SAFETY: `Vector3` is `#[repr(C)] { x: f32, y: f32, z: f32 }`, layout-identical to `PositionVertex`.
+    let src_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            positions.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(positions),
+        )
+    };
+    out[..src_bytes.len()].copy_from_slice(src_bytes);
 }
 
 /// Packs raw `normals` and `tangents` into Section 2 (`NormalTangentVertex`, 28 B/vert) of `out`.
@@ -207,6 +213,254 @@ pub fn write_normal_tangent_section(
     write_normal_tangent_section_raw(n, raw_normals, raw_tangents, out);
 }
 
+/// Packs `mesh`'s 4 split SoA attribute sections (`Position`, `Uv0`, `NormalTangent`,
+/// `ColorUv123`) directly into `out_bytes[..sections.total_bytes]`.
+/// Callers can point `out_bytes` straight at a `mapped_at_creation` `wgpu::Buffer` slice to
+/// avoid an intermediate scratch buffer and full-mesh copy.
+pub fn write_mesh_soa_into(mesh: &owned::Mesh, sections: VertexSections, out_bytes: &mut [u8]) {
+    let n = mesh.positions.len();
+    let total = sections.total_bytes as usize;
+    let out_bytes = &mut out_bytes[..total];
+
+    let sources: [Option<usize>; 4] =
+        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
+
+    if n == 0 {
+        out_bytes.fill(0);
+        return;
+    }
+
+    // Section 0: Position (12 B/vert)
+    let pos_bytes = n * size_of::<PositionVertex>();
+    write_positions_section(&mesh.positions, &mut out_bytes[..pos_bytes]);
+    let uv0_start = sections.uv0_offset as usize;
+    out_bytes[pos_bytes..uv0_start].fill(0);
+
+    // Section 1: UV0 (16 B/vert)
+    let nt_start = sections.nt_offset as usize;
+    if let Some(src_ch) = sources[0] {
+        const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
+        const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
+        let src = &mesh.uv[src_ch];
+        let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
+        let copy_n = src.len().min(n);
+        let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
+        let src_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+        out_bytes[uv0_start..uv0_start + copy_bytes].copy_from_slice(src_bytes);
+        if copy_n < n {
+            out_bytes[uv0_start + copy_bytes..uv0_end].fill(0);
+        }
+        out_bytes[uv0_end..nt_start].fill(0);
+    } else {
+        out_bytes[uv0_start..nt_start].fill(0);
+    }
+
+    // Section 2: Normal + Tangent (28 B/vert)
+    let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
+    write_normal_tangent_section(
+        n,
+        &mesh.normals,
+        &mesh.tangents,
+        &mut out_bytes[nt_start..nt_end],
+    );
+    let cuv_start = sections.cuv_offset as usize;
+    out_bytes[nt_end..cuv_start].fill(0);
+
+    // Section 3: Color + UV1..3 (64 B/vert)
+    let cuv_end = cuv_start + n * size_of::<ColorUv123Vertex>();
+    let cuv_dst: &mut [ColorUv123Vertex] =
+        bytemuck::cast_slice_mut(&mut out_bytes[cuv_start..cuv_end]);
+    let has_colors = !mesh.colors.is_empty();
+    let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
+    if !has_colors && !any_uv123 {
+        let default_v = ColorUv123Vertex {
+            color: [1.0; 4],
+            uv123: [[0.0; 4]; 3],
+        };
+        cuv_dst.fill(default_v);
+    } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
+        for (dst, c) in cuv_dst.iter_mut().zip(&mesh.colors) {
+            dst.color = [c.x, c.y, c.z, c.w];
+            dst.uv123 = [[0.0; 4]; 3];
+        }
+    } else {
+        for (i, dst) in cuv_dst.iter_mut().enumerate() {
+            dst.color = mesh
+                .colors
+                .get(i)
+                .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+            for (k, out) in dst.uv123.iter_mut().enumerate() {
+                *out = sources[k + 1]
+                    .and_then(|source| mesh.uv[source].get(i))
+                    .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
+            }
+        }
+    }
+    out_bytes[cuv_end..total].fill(0);
+}
+
+/// Streams `mesh`'s 4 split SoA attribute sections directly into a `mapped_at_creation`
+/// `wgpu::WriteOnly` GPU buffer view:
+/// - `positions` and `uv0` copy straight from `owned::Mesh` with zero intermediate buffer;
+/// - `NormalTangent` and `ColorUv123` pack through small L1-resident stack strips so every write
+///   into write-combined GPU memory is a sequential vectorized `memcpy` with zero heap allocation.
+pub fn write_mesh_soa_to_mapped(
+    mesh: &owned::Mesh,
+    sections: VertexSections,
+    mut dst: wgpu::WriteOnly<'_, [u8]>,
+) {
+    let n = mesh.positions.len();
+    let total = sections.total_bytes as usize;
+    if n == 0 {
+        dst.slice(..total).fill(0);
+        return;
+    }
+
+    let sources: [Option<usize>; 4] =
+        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
+
+    // Section 0: Position (12 B/vert) — zero-copy straight from `mesh.positions`.
+    const _: () = assert!(size_of::<crate::protocol::Vector3>() == size_of::<PositionVertex>());
+    const _: () = assert!(align_of::<crate::protocol::Vector3>() == align_of::<PositionVertex>());
+    let pos_bytes = n * size_of::<PositionVertex>();
+    // SAFETY: `Vector3` is `#[repr(C)] { x, y, z: f32 }`, layout-identical to `PositionVertex`.
+    let pos_src: &[u8] =
+        unsafe { std::slice::from_raw_parts(mesh.positions.as_ptr().cast::<u8>(), pos_bytes) };
+    dst.slice(..pos_bytes).copy_from_slice(pos_src);
+    let uv0_start = sections.uv0_offset as usize;
+    if uv0_start > pos_bytes {
+        dst.slice(pos_bytes..uv0_start).fill(0);
+    }
+
+    // Section 1: UV0 (16 B/vert) — zero-copy straight from `mesh.uv[src_ch]`.
+    let nt_start = sections.nt_offset as usize;
+    if let Some(src_ch) = sources[0] {
+        const _: () = assert!(size_of::<crate::protocol::Vector4>() == size_of::<Uv0Vertex>());
+        const _: () = assert!(align_of::<crate::protocol::Vector4>() == align_of::<Uv0Vertex>());
+        let src = &mesh.uv[src_ch];
+        let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
+        let copy_n = src.len().min(n);
+        let copy_bytes = copy_n * size_of::<Uv0Vertex>();
+        // SAFETY: `Vector4` is `#[repr(C)] { x, y, z, w: f32 }`, layout-identical to `Uv0Vertex`.
+        let uv_src: &[u8] =
+            unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), copy_bytes) };
+        dst.slice(uv0_start..uv0_start + copy_bytes)
+            .copy_from_slice(uv_src);
+        if uv0_start + copy_bytes < nt_start {
+            dst.slice(uv0_start + copy_bytes..nt_start).fill(0);
+        }
+        let _ = uv0_end;
+    } else if nt_start > uv0_start {
+        dst.slice(uv0_start..nt_start).fill(0);
+    }
+
+    // Section 2: Normal + Tangent (28 B/vert) — packed in L1-resident strips.
+    const NT_STRIP_VERTS: usize = 512; // 512 * 28 = 14 KiB
+    let mut nt_strip = [NormalTangentVertex {
+        normal: [0.0, 0.0, -1.0],
+        tangent: [1.0, 0.0, 0.0, 1.0],
+    }; NT_STRIP_VERTS];
+    let mut off = nt_start;
+    let mut v_idx = 0usize;
+    let fast_nt = mesh.normals.len() >= n && mesh.tangents.len() >= n;
+    while v_idx < n {
+        let count = (n - v_idx).min(NT_STRIP_VERTS);
+        let strip = &mut nt_strip[..count];
+        if fast_nt {
+            for ((out, nm), tg) in strip
+                .iter_mut()
+                .zip(&mesh.normals[v_idx..v_idx + count])
+                .zip(&mesh.tangents[v_idx..v_idx + count])
+            {
+                out.normal = [nm.x, nm.y, nm.z];
+                out.tangent = [tg.x, tg.y, tg.z, tg.w];
+            }
+        } else {
+            for (k, out) in strip.iter_mut().enumerate() {
+                let i = v_idx + k;
+                out.normal = mesh
+                    .normals
+                    .get(i)
+                    .map_or([0.0, 0.0, -1.0], |nm| [nm.x, nm.y, nm.z]);
+                out.tangent = mesh
+                    .tangents
+                    .get(i)
+                    .map_or([1.0, 0.0, 0.0, 1.0], |tg| [tg.x, tg.y, tg.z, tg.w]);
+            }
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(strip);
+        dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
+        off += bytes.len();
+        v_idx += count;
+    }
+    let cuv_start = sections.cuv_offset as usize;
+    if cuv_start > off {
+        dst.slice(off..cuv_start).fill(0);
+    }
+
+    // Section 3: Color + UV1..3 (64 B/vert) — packed in L1-resident strips.
+    const CUV_STRIP_VERTS: usize = 256; // 256 * 64 = 16 KiB
+    let default_cuv = ColorUv123Vertex {
+        color: [1.0; 4],
+        uv123: [[0.0; 4]; 3],
+    };
+    let mut cuv_strip = [default_cuv; CUV_STRIP_VERTS];
+    let has_colors = !mesh.colors.is_empty();
+    let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
+    off = cuv_start;
+    v_idx = 0;
+    if !has_colors && !any_uv123 {
+        let strip_bytes: &[u8] = bytemuck::cast_slice(&cuv_strip);
+        while v_idx < n {
+            let count = (n - v_idx).min(CUV_STRIP_VERTS);
+            let byte_len = count * size_of::<ColorUv123Vertex>();
+            dst.slice(off..off + byte_len)
+                .copy_from_slice(&strip_bytes[..byte_len]);
+            off += byte_len;
+            v_idx += count;
+        }
+    } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
+        while v_idx < n {
+            let count = (n - v_idx).min(CUV_STRIP_VERTS);
+            let strip = &mut cuv_strip[..count];
+            for (out, c) in strip.iter_mut().zip(&mesh.colors[v_idx..v_idx + count]) {
+                out.color = [c.x, c.y, c.z, c.w];
+                out.uv123 = [[0.0; 4]; 3];
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(strip);
+            dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
+            off += bytes.len();
+            v_idx += count;
+        }
+    } else {
+        while v_idx < n {
+            let count = (n - v_idx).min(CUV_STRIP_VERTS);
+            let strip = &mut cuv_strip[..count];
+            for (k, out) in strip.iter_mut().enumerate() {
+                let i = v_idx + k;
+                out.color = mesh
+                    .colors
+                    .get(i)
+                    .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+                for (u_idx, uv_out) in out.uv123.iter_mut().enumerate() {
+                    *uv_out = sources[u_idx + 1]
+                        .and_then(|source| mesh.uv[source].get(i))
+                        .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
+                }
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(strip);
+            dst.slice(off..off + bytes.len()).copy_from_slice(bytes);
+            off += bytes.len();
+            v_idx += count;
+        }
+    }
+    if total > off {
+        dst.slice(off..total).fill(0);
+    }
+}
+
 pub fn build_mesh_soa(
     mesh: &owned::Mesh,
     out_bytes: &mut Vec<u8>,
@@ -219,89 +473,14 @@ pub fn build_mesh_soa(
     } else {
         out_bytes.truncate(total);
     }
-
-    let sources: [Option<usize>; 4] =
-        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
-
-    if n == 0 {
-        out_bytes.fill(0);
-    } else {
-        // Section 0: Position (12 B/vert)
-        let pos_bytes = n * size_of::<PositionVertex>();
-        write_positions_section(&mesh.positions, &mut out_bytes[..pos_bytes]);
-        let uv0_start = sections.uv0_offset as usize;
-        out_bytes[pos_bytes..uv0_start].fill(0);
-
-        // Section 1: UV0 (16 B/vert)
-        let nt_start = sections.nt_offset as usize;
-        if let Some(src_ch) = sources[0] {
-            let src = &mesh.uv[src_ch];
-            let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
-            let uv0_dst: &mut [Uv0Vertex] =
-                bytemuck::cast_slice_mut(&mut out_bytes[uv0_start..uv0_end]);
-            let copy_n = src.len().min(n);
-            for (dst, u) in uv0_dst[..copy_n].iter_mut().zip(&src[..copy_n]) {
-                dst.uv0 = [u.x, u.y, u.z, u.w];
-            }
-            if copy_n < n {
-                uv0_dst[copy_n..].fill(Uv0Vertex { uv0: [0.0; 4] });
-            }
-            out_bytes[uv0_end..nt_start].fill(0);
-        } else {
-            out_bytes[uv0_start..nt_start].fill(0);
-        }
-
-        // Section 2: Normal + Tangent (28 B/vert)
-        let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
-        write_normal_tangent_section(
-            n,
-            &mesh.normals,
-            &mesh.tangents,
-            &mut out_bytes[nt_start..nt_end],
-        );
-        let cuv_start = sections.cuv_offset as usize;
-        out_bytes[nt_end..cuv_start].fill(0);
-
-        // Section 3: Color + UV1..3 (64 B/vert)
-        let cuv_end = cuv_start + n * size_of::<ColorUv123Vertex>();
-        let cuv_dst: &mut [ColorUv123Vertex] =
-            bytemuck::cast_slice_mut(&mut out_bytes[cuv_start..cuv_end]);
-        let has_colors = !mesh.colors.is_empty();
-        let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
-        if !has_colors && !any_uv123 {
-            let default_v = ColorUv123Vertex {
-                color: [1.0; 4],
-                uv123: [[0.0; 4]; 3],
-            };
-            cuv_dst.fill(default_v);
-        } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
-            for (dst, c) in cuv_dst.iter_mut().zip(&mesh.colors) {
-                dst.color = [c.x, c.y, c.z, c.w];
-                dst.uv123 = [[0.0; 4]; 3];
-            }
-        } else {
-            for (i, dst) in cuv_dst.iter_mut().enumerate() {
-                dst.color = mesh
-                    .colors
-                    .get(i)
-                    .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-                for (k, out) in dst.uv123.iter_mut().enumerate() {
-                    *out = sources[k + 1]
-                        .and_then(|source| mesh.uv[source].get(i))
-                        .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
-                }
-            }
-        }
-        out_bytes[cuv_end..total].fill(0);
-    }
-
-    let (indices, submeshes) = build_mesh_indices(mesh);
-    (sections, indices, submeshes)
+    write_mesh_soa_into(mesh, sections, out_bytes);
+    let (indices, submeshes) = build_mesh_indices_cow(mesh);
+    (sections, indices.into_owned(), submeshes)
 }
 
-fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
-    let mut indices = Vec::with_capacity(mesh.indices.len());
-    let mut submeshes = Vec::new();
+/// Builds submesh descriptors and returns the index stream, borrowing `mesh.indices` directly
+/// without allocating or copying whenever all submeshes are contiguous non-quad slices from 0.
+pub fn build_mesh_indices_cow(mesh: &owned::Mesh) -> (std::borrow::Cow<'_, [u32]>, Vec<SubMesh>) {
     let all;
     let packets: &[crate::protocol::SubMeshPacket] = if mesh.submeshes.is_empty() {
         all = [crate::protocol::SubMeshPacket {
@@ -314,6 +493,56 @@ fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
     } else {
         &mesh.submeshes
     };
+
+    // Fast path: every submesh is non-quad and maps a contiguous prefix of `mesh.indices`.
+    let mut cursor = 0usize;
+    let mut contiguous = true;
+    for sm in packets {
+        if sm.topology == MESH_TOPOLOGY_QUADS {
+            contiguous = false;
+            break;
+        }
+        let start = sm.index_start.max(0) as usize;
+        let end = (start + sm.index_count.max(0) as usize).min(mesh.indices.len());
+        let clamped_start = start.min(end);
+        let len = end - clamped_start;
+        if len > 0 && clamped_start != cursor {
+            contiguous = false;
+            break;
+        }
+        cursor += len;
+    }
+    if contiguous {
+        let mut submeshes = Vec::with_capacity(packets.len());
+        let mut first = 0u32;
+        for sm in packets {
+            let start = sm.index_start.max(0) as usize;
+            let end = (start + sm.index_count.max(0) as usize).min(mesh.indices.len());
+            let count = (end - start.min(end)) as u32;
+            let topology = match sm.topology {
+                3 => Topology::Lines,
+                4 => Topology::LineStrip,
+                5 => Topology::Points,
+                _ => Topology::Triangles,
+            };
+            submeshes.push(SubMesh {
+                start: first,
+                count,
+                quad_start: 0,
+                quad_count: 0,
+                base_vertex: sm.base_vertex,
+                topology,
+            });
+            first += count;
+        }
+        return (
+            std::borrow::Cow::Borrowed(&mesh.indices[..cursor]),
+            submeshes,
+        );
+    }
+
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    let mut submeshes = Vec::with_capacity(packets.len());
     let mut pending_quads: Vec<(usize, usize, usize)> = Vec::new();
     for (sub_index, sm) in packets.iter().enumerate() {
         let start = sm.index_start.max(0) as usize;
@@ -353,7 +582,7 @@ fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
         submeshes[sub_index].quad_start = q_start;
         submeshes[sub_index].quad_count = len as u32;
     }
-    (indices, submeshes)
+    (std::borrow::Cow::Owned(indices), submeshes)
 }
 
 /// `MeshTopology.Quads`: drawn as two triangles per quad.

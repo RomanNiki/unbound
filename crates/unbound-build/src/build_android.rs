@@ -3320,13 +3320,27 @@ fn bake_android_models(
                     .map(|d| d.file_id)
                     .unwrap_or(919132149155446097);
                 let docs_blob = unbound_scene::encode_documents(&docs);
-                let mut mesh_jsons = Vec::with_capacity(imported.meshes.len());
+                let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
                 for mesh in &imported.meshes {
-                    let mut j = unbound_runtime::models::mesh_json(mesh);
-                    j["readable"] = serde_json::Value::Bool(imported.settings.is_readable);
-                    mesh_jsons.push(serde_json::to_vec(&j)?);
+                    let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
+                        mesh,
+                        imported.settings.is_readable,
+                    ))?;
+                    let payload = unbound_bundle::umesh::encode_binary_mesh(
+                        &unbound_bundle::umesh::BinaryMeshInput {
+                            positions: &mesh.positions,
+                            normals: &mesh.normals,
+                            tangents: &mesh.tangents,
+                            colors: &mesh.colors,
+                            uvs: &mesh.uvs,
+                            submeshes: &mesh.submeshes,
+                            meta_json: &meta_json,
+                        },
+                    )?;
+                    mesh_payloads.push(payload);
                 }
-                let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
+                let encoded =
+                    unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
                 let tmp = PathBuf::from(format!(
                     "{}.{}.{}.tmp",
                     cache_file.display(),

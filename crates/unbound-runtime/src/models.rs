@@ -1958,6 +1958,47 @@ pub fn model_mesh_owned(mesh: &ModelMesh) -> owned::Mesh {
 }
 
 /// A mesh's geometry for the managed Mesh: little-endian arrays in base64.
+/// Compact metadata-only JSON for a `UMB1` binary `.umesh` payload (omits the bulk geometry
+/// channels that `UMB1` stores directly as raw little-endian bytes).
+pub fn mesh_meta_json(mesh: &ModelMesh, readable: bool) -> Json {
+    fn floats<const N: usize>(items: &[[f32; N]]) -> String {
+        let mut bytes = Vec::with_capacity(items.len() * N * 4);
+        for item in items {
+            for v in item {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        base64(&bytes)
+    }
+    let mut weights = Vec::with_capacity(mesh.bone_weights.len() * 32);
+    for w in &mesh.bone_weights {
+        for b in w.bones {
+            weights.extend_from_slice(&(b as i32).to_le_bytes());
+        }
+        for v in w.weights {
+            weights.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    json!({
+        "name": mesh.name,
+        "vertexCount": mesh.positions.len(),
+        "readable": readable,
+        "boneWeights": base64(&weights),
+        "bindPoses": floats(&mesh.bind_poses),
+        "boundsMin": mesh.bounds_min,
+        "boundsMax": mesh.bounds_max,
+        "blendShapes": mesh.blend_shapes.iter().map(|shape| json!({
+            "name": shape.name,
+            "frames": shape.frames.iter().map(|f| json!({
+                "weight": f.weight,
+                "vertices": floats(&f.vertices),
+                "normals": floats(&f.normals),
+                "tangents": floats(&f.tangents),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 pub fn mesh_json(mesh: &ModelMesh) -> Json {
     fn floats<const N: usize>(items: &[[f32; N]]) -> String {
         let mut bytes = Vec::with_capacity(items.len() * N * 4);

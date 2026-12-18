@@ -443,6 +443,176 @@ mod gpu_ops {
 #[cfg(feature = "gpu")]
 pub use gpu_ops::*;
 
+fn quantize_color_channel(v: f32) -> f32 {
+    let clamped = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    let byte = (f64::from(clamped * 255.0_f32).round_ties_even() as f32) as u8;
+    f32::from(byte) / 255.0_f32
+}
+
+fn decode_le_vec3_slice(raw: &[u8]) -> Result<Vec<Vector3>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() % 12 != 0 {
+        anyhow::bail!(
+            "umesh vec3 channel byte length {} not divisible by 12",
+            raw.len()
+        );
+    }
+    let count = raw.len() / 12;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(12) {
+        out.push(Vector3 {
+            x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+            y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+        });
+    }
+    Ok(out)
+}
+
+fn decode_le_vec4_slice(raw: &[u8], quantize: bool) -> Result<Vec<Vector4>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() % 16 != 0 {
+        anyhow::bail!(
+            "umesh vec4 channel byte length {} not divisible by 16",
+            raw.len()
+        );
+    }
+    let count = raw.len() / 16;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(16) {
+        let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
+        out.push(if quantize {
+            Vector4 {
+                x: quantize_color_channel(x),
+                y: quantize_color_channel(y),
+                z: quantize_color_channel(z),
+                w: quantize_color_channel(w),
+            }
+        } else {
+            Vector4 { x, y, z, w }
+        });
+    }
+    Ok(out)
+}
+
+fn decode_le_uv_slice(raw: &[u8]) -> Result<Vec<Vector4>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() % 8 != 0 {
+        anyhow::bail!(
+            "umesh uv channel byte length {} not divisible by 8",
+            raw.len()
+        );
+    }
+    let count = raw.len() / 8;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(8) {
+        out.push(Vector4 {
+            x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+            y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+            z: 0.0,
+            w: 0.0,
+        });
+    }
+    Ok(out)
+}
+
+/// Converts a `.umesh` mesh payload (`UMB1` binary or legacy JSON) directly into an
+/// [`owned::Mesh`] matching desktop `model_mesh_owned` (including UNorm8 vertex-color
+/// quantization and dropped mismatched channels).
+pub fn parse_umesh_payload_to_owned_mesh(
+    payload: &[u8],
+    decode_base64: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<owned::Mesh> {
+    if !unbound_bundle::umesh::is_binary_mesh(payload) {
+        return parse_umesh_json_to_owned_mesh(payload, decode_base64);
+    }
+    let decoded = unbound_bundle::umesh::decode_binary_mesh(payload)?;
+    let positions = decode_le_vec3_slice(decoded.positions)?;
+    let n = positions.len();
+    let keep = |len: usize| n > 0 && len == n;
+
+    let normals = {
+        let v = decode_le_vec3_slice(decoded.normals)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let tangents = {
+        let v = decode_le_vec4_slice(decoded.tangents, false)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let colors = {
+        let v = decode_le_vec4_slice(decoded.colors, true)?;
+        if keep(v.len()) { v } else { Vec::new() }
+    };
+    let mut uv: [Vec<Vector4>; 8] = Default::default();
+    for (ch, slot) in uv.iter_mut().enumerate() {
+        if let Some(&raw) = decoded.uvs.get(ch)
+            && !raw.is_empty()
+        {
+            let v = decode_le_uv_slice(raw)?;
+            if keep(v.len()) {
+                *slot = v;
+            }
+        }
+    }
+
+    let total_indices: usize = decoded.submeshes.iter().map(|s| s.len() / 4).sum();
+    let mut indices = Vec::with_capacity(total_indices);
+    let mut submeshes = Vec::with_capacity(decoded.submeshes.len().max(1));
+    if decoded.submeshes.is_empty() {
+        submeshes.push(SubMeshPacket {
+            index_start: 0,
+            index_count: 0,
+            topology: 0,
+            base_vertex: 0,
+        });
+    } else {
+        for raw in &decoded.submeshes {
+            let start = indices.len() as i32;
+            if raw.len() % 4 != 0 {
+                anyhow::bail!(
+                    "umesh submesh index byte length {} not divisible by 4",
+                    raw.len()
+                );
+            }
+            let count = raw.len() / 4;
+            for chunk in raw.chunks_exact(4) {
+                indices.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            submeshes.push(SubMeshPacket {
+                index_start: start,
+                index_count: count as i32,
+                topology: 0,
+                base_vertex: 0,
+            });
+        }
+    }
+
+    Ok(owned::Mesh {
+        positions,
+        normals,
+        tangents,
+        colors,
+        uv,
+        indices,
+        submeshes,
+    })
+}
+
 /// Converts a `.umesh` mesh JSON payload directly into an [`owned::Mesh`] matching desktop
 /// `model_mesh_owned` (including UNorm8 vertex-color quantization and dropped mismatched channels).
 pub fn parse_umesh_json_to_owned_mesh(
@@ -466,95 +636,25 @@ pub fn parse_umesh_json_to_owned_mesh(
         submeshes: Vec<String>,
     }
 
-    fn quantize_color_channel(v: f32) -> f32 {
-        let clamped = if v < 0.0 {
-            0.0
-        } else if v > 1.0 {
-            1.0
-        } else {
-            v
-        };
-        let byte = (f64::from(clamped * 255.0_f32).round_ties_even() as f32) as u8;
-        f32::from(byte) / 255.0_f32
-    }
-
     let decode_vec3 = |b64: &str| -> Result<Vec<Vector3>> {
         if b64.is_empty() {
             return Ok(Vec::new());
         }
-        let raw = decode_base64(b64)?;
-        if raw.len() % 12 != 0 {
-            anyhow::bail!(
-                "umesh vec3 channel byte length {} not divisible by 12",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 12;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(12) {
-            out.push(Vector3 {
-                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                z: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-            });
-        }
-        Ok(out)
+        decode_le_vec3_slice(&decode_base64(b64)?)
     };
 
     let decode_vec4 = |b64: &str, quantize: bool| -> Result<Vec<Vector4>> {
         if b64.is_empty() {
             return Ok(Vec::new());
         }
-        let raw = decode_base64(b64)?;
-        if raw.len() % 16 != 0 {
-            anyhow::bail!(
-                "umesh vec4 channel byte length {} not divisible by 16",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 16;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(16) {
-            let x = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let y = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
-            let z = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
-            let w = f32::from_le_bytes(chunk[12..16].try_into().unwrap());
-            out.push(if quantize {
-                Vector4 {
-                    x: quantize_color_channel(x),
-                    y: quantize_color_channel(y),
-                    z: quantize_color_channel(z),
-                    w: quantize_color_channel(w),
-                }
-            } else {
-                Vector4 { x, y, z, w }
-            });
-        }
-        Ok(out)
+        decode_le_vec4_slice(&decode_base64(b64)?, quantize)
     };
 
     let decode_uv = |b64: &str| -> Result<Vec<Vector4>> {
         if b64.is_empty() {
             return Ok(Vec::new());
         }
-        let raw = decode_base64(b64)?;
-        if raw.len() % 8 != 0 {
-            anyhow::bail!(
-                "umesh uv channel byte length {} not divisible by 8",
-                raw.len()
-            );
-        }
-        let count = raw.len() / 8;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(Vector4 {
-                x: f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                y: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                z: 0.0,
-                w: 0.0,
-            });
-        }
-        Ok(out)
+        decode_le_uv_slice(&decode_base64(b64)?)
     };
 
     let parsed: UmeshMeshJson = serde_json::from_slice(json_bytes)?;
@@ -858,5 +958,49 @@ mod tests {
             .unwrap();
         assert_eq!(read_back, "-0.5");
         assert!(handle_render_call(&backend, "unrelated-rpc", "{}").is_none());
+    }
+
+    #[test]
+    fn parse_umesh_payload_binary_matches_quantization_and_channel_rules() {
+        let positions = [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
+        let normals = [[0.0f32, 1.0, 0.0]; 3];
+        // Short tangent channel (len 1 != 3) must be dropped, matching JSON path.
+        let tangents = [[1.0f32, 0.0, 0.0, 1.0]];
+        let colors = [[-0.5f32, 0.5, 1.5, 1.0]; 3];
+        let uvs = vec![vec![[0.25f32, 0.75]; 3]];
+        let submeshes = vec![vec![0u32, 1, 2], vec![2u32, 1, 0]];
+        let bin =
+            unbound_bundle::umesh::encode_binary_mesh(&unbound_bundle::umesh::BinaryMeshInput {
+                positions: &positions,
+                normals: &normals,
+                tangents: &tangents,
+                colors: &colors,
+                uvs: &uvs,
+                submeshes: &submeshes,
+                meta_json: br#"{"name":"Test"}"#,
+            })
+            .unwrap();
+        let mesh = parse_umesh_payload_to_owned_mesh(&bin, |_| {
+            panic!("binary UMB1 path must not invoke base64 decoder")
+        })
+        .unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.normals.len(), 3);
+        assert!(mesh.tangents.is_empty());
+        assert_eq!(mesh.colors.len(), 3);
+        assert_eq!(mesh.colors[0].x, 0.0);
+        assert!((mesh.colors[0].y - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(mesh.colors[0].z, 1.0);
+        assert_eq!(mesh.uv[0].len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 2, 1, 0]);
+        assert_eq!(mesh.submeshes.len(), 2);
+        assert_eq!(mesh.submeshes[1].index_start, 3);
+        assert_eq!(mesh.submeshes[1].index_count, 3);
+
+        // Verify contiguous non-quad indices borrow directly without allocation.
+        let (cow_indices, subs) = crate::resources::build_mesh_indices_cow(&mesh);
+        assert!(matches!(cow_indices, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*cow_indices, &[0, 1, 2, 2, 1, 0]);
+        assert_eq!(subs.len(), 2);
     }
 }

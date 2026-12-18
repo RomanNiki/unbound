@@ -942,6 +942,7 @@ impl UnityRenderer {
             Upload::UploadMeshDeformed {
                 positions, normals, ..
             } => positions.len() * 12 + normals.len() * 12,
+            Upload::UploadMeshDeformedNative { .. } => 16 * 1024,
             Upload::UploadTexture(_, tex) => tex.data.len(),
             _ => 64,
         }
@@ -997,7 +998,8 @@ impl UnityRenderer {
             | Upload::TextureSampler(_, _) => false,
             Upload::UploadMesh(handle, _)
             | Upload::UploadMeshPrepacked(handle, _)
-            | Upload::UploadMeshDeformed { handle, .. } => {
+            | Upload::UploadMeshDeformed { handle, .. }
+            | Upload::UploadMeshDeformedNative { handle, .. } => {
                 self.batch.pending_mesh_handles.contains(handle)
             }
             Upload::UploadMeshPrepackedBatch(meshes) => meshes
@@ -1013,7 +1015,9 @@ impl UnityRenderer {
     pub fn apply(&mut self, upload: Upload) {
         let perf_t0 = if crate::stage_profile::is_enabled() {
             match &upload {
-                Upload::UploadMeshDeformed { .. } => self.frame.perf.deforms += 1,
+                Upload::UploadMeshDeformed { .. } | Upload::UploadMeshDeformedNative { .. } => {
+                    self.frame.perf.deforms += 1
+                }
                 Upload::UploadMesh(_, _)
                 | Upload::UploadMeshPrepacked(_, _)
                 | Upload::UploadMeshPrepackedBatch(_) => self.frame.perf.mesh_uploads += 1,
@@ -1406,7 +1410,8 @@ impl UnityRenderer {
     }
 
     /// Directly streams native skinning output slices into an existing mesh's vertex buffer
-    /// without intermediate heap `Vec` allocations when running on a non-GLES direct renderer.
+    /// without intermediate heap `Vec` allocations. On GLES backends, queues a lightweight
+    /// `UploadMeshDeformedNative` entry drained inside the single pinned EGL context scope.
     /// Returns `Some(staged_bytes)` if handled directly, or `None` to fall back to `UploadMeshDeformed`.
     pub fn try_apply_mesh_deformed_native(
         &mut self,
@@ -1414,7 +1419,23 @@ impl UnityRenderer {
         skin_output_id: u64,
     ) -> Option<usize> {
         if self.gpu.is_gles {
-            return None;
+            let staged = unbound_world::skinning::with_deformed_output(
+                skin_output_id,
+                |positions, normals, tangents| {
+                    if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+                        cache.update_mesh_deformed(handle, positions, normals, tangents);
+                    }
+                    positions.len().saturating_mul(
+                        size_of::<resources::PositionVertex>()
+                            + size_of::<resources::NormalTangentVertex>(),
+                    )
+                },
+            )?;
+            self.apply(Upload::UploadMeshDeformedNative {
+                handle,
+                skin_output_id,
+            });
+            return Some(staged);
         }
         let perf_t0 = if crate::stage_profile::is_enabled() {
             self.frame.perf.deforms += 1;
@@ -1529,10 +1550,22 @@ impl UnityRenderer {
                 };
                 self.apply_mesh_deformed_slices(handle, raw_pos, raw_norm, raw_tan);
             }
+            Upload::UploadMeshDeformedNative {
+                handle,
+                skin_output_id,
+            } => {
+                unbound_world::skinning::with_deformed_output(
+                    skin_output_id,
+                    |positions, normals, tangents| {
+                        self.apply_mesh_deformed_slices(handle, positions, normals, tangents);
+                    },
+                );
+            }
             Upload::UploadMesh(handle, mesh) => {
                 let _mesh_scope = crate::stage_profile::scope_mesh();
-                let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
-                let (sections, indices, submeshes) = resources::build_mesh_soa(&mesh, &mut scratch);
+                let sections = resources::VertexSections::of(mesh.positions.len() as u32);
+                let total_bytes = sections.total_bytes as usize;
+                let (indices, submeshes) = resources::build_mesh_indices_cow(&mesh);
                 let extra_vertices = resources::build_extra(&mesh);
                 let old = self.resources.meshes.remove(&handle);
                 let (old_vertex, old_extra, old_index) = match old {
@@ -1547,16 +1580,59 @@ impl UnityRenderer {
                         "unbound extra vertices",
                     )
                 });
-                let vertex = self.write_mesh_buffer(
-                    old_vertex,
-                    &scratch,
-                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-                    "unbound vertices",
-                );
-                if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
-                    scratch = Vec::new();
-                }
-                self.resources.mesh_build_scratch = scratch;
+                let vertex_size = (total_bytes as u64).max(16).next_multiple_of(4);
+                let vertex = match old_vertex {
+                    Some(buffer) if buffer.size() >= vertex_size => {
+                        let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
+                        if scratch.len() < total_bytes {
+                            scratch.resize(total_bytes, 0);
+                        } else {
+                            scratch.truncate(total_bytes);
+                        }
+                        resources::write_mesh_soa_into(&mesh, sections, &mut scratch);
+                        let buf = self.write_mesh_buffer(
+                            Some(buffer),
+                            &scratch,
+                            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                            "unbound vertices",
+                        );
+                        if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+                            scratch = Vec::new();
+                        }
+                        self.resources.mesh_build_scratch = scratch;
+                        buf
+                    }
+                    other => {
+                        let alloc_size = resources::buffer_alloc_size(total_bytes, other.is_some());
+                        let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("unbound vertices"),
+                            size: alloc_size,
+                            usage: wgpu::BufferUsages::VERTEX
+                                | wgpu::BufferUsages::STORAGE
+                                | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: total_bytes > 0,
+                        });
+                        if total_bytes > 0 {
+                            let padded = total_bytes.next_multiple_of(4);
+                            {
+                                let mut mapped = buffer
+                                    .slice(0..padded as u64)
+                                    .get_mapped_range_mut()
+                                    .expect("buffer created mapped_at_creation");
+                                resources::write_mesh_soa_to_mapped(
+                                    &mesh,
+                                    sections,
+                                    mapped.slice(..total_bytes),
+                                );
+                                if padded > total_bytes {
+                                    mapped.slice(total_bytes..padded).fill(0);
+                                }
+                            }
+                            buffer.unmap();
+                        }
+                        buffer
+                    }
+                };
                 let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
                     && old_index
                         .as_ref()

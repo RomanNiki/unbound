@@ -83,6 +83,10 @@ pub enum Upload {
         normals: Vec<crate::protocol::Vector3>,
         tangents: Vec<crate::protocol::Vector4>,
     },
+    UploadMeshDeformedNative {
+        handle: u64,
+        skin_output_id: u64,
+    },
     ReleaseMesh(u64),
     UploadTexture(u64, owned::Texture),
     TextureMipBias(u64, f32),
