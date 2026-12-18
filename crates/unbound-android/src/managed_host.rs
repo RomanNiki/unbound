@@ -3161,6 +3161,9 @@ mod android_coreclr {
             configure_android_tls_certs();
             unsafe {
                 libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
+                // Compile hot methods containing loops directly to Tier-1 optimized code on first
+                // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
+                libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
             }
 
             // Preload native shared libraries (OpenSSL, PhysX, CoreCLR) while the background

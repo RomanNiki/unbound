@@ -55,6 +55,8 @@ opt-level = 3
 debug = "line-tables-only"
 
 # Size-optimized mobile release profile for Android `libunbound.so`.
+# Hot-path frame-loop crates override to `opt-level = 3` so LLVM keeps SIMD auto-vectorization,
+# loop unrolling, and inlining in skinning, culling, sprite batching, rendering, and audio mixing.
 [profile.android-release]
 inherits = "release"
 opt-level = "z"
@@ -63,6 +65,18 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
+
+[profile.android-release.package.unbound-world]
+opt-level = 3
+
+[profile.android-release.package.unbound-render]
+opt-level = 3
+
+[profile.android-release.package.unbound-audio]
+opt-level = 3
+
+[profile.android-release.package.unbound-jobs]
+opt-level = 3
 
 # Size-optimized mobile release profile for iOS `libunbound_ios.a`.
 [profile.ios-release]
@@ -73,6 +87,18 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
+
+[profile.ios-release.package.unbound-world]
+opt-level = 3
+
+[profile.ios-release.package.unbound-render]
+opt-level = 3
+
+[profile.ios-release.package.unbound-audio]
+opt-level = 3
+
+[profile.ios-release.package.unbound-jobs]
+opt-level = 3
 
 # Native sampler LOD bias, retaining the pinned backend ownership and cache.
 [patch.crates-io]
