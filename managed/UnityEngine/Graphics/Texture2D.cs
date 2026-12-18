@@ -1086,7 +1086,9 @@ namespace UnityEngine
                 m_PixelsDirty = false;
                 return;
             }
-            if (SourceBlocks && CurrentBlocks() != null)
+            if (SourceBlocks
+                && (!SourceCrunch || (m_Raw == null && Native.IsReady && !CrunchArchive().IsEmpty))
+                && CurrentBlocks() != null)
             {
                 // A block-compressed texture uploads its blocks (also those written by scripts).
                 if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
