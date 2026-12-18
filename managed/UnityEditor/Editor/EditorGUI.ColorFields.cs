@@ -227,6 +227,11 @@ namespace UnityEditor
 
         public static AnimationCurve CurveField(Rect position, AnimationCurve value)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordCurve(GUIContent.none, value, kCurveColor, position);
+                return value;
+            }
             if (!PickerFieldsMeasured("CurveField")) return value;
             int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
             return DoCurveField(IndentedRect(position), id, value, kCurveColor, new Rect(), null);
@@ -237,6 +242,11 @@ namespace UnityEditor
 
         public static AnimationCurve CurveField(Rect position, GUIContent label, AnimationCurve value)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordCurve(label, value, kCurveColor, position);
+                return value;
+            }
             if (!PickerFieldsMeasured("CurveField")) return value;
             int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
             return DoCurveField(PrefixLabel(position, id, label), id, value, kCurveColor, new Rect(), null);
@@ -244,6 +254,11 @@ namespace UnityEditor
 
         public static AnimationCurve CurveField(Rect position, AnimationCurve value, Color color, Rect ranges)
         {
+            if (EditorGuiStream.IsRecording)
+            {
+                EditorGuiStream.RecordCurve(GUIContent.none, value, color, position);
+                return value;
+            }
             if (!PickerFieldsMeasured("CurveField")) return value;
             int id = GUIUtility.GetControlID(s_CurveHash, FocusType.Keyboard, position);
             return DoCurveField(IndentedRect(position), id, value, color, ranges, null);

@@ -1457,9 +1457,6 @@ namespace UnityEditor
                 case "folder":
                     index.ByKind.TryGetValue("folder", out bucket);
                     return true;
-                case "stylesheet":
-                    index.ByExt.TryGetValue(".uss", out bucket);
-                    return true;
                 case "themestylesheet":
                     index.ByExt.TryGetValue(".tss", out bucket);
                     return true;
@@ -1632,7 +1629,7 @@ namespace UnityEditor
                     return e.Kind == "folder" || e.Kind == "unknown" || e.Kind == "plugin" || e.Kind == "scene"
                         || (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind && IsCorruptSpeedTree7(e));
                 case "folder": return e.Kind == "folder";
-                case "stylesheet": return ext == ".uss";
+                case "stylesheet": return ext == ".uss" || ext == ".tss";
                 case "themestylesheet": return ext == ".tss";
                 case "visualtreeasset": return ext == ".uxml";
                 case "object": return true;

@@ -2299,6 +2299,10 @@ fn show_component_card(
                             &mut state.inspector_custom_foldouts,
                             &state.custom_gui_texture_ids,
                         );
+                        let extra_instance_ids: Vec<i32> = extra_comp_ids
+                            .iter()
+                            .filter_map(|cid| crate::bridge::parse_instance_id_from_handle(cid))
+                            .collect();
                         property_drawers::handle_picker_event(
                             &mut events,
                             &mut state.object_picker,
@@ -2306,13 +2310,10 @@ fn show_component_card(
                             || crate::state::PickerTarget::Inspector {
                                 go_id: go_id.to_string(),
                                 comp_id: comp_id.clone(),
+                                extra_instance_ids: extra_instance_ids.clone(),
                             },
                         );
                         if !events.is_empty() {
-                            let extra_instance_ids: Vec<i32> = extra_comp_ids
-                                .iter()
-                                .filter_map(|cid| crate::bridge::parse_instance_id_from_handle(cid))
-                                .collect();
                             bridge.request_native(
                                 crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
                                     go_id: go_id.to_string(),

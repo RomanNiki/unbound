@@ -1111,15 +1111,17 @@ impl EditorApp {
 
         if (!self.state.inspected_custom_gui.is_empty()
             || self.state.inspected_asset_custom_gui.is_some())
+            && inspector_visible
             && self.state.inspector_body_width >= 120.0
             && (self.state.inspector_body_width - self.state.last_inspector_custom_gui_width).abs()
                 >= 2.0
         {
-            self.state.inspector_dirty = true;
+            self.request_custom_inspector_gui_refresh(false);
         }
 
         // Tick active UI Toolkit custom inspectors (for scheduled PeriodicRun / conditional
-        // visibility / validation updaters) at a light cadence ONLY while visible and idle.
+        // visibility / validation updaters) at a light cadence ONLY while visible and idle,
+        // without triggering a full component/asset/preview refresh.
         let has_uitk_inspector = self.state.inspected_custom_gui.values().any(|s| {
             s.has_custom_editor
                 && s.commands
@@ -1141,7 +1143,7 @@ impl EditorApp {
             && self.state.last_uitk_inspector_poll.elapsed() >= Duration::from_millis(150)
         {
             self.state.last_uitk_inspector_poll = now;
-            self.state.inspector_dirty = true;
+            self.request_custom_inspector_gui_refresh(true);
         }
 
         if self.state.inspector_dirty && inspector_visible && !self.inspector_in_flight {
@@ -1392,6 +1394,79 @@ impl EditorApp {
         if animator && !path.is_empty() && !self.state.animator_controller_raw.is_null() {
             self.bridge
                 .request_native(NativeGuiRequest::AnimatorControllerInspect { path: path.clone() });
+        }
+    }
+
+    fn request_custom_inspector_gui_refresh(&mut self, only_uitk: bool) {
+        let view_width = self.state.inspector_body_width.max(120.0);
+        self.state.last_inspector_custom_gui_width = view_width;
+        if self.state.inspector_debug_mode {
+            return;
+        }
+
+        let inspected_ids = self.state.effective_inspected_go_ids();
+        if let Some(go_id) = inspected_ids.first().cloned() {
+            let nodes: Vec<_> = inspected_ids
+                .iter()
+                .filter_map(|id| self.state.find_gameobject(id).cloned())
+                .collect();
+            if !nodes.is_empty() {
+                let shared_comps =
+                    crate::panels::inspector::collect_shared_component_groups(&nodes);
+                for group in shared_comps {
+                    let comp = group.primary;
+                    let Some(stream) = self.state.inspected_custom_gui.get(&comp.id) else {
+                        continue;
+                    };
+                    if !stream.has_custom_editor {
+                        continue;
+                    }
+                    if only_uitk
+                        && !stream
+                            .commands
+                            .first()
+                            .is_some_and(|c| c.id == "__uitk_inspector__")
+                    {
+                        continue;
+                    }
+                    let mut comp_inst_ids = Vec::with_capacity(group.comp_ids.len());
+                    for cid in &group.comp_ids {
+                        if let Some(iid) = parse_instance_id_from_handle(cid) {
+                            comp_inst_ids.push(iid);
+                        }
+                    }
+                    if let Some(&first_cid) = comp_inst_ids.first() {
+                        self.bridge
+                            .request_native(NativeGuiRequest::InspectorCustomGui {
+                                go_id: go_id.clone(),
+                                comp_id: comp.id.clone(),
+                                instance_id: first_cid,
+                                extra_instance_ids: comp_inst_ids[1..].to_vec(),
+                                view_width,
+                            });
+                    }
+                }
+            }
+        } else if let Some((path, stream)) = self.state.inspected_asset_custom_gui.as_ref()
+            && stream.has_custom_editor
+            && (!only_uitk
+                || stream
+                    .commands
+                    .first()
+                    .is_some_and(|c| c.id == "__uitk_inspector__"))
+            && let Some(inst_id) = self
+                .state
+                .inspected_importer_draft
+                .as_ref()
+                .map(|d| d.main_asset_instance_id)
+                .filter(|&id| id != 0)
+        {
+            self.bridge
+                .request_native(NativeGuiRequest::AssetCustomGui {
+                    path: path.clone(),
+                    instance_id: inst_id,
+                    view_width,
+                });
         }
     }
 

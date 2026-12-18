@@ -1894,36 +1894,39 @@ namespace Unbound.Editor
             Rect uv = img.uv;
             if (texObj.width > 0 && texObj.height > 0 && wb.width > 0.5f && wb.height > 0.5f)
             {
-                float uvW = MathF.Abs(uv.width) > 1e-4f ? MathF.Abs(uv.width) : 1f;
-                float uvH = MathF.Abs(uv.height) > 1e-4f ? MathF.Abs(uv.height) : 1f;
+                float uvW = float.IsFinite(uv.width) && MathF.Abs(uv.width) > 1e-4f ? MathF.Abs(uv.width) : 1f;
+                float uvH = float.IsFinite(uv.height) && MathF.Abs(uv.height) > 1e-4f ? MathF.Abs(uv.height) : 1f;
                 float srcAspect = (texObj.width * uvW) / MathF.Max(1f, texObj.height * uvH);
                 float dstAspect = wb.width / wb.height;
-                if (img.scaleMode == ScaleMode.ScaleToFit && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
+                if (float.IsFinite(srcAspect) && srcAspect > 1e-5f && float.IsFinite(dstAspect) && dstAspect > 1e-5f)
                 {
-                    if (dstAspect > srcAspect)
+                    if (img.scaleMode == ScaleMode.ScaleToFit && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
                     {
-                        float fittedW = wb.height * srcAspect;
-                        dst = new Rect(wb.x + (wb.width - fittedW) * 0.5f, wb.y, fittedW, wb.height);
+                        if (dstAspect > srcAspect)
+                        {
+                            float fittedW = wb.height * srcAspect;
+                            dst = new Rect(wb.x + (wb.width - fittedW) * 0.5f, wb.y, fittedW, wb.height);
+                        }
+                        else
+                        {
+                            float fittedH = wb.width / srcAspect;
+                            dst = new Rect(wb.x, wb.y + (wb.height - fittedH) * 0.5f, wb.width, fittedH);
+                        }
                     }
-                    else
+                    else if (img.scaleMode == ScaleMode.ScaleAndCrop && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
                     {
-                        float fittedH = wb.width / srcAspect;
-                        dst = new Rect(wb.x, wb.y + (wb.height - fittedH) * 0.5f, wb.width, fittedH);
-                    }
-                }
-                else if (img.scaleMode == ScaleMode.ScaleAndCrop && MathF.Abs(srcAspect - dstAspect) > 1e-3f)
-                {
-                    if (srcAspect > dstAspect)
-                    {
-                        float keep = dstAspect / srcAspect;
-                        float inset = (1f - keep) * 0.5f * uv.width;
-                        uv = new Rect(uv.x + inset, uv.y, uv.width * keep, uv.height);
-                    }
-                    else
-                    {
-                        float keep = srcAspect / dstAspect;
-                        float inset = (1f - keep) * 0.5f * uv.height;
-                        uv = new Rect(uv.x, uv.y + inset, uv.width, uv.height * keep);
+                        if (srcAspect > dstAspect)
+                        {
+                            float keep = dstAspect / srcAspect;
+                            float inset = (1f - keep) * 0.5f * uv.width;
+                            uv = new Rect(uv.x + inset, uv.y, uv.width * keep, uv.height);
+                        }
+                        else
+                        {
+                            float keep = srcAspect / dstAspect;
+                            float inset = (1f - keep) * 0.5f * uv.height;
+                            uv = new Rect(uv.x, uv.y + inset, uv.width, uv.height * keep);
+                        }
                     }
                 }
             }

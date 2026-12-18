@@ -686,5 +686,111 @@ namespace UnityEngine.Tests
             Assert.Contains(cmds, c => c.Kind == "box_end");
             Assert.Contains(cmds, c => c.Kind == "label" && (c.Text == "InsideBox" || c.Label == "InsideBox"));
         }
+
+        [Fact]
+        public void PositionedCurveFieldPreservesTightCanvasBoundsAndNormalizedPoints()
+        {
+            var curve = AnimationCurve.EaseInOut(0f, 0f, 1f, 1f);
+            var cmds = EditorGuiStream.Record(12348, null, () =>
+            {
+                using (EditorGuiStream.ExplicitRectScope())
+                {
+                    EditorGUI.CurveField(new Rect(40f, 200f, 200f, 18f), "Speed", curve);
+                    EditorGUI.CurveField(new Rect(40f, 224f, 200f, 18f), curve);
+                }
+                EditorGUILayout.CurveField("LayoutCurve", curve);
+            }, out _);
+
+            var canvasBegin = cmds.Find(c => c.Kind == "canvas_begin");
+            Assert.NotNull(canvasBegin);
+            Assert.True(canvasBegin.Rect.HasValue);
+            // Canvas height should cover y=200..242 (~42px), NOT y=0..242 (~242px)!
+            Assert.InRange(canvasBegin.Rect.Value.height, 24f, 60f);
+
+            var curveCmds = cmds.FindAll(c => c.Kind == "curve");
+            Assert.Equal(3, curveCmds.Count);
+            foreach (var cc in curveCmds)
+            {
+                Assert.NotNull(cc.Points);
+                Assert.True(cc.Points.Length >= 4);
+                for (int i = 0; i < cc.Points.Length; i++)
+                    Assert.InRange(cc.Points[i], -0.01f, 1.01f);
+            }
+        }
+
+        [Fact]
+        public void GuiLayoutUtilityGetRectRespectsFixedWidthExpandWidthAndNonFiniteOptions()
+        {
+            EditorGuiStream.SetCurrentWindowSize(360f, 600f);
+            Rect rFixed = default, rExpanded = default, rAfterNan = default;
+            EditorGuiStream.Record(12349, null, () =>
+            {
+                rFixed = GUILayoutUtility.GetRect(100f, 24f);
+                rExpanded = GUILayoutUtility.GetRect(100f, 24f, GUILayout.ExpandWidth(true));
+                _ = GUILayoutUtility.GetRect(100f, 24f, GUILayout.Height(float.NaN), GUILayout.Width(float.PositiveInfinity));
+                rAfterNan = GUILayoutUtility.GetRect(120f, 20f);
+            }, out _);
+
+            Assert.Equal(100f, rFixed.width, 1);
+            Assert.Equal(24f, rFixed.height, 1);
+            Assert.Equal(360f, rExpanded.width, 1);
+            Assert.True(float.IsFinite(rAfterNan.y) && rAfterNan.y > rExpanded.y);
+            Assert.Equal(120f, rAfterNan.width, 1);
+        }
+
+        sealed class CyclicTestDropdown : UnityEditor.IMGUI.Controls.AdvancedDropdown
+        {
+            public CyclicTestDropdown() : base(new UnityEditor.IMGUI.Controls.AdvancedDropdownState()) { }
+
+            protected override UnityEditor.IMGUI.Controls.AdvancedDropdownItem BuildRoot()
+            {
+                var root = new UnityEditor.IMGUI.Controls.AdvancedDropdownItem("Root");
+                var a = new UnityEditor.IMGUI.Controls.AdvancedDropdownItem("A");
+                var b = new UnityEditor.IMGUI.Controls.AdvancedDropdownItem("B");
+                a.AddChild(a); // self-cycle must be ignored
+                a.AddChild(b);
+                b.AddChild(a); // 2-node cycle must not stack-overflow
+                root.AddChild(a);
+                root.SortChildren((x, y) => string.CompareOrdinal(x.name, y.name), recursive: true);
+                return root;
+            }
+        }
+
+        [Fact]
+        public void AdvancedDropdownSurvivesCyclesWithoutLeakingWindow()
+        {
+            int openBefore = EditorWindow.OpenWindows.Count;
+            var dd = new CyclicTestDropdown();
+            dd.Show(new Rect(10f, 10f, 120f, 20f));
+            Assert.Equal(openBefore, EditorWindow.OpenWindows.Count);
+        }
+
+        [Fact]
+        public void AssetDatabaseFindAssetsMatchesStyleSheetUssTssUxmlAndWildcardNames()
+        {
+            const string listing =
+                "[" +
+                "{\"guid\":\"00000000000000002000000000000001\",\"path\":\"Assets/UI\",\"kind\":\"folder\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000002000000000000002\",\"path\":\"Assets/UI/MyThemeStyle.uss\",\"kind\":\"unknown\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000002000000000000003\",\"path\":\"Assets/UI/DarkTheme.tss\",\"kind\":\"unknown\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000002000000000000004\",\"path\":\"Assets/UI/MainView.uxml\",\"kind\":\"unknown\",\"labels\":[]}" +
+                "]";
+            using var _ = AssetDatabase.ListForTests(listing);
+
+            var styleSheets = AssetDatabase.FindAssets("t:StyleSheet", new[] { "Assets/UI" });
+            Assert.Equal(2, styleSheets.Length);
+
+            var themeSheets = AssetDatabase.FindAssets("t:ThemeStyleSheet", new[] { "Assets/UI" });
+            Assert.Single(themeSheets);
+
+            var uxmls = AssetDatabase.FindAssets("t:VisualTreeAsset", new[] { "Assets/UI" });
+            Assert.Single(uxmls);
+
+            var wildcard = AssetDatabase.FindAssets("*Theme* t:StyleSheet", new[] { "Assets/UI" });
+            Assert.Equal(2, wildcard.Length);
+
+            var singleChar = AssetDatabase.FindAssets("Dark?????.tss", new[] { "Assets/UI" });
+            Assert.Single(singleChar);
+        }
     }
 }

@@ -96,7 +96,7 @@ namespace UnityEditor.IMGUI.Controls
 
         public void AddChild(AdvancedDropdownItem child)
         {
-            if (child != null) m_Children.Add(child);
+            if (child != null && !ReferenceEquals(child, this)) m_Children.Add(child);
         }
 
         public void AddSeparator()
@@ -109,11 +109,18 @@ namespace UnityEditor.IMGUI.Controls
         internal void SortChildren(Comparison<AdvancedDropdownItem> comparer, bool recursive = false)
         {
             if (comparer == null) return;
+            SortChildrenInternal(comparer, recursive, recursive ? new HashSet<AdvancedDropdownItem>(ReferenceEqualityComparer.Instance) : null, 0);
+        }
+
+        void SortChildrenInternal(Comparison<AdvancedDropdownItem> comparer, bool recursive, HashSet<AdvancedDropdownItem> visited, int depth)
+        {
+            if (depth > 64) return;
+            if (visited != null && !visited.Add(this)) return;
             m_Children.Sort(comparer);
             if (recursive)
             {
                 for (int i = 0; i < m_Children.Count; i++)
-                    m_Children[i].SortChildren(comparer, true);
+                    m_Children[i].SortChildrenInternal(comparer, true, visited, depth + 1);
             }
         }
 
@@ -260,16 +267,17 @@ namespace UnityEditor.IMGUI.Controls
 
         public void Show(Rect rect)
         {
-            m_WindowInstance ??= ScriptableObject.CreateInstance<AdvancedDropdownWindow>();
             var root = BuildRoot();
             if (root == null) return;
             var menu = new GenericMenu();
-            PopulateMenu(menu, root, "");
+            var visited = new HashSet<AdvancedDropdownItem>(ReferenceEqualityComparer.Instance) { root };
+            PopulateMenu(menu, root, "", visited, 0);
             menu.DropDown(rect);
         }
 
-        void PopulateMenu(GenericMenu menu, AdvancedDropdownItem parent, string prefix)
+        void PopulateMenu(GenericMenu menu, AdvancedDropdownItem parent, string prefix, HashSet<AdvancedDropdownItem> visited, int depth)
         {
+            if (depth > 64) return;
             foreach (var child in parent.children)
             {
                 if (child == null) continue;
@@ -281,7 +289,8 @@ namespace UnityEditor.IMGUI.Controls
                 string path = string.IsNullOrEmpty(prefix) ? child.name : (prefix + "/" + child.name);
                 if (child.hasChildren)
                 {
-                    PopulateMenu(menu, child, path);
+                    if (visited.Add(child))
+                        PopulateMenu(menu, child, path, visited, depth + 1);
                 }
                 else
                 {

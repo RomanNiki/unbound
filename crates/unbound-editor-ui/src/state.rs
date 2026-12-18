@@ -645,7 +645,11 @@ pub enum PickerTarget {
     Component(String),
     MultiComponent(Vec<String>),
     Asset(String),
-    Inspector { go_id: String, comp_id: String },
+    Inspector {
+        go_id: String,
+        comp_id: String,
+        extra_instance_ids: Vec<i32>,
+    },
     Window(String),
 }
 

@@ -153,6 +153,7 @@ pub fn show_specialized_asset_inspector(
 
             let mut dispatch_gui_events = Vec::new();
             let prev_use_shader_gui = state.inspected_material_use_shader_gui;
+            state.inspector_body_width = (ui.available_width() - 20.0).max(100.0);
             show_material_inspector(
                 ui,
                 theme,
@@ -217,6 +218,7 @@ pub fn show_specialized_asset_inspector(
             {
                 let mut events = Vec::new();
                 card_frame(ui, theme, |ui| {
+                    state.inspector_body_width = ui.available_width().max(100.0);
                     let title = stream
                         .editor_type
                         .as_deref()

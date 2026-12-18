@@ -1113,7 +1113,8 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
-                float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
+                float viewW = float.IsFinite(EditorGuiStream.CurrentViewWidth) && EditorGuiStream.CurrentViewWidth >= 64f
+                    ? EditorGuiStream.CurrentViewWidth : 340f;
                 float rw = viewW;
                 float rh = 18f;
                 if (options != null)
@@ -1123,17 +1124,29 @@ namespace UnityEngine
                         if (opt == null) continue;
                         switch (opt.type)
                         {
-                            case GUILayoutOption.Type.fixedWidth: rw = (float)opt.value; break;
-                            case GUILayoutOption.Type.fixedHeight: rh = (float)opt.value; break;
-                            case GUILayoutOption.Type.minHeight: rh = Math.Max(rh, (float)opt.value); break;
-                            case GUILayoutOption.Type.maxWidth: rw = Math.Min(rw, (float)opt.value); break;
-                            case GUILayoutOption.Type.maxHeight: rh = Math.Min(rh, (float)opt.value); break;
+                            case GUILayoutOption.Type.fixedWidth:
+                                if (opt.value is float fw && float.IsFinite(fw)) rw = fw;
+                                break;
+                            case GUILayoutOption.Type.fixedHeight:
+                                if (opt.value is float fh && float.IsFinite(fh)) rh = fh;
+                                break;
+                            case GUILayoutOption.Type.minHeight:
+                                if (opt.value is float mnh && float.IsFinite(mnh)) rh = Math.Max(rh, mnh);
+                                break;
+                            case GUILayoutOption.Type.maxWidth:
+                                if (opt.value is float mxw && float.IsFinite(mxw)) rw = Math.Min(rw, mxw);
+                                break;
+                            case GUILayoutOption.Type.maxHeight:
+                                if (opt.value is float mxh && float.IsFinite(mxh)) rh = Math.Min(rh, mxh);
+                                break;
                         }
                     }
                 }
-                float y = EditorGuiStream.LayoutCursorY;
-                EditorGuiStream.LayoutCursorY = y + Math.Max(rh, 1f) + 2f;
-                var r = new Rect(0f, y, Math.Max(1f, rw), Math.Max(1f, rh));
+                rw = float.IsFinite(rw) ? Math.Clamp(rw, 1f, 8192f) : viewW;
+                rh = float.IsFinite(rh) ? Math.Clamp(rh, 1f, 8192f) : 18f;
+                float y = float.IsFinite(EditorGuiStream.LayoutCursorY) ? EditorGuiStream.LayoutCursorY : 0f;
+                EditorGuiStream.LayoutCursorY = y + rh + 2f;
+                var r = new Rect(0f, y, rw, rh);
                 var entry = new GUILayoutEntry(r.width, r.width, r.height, r.height, style, options) { rect = r };
                 current.groups.Peek().Add(entry);
                 return r;
@@ -1185,11 +1198,15 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
-                float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
-                bool expandWidth = style == null || (style.stretchWidth && style.fixedWidth == 0f);
+                float viewW = float.IsFinite(EditorGuiStream.CurrentViewWidth) && EditorGuiStream.CurrentViewWidth >= 64f
+                    ? EditorGuiStream.CurrentViewWidth : 340f;
+                bool? explicitExpandWidth = null;
                 bool hasExplicitMaxW = false;
                 float? fixedW = null, fixedH = null;
-                float optMinW = minWidth, optMaxW = maxWidth, optMinH = minHeight, optMaxH = maxHeight;
+                float optMinW = float.IsFinite(minWidth) ? minWidth : 0f;
+                float optMaxW = float.IsFinite(maxWidth) ? maxWidth : 0f;
+                float optMinH = float.IsFinite(minHeight) ? minHeight : 0f;
+                float optMaxH = float.IsFinite(maxHeight) ? maxHeight : 0f;
                 if (options != null)
                 {
                     foreach (var opt in options)
@@ -1197,24 +1214,38 @@ namespace UnityEngine
                         if (opt == null) continue;
                         switch (opt.type)
                         {
-                            case GUILayoutOption.Type.fixedWidth: fixedW = (float)opt.value; break;
-                            case GUILayoutOption.Type.fixedHeight: fixedH = (float)opt.value; break;
-                            case GUILayoutOption.Type.minWidth: optMinW = (float)opt.value; break;
-                            case GUILayoutOption.Type.maxWidth: optMaxW = (float)opt.value; hasExplicitMaxW = true; break;
-                            case GUILayoutOption.Type.minHeight: optMinH = (float)opt.value; break;
-                            case GUILayoutOption.Type.maxHeight: optMaxH = (float)opt.value; break;
-                            case GUILayoutOption.Type.stretchWidth: expandWidth = (int)opt.value != 0; break;
+                            case GUILayoutOption.Type.fixedWidth:
+                                if (opt.value is float fw && float.IsFinite(fw)) fixedW = fw;
+                                break;
+                            case GUILayoutOption.Type.fixedHeight:
+                                if (opt.value is float fh && float.IsFinite(fh)) fixedH = fh;
+                                break;
+                            case GUILayoutOption.Type.minWidth:
+                                if (opt.value is float mnw && float.IsFinite(mnw)) optMinW = mnw;
+                                break;
+                            case GUILayoutOption.Type.maxWidth:
+                                if (opt.value is float mxw && float.IsFinite(mxw)) { optMaxW = mxw; hasExplicitMaxW = true; }
+                                break;
+                            case GUILayoutOption.Type.minHeight:
+                                if (opt.value is float mnh && float.IsFinite(mnh)) optMinH = mnh;
+                                break;
+                            case GUILayoutOption.Type.maxHeight:
+                                if (opt.value is float mxh && float.IsFinite(mxh)) optMaxH = mxh;
+                                break;
+                            case GUILayoutOption.Type.stretchWidth:
+                                if (opt.value is int sw) explicitExpandWidth = sw != 0;
+                                break;
                         }
                     }
                 }
                 float rw;
                 if (fixedW.HasValue)
                     rw = fixedW.Value;
-                else if (style != null && style.fixedWidth > 0f)
+                else if (style != null && float.IsFinite(style.fixedWidth) && style.fixedWidth > 0f)
                     rw = style.fixedWidth;
                 else if (hasExplicitMaxW)
                     rw = Math.Min(optMaxW, viewW);
-                else if (expandWidth || optMaxW >= 4096f || (optMaxW <= 0f && optMinW <= 0f))
+                else if (explicitExpandWidth == true || optMaxW >= 4096f || (optMaxW <= 0f && optMinW <= 0f))
                     rw = viewW;
                 else if (optMaxW > 0f)
                     rw = Math.Min(optMaxW, viewW);
@@ -1231,9 +1262,11 @@ namespace UnityEngine
                 else
                     rh = 18f;
 
-                float y = EditorGuiStream.LayoutCursorY;
-                EditorGuiStream.LayoutCursorY = y + Math.Max(rh, 1f) + 2f;
-                var r = new Rect(0f, y, Math.Max(1f, rw), Math.Max(1f, rh));
+                rw = float.IsFinite(rw) ? Math.Clamp(rw, 1f, 8192f) : viewW;
+                rh = float.IsFinite(rh) ? Math.Clamp(rh, 1f, 8192f) : 18f;
+                float y = float.IsFinite(EditorGuiStream.LayoutCursorY) ? EditorGuiStream.LayoutCursorY : 0f;
+                EditorGuiStream.LayoutCursorY = y + rh + 2f;
+                var r = new Rect(0f, y, rw, rh);
                 var entry = new GUILayoutEntry(minWidth, maxWidth, minHeight, maxHeight, style, options) { rect = r };
                 current.groups.Peek().Add(entry);
                 return r;

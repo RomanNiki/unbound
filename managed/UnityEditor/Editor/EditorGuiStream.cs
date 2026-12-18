@@ -1234,7 +1234,7 @@ namespace Unbound.Editor
                             }
                         }
                     }
-                    if (c.Points != null)
+                    if (c.Points != null && (c.Kind == "lines" || c.Kind == "polyline"))
                     {
                         bool hasClip = clipBounds.Count > 0 && clipBounds.Peek().width > 0f && clipBounds.Peek().height > 0f;
                         Rect cb = hasClip ? clipBounds.Peek() : default;
@@ -1297,7 +1297,7 @@ namespace Unbound.Editor
                         var r = c.Rect.Value;
                         c.Rect = new Rect(r.x - minX, r.y - minY, r.width, r.height);
                     }
-                    if (c.Points != null)
+                    if (c.Points != null && (c.Kind == "lines" || c.Kind == "polyline"))
                     {
                         for (int p = 0; p + 1 < c.Points.Length; p += 2)
                         {
@@ -1402,7 +1402,7 @@ namespace Unbound.Editor
                 {
                     Id = id,
                     Kind = "toggle",
-                    Label = rect.HasValue ? text : "",
+                    Label = (rect.HasValue && icon == null) ? text : "",
                     Text = icon != null ? text : "",
                     Tooltip = tip,
                     Rect = rect,

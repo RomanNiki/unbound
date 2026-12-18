@@ -3445,17 +3445,18 @@ pub fn show_object_picker_modal(
                     events: gui_events().into(),
                 })
             }
-            PickerTarget::Inspector { go_id, comp_id } => {
-                bridge.request_native(crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
-                    go_id,
-                    instance_id: crate::bridge::parse_instance_id_from_handle(&comp_id)
-                        .unwrap_or(0),
-                    extra_instance_ids: Vec::new(),
-                    view_width: state.inspector_body_width.max(120.0),
-                    comp_id,
-                    events: gui_events().into(),
-                })
-            }
+            PickerTarget::Inspector {
+                go_id,
+                comp_id,
+                extra_instance_ids,
+            } => bridge.request_native(crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
+                go_id,
+                instance_id: crate::bridge::parse_instance_id_from_handle(&comp_id).unwrap_or(0),
+                extra_instance_ids,
+                view_width: state.inspector_body_width.max(120.0),
+                comp_id,
+                events: gui_events().into(),
+            }),
         }
         state.object_picker = None;
         return;

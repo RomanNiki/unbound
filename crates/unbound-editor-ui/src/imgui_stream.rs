@@ -1861,12 +1861,24 @@ fn render_canvas(
                             cmd.font_size,
                             cmd.enabled,
                         );
-                        let mut lo_v =
-                            cmd.value.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                        let mut hi_v =
-                            cmd.value.get("y").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                        let min_lim = cmd.min.unwrap_or(0.0) as f32;
-                        let max_lim = cmd.max.unwrap_or(1.0).max(min_lim as f64 + 1e-4) as f32;
+                        let mut lo_v = cmd
+                            .value
+                            .get("x")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(0.0) as f32;
+                        let mut hi_v = cmd
+                            .value
+                            .get("y")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .unwrap_or(1.0) as f32;
+                        let min_lim = cmd.min.filter(|v| v.is_finite()).unwrap_or(0.0) as f32;
+                        let max_lim =
+                            cmd.max
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(1.0)
+                                .max(min_lim as f64 + 1e-4) as f32;
                         if paint_min_max_slider_in_rect(
                             ui,
                             &painter,
@@ -1947,6 +1959,9 @@ fn render_canvas(
                                     });
                                 }
                             }
+                        }
+                        if child.ctx().egui_wants_keyboard_input() {
+                            text_widget_focused = true;
                         }
                     }
                 }
@@ -2247,7 +2262,24 @@ fn paint_min_max_slider_in_rect(
     min_lim: f32,
     max_lim: f32,
 ) -> bool {
+    let min_lim = if min_lim.is_finite() { min_lim } else { 0.0 };
+    let max_lim = if max_lim.is_finite() && max_lim > min_lim + 1e-4 {
+        max_lim
+    } else {
+        min_lim + 1.0
+    };
     let span = (max_lim - min_lim).max(1e-4);
+    if !span.is_finite() {
+        return false;
+    }
+    if !lo_val.is_finite() {
+        *lo_val = min_lim;
+    }
+    if !hi_val.is_finite() {
+        *hi_val = max_lim;
+    }
+    *lo_val = lo_val.clamp(min_lim, max_lim);
+    *hi_val = hi_val.clamp(*lo_val, max_lim);
     let t0 = ((*lo_val - min_lim) / span).clamp(0.0, 1.0);
     let t1 = ((*hi_val - min_lim) / span).clamp(t0, 1.0);
     let track_h = 4.0;
@@ -2287,13 +2319,33 @@ fn paint_min_max_slider_in_rect(
             Sense::hover()
         },
     );
+    if !resp.dragged() {
+        ui.ctx().data_mut(|d| d.remove::<u8>(id));
+    }
     if enabled
         && (resp.dragged() || resp.clicked())
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let t = ((pos.x - track_rect.min.x) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
-        let v = min_lim + t * span;
-        if (v - *lo_val).abs() <= (v - *hi_val).abs() {
+        let v = (min_lim + t * span).clamp(min_lim, max_lim);
+        let thumb: u8 = if resp.dragged()
+            && let Some(active) = ui.ctx().data(|d| d.get_temp::<u8>(id))
+        {
+            active
+        } else {
+            let picked = if (*hi_val - *lo_val).abs() <= 1e-6 {
+                if v > *hi_val { 1 } else { 0 }
+            } else if (v - *lo_val).abs() <= (v - *hi_val).abs() {
+                0
+            } else {
+                1
+            };
+            if resp.dragged() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, picked));
+            }
+            picked
+        };
+        if thumb == 0 {
             *lo_val = v.min(*hi_val);
         } else {
             *hi_val = v.max(*lo_val);
@@ -2903,10 +2955,24 @@ fn render_leaf(
             });
         }
         "min_max_slider" => {
-            let mut lo_v = cmd.value.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            let mut hi_v = cmd.value.get("y").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-            let min_lim = cmd.min.unwrap_or(0.0) as f32;
-            let max_lim = cmd.max.unwrap_or(1.0).max(min_lim as f64 + 1e-4) as f32;
+            let mut lo_v = cmd
+                .value
+                .get("x")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0) as f32;
+            let mut hi_v = cmd
+                .value
+                .get("y")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0) as f32;
+            let min_lim = cmd.min.filter(|v| v.is_finite()).unwrap_or(0.0) as f32;
+            let max_lim = cmd
+                .max
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .max(min_lim as f64 + 1e-4) as f32;
             widgets::property_row(ui, theme, &cmd.label, false, |ui| {
                 let w = ui.available_width().max(64.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
@@ -4007,5 +4073,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn min_max_slider_equal_thumbs_expand_right_and_handle_non_finite_bounds() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let mut foldouts = HashMap::new();
+        let textures = HashMap::new();
+        let cmds = vec![
+            GuiCmd {
+                id: "__canvas__".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 300.0, 80.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "mm_equal".into(),
+                kind: "min_max_slider".into(),
+                rect: Some([10.0, 10.0, 200.0, 20.0]),
+                value: json!({ "x": 0.0, "y": 0.0 }),
+                min: Some(0.0),
+                max: Some(10.0),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "mm_nan".into(),
+                kind: "min_max_slider".into(),
+                rect: Some([10.0, 40.0, 200.0, 20.0]),
+                value: json!({ "x": "bad", "y": null }),
+                min: Some(f64::NAN),
+                max: Some(f64::INFINITY),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "__canvas_end__".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let _ = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_width(320.0);
+            ui.set_height(100.0);
+            let _ = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "mm_test",
+                &cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+
+        let click_right = Pos2::new(160.0, 20.0);
+        let mut emitted = Vec::new();
+        for pressed in [true, false] {
+            let mut inp = egui::RawInput::default();
+            inp.events.push(egui::Event::PointerMoved(click_right));
+            inp.events.push(egui::Event::PointerButton {
+                pos: click_right,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_test_ui(&ctx, inp, |ui| {
+                ui.set_width(320.0);
+                ui.set_height(100.0);
+                emitted = render_gui_stream_with_textures(
+                    ui,
+                    &theme,
+                    "mm_test",
+                    &cmds,
+                    &mut foldouts,
+                    &textures,
+                );
+            });
+        }
+        let ev = emitted
+            .iter()
+            .find(|e| e.control_id == "mm_equal" && e.kind == "change")
+            .expect("clicking right on equal-thumb MinMaxSlider must emit change");
+        let lo = ev.value.get("x").and_then(Value::as_f64).unwrap_or(-1.0);
+        let hi = ev.value.get("y").and_then(Value::as_f64).unwrap_or(-1.0);
+        assert!(lo.is_finite() && hi.is_finite());
+        assert!(
+            hi > lo + 1.0,
+            "expected hi to expand right of lo, got lo={lo} hi={hi}"
+        );
     }
 }
