@@ -229,8 +229,10 @@ namespace Unbound.Runtime
             var file = targetFile ?? new LoadedFile { Path = path, Guid = guid };
             file.Path = path;
             file.Guid = guid;
-            var gameObjects = new Dictionary<long, (GameObject Go, YDocument Doc)>();
-            var components = new List<(Component Component, YDocument Doc)>();
+            int docCount = documents.Count;
+            if (file.Objects.Count == 0 && docCount > 4) file.Objects.EnsureCapacity(docCount);
+            var gameObjects = new Dictionary<long, (GameObject Go, YDocument Doc)>(docCount > 16 ? docCount / 4 : 0);
+            var components = new List<(Component Component, YDocument Doc)>(docCount > 16 ? docCount / 2 : 0);
             var assets = new List<(Object Asset, YDocument Doc)>();
             bool isAsset = kind != Kind.Scene;
             YDocument sceneRoots = null;
@@ -403,7 +405,8 @@ namespace Unbound.Runtime
                     }
                 }
                 // Components the list does not name (added by prefab overrides) keep document order.
-                if (componentsByOwner.TryGetValue(go, out var owned))
+                if (componentsByOwner.TryGetValue(go, out var owned)
+                    && !(owned.Count == 1 && go.m_Components.Count == 1 && ReferenceEquals(go.m_Components[0], owned[0])))
                 {
                     for (int i = 0; i < owned.Count; i++)
                     {
@@ -416,7 +419,7 @@ namespace Unbound.Runtime
                 {
                     go.AddTransform(typeof(Transform));
                 }
-                else
+                else if (go.m_Components.Count == 0 || !ReferenceEquals(go.m_Components[0], go.m_Transform))
                 {
                     go.m_Components.Remove(go.m_Transform);
                     go.m_Components.Insert(0, go.m_Transform);
@@ -1038,17 +1041,16 @@ namespace Unbound.Runtime
         static void BuildHierarchy(LoadedFile file, List<(Component Component, YDocument Doc)> components,
             Dictionary<long, (GameObject Go, YDocument Doc)> gameObjects, YDocument sceneRoots)
         {
-            var transforms = new List<(Transform T, YNode Body)>();
+            int goCount = gameObjects.Count;
+            var transforms = new List<(Transform T, YNode Body)>(goCount);
             foreach (var (c, doc) in components)
                 if (c is Transform t) transforms.Add((t, doc.Body));
-            var bodies = new Dictionary<Transform, YNode>();
             foreach (var (t, body) in transforms)
             {
-                bodies[t] = body;
                 var father = ParentOf(body);
                 t.m_Parent = !father.IsNull && file.Objects.TryGetValue(father.FileId, out var p) ? p as Transform : null;
             }
-            var attachedChildren = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+            var attachedChildren = new HashSet<Transform>(transforms.Count, ReferenceEqualityComparer.Instance);
             foreach (var (t, body) in transforms)
             {
                 foreach (var r in ChildReferences(body))
@@ -1062,8 +1064,9 @@ namespace Unbound.Runtime
                 if (t.m_Parent != null && attachedChildren.Add(t))
                     t.m_Parent.m_Children.Add(t);
 
-            var roots = new List<Transform>();
-            var rootSet = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+            int rootCap = Math.Min(goCount, 64);
+            var roots = new List<Transform>(rootCap);
+            var rootSet = new HashSet<Transform>(rootCap, ReferenceEqualityComparer.Instance);
             if (sceneRoots != null)
             {
                 foreach (var reference in RootReferences(sceneRoots.Body))

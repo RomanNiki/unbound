@@ -48,8 +48,19 @@ namespace Unbound.Runtime
         internal YNode Get(string key)
         {
             if (Kind != YKind.Map) return null;
-            for (int i = 0; i < Keys.Length; i++)
-                if (Keys[i] == key)
+            var keys = Keys;
+            if (!CoverageOn && !Trace.UnreadOn)
+            {
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    var k = keys[i];
+                    if (ReferenceEquals(k, key) || string.Equals(k, key, StringComparison.Ordinal))
+                        return Values[i];
+                }
+                return null;
+            }
+            for (int i = 0; i < keys.Length; i++)
+                if (keys[i] == key)
                 {
                     if (CoverageOn) Values[i].CoverageRead = true;
                     if (Trace.UnreadOn && i < 64) ReadKeys |= 1UL << i;
@@ -80,10 +91,29 @@ namespace Unbound.Runtime
             if (CoverageOn) CoverageRead = true;
             if (Kind != YKind.Scalar) return fallback;
             var s = Scalar;
-            if (s != null && s.Length == 1)
+            if (s != null && s.Length > 0)
             {
-                int digit = s[0] - '0';
-                if ((uint)digit <= 9u) return digit;
+                int len = s.Length;
+                if (len == 1)
+                {
+                    int digit = s[0] - '0';
+                    if ((uint)digit <= 9u) return digit;
+                }
+                else if (len <= 18)
+                {
+                    int i = 0;
+                    bool neg = s[0] == '-';
+                    if (neg) i = 1;
+                    long acc = 0;
+                    bool ok = true;
+                    for (; i < len; i++)
+                    {
+                        uint digitVal = (uint)(s[i] - '0');
+                        if (digitVal > 9u) { ok = false; break; }
+                        acc = acc * 10 + digitVal;
+                    }
+                    if (ok) return neg ? -acc : acc;
+                }
             }
             return long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v :
                 ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var u) ? unchecked((long)u) :
@@ -107,6 +137,12 @@ namespace Unbound.Runtime
             }
             switch (s)
             {
+                case "-1": return -1.0;
+                case "0.0": return 0.0;
+                case "1.0": return 1.0;
+                case "-0": case "-0.0": return -0.0;
+                case "0.5": return 0.5;
+                case "-0.5": return -0.5;
                 case "Infinity": case "inf": return double.PositiveInfinity;
                 case "-Infinity": case "-inf": return double.NegativeInfinity;
                 case "NaN": case "nan": return double.NaN;
@@ -284,6 +320,106 @@ namespace Unbound.Runtime
     /// <summary>Decodes the native side's binary encoding of parsed Unity YAML files.</summary>
     internal static unsafe class YBinary
     {
+        struct InternSlot
+        {
+            internal uint Hash;
+            internal byte[] Utf8;
+            internal string Value;
+        }
+
+        const int InternMask = 1023;
+        const int MaxInternBytes = 40;
+        static readonly InternSlot[] s_CommonStrings = BuildCommonStringTable();
+
+        static InternSlot[] BuildCommonStringTable()
+        {
+            string[] common =
+            {
+                "0", "1", "-1", "2", "3", "4", "0.0", "1.0", "0.5", "-0.5",
+                "fileID", "guid", "type", "rid", "references", "data", "first", "second",
+                "x", "y", "z", "w", "r", "g", "b", "a", "rgba", "width", "height",
+                "serializedVersion", "Untagged",
+                "m_ObjectHideFlags", "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset",
+                "m_GameObject", "m_Name", "m_Enabled", "m_IsActive", "m_Layer", "m_TagString",
+                "m_StaticEditorFlags", "m_NavMeshLayer", "m_Icon", "m_HideFlags", "m_Component", "component",
+                "m_Father", "m_Children", "m_LocalPosition", "m_LocalRotation", "m_LocalScale",
+                "m_ConstrainProportionsScale", "m_LocalEulerAnglesHint", "m_RootOrder",
+                "m_AnchorMin", "m_AnchorMax", "m_AnchoredPosition", "m_SizeDelta", "m_Pivot",
+                "m_Script", "m_EditorClassIdentifier", "m_EditorHideFlags",
+                "m_Mesh", "m_Materials", "m_CastShadows", "m_ReceiveShadows", "m_DynamicOccludee",
+                "m_StaticShadowCaster", "m_MotionVectors", "m_LightProbeUsage", "m_ReflectionProbeUsage",
+                "m_RayTracingMode", "m_RayTraceProcedural", "m_RenderingLayerMask", "m_RendererPriority",
+                "m_LightmapIndex", "m_LightmapIndexDynamic", "m_LightmapTilingOffset", "m_LightmapTilingOffsetDynamic",
+                "m_ScaleInLightmap", "m_ReceiveGI", "m_PreserveUVs", "m_IgnoreNormalsForChartDetection",
+                "m_ImportantGI", "m_StitchLightmapSeams", "m_SelectedEditorRenderState", "m_MinimumChartSize",
+                "m_AutoUVMaxDistance", "m_AutoUVMaxAngle", "m_LightmapParameters",
+                "m_SortingLayerID", "m_SortingLayer", "m_SortingOrder", "m_AdditionalVertexStreams",
+                "m_ProbeAnchor", "m_LightProbeVolumeOverride", "m_StitchLightmapSeams",
+                "m_Bones", "m_RootBone", "m_AABB", "m_Center", "m_Extent", "m_Quality",
+                "m_UpdateWhenOffscreen", "m_SkinnedMotionVectors", "m_BlendShapeWeights",
+                "m_Controller", "m_Avatar", "m_ApplyRootMotion", "m_LinearVelocityBlending",
+                "m_AnimatePhysics", "m_UpdateMode", "m_CullingMode", "m_HasTransformHierarchy",
+                "m_AllowConstantClipSamplingOptimization", "m_KeepAnimatorStateOnDisable",
+                "m_Color", "m_Sprite", "m_Material", "m_RaycastTarget", "m_RaycastPadding", "m_Maskable",
+                "m_OnCullStateChanged", "m_Type", "m_PreserveAspect", "m_FillCenter", "m_FillMethod",
+                "m_FillAmount", "m_FillClockwise", "m_FillOrigin", "m_UseSpriteMesh", "m_PixelsPerUnitMultiplier",
+                "m_Size", "m_IsTrigger", "m_ProvidesContacts", "m_IncludeLayers", "m_ExcludeLayers",
+                "m_LayerOverridePriority", "m_Convex", "m_CookingOptions", "m_SkinWidth",
+                "m_Mass", "m_Drag", "m_AngularDrag", "m_UseGravity", "m_IsKinematic", "m_Interpolate",
+                "m_Constraints", "m_CollisionDetection", "m_Radius", "m_Height", "m_Direction",
+                "GameObject", "Transform", "RectTransform", "MeshFilter", "MeshRenderer",
+                "SkinnedMeshRenderer", "MonoBehaviour", "Material", "Mesh", "AnimationClip", "Animator",
+                "BoxCollider", "SphereCollider", "CapsuleCollider", "MeshCollider", "Rigidbody",
+                "ParticleSystem", "ParticleSystemRenderer", "CanvasRenderer", "Canvas", "Light", "Camera",
+                "_typelessdata", "image data", "m_SourceTextureData", "m_IndexBuffer", "m_FontData",
+                "inSlope", "outSlope", "tangentMode", "weightedMode", "inWeight", "outWeight", "time", "value",
+                "m_Curve", "m_PreInfinity", "m_PostInfinity", "m_RotationOrder", "m_SerializedVersion",
+            };
+            var slots = new InternSlot[InternMask + 1];
+            foreach (var s in common)
+            {
+                var bytes = Encoding.UTF8.GetBytes(s);
+                if (bytes.Length == 0 || bytes.Length > MaxInternBytes) continue;
+                uint h = HashBytes(bytes);
+                int idx = (int)(h & InternMask);
+                while (slots[idx].Value != null)
+                {
+                    if (slots[idx].Value == s) goto next;
+                    idx = (idx + 1) & InternMask;
+                }
+                slots[idx] = new InternSlot { Hash = h, Utf8 = bytes, Value = s };
+            next:;
+            }
+            return slots;
+        }
+
+        static uint HashBytes(byte[] bytes)
+        {
+            uint h = 2166136261u;
+            for (int i = 0; i < bytes.Length; i++)
+                h = (h ^ bytes[i]) * 16777619u;
+            return h;
+        }
+
+        static string TryInternUtf8(byte* src, int length)
+        {
+            if ((uint)(length - 1) >= MaxInternBytes) return null;
+            uint h = 2166136261u;
+            for (int i = 0; i < length; i++)
+                h = (h ^ src[i]) * 16777619u;
+            var slots = s_CommonStrings;
+            int idx = (int)(h & InternMask);
+            while (true)
+            {
+                ref var slot = ref slots[idx];
+                if (slot.Value == null) return null;
+                if (slot.Hash == h && slot.Utf8.Length == length
+                    && new ReadOnlySpan<byte>(src, length).SequenceEqual(slot.Utf8))
+                    return slot.Value;
+                idx = (idx + 1) & InternMask;
+            }
+        }
+
         internal static List<YDocument> DecodeDocuments(byte* data, long length)
         {
             var reader = new Reader(data, length);
@@ -294,8 +430,14 @@ namespace Unbound.Runtime
                 if (stringCount > (ulong)(length / 4))
                     throw new FormatException("bad string table size");
                 var strings = stringCount == 0 ? Array.Empty<string>() : new string[stringCount];
+                bool[] hexBlobKeys = null;
                 for (uint i = 0; i < stringCount; i++)
-                    strings[i] = reader.ReadString();
+                {
+                    var s = reader.ReadString();
+                    strings[i] = s;
+                    if (Reader.IsHexBlobKey(s))
+                        (hexBlobKeys ??= new bool[stringCount])[i] = true;
+                }
                 var scalarNodes = stringCount == 0 ? Array.Empty<YNode>() : new YNode[stringCount];
                 uint count = reader.ReadU32();
                 var docs = new List<YDocument>((int)count);
@@ -308,7 +450,7 @@ namespace Unbound.Runtime
                         Stripped = reader.ReadU8() != 0,
                         TypeName = reader.ReadTableString(strings),
                     };
-                    doc.Body = reader.ReadIndexedNode(strings, scalarNodes);
+                    doc.Body = reader.ReadIndexedNode(strings, scalarNodes, hexBlobKeys);
                     docs.Add(doc);
                 }
                 return docs;
@@ -384,9 +526,10 @@ namespace Unbound.Runtime
             {
                 uint length = ReadU32();
                 Need(length);
-                var s = length == 0 ? "" : Encoding.UTF8.GetString(m_Data + m_Position, (int)length);
+                if (length == 0) return "";
+                byte* src = m_Data + m_Position;
                 m_Position += length;
-                return s;
+                return TryInternUtf8(src, (int)length) ?? Encoding.UTF8.GetString(src, (int)length);
             }
 
             internal string ReadTableString(string[] table)
@@ -399,7 +542,7 @@ namespace Unbound.Runtime
             /// <summary>Keys whose large inline hex-string values (e.g. TMP SDF font atlases,
             /// serialized textures, mesh buffers) are decoded straight from UTF-8 bytes into
             /// <see cref="YNode.RawBytes"/> instead of allocating a 4x-larger UTF-16 string on the LOH.</summary>
-            static bool IsHexBlobKey(string key) =>
+            internal static bool IsHexBlobKey(string key) =>
                 key == "_typelessdata"
                 || key == "image data"
                 || key == "m_SourceTextureData"
@@ -450,7 +593,7 @@ namespace Unbound.Runtime
                 return new YNode { Kind = YKind.Scalar, Scalar = Encoding.UTF8.GetString(src, (int)length) };
             }
 
-            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes, bool preferHexBytes = false)
+            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes, bool[] hexBlobKeys, bool preferHexBytes = false)
             {
                 var kind = ReadU8();
                 switch (kind)
@@ -479,7 +622,7 @@ namespace Unbound.Runtime
                     {
                         uint n = ReadU32();
                         var items = n == 0 ? Array.Empty<YNode>() : new YNode[n];
-                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table, scalarNodes);
+                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys);
                         return new YNode { Kind = YKind.Seq, Items = items };
                     }
                     case (byte)YKind.Map:
@@ -489,9 +632,10 @@ namespace Unbound.Runtime
                         var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
                         for (uint i = 0; i < n; i++)
                         {
-                            string key = ReadTableString(table);
-                            keys[i] = key;
-                            values[i] = ReadIndexedNode(table, scalarNodes, IsHexBlobKey(key));
+                            uint keyIdx = ReadU32();
+                            if (keyIdx >= (uint)table.Length) throw new FormatException("bad string table index");
+                            keys[i] = table[keyIdx];
+                            values[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys, hexBlobKeys != null && hexBlobKeys[keyIdx]);
                         }
                         return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
                     }
