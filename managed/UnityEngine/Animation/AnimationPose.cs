@@ -140,12 +140,12 @@ namespace Unbound.Runtime
             pose.Total += weight;
             var clip = bound.Clip;
             float phase = loopPose ? clip.LoopPosePhase(time) : -1f;
-            if (mask == null && reference == null && phase < 0f && goals == null && !rawQuaternions && float.IsFinite(time))
+            if (mask == null && reference == null && phase < 0f && !rawQuaternions && float.IsFinite(time))
             {
-                var plan = bound.GetSamplePlan();
+                var plan = bound.GetSamplePlan(goals?.Slots(bound));
                 if (plan.CanUseFastPath)
                 {
-                    SampleFast(bound, plan, time, weight, pose, wasEmpty && !plan.HasDuplicateChannels);
+                    SampleFast(bound, plan, time, weight, pose, wasEmpty && !plan.HasDuplicateChannels, goals);
                     SampleObjectCurves(bound, clip, time, weight, pose, objectMask);
                     return;
                 }
@@ -222,7 +222,8 @@ namespace Unbound.Runtime
             }
         }
 
-        static void SampleFast(BoundClip bound, BoundClip.CompiledSamplePlan plan, float time, float weight, AnimationPose pose, bool directWrite)
+        static void SampleFast(BoundClip bound, BoundClip.CompiledSamplePlan plan, float time, float weight, AnimationPose pose, bool directWrite,
+            Unbound.Runtime.Humanoid.HumanStateGoals goals = null)
         {
             var cursors = bound.PlanCursors;
             if (cursors == null || cursors.Length < plan.CursorCount)
@@ -373,6 +374,51 @@ namespace Unbound.Runtime
                 {
                     poseVal[ch] += weight * v;
                     poseWt[ch] += weight;
+                }
+            }
+
+            if (goals != null)
+            {
+                var goalConstants = plan.GoalConstants;
+                for (int i = 0; i < goalConstants.Length; i++)
+                {
+                    int slot = goalConstants[i].GoalSlot;
+                    if (slot >= 0) goals.Take(slot, goalConstants[i].Value);
+                    else goals.TakeBody(BoundClip.BodySlot - slot, goalConstants[i].Value);
+                }
+
+                var goalScalars = plan.GoalScalars;
+                for (int i = 0; i < goalScalars.Length; i++)
+                {
+                    ref readonly var op = ref goalScalars[i];
+                    float v;
+                    var seg = op.Segments;
+                    if (!op.Stepped && seg != null && seg.m_OwnEvaluation == null)
+                    {
+                        var times = seg.m_Times;
+                        if (time >= times[0] && time < times[times.Length - 1])
+                        {
+                            if (seg.m_IsConstant) v = seg.m_ConstantValue;
+                            else
+                            {
+                                int lo = KeySegments.FindSegment(times, time, ref cursors[op.CursorIndex]);
+                                v = SampledCurve.Cubic(seg.m_Coefficients, 4 * lo, time - times[lo]);
+                            }
+                        }
+                        else
+                        {
+                            v = op.Curve.Evaluate(time, ref cursors[op.CursorIndex]);
+                        }
+                    }
+                    else
+                    {
+                        v = op.Stepped
+                            ? op.Curve.EvaluateStepped(time, ref cursors[op.CursorIndex])
+                            : op.Curve.Evaluate(time, ref cursors[op.CursorIndex]);
+                    }
+                    int slot = op.GoalSlot;
+                    if (slot >= 0) goals.Take(slot, v);
+                    else goals.TakeBody(BoundClip.BodySlot - slot, v);
                 }
             }
         }
@@ -685,14 +731,14 @@ namespace Unbound.Runtime
         {
             if (count == 1 && !layers[0].Additive && layers[0].Weight >= 1f
                 && !layers[0].AnimationPose.HasKeepFillRest && layers[0].Last == null
-                && written == null && !placedGoals)
+                && written == null)
             {
                 if (stream != null)
                 {
-                    WriteSingleLayerToStream(b, layers[0].AnimationPose, stream);
+                    WriteSingleLayerToStream(b, layers[0].AnimationPose, stream, placedGoals);
                     return;
                 }
-                WriteSingleLayerDirect(b, layers[0].AnimationPose, skipTransforms, rootDuringCull);
+                WriteSingleLayerDirect(b, layers[0].AnimationPose, skipTransforms, rootDuringCull, placedGoals);
                 return;
             }
             var s = Rent(b);
@@ -815,7 +861,7 @@ namespace Unbound.Runtime
         /// <summary>Single-pass composition for one full-weight non-additive layer with no Keep/Fill/Rest
         /// directly into the output arrays (zero Scratch rent, zero redundant copies).</summary>
         static void ComposeSingleLayer(AnimationBindings b, AnimationPose p0, float[] outValues, bool[] outTouched,
-            Object[] outObjects, bool[] outObjectTouched)
+            Object[] outObjects, bool[] outObjectTouched, bool placedGoals)
         {
             int n = b.FloatCount;
             var v0 = p0.Value;
@@ -825,7 +871,9 @@ namespace Unbound.Runtime
             for (int c = 0; c < n;)
             {
                 var owner = owners[c];
-                if (owner != null && owner.IsQuaternion && owner.First == c && owner.Width == 4 && c + 3 < n)
+                bool isQuat = owner != null && c + 3 < n && owner.IsQuaternion && owner.First == c && owner.Width == 4;
+                bool isHumanRot = !isQuat && placedGoals && owner != null && c + 3 < n && owner.HumanCurve >= 0 && b.HumanRotationStart(c);
+                if (isQuat || isHumanRot)
                 {
                     float w = w0[c];
                     if (w > 0f)
@@ -880,15 +928,15 @@ namespace Unbound.Runtime
             }
         }
 
-        static void WriteSingleLayerToStream(AnimationBindings b, AnimationPose p0, Unbound.Runtime.Playables.AnimStream stream) =>
-            ComposeSingleLayer(b, p0, stream.Values, stream.Animated, stream.Objects, stream.ObjectAnimated);
+        static void WriteSingleLayerToStream(AnimationBindings b, AnimationPose p0, Unbound.Runtime.Playables.AnimStream stream, bool placedGoals) =>
+            ComposeSingleLayer(b, p0, stream.Values, stream.Animated, stream.Objects, stream.ObjectAnimated, placedGoals);
 
-        static void WriteSingleLayerDirect(AnimationBindings b, AnimationPose p0, bool skipTransforms, Transform rootDuringCull)
+        static void WriteSingleLayerDirect(AnimationBindings b, AnimationPose p0, bool skipTransforms, Transform rootDuringCull, bool placedGoals)
         {
             var s = Rent(b);
             try
             {
-                ComposeSingleLayer(b, p0, s.Result, s.Touched, s.Objects, s.ObjectTouched);
+                ComposeSingleLayer(b, p0, s.Result, s.Touched, s.Objects, s.ObjectTouched, placedGoals);
                 var plan = b.GetWritePlan();
                 if (plan.HasReentrantGroups) ReadCurrentPartialOtherGroups(b, s, b.FloatCount, skipTransforms, rootDuringCull);
                 WriteComposed(b, s.Result, s.Touched, b.FloatCount, s.Objects, s.ObjectTouched, b.ObjectCount,

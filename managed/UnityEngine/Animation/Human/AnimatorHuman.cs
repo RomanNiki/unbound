@@ -558,8 +558,7 @@ namespace Unbound.Runtime.Humanoid
                 var t = m_Bound[i];
                 if (t == null) continue;
                 var x = m_AvatarPose.X[i];
-                t.localPosition = new Vector3(x.t.x, x.t.y, x.t.z);
-                t.localRotation = Rotation(x.q);
+                t.SetLocalPositionAndRotation(new Vector3(x.t.x, x.t.y, x.t.z), Rotation(x.q));
             }
         }
 

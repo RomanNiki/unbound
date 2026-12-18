@@ -50,6 +50,28 @@ namespace Unbound.Runtime
             internal NavMeshBuildSettings Settings;
             internal DtNavMesh Mesh;
             internal DtNavMeshQuery Query;
+            internal readonly Stack<DtNavMeshQuery> QueryPool = new Stack<DtNavMeshQuery>();
+
+            internal DtNavMeshQuery RentQuery()
+            {
+                while (QueryPool.Count > 0)
+                {
+                    var q = QueryPool.Pop();
+                    if (ReferenceEquals(q.GetAttachedNavMesh(), Mesh))
+                        return q;
+                }
+                return new DtNavMeshQuery(Mesh);
+            }
+
+            internal void ReturnQuery(DtNavMeshQuery q)
+            {
+                if (q == null || !ReferenceEquals(q.GetAttachedNavMesh(), Mesh)) return;
+                // Clear cached nodes so a subsequent InitSlicedFindPath(startRef == endRef), which
+                // returns before m_nodePool.Clear(), never observes stale nodes from an earlier query.
+                q.GetNodePool().Clear();
+                if (QueryPool.Count < 16)
+                    QueryPool.Push(q);
+            }
             /// <summary>Off-mesh connection polygons by link id.</summary>
             internal readonly Dictionary<long, int> LinkOfPoly = new Dictionary<long, int>();
             /// <summary>The data instance each tile came from, by tile index.</summary>
@@ -360,6 +382,7 @@ namespace Unbound.Runtime
             }
             foreach (var surface in s_Surfaces.Values)
             {
+                surface.QueryPool.Clear();
                 surface.Query = new DtNavMeshQuery(surface.Mesh, Compat.NavMeshWallProjectionMeasured);
                 if (Compat.NavMeshCarvingCorridorMeasured)
                     surface.RemovedCarvingTiles.EnsureCapacity(surface.Tiles.Count);

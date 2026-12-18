@@ -1207,7 +1207,7 @@ namespace Unbound.Runtime
                 WaitForPath(agent);
                 agent.SetPathPending(false);
                 s_PathRequests.Remove(agent);
-                s_Searches.Remove(agent);
+                RemoveSearch(agent);
                 s_Restarted.Remove(agent);
                 agent.SetPathEnd(start);
                 agent.CatchUpStaleness();
@@ -1269,7 +1269,7 @@ namespace Unbound.Runtime
             agent.m_Velocity = Vector3.zero;
             agent.SetPathPending(false);
             s_PathRequests.Remove(agent);
-            s_Searches.Remove(agent);
+            RemoveSearch(agent);
             s_Restarted.Remove(agent);
             agent.RetainInvalidPathEnd(end);
             agent.CatchUpStaleness();
@@ -1309,7 +1309,7 @@ namespace Unbound.Runtime
         {
             s_Agents.Remove(agent);
             s_PathRequests.Remove(agent);
-            s_Searches.Remove(agent);
+            RemoveSearch(agent);
             s_Restarted.Remove(agent);
             Detach(agent);
             FreeSlot(agent);
@@ -1912,7 +1912,7 @@ namespace Unbound.Runtime
             int end = hadPath ? RemainingPathIndex(agent.m_Surface, ag, targetPoly, point) : ag.corridor.GetFirstPoly() == targetPoly ? 0 : -1;
             if (end < 0) return;
             s_PathRequests.Remove(agent);
-            s_Searches.Remove(agent);
+            RemoveSearch(agent);
             s_Restarted.Remove(agent);
             Follow(agent, ag.corridor.GetPath(), end + 1, point, NavMeshPathStatus.PathComplete);
         }
@@ -1941,9 +1941,15 @@ namespace Unbound.Runtime
 
         internal static void RequestPath(NavMeshAgent agent)
         {
-            s_Searches.Remove(agent);
+            RemoveSearch(agent);
             s_Restarted.Remove(agent);
             if (!s_PathRequests.Contains(agent)) s_PathRequests.Add(agent);
+        }
+
+        static void RemoveSearch(NavMeshAgent agent)
+        {
+            if (s_Searches.Remove(agent, out var search))
+                search.ReleaseQuery();
         }
 
         static readonly Dictionary<NavMeshAgent, NavMesh.PathSearch> s_Searches = new Dictionary<NavMeshAgent, NavMesh.PathSearch>();
@@ -1992,7 +1998,7 @@ namespace Unbound.Runtime
                     s_PathRequests.RemoveAt(0);
                     if (agent != null)
                     {
-                        s_Searches.Remove(agent);
+                        RemoveSearch(agent);
                         s_Restarted.Remove(agent);
                     }
                     continue;
@@ -2034,7 +2040,7 @@ namespace Unbound.Runtime
                     break;
                 }
                 s_PathRequests.RemoveAt(0);
-                s_Searches.Remove(agent);
+                RemoveSearch(agent);
                 if (search.Result == null)
                 {
                     agent.SetPathPending(false);
@@ -2103,7 +2109,7 @@ namespace Unbound.Runtime
         /// on, or no longer waits on: it begins again from where the agent's paths now start.</summary>
         static void RestartSearch(NavMeshAgent agent)
         {
-            s_Searches.Remove(agent);
+            RemoveSearch(agent);
             s_Restarted.Remove(agent);
         }
 

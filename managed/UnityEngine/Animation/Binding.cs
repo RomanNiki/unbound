@@ -2028,23 +2028,58 @@ namespace Unbound.Runtime
             }
         }
 
+        internal readonly struct GoalConstantOp
+        {
+            internal readonly int GoalSlot;
+            internal readonly float Value;
+
+            internal GoalConstantOp(int goalSlot, float value)
+            {
+                GoalSlot = goalSlot;
+                Value = value;
+            }
+        }
+
+        internal readonly struct GoalScalarOp
+        {
+            internal readonly int GoalSlot;
+            internal readonly ClipCurve Curve;
+            internal readonly KeySegments Segments;
+            internal readonly int CursorIndex;
+            internal readonly bool Stepped;
+
+            internal GoalScalarOp(int goalSlot, ClipCurve curve, KeySegments segments, int cursorIndex, bool stepped)
+            {
+                GoalSlot = goalSlot;
+                Curve = curve;
+                Segments = segments;
+                CursorIndex = cursorIndex;
+                Stepped = stepped;
+            }
+        }
+
         internal sealed class CompiledSamplePlan
         {
             internal readonly ConstantOp[] Constants;
             internal readonly Vec3Op[] Vec3s;
             internal readonly QuatOp[] Quats;
             internal readonly ScalarOp[] Scalars;
+            internal readonly GoalConstantOp[] GoalConstants;
+            internal readonly GoalScalarOp[] GoalScalars;
             internal readonly int CursorCount;
             internal readonly bool CanUseFastPath;
             internal readonly bool HasDuplicateChannels;
 
             internal CompiledSamplePlan(ConstantOp[] constants, Vec3Op[] vec3s, QuatOp[] quats, ScalarOp[] scalars,
+                GoalConstantOp[] goalConstants, GoalScalarOp[] goalScalars,
                 int cursorCount, bool canUseFastPath, bool hasDuplicateChannels)
             {
                 Constants = constants;
                 Vec3s = vec3s;
                 Quats = quats;
                 Scalars = scalars;
+                GoalConstants = goalConstants;
+                GoalScalars = goalScalars;
                 CursorCount = cursorCount;
                 CanUseFastPath = canUseFastPath;
                 HasDuplicateChannels = hasDuplicateChannels;
@@ -2052,29 +2087,52 @@ namespace Unbound.Runtime
         }
 
         CompiledSamplePlan m_SamplePlan;
+        int[] m_GoalSamplePlanSlots;
+        CompiledSamplePlan m_GoalSamplePlan;
 
         /// <summary>Pre-packed curve evaluation plan for this (Bindings, Clip) pair: separates constant
         /// curves, merges adjacent same-times Vec3 and Quaternion curves so they share a single
-        /// keyframe segment lookup, and filters unbound channels out of the hot loop.</summary>
-        internal CompiledSamplePlan GetSamplePlan()
+        /// keyframe segment lookup, filters unbound channels out of the hot loop, and optionally
+        /// routes humanoid body/IK goal curves to separate goal ops.</summary>
+        internal CompiledSamplePlan GetSamplePlan(int[] goalSlots = null)
         {
-            if (m_SamplePlan != null) return m_SamplePlan;
+            if (goalSlots == null)
+            {
+                if (m_SamplePlan != null) return m_SamplePlan;
+                return m_SamplePlan = BuildSamplePlan(null);
+            }
+            if (m_GoalSamplePlan != null && ReferenceEquals(m_GoalSamplePlanSlots, goalSlots))
+                return m_GoalSamplePlan;
+            m_GoalSamplePlanSlots = goalSlots;
+            return m_GoalSamplePlan = BuildSamplePlan(goalSlots);
+        }
+
+        CompiledSamplePlan BuildSamplePlan(int[] goalSlots)
+        {
             var curves = Clip.m_Curves;
             int limit = Math.Min(curves.Count, Float.Length);
             List<ConstantOp> constants = null;
             List<Vec3Op> vec3s = null;
             List<QuatOp> quats = null;
             List<ScalarOp> scalars = null;
+            List<GoalConstantOp> goalConstants = null;
+            List<GoalScalarOp> goalScalars = null;
             var seen = new HashSet<int>();
             bool hasDup = false;
             int cursorCount = 0;
+
+            static CompiledSamplePlan Unsupported() => new CompiledSamplePlan(
+                Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(),
+                Array.Empty<GoalConstantOp>(), Array.Empty<GoalScalarOp>(), 0, false, true);
 
             for (int i = 0; i < limit; i++)
             {
                 var curve = curves[i];
                 if (curve.QuaternionStart && i + 3 < curves.Count)
                 {
-                    if (i + 3 >= limit) return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+                    if (i + 3 >= limit) return Unsupported();
+                    if (goalSlots != null && (goalSlots[i] != NoSlot || goalSlots[i + 1] != NoSlot || goalSlots[i + 2] != NoSlot || goalSlots[i + 3] != NoSlot))
+                        return Unsupported();
                     int cx = Float[i], cy = Float[i + 1], cz = Float[i + 2], cw = Float[i + 3];
                     if (cx < 0 || cy < 0 || cz < 0 || cw < 0)
                     {
@@ -2082,7 +2140,7 @@ namespace Unbound.Runtime
                         continue;
                     }
                     if (cy != cx + 1 || cz != cx + 2 || cw != cx + 3)
-                        return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+                        return Unsupported();
                     if (!seen.Add(cx) || !seen.Add(cy) || !seen.Add(cz) || !seen.Add(cw)) hasDup = true;
                     var c0 = curves[i]; var c1 = curves[i + 1]; var c2 = curves[i + 2]; var c3 = curves[i + 3];
                     var s0 = c0.EnsureSegments(); var s1 = c1.EnsureSegments(); var s2 = c2.EnsureSegments(); var s3 = c3.EnsureSegments();
@@ -2100,10 +2158,11 @@ namespace Unbound.Runtime
                     continue;
                 }
                 if (curve.EulerStart && EulerRotation != null && i + 2 < curves.Count)
-                    return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+                    return Unsupported();
 
                 int ch = Float[i];
                 if (ch < 0) continue;
+                int goalSlot = goalSlots != null && i < goalSlots.Length ? goalSlots[i] : NoSlot;
                 bool isStepped = Stepped != null && Stepped[i];
                 var seg = isStepped ? null : curve.EnsureSegments();
 
@@ -2112,24 +2171,45 @@ namespace Unbound.Runtime
                 {
                     if (curve.Sampled != null && curve.Sampled.Times == null && curve.Sampled.Samples == null)
                     {
-                        if (!seen.Add(ch)) hasDup = true;
-                        (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, curve.Sampled.Constant));
+                        if (goalSlot != NoSlot)
+                        {
+                            (goalConstants ??= new List<GoalConstantOp>()).Add(new GoalConstantOp(goalSlot, curve.Sampled.Constant));
+                        }
+                        else
+                        {
+                            if (!seen.Add(ch)) hasDup = true;
+                            (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, curve.Sampled.Constant));
+                        }
                         continue;
                     }
                     if (seg != null && seg.m_AlwaysConstant && curve.Curve != null
                         && curve.Curve.preWrapMode == WrapMode.ClampForever && curve.Curve.postWrapMode == WrapMode.ClampForever)
                     {
-                        if (!seen.Add(ch)) hasDup = true;
-                        (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, seg.m_ConstantValue));
+                        if (goalSlot != NoSlot)
+                        {
+                            (goalConstants ??= new List<GoalConstantOp>()).Add(new GoalConstantOp(goalSlot, seg.m_ConstantValue));
+                        }
+                        else
+                        {
+                            if (!seen.Add(ch)) hasDup = true;
+                            (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, seg.m_ConstantValue));
+                        }
                         continue;
                     }
                 }
 
-                // Try to batch 3 consecutive non-constant scalar curves with identical keyframe times (e.g. Position / Scale).
+                if (goalSlot != NoSlot)
+                {
+                    (goalScalars ??= new List<GoalScalarOp>()).Add(new GoalScalarOp(goalSlot, curve, seg, cursorCount++, isStepped));
+                    continue;
+                }
+
+                // Try to batch 3 consecutive non-constant non-goal scalar curves with identical keyframe times (e.g. Position / Scale).
                 if (!isStepped && seg != null && seg.m_OwnEvaluation == null && i + 2 < limit
                     && !curves[i + 1].QuaternionStart && !curves[i + 2].QuaternionStart
                     && !(curves[i + 1].EulerStart && EulerRotation != null) && !(curves[i + 2].EulerStart && EulerRotation != null)
                     && (Stepped == null || (!Stepped[i + 1] && !Stepped[i + 2]))
+                    && (goalSlots == null || ((i + 1 >= goalSlots.Length || goalSlots[i + 1] == NoSlot) && (i + 2 >= goalSlots.Length || goalSlots[i + 2] == NoSlot)))
                     && Float[i + 1] >= 0 && Float[i + 2] >= 0)
                 {
                     var s1 = curves[i + 1].EnsureSegments();
@@ -2151,11 +2231,13 @@ namespace Unbound.Runtime
                 (scalars ??= new List<ScalarOp>()).Add(new ScalarOp(ch, curve, seg, cursorCount++, isStepped));
             }
 
-            return m_SamplePlan = new CompiledSamplePlan(
+            return new CompiledSamplePlan(
                 constants != null ? constants.ToArray() : Array.Empty<ConstantOp>(),
                 vec3s != null ? vec3s.ToArray() : Array.Empty<Vec3Op>(),
                 quats != null ? quats.ToArray() : Array.Empty<QuatOp>(),
                 scalars != null ? scalars.ToArray() : Array.Empty<ScalarOp>(),
+                goalConstants != null ? goalConstants.ToArray() : Array.Empty<GoalConstantOp>(),
+                goalScalars != null ? goalScalars.ToArray() : Array.Empty<GoalScalarOp>(),
                 cursorCount,
                 canUseFastPath: true,
                 hasDuplicateChannels: hasDup);

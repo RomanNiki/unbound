@@ -205,20 +205,31 @@ namespace UnityEngine.AI
         {
             if (path == null) throw new ArgumentNullException(nameof(path));
             path.ClearCorners();
-            var search = PathSearch.Begin(NavWorld.Get(agentTypeID), sourcePosition, targetPosition, filter, agentTypeID);
-            if (search == null) return false;
-            int budget = int.MaxValue;
-            search.Step(ref budget);
-            var result = search.Result;
-            if (result == null) return false;
-            result.CopyTo(path);
-            return true;
+            var surface = NavWorld.Get(agentTypeID);
+            if (surface == null) return false;
+            var extents = AgentExtents(agentTypeID);
+            if (!Nearest(surface, sourcePosition, extents, filter, out var startRef, out var start)) return false;
+            if (!Nearest(surface, targetPosition, extents, filter, out var endRef, out var end)) return false;
+            var query = surface.RentQuery();
+            try
+            {
+                query.InitSlicedFindPath(startRef, endRef, V(start), V(end), filter, 0);
+                query.UpdateSlicedFindPath(int.MaxValue, out _);
+                return PathSearch.FinishQuery(query, start, end, endRef, path);
+            }
+            finally
+            {
+                surface.ReturnQuery(query);
+            }
         }
 
         /// <summary>A path search, stepped by A* iterations (agents share a budget of
         /// <see cref="pathfindingIterationsPerFrame"/> per frame, as in Unity).</summary>
         internal sealed class PathSearch
         {
+            [ThreadStatic] static long[] t_PolysScratch;
+            [ThreadStatic] static DtStraightPath[] t_StraightScratch;
+
             NavWorld.Surface m_Surface;
             DtNavMeshQuery m_Query;
             AreaFilter m_Filter;
@@ -250,10 +261,11 @@ namespace UnityEngine.AI
 
             internal static PathSearch Begin(NavWorld.Surface surface, long startRef, Vector3 start, long endRef, Vector3 end, AreaFilter filter)
             {
+                var query = surface.RentQuery();
                 var search = new PathSearch
                 {
                     m_Surface = surface,
-                    m_Query = new DtNavMeshQuery(surface.Mesh),
+                    m_Query = query,
                     m_Filter = filter,
                     m_StartRef = startRef,
                     m_EndRef = endRef,
@@ -262,8 +274,17 @@ namespace UnityEngine.AI
                     ActivationVersion = NavWorld.LinkActivationVersion,
                     PathStaleVersion = NavWorld.PathStaleVersion,
                 };
-                search.m_Query.InitSlicedFindPath(startRef, endRef, V(start), V(end), filter, 0);
+                query.InitSlicedFindPath(startRef, endRef, V(start), V(end), filter, 0);
                 return search;
+            }
+
+            internal void ReleaseQuery()
+            {
+                if (m_Query != null)
+                {
+                    m_Surface?.ReturnQuery(m_Query);
+                    m_Query = null;
+                }
             }
 
             // The query and this search share the filter. Save the costs before
@@ -282,63 +303,85 @@ namespace UnityEngine.AI
                 budget = Math.Max(0, budget - done);
                 if (status.InProgress()) return false;
                 m_Done = true;
-                Finish();
+                try
+                {
+                    var result = new NavMeshPath();
+                    if (FinishQuery(m_Query, m_Start, m_End, m_EndRef, result))
+                        Result = result;
+                }
+                finally
+                {
+                    ReleaseQuery();
+                }
                 return true;
             }
 
-            void Finish()
+            internal static bool FinishQuery(DtNavMeshQuery query, Vector3 start, Vector3 endPos, long endRef, NavMeshPath targetPath)
             {
-                var polys = new long[MaxPath];
+                var polys = t_PolysScratch ??= new long[MaxPath];
                 int count;
-                var end = m_End;
+                var end = endPos;
                 // Whether the search reached the target's polygon; if not, the reachable ground
                 // polygon nearest to the target ends the path (found before finalizing, which
                 // reverses the search's parent links); never an off-mesh link, which can lead
                 // nowhere when its far end is not connected (measured: tests/projects/navlinks
                 // snapnear).
+                var pool = query.GetNodePool();
                 bool complete = false;
-                DtNode best = null;
-                float bestDistance = float.MaxValue;
-                var mesh = m_Query.GetAttachedNavMesh();
-                foreach (var node in m_Query.GetNodePool().AsEnumerable())
+                for (var n = pool.FindNode(endRef); n != null; n = n.next)
                 {
-                    if (node == null || node.id == 0 || (node.flags & (DtNodeFlags.DT_NODE_OPEN | DtNodeFlags.DT_NODE_CLOSED)) == 0) continue;
-                    if (node.id == m_EndRef) complete = true;
-                    mesh.GetTileAndPolyByRefUnsafe(node.id, out _, out var nodePoly);
-                    if (nodePoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_GROUND) continue;
-                    m_Query.ClosestPointOnPoly(node.id, V(m_End), out var p, out _);
-                    float d = RcVec3f.DistanceSquared(p, V(m_End));
-                    if (d < bestDistance)
+                    if ((n.flags & (DtNodeFlags.DT_NODE_OPEN | DtNodeFlags.DT_NODE_CLOSED)) != 0)
                     {
-                        bestDistance = d;
-                        best = node;
+                        complete = true;
+                        break;
+                    }
+                }
+                DtNode best = null;
+                if (!complete)
+                {
+                    float bestDistance = float.MaxValue;
+                    var mesh = query.GetAttachedNavMesh();
+                    var vEnd = V(endPos);
+                    int nodeCount = pool.GetNodeCount();
+                    for (int i = 1; i <= nodeCount; i++)
+                    {
+                        var node = pool.GetNodeAtIdx(i);
+                        if (node == null || node.id == 0 || (node.flags & (DtNodeFlags.DT_NODE_OPEN | DtNodeFlags.DT_NODE_CLOSED)) == 0) continue;
+                        mesh.GetTileAndPolyByRefUnsafe(node.id, out _, out var nodePoly);
+                        if (nodePoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_GROUND) continue;
+                        query.ClosestPointOnPoly(node.id, vEnd, out var p, out _);
+                        float d = RcVec3f.DistanceSquared(p, vEnd);
+                        if (d < bestDistance)
+                        {
+                            bestDistance = d;
+                            best = node;
+                        }
                     }
                 }
                 if (complete || best == null)
                 {
-                    var status = m_Query.FinalizeSlicedFindPath(polys, out count, MaxPath);
-                    if (status.Failed() || count == 0) return;
-                    complete = polys[count - 1] == m_EndRef;
+                    var status = query.FinalizeSlicedFindPath(polys, out count, MaxPath);
+                    if (status.Failed() || count == 0) return false;
+                    complete = polys[count - 1] == endRef;
                 }
                 else
                 {
-                    m_Query.GetPathToNode(best, polys, out count, MaxPath);
-                    if (count == 0) return;
+                    query.GetPathToNode(best, polys, out count, MaxPath);
+                    if (count == 0) return false;
                 }
                 if (!complete)
                 {
-                    m_Query.ClosestPointOnPoly(polys[count - 1], V(m_End), out var closest, out _);
+                    query.ClosestPointOnPoly(polys[count - 1], V(endPos), out var closest, out _);
                     end = V(closest);
                 }
-                var straight = new DtStraightPath[MaxPath];
-                m_Query.FindStraightPath(V(m_Start), V(end), polys, count, straight, out int corners, MaxPath, 0);
-                var result = new NavMeshPath();
-                result.m_Corners = new Vector3[corners];
-                for (int i = 0; i < corners; i++) result.m_Corners[i] = V(straight[i].pos);
-                result.m_Polygons = new long[count];
-                Array.Copy(polys, result.m_Polygons, count);
-                result.m_Status = complete ? NavMeshPathStatus.PathComplete : NavMeshPathStatus.PathPartial;
-                Result = result;
+                var straight = t_StraightScratch ??= new DtStraightPath[MaxPath];
+                query.FindStraightPath(V(start), V(end), polys, count, straight, out int corners, MaxPath, 0);
+                targetPath.m_Corners = new Vector3[corners];
+                for (int i = 0; i < corners; i++) targetPath.m_Corners[i] = V(straight[i].pos);
+                targetPath.m_Polygons = new long[count];
+                Array.Copy(polys, targetPath.m_Polygons, count);
+                targetPath.m_Status = complete ? NavMeshPathStatus.PathComplete : NavMeshPathStatus.PathPartial;
+                return true;
             }
         }
 
