@@ -3479,7 +3479,7 @@ mod tests {
     #[test]
     fn popped_out_secondary_window_hosts_uitk_custom_window_and_dispatches_events() {
         use crate::layout::{EditorDockLayout, EditorTab};
-        let mut layout = EditorDockLayout::new();
+        let mut layout = EditorDockLayout::default();
         let tab = EditorTab::CustomWindow {
             window_id: "win:1:42".into(),
             title: "UITK Node Graph".into(),

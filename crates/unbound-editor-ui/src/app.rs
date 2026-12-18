@@ -306,38 +306,16 @@ impl EditorApp {
         let mut layout = if persist_layout {
             EditorDockLayout::new()
         } else {
-            EditorDockLayout::default()
+            EditorDockLayout::from_preset(crate::layout::LayoutPreset::Default)
         };
-        if let Ok(preset_env) = std::env::var("UNBOUND_EDIT_LAYOUT") {
-            let preset = match preset_env.trim().to_ascii_lowercase().as_str() {
-                "default" => Some(crate::layout::LayoutPreset::Default),
-                "2by3" | "2 by 3" | "two_by_three" => Some(crate::layout::LayoutPreset::TwoByThree),
-                "4split" | "4 split" | "four_split" => Some(crate::layout::LayoutPreset::FourSplit),
-                "tall" => Some(crate::layout::LayoutPreset::Tall),
-                "wide" => Some(crate::layout::LayoutPreset::Wide),
-                _ => None,
-            };
-            if let Some(p) = preset {
-                layout.apply_preset(p);
-            }
-        }
-        if let Ok(open_env) = std::env::var("UNBOUND_EDIT_OPEN_TABS") {
-            for raw_name in open_env.split(',') {
-                if let Some(tab) = EditorTab::from_env_name(raw_name) {
-                    if matches!(tab, EditorTab::FrameDebugger) {
-                        state.frame_debugger_enabled = true;
-                    }
-                    let _ = layout.focus_or_open(tab);
-                }
-            }
-        }
-        if let Ok(popout_env) = std::env::var("UNBOUND_EDIT_POPOUT_TABS") {
-            for raw_name in popout_env.split(',') {
-                if let Some(tab) = EditorTab::from_env_name(raw_name) {
-                    let _ = layout.pop_out_tab(&tab, None);
-                }
-            }
-        }
+        let has_layout_env_override = apply_layout_env_overrides(
+            &mut layout,
+            &mut state,
+            std::env::var("UNBOUND_EDIT_LAYOUT").ok().as_deref(),
+            std::env::var("UNBOUND_EDIT_OPEN_TABS").ok().as_deref(),
+            std::env::var("UNBOUND_EDIT_POPOUT_TABS").ok().as_deref(),
+        );
+        let persist_layout = persist_layout && !has_layout_env_override;
         let now = Instant::now();
         Self {
             ctx,
@@ -4958,6 +4936,90 @@ mod game_vsync_tests {
         );
         assert!(!app.state.game_vsync);
     }
+
+    #[test]
+    fn headless_editor_defaults_center_tab_to_scene_without_disk_layout() {
+        let bridge = EditorBridge::new(Arc::default());
+        let app =
+            EditorApp::new_headless(bridge, ThemePreset::Noir, Arc::new(AtomicBool::new(false)));
+        assert!(!app.persist_layout);
+        assert!(app.layout.is_tab_visible(&EditorTab::Scene));
+        assert!(!app.layout.is_tab_visible(&EditorTab::Game));
+        assert!(!app.layout.is_tab_visible(&EditorTab::AudioMixer));
+        assert!(
+            app.layout
+                .dock_state
+                .find_tab(&EditorTab::AudioMixer)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn layout_env_overrides_report_modified_and_disable_persistence() {
+        let mut layout = EditorDockLayout::from_preset(crate::layout::LayoutPreset::Default);
+        let mut state = EditorState::new(ThemePreset::Noir);
+        assert!(!apply_layout_env_overrides(
+            &mut layout,
+            &mut state,
+            None,
+            None,
+            None
+        ));
+        assert!(layout.is_tab_visible(&EditorTab::Scene));
+
+        assert!(apply_layout_env_overrides(
+            &mut layout,
+            &mut state,
+            None,
+            Some("audio_mixer"),
+            None,
+        ));
+        assert!(layout.is_tab_visible(&EditorTab::AudioMixer));
+    }
+}
+
+fn apply_layout_env_overrides(
+    layout: &mut EditorDockLayout,
+    state: &mut EditorState,
+    preset_env: Option<&str>,
+    open_env: Option<&str>,
+    popout_env: Option<&str>,
+) -> bool {
+    let mut overridden = false;
+    if let Some(preset_env) = preset_env {
+        let preset = match preset_env.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(crate::layout::LayoutPreset::Default),
+            "2by3" | "2 by 3" | "two_by_three" => Some(crate::layout::LayoutPreset::TwoByThree),
+            "4split" | "4 split" | "four_split" => Some(crate::layout::LayoutPreset::FourSplit),
+            "tall" => Some(crate::layout::LayoutPreset::Tall),
+            "wide" => Some(crate::layout::LayoutPreset::Wide),
+            _ => None,
+        };
+        if let Some(p) = preset {
+            layout.apply_preset(p);
+            overridden = true;
+        }
+    }
+    if let Some(open_env) = open_env {
+        for raw_name in open_env.split(',') {
+            if let Some(tab) = EditorTab::from_env_name(raw_name) {
+                if matches!(tab, EditorTab::FrameDebugger) {
+                    state.frame_debugger_enabled = true;
+                }
+                let _ = layout.focus_or_open(tab);
+                overridden = true;
+            }
+        }
+    }
+    if let Some(popout_env) = popout_env {
+        for raw_name in popout_env.split(',') {
+            if let Some(tab) = EditorTab::from_env_name(raw_name) {
+                let _ = layout.pop_out_tab(&tab, None);
+                overridden = true;
+            }
+        }
+    }
+    overridden
 }
 
 // ── JSON response parsers ────────────────────────────────────────────────────────────────────────

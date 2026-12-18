@@ -419,12 +419,30 @@ pub struct EditorDockLayout {
 }
 
 impl Default for EditorDockLayout {
+    /// Returns a fresh in-memory Default layout without reading persisted disk state.
     fn default() -> Self {
-        Self::new()
+        Self::from_preset(LayoutPreset::Default)
     }
 }
 
 impl EditorDockLayout {
+    /// Builds a fresh in-memory layout from one of the built-in presets without reading disk state.
+    pub fn from_preset(preset: LayoutPreset) -> Self {
+        Self {
+            dock_state: build_preset(preset),
+            secondary_windows: Vec::new(),
+            next_secondary_window_id: 1,
+            active_preset: preset,
+            active_custom_layout: None,
+            custom_layouts: Vec::new(),
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: None,
+            hovered_window: None,
+            pending_focus_secondary: None,
+        }
+    }
+
     pub fn new() -> Self {
         let custom_layouts = Self::list_custom_layouts();
         if let Some((main_dock, secondary_windows)) = Self::load_from_disk() {
@@ -448,19 +466,9 @@ impl EditorDockLayout {
                 pending_focus_secondary: None,
             };
         }
-        Self {
-            dock_state: build_preset(LayoutPreset::Default),
-            secondary_windows: Vec::new(),
-            next_secondary_window_id: 1,
-            active_preset: LayoutPreset::Default,
-            active_custom_layout: None,
-            custom_layouts,
-            maximized_tab: None,
-            saved_before_maximize: None,
-            hovered_tab: None,
-            hovered_window: None,
-            pending_focus_secondary: None,
-        }
+        let mut layout = Self::from_preset(LayoutPreset::Default);
+        layout.custom_layouts = custom_layouts;
+        layout
     }
 
     fn alloc_secondary_window_id(&mut self) -> u64 {
@@ -1880,5 +1888,19 @@ mod tests {
         assert_eq!(shrunk.height, 1080);
         assert_eq!(shrunk.x, Some(0));
         assert_eq!(shrunk.y, Some(0));
+    }
+
+    #[test]
+    fn default_layout_starts_with_scene_active_and_ignores_disk_layout() {
+        let layout = EditorDockLayout::default();
+        assert!(layout.is_tab_visible(&EditorTab::Scene));
+        assert!(!layout.is_tab_visible(&EditorTab::Game));
+        assert!(!layout.is_tab_visible(&EditorTab::AudioMixer));
+        assert!(layout.dock_state.find_tab(&EditorTab::AudioMixer).is_none());
+        assert!(layout.secondary_windows.is_empty());
+
+        let preset = EditorDockLayout::from_preset(LayoutPreset::Default);
+        assert!(preset.is_tab_visible(&EditorTab::Scene));
+        assert!(!preset.is_tab_visible(&EditorTab::AudioMixer));
     }
 }
