@@ -5,7 +5,7 @@ mod edit_session;
 mod editor_launch;
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// jemalloc instead of glibc's malloc: with the engine's many threads (worker pools, the
 /// renderer, .NET) glibc's per-thread arenas kept ~300 MB of freed memory in real projects.
@@ -49,12 +49,102 @@ pub struct ProjectArgs {
     /// The Unity project directory.
     #[arg(long, short, default_value = ".")]
     pub project: PathBuf,
-    /// Active build target group: Standalone, Android, iOS, WebGL.
-    #[arg(long, default_value = "Standalone")]
-    pub target: String,
+    /// Active build target group: Standalone, Android, iOS, WebGL (defaults to the project's
+    /// saved `Library/EditorUserBuildSettings.asset` active build target when present, else
+    /// `Standalone`).
+    #[arg(long)]
+    pub target: Option<String>,
     /// Compile as a Player (no UNITY_EDITOR) instead of as the Editor's Play mode.
     #[arg(long)]
     pub player: bool,
+}
+
+impl ProjectArgs {
+    /// Resolves `--target` if given, otherwise reads `Library/EditorUserBuildSettings.asset`
+    /// (matching Unity Editor's active build target), falling back to `"Standalone"`.
+    pub fn resolved_target(&self) -> String {
+        resolve_project_target(&self.project, self.target.as_deref())
+    }
+}
+
+/// Maps a Unity `BuildTarget` enum integer to Unbound's build target group name.
+fn build_target_to_group(active_build_target: i64) -> Option<&'static str> {
+    match active_build_target {
+        13 => Some("Android"),
+        9 => Some("iOS"),
+        20 => Some("WebGL"),
+        2 | 5 | 19 | 24 => Some("Standalone"),
+        _ => None,
+    }
+}
+
+/// Maps a Unity `BuildTargetGroup` enum integer to Unbound's build target group name.
+fn build_target_group_id_to_name(group: i64) -> Option<&'static str> {
+    match group {
+        7 => Some("Android"),
+        4 => Some("iOS"),
+        13 => Some("WebGL"),
+        1 => Some("Standalone"),
+        _ => None,
+    }
+}
+
+/// Extracts the active build target group from an `EditorUserBuildSettings` object value.
+fn target_group_from_user_build_settings(value: &unbound_yaml::Value) -> Option<&'static str> {
+    let settings = value.get("EditorUserBuildSettings").unwrap_or(value);
+    settings
+        .get("m_ActiveBuildTarget")
+        .and_then(unbound_yaml::Value::as_i64)
+        .and_then(build_target_to_group)
+        .or_else(|| {
+            settings
+                .get("m_SelectedBuildTargetGroup")
+                .and_then(unbound_yaml::Value::as_i64)
+                .and_then(build_target_group_id_to_name)
+        })
+}
+
+/// Reads the saved active build target group from `<project_root>/Library/EditorUserBuildSettings.asset`
+/// (supporting both binary Unity serialized files with type trees and YAML text assets).
+pub(crate) fn saved_active_build_target(project_root: &Path) -> Option<&'static str> {
+    let path = project_root
+        .join("Library")
+        .join("EditorUserBuildSettings.asset");
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(b"%YAML") {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if let Ok(docs) = unbound_yaml::parse_documents(text) {
+            for doc in &docs {
+                if let Some(group) = target_group_from_user_build_settings(&doc.body) {
+                    return Some(group);
+                }
+            }
+        }
+        let value = unbound_yaml::parse_value(text).ok()?;
+        return target_group_from_user_build_settings(&value);
+    }
+    let file = unbound_assets::serialized::SerializedFile::parse(&bytes).ok()?;
+    for object in &file.objects {
+        if let Ok(value) = file.read(object.path_id)
+            && let Some(group) = target_group_from_user_build_settings(&value)
+        {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// Resolves the active build target group for `project_root`: explicit CLI `--target` wins,
+/// otherwise the project's saved `Library/EditorUserBuildSettings.asset` active target is used,
+/// falling back to `"Standalone"`.
+pub(crate) fn resolve_project_target(project_root: &Path, explicit: Option<&str>) -> String {
+    if let Some(target) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return target.to_string();
+    }
+    if let Some(saved) = saved_active_build_target(project_root) {
+        return saved.to_string();
+    }
+    "Standalone".to_string()
 }
 
 // Parsed once: the `run` variant's size does not matter.
@@ -272,9 +362,11 @@ enum Command {
         /// The Unity project directory (alternative to positional `<PROJECT>`).
         #[arg(long, short = 'p', value_name = "DIR")]
         project: Option<PathBuf>,
-        /// Active build target group: Standalone, Android, iOS, WebGL.
-        #[arg(long, default_value = "Standalone")]
-        target: String,
+        /// Active build target group: Standalone, Android, iOS, WebGL (defaults to the project's
+        /// saved `Library/EditorUserBuildSettings.asset` active build target when present, else
+        /// `Standalone`).
+        #[arg(long)]
+        target: Option<String>,
         /// Skip pre-warming and exit immediately (parity with `unbound edit --no-prewarm`).
         #[arg(long)]
         no_prewarm: bool,
@@ -1095,16 +1187,20 @@ fn main() -> anyhow::Result<()> {
             no_atlases,
             jobs,
             json,
-        } => commands::prewarm(commands::PrewarmArgs {
-            project: project_pos
+        } => {
+            let project_dir = project_pos
                 .or(project)
-                .unwrap_or_else(|| PathBuf::from(".")),
-            target,
-            no_prewarm,
-            no_atlases,
-            jobs,
-            json,
-        }),
+                .unwrap_or_else(|| PathBuf::from("."));
+            let resolved_target = resolve_project_target(&project_dir, target.as_deref());
+            commands::prewarm(commands::PrewarmArgs {
+                project: project_dir,
+                target: resolved_target,
+                no_prewarm,
+                no_atlases,
+                jobs,
+                json,
+            })
+        }
         Command::Facades { project } => commands::facades(&project),
         Command::GenStubs { project } => commands::gen_stubs(&project),
         Command::ApiCheck { project, json } => commands::api_check(&project, json),
@@ -1903,7 +1999,7 @@ mod cli_tests {
                 ref target,
                 no_prewarm: true,
                 ..
-            }) if target == "Android"
+            }) if target.as_deref() == Some("Android")
         ));
 
         let flagged = Cli::try_parse_from([
@@ -2292,5 +2388,108 @@ mod cli_tests {
                 ..
             }) if m == "MyGame.Builder.BuildIOS"
         ));
+    }
+
+    #[test]
+    fn resolve_project_target_reads_saved_editor_user_build_settings_and_honors_explicit_override()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-target-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let library = dir.join("Library");
+        std::fs::create_dir_all(&library).unwrap();
+
+        // Missing EditorUserBuildSettings.asset falls back to Standalone.
+        assert_eq!(resolve_project_target(&dir, None), "Standalone");
+
+        // YAML EditorUserBuildSettings.asset with Android (13) selects Android when --target omitted.
+        let settings_path = library.join("EditorUserBuildSettings.asset");
+        std::fs::write(
+            &settings_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!159 &1\nEditorUserBuildSettings:\n  m_ActiveBuildTarget: 13\n  m_SelectedBuildTargetGroup: 7\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "Android");
+        // Control: explicit --target overrides the saved active build target.
+        assert_eq!(resolve_project_target(&dir, Some("iOS")), "iOS");
+
+        // iOS (9) and WebGL (20) map cleanly too.
+        std::fs::write(
+            &settings_path,
+            "%YAML 1.1\n--- !u!159 &1\nEditorUserBuildSettings:\n  m_ActiveBuildTarget: 9\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "iOS");
+        std::fs::write(
+            &settings_path,
+            "%YAML 1.1\n--- !u!159 &1\nEditorUserBuildSettings:\n  m_ActiveBuildTarget: 20\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "WebGL");
+
+        // Binary Unity SerializedFile with type tree containing m_ActiveBuildTarget = 13 (Android).
+        let strings = b"EditorUserBuildSettings\0Base\0int\0m_ActiveBuildTarget\0".to_vec();
+        let raw_type = unbound_assets::serialized_writer::RawType {
+            class_id: 159,
+            stripped: 0,
+            script_index: -1,
+            script_hash: None,
+            hash: [0u8; 16],
+            nodes: vec![
+                unbound_assets::serialized_writer::RawNode {
+                    version: 1,
+                    level: 0,
+                    type_flags: 0,
+                    type_offset: 0,
+                    name_offset: 24,
+                    byte_size: -1,
+                    index: 0,
+                    meta_flag: 0,
+                    ref_hash: 0,
+                },
+                unbound_assets::serialized_writer::RawNode {
+                    version: 1,
+                    level: 1,
+                    type_flags: 0,
+                    type_offset: 29,
+                    name_offset: 33,
+                    byte_size: 4,
+                    index: 1,
+                    meta_flag: 0,
+                    ref_hash: 0,
+                },
+            ],
+            strings,
+            dependencies: Vec::new(),
+        };
+        let bin_file = unbound_assets::serialized_writer::File {
+            unity_version: "6000.0.71f1".into(),
+            platform: 24,
+            types: vec![raw_type],
+            objects: vec![unbound_assets::serialized_writer::FileObject {
+                path_id: 1,
+                type_index: 0,
+                data: 13i32.to_le_bytes().to_vec(),
+            }],
+            data_order: vec![0],
+            externals: Vec::new(),
+        };
+        std::fs::write(
+            &settings_path,
+            unbound_assets::serialized_writer::write(&bin_file),
+        )
+        .unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "Android");
+
+        // Control: corrupt/truncated EditorUserBuildSettings.asset falls back safely to Standalone.
+        std::fs::write(&settings_path, b"not-a-valid-unity-asset").unwrap();
+        assert_eq!(resolve_project_target(&dir, None), "Standalone");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -276,7 +276,8 @@ fn choose_graphics_device(
 pub fn shaders(args: &ProjectArgs, builtin: bool) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
-    let (settings, project_roots, builtin_roots) = shader_setup(&project, &args.target);
+    let target = args.resolved_target();
+    let (settings, project_roots, builtin_roots) = shader_setup(&project, &target);
     let rules = unbound_runtime::shader_declarations::selection_rules(
         unbound_compat::ShaderKeywordRules::for_release(project.version),
     );
@@ -423,7 +424,8 @@ pub fn info(args: &ProjectArgs) -> Result<()> {
 pub fn graph(args: &ProjectArgs, as_json: bool, compare_bee: Option<&Path>) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
-    let graph = project.script_graph(mode(args), &args.target)?;
+    let target = args.resolved_target();
+    let graph = project.script_graph(mode(args), &target)?;
     let took = start.elapsed();
     for warning in &graph.warnings {
         tracing::warn!("{warning}");
@@ -669,8 +671,9 @@ fn report(
 pub fn compile(args: &ProjectArgs, editor_assemblies: bool, repeat: u32) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
+    let target = args.resolved_target();
     let plugins = unbound_runtime::prepare_plugins(&project);
-    let graph = project.script_graph_with_plugins(mode(args), &args.target, &plugins)?;
+    let graph = project.script_graph_with_plugins(mode(args), &target, &plugins)?;
     let mut request = project.compile_request(
         &graph,
         mode(args),
@@ -1262,7 +1265,8 @@ fn users(assemblies: &[String]) -> String {
 pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
-    let graph = project.script_graph(mode(args), &args.target)?;
+    let target = args.resolved_target();
+    let graph = project.script_graph(mode(args), &target)?;
     for warning in &graph.warnings {
         tracing::warn!("{warning}");
     }
@@ -1576,8 +1580,9 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         }
     }
     command_line.extend(test.unity_args);
+    let target = args.resolved_target();
     let options = unbound_runtime::GameOptions {
-        target: args.target.clone(),
+        target: target.clone(),
         mode: mode(args),
         scene: None,
         simulate_touch: false,
@@ -1591,7 +1596,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         screen: None,
         virtual_players: Vec::new(),
     };
-    let (width, height) = project.settings.default_screen_for(&args.target);
+    let (width, height) = project.settings.default_screen_for(&target);
     // The Editor's own `-force-vulkan` / `-force-glcore` among the test arguments.
     let forced = options
         .command_line
@@ -1610,8 +1615,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
             unbound_app::initialize_keyboard();
         }
         let (width, height) = unbound_app::fitted_window_size(width, height);
-        let (shader_compiler, mut shader_roots, builtin_roots) =
-            shader_setup(&project, &args.target);
+        let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &target);
         shader_roots.extend(builtin_roots);
         let backend = std::sync::Arc::new(
             unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
@@ -1873,9 +1877,10 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         .chain(run.editor_args.iter().cloned())
         .collect()
     };
+    let target = args.resolved_target();
     let (width, height) = match &run.size {
         Some(size) => parse_size(size)?,
-        None => project.settings.default_screen_for(&args.target),
+        None => project.settings.default_screen_for(&target),
     };
     // A window the host would shrink starts at its shrunk size (headless runs have no window).
     let (width, height) = if run.headless.is_none() {
@@ -1884,7 +1889,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         (width, height)
     };
     let options = unbound_runtime::GameOptions {
-        target: args.target.clone(),
+        target: target.clone(),
         mode: mode(args),
         scene: run.scene,
         simulate_touch: run.simulate_touch,
@@ -1986,7 +1991,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     };
     // The window: the renderer is installed before the game starts so the first scene's
     // uploads reach it.
-    let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &args.target);
+    let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &target);
     shader_roots.extend(builtin_roots);
     // Shader queries of the first frame's scripts are answered before the GPU is up.
     let backend = std::sync::Arc::new(
@@ -2469,11 +2474,12 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             .map_err(|msg| anyhow::anyhow!("{msg}"))?;
 
     let project = open_in_editor(args)?;
+    let target = args.resolved_target();
     crate::editor_launch::install(&project.install.editor_executable());
 
     let (width, height) = match &edit.size {
         Some(size) => parse_size(size)?,
-        None if edit.headless => project.settings.default_screen_for(&args.target),
+        None if edit.headless => project.settings.default_screen_for(&target),
         None => (2560, 1500),
     };
     let (width, height) = if edit.headless {
@@ -2535,7 +2541,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     let skip_prewarm = edit.no_prewarm || env_flag("UNBOUND_NO_PREWARM");
 
     let options = unbound_runtime::GameOptions {
-        target: args.target.clone(),
+        target: target.clone(),
         mode: mode(args),
         scene: edit.scene.clone(),
         simulate_touch: false,
@@ -2580,7 +2586,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         unbound_app::initialize_keyboard();
     }
 
-    let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &args.target);
+    let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &target);
     shader_roots.extend(builtin_roots);
     let backend = std::sync::Arc::new(
         unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
@@ -2610,7 +2616,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
                 .is_some_and(|_| unbound_runtime::state::gpu_bc7());
             if let Err(err) = run_startup_prewarm(
                 &project,
-                &args.target,
+                &target,
                 edit.scene.as_deref(),
                 gpu_bc,
                 edit.mcp_stdio,
@@ -2658,7 +2664,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             mcp,
             project.root.clone(),
             project.unbound_dir(),
-            args.target.clone(),
+            target.clone(),
             edit.watch,
             width,
             height,
@@ -2690,7 +2696,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         let gpu_bc = std::env::var_os("UNBOUND_NO_TEXTURE_COMPRESSION").is_none();
         spawn_gui_prewarm(
             &project,
-            &args.target,
+            &target,
             edit.scene.as_deref(),
             gpu_bc,
             unbound_runtime::state::current_db(),
@@ -2722,7 +2728,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         mcp,
         project.root.clone(),
         project.unbound_dir(),
-        args.target.clone(),
+        target,
         edit.watch,
         width,
         height,

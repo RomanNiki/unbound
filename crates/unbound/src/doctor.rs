@@ -112,7 +112,8 @@ fn message_coverage(
     runtime: &unbound_host::ManagedRuntime,
 ) -> Result<MessageCoverage> {
     let mode = crate::commands::mode(args);
-    let graph = project.script_graph(mode, &args.target)?;
+    let target = args.resolved_target();
+    let graph = project.script_graph(mode, &target)?;
     for warning in &graph.warnings {
         tracing::warn!("{warning}");
     }
@@ -411,7 +412,8 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
     )?;
     let fields_seconds = fields_start.elapsed().as_secs_f64();
     let settings_start = Instant::now();
-    let settings_coverage = fields::settings_report(&project, &db, &runtime, &args.target)?;
+    let target = args.resolved_target();
+    let settings_coverage = fields::settings_report(&project, &db, &runtime, &target)?;
     let shaders_start = Instant::now();
     let (shader_device, shader_substitutions) = shader_substitutions(&project)?;
     let shaders_seconds = shaders_start.elapsed().as_secs_f64();
@@ -426,7 +428,7 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
             .collect();
         let report = json!({
             "release": release,
-            "target": args.target,
+            "target": target,
             "analysisSeconds": {"project": project_seconds, "database": database_seconds, "inventory": inventory_seconds, "messages": message_seconds, "serializedFields": fields_seconds, "settings": settings_start.elapsed().as_secs_f64() - shaders_seconds, "shaders": shaders_seconds, "total": start.elapsed().as_secs_f64()},
             "hasTable": coverage.has_table,
             "classes": classes,
