@@ -1626,18 +1626,19 @@ fn inline_texture_with_mode(
         && let Some(decoded) = decode_texture_mips(format, &pixels, width, height, mips)?
     {
         // CPU raw-data queries expose the encoded bytes, even though the renderer uses RGBA.
-        // In compact non-readable mobile mode omit `m_SourceTextureData` to avoid duplicating
-        // large compressed hex blobs that are never read back on the CPU.
+        // In compact non-readable mobile mode omit `m_SourceTextureData` (and `m_SourceTextureFormat`)
+        // so `Texture2D` uploads the decoded RGBA32 mip chain directly without attempting a Crunch
+        // or block-source upload from omitted bytes.
         if !keep_compressed_blocks || is_readable {
             set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+            set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
+            set(
+                map,
+                "m_SourceTextureFormat",
+                Value::Scalar(format.to_string()),
+            );
         }
         pixels = decoded;
-        set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
-        set(
-            map,
-            "m_SourceTextureFormat",
-            Value::Scalar(format.to_string()),
-        );
         set(map, "m_TextureFormat", Value::Scalar("4".into()));
         set(map, "m_MipCount", Value::Scalar(mips.to_string()));
     }
@@ -2470,7 +2471,7 @@ mod texture_mip_tests {
             panic!("texture map")
         };
         assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
-        assert_eq!(scalar_i64(&map, "m_SourceTextureFormat"), Some(32));
+        assert!(map.get("m_SourceTextureFormat").is_none());
         assert_eq!(scalar_i64(&map, "m_MipCount"), Some(4));
         assert!(map.get("m_SourceTextureData").is_none());
         let Some(Value::Scalar(data_hex)) = map.get("image data") else {
