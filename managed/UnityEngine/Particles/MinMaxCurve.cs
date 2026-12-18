@@ -460,13 +460,7 @@ namespace Unbound.Runtime
             return c;
         }
 
-        internal static Gradient Gradient(Gradient source)
-        {
-            if (source == null) return null;
-            var g = new Gradient { mode = source.mode, colorSpace = source.colorSpace };
-            g.SetKeys(source.colorKeys, source.alphaKeys);
-            return g;
-        }
+        internal static Gradient Gradient(Gradient source) => source?.Clone();
     }
 
     /// <summary>Stable per-particle random numbers: a hash of the particle's seed and a salt per

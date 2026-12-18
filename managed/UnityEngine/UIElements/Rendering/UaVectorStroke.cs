@@ -41,12 +41,7 @@ namespace Unbound.UIElements
             m_Linear = m_Gradient.colorSpace == ColorSpace.Linear;
         }
 
-        internal static Gradient Copy(Gradient source)
-        {
-            var copy = new Gradient { mode = source.mode, colorSpace = source.colorSpace };
-            copy.SetKeys(source.colorKeys, source.alphaKeys);
-            return copy;
-        }
+        internal static Gradient Copy(Gradient source) => source.Clone();
 
         internal Gradient Copy() => Copy(m_Gradient);
 

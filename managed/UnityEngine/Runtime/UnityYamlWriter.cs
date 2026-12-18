@@ -810,26 +810,18 @@ namespace Unbound.Runtime
 
             void GradientBlock(Gradient g, int level)
             {
-                var colors = g.colorKeys;
-                var alphas = g.alphaKeys;
                 Line(level, "serializedVersion", "2");
                 for (int i = 0; i < GradientSlots; i++)
-                {
-                    var rgb = i < colors.Length ? colors[i].color : default;
-                    float a = i < alphas.Length ? alphas[i].alpha : 0f;
-                    Line(level, "key" + i, Flow(new Color(rgb.r, rgb.g, rgb.b, a), typeof(Color), Shape.Color));
-                }
+                    Line(level, BuiltinLayout.GradientKeyNames[i], Flow(g.RawKeyAt(i), typeof(Color), Shape.Color));
                 for (int i = 0; i < GradientSlots; i++)
-                    Line(level, "ctime" + i, (i < colors.Length ? KeyTime(colors[i].time) : 0).ToString(CultureInfo.InvariantCulture));
+                    Line(level, BuiltinLayout.GradientCTimeNames[i], g.RawColorTimeAt(i).ToString(CultureInfo.InvariantCulture));
                 for (int i = 0; i < GradientSlots; i++)
-                    Line(level, "atime" + i, (i < alphas.Length ? KeyTime(alphas[i].time) : 0).ToString(CultureInfo.InvariantCulture));
+                    Line(level, BuiltinLayout.GradientATimeNames[i], g.RawAlphaTimeAt(i).ToString(CultureInfo.InvariantCulture));
                 Line(level, "m_Mode", ((int)g.mode).ToString(CultureInfo.InvariantCulture));
                 Line(level, "m_ColorSpace", ((int)g.colorSpace).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_NumColorKeys", colors.Length.ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_NumAlphaKeys", alphas.Length.ToString(CultureInfo.InvariantCulture));
+                Line(level, "m_NumColorKeys", g.ColorKeyCount.ToString(CultureInfo.InvariantCulture));
+                Line(level, "m_NumAlphaKeys", g.AlphaKeyCount.ToString(CultureInfo.InvariantCulture));
             }
-
-            static int KeyTime(float time) => BuiltinLayout.KeyTime(time);
 
             string Flow(object value, Type type, Shape shape)
             {

@@ -2231,8 +2231,9 @@ namespace Unbound.Runtime
         /// <summary>The number of key slots a gradient stores, and the scale of its key times.</summary>
         internal const int GradientSlots = 8;
         internal const float GradientTimeScale = 65535f;
-
-        internal static int KeyTime(float time) => (int)Math.Round(Mathf.Clamp01(time) * GradientTimeScale);
+        internal static readonly string[] GradientKeyNames = { "key0", "key1", "key2", "key3", "key4", "key5", "key6", "key7" };
+        internal static readonly string[] GradientCTimeNames = { "ctime0", "ctime1", "ctime2", "ctime3", "ctime4", "ctime5", "ctime6", "ctime7" };
+        internal static readonly string[] GradientATimeNames = { "atime0", "atime1", "atime2", "atime3", "atime4", "atime5", "atime6", "atime7" };
 
         /// <summary>A curve's infinity modes as stored (the reader's inverse): 0 ping-pong, 1 loop,
         /// 2 clamp.</summary>
@@ -2278,27 +2279,33 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static Gradient Gradient(YNode node) => Gradient(node.Int, key => node.Color(key, UnityEngine.Color.white));
+        internal static Gradient Gradient(YNode node) => Gradient(node.Int, node.Color);
 
         /// <summary>A gradient from its stored members (the same in YAML and JSON text):
         /// `key0`..`key7`, whose colours are the colour keys' and whose alphas the alpha keys',
         /// their times `ctime*` and `atime*` in 1/65535 (<see cref="BuiltinLayout.GradientTimeScale"/>),
-        /// `m_Mode`, `m_ColorSpace` and the numbers of keys.</summary>
-        internal static Gradient Gradient(Func<string, int, int> integer, Func<string, Color> key)
+        /// `m_Mode`, `m_ColorSpace` and the numbers of keys. Preserves all 8 fixed slots including
+        /// unused tail entries beyond `m_NumColorKeys`/`m_NumAlphaKeys` (matches Unity 6000.0.71f1).</summary>
+        internal static Gradient Gradient(Func<string, int, int> integer, Func<string, Color, Color> key)
         {
             // A gradient holds no more keys than it has slots, whatever the text says.
             int colorCount = Math.Clamp(integer("m_NumColorKeys", 2), 0, BuiltinLayout.GradientSlots);
             int alphaCount = Math.Clamp(integer("m_NumAlphaKeys", 2), 0, BuiltinLayout.GradientSlots);
-            var colors = new GradientColorKey[colorCount];
-            var alphas = new GradientAlphaKey[alphaCount];
-            for (int i = 0; i < Math.Max(colorCount, alphaCount); i++)
+            var g = new Gradient();
+            for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
             {
-                var stored = key($"key{i}");
-                if (i < colorCount) colors[i] = new GradientColorKey(new Color(stored.r, stored.g, stored.b, 1f), integer($"ctime{i}", 0) / BuiltinLayout.GradientTimeScale);
-                if (i < alphaCount) alphas[i] = new GradientAlphaKey(stored.a, integer($"atime{i}", 0) / BuiltinLayout.GradientTimeScale);
+                Color defaultColor = i < 2 ? UnityEngine.Color.white : default;
+                int defaultTime = i == 1 ? 65535 : 0;
+                Color stored = key(BuiltinLayout.GradientKeyNames[i], defaultColor);
+                ushort ctime = (ushort)Math.Clamp(integer(BuiltinLayout.GradientCTimeNames[i], defaultTime), 0, 65535);
+                ushort atime = (ushort)Math.Clamp(integer(BuiltinLayout.GradientATimeNames[i], defaultTime), 0, 65535);
+                g.SetRawSlot(i, stored, ctime, atime);
             }
-            var g = new Gradient { mode = (GradientMode)integer("m_Mode", 0), colorSpace = (ColorSpace)integer("m_ColorSpace", (int)ColorSpace.Uninitialized) };
-            g.SetKeys(colors, alphas);
+            g.SetRawCountsAndMetadata(
+                colorCount,
+                alphaCount,
+                (GradientMode)integer("m_Mode", 0),
+                (ColorSpace)integer("m_ColorSpace", (int)ColorSpace.Uninitialized));
             return g;
         }
 

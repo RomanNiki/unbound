@@ -440,22 +440,19 @@ namespace UnityEngine
             /// slots, their times in 1/65535, the mode, colour space and numbers of keys.</summary>
             void WriteGradient(Gradient g)
             {
-                var colors = g.colorKeys;
-                var alphas = g.alphaKeys;
                 const int Slots = BuiltinLayout.GradientSlots;
                 var fields = new (string, object)[1 + 3 * Slots + 4];
                 fields[0] = ("serializedVersion", "2");
                 for (int i = 0; i < Slots; i++)
                 {
-                    var rgb = i < colors.Length ? colors[i].color : default;
-                    fields[1 + i] = ("key" + i, new Color(rgb.r, rgb.g, rgb.b, i < alphas.Length ? alphas[i].alpha : 0f));
-                    fields[1 + Slots + i] = ("ctime" + i, i < colors.Length ? BuiltinLayout.KeyTime(colors[i].time) : 0);
-                    fields[1 + 2 * Slots + i] = ("atime" + i, i < alphas.Length ? BuiltinLayout.KeyTime(alphas[i].time) : 0);
+                    fields[1 + i] = (BuiltinLayout.GradientKeyNames[i], g.RawKeyAt(i));
+                    fields[1 + Slots + i] = (BuiltinLayout.GradientCTimeNames[i], (int)g.RawColorTimeAt(i));
+                    fields[1 + 2 * Slots + i] = (BuiltinLayout.GradientATimeNames[i], (int)g.RawAlphaTimeAt(i));
                 }
                 fields[1 + 3 * Slots] = ("m_Mode", (int)g.mode);
                 fields[2 + 3 * Slots] = ("m_ColorSpace", (int)g.colorSpace);
-                fields[3 + 3 * Slots] = ("m_NumColorKeys", colors.Length);
-                fields[4 + 3 * Slots] = ("m_NumAlphaKeys", alphas.Length);
+                fields[3 + 3 * Slots] = ("m_NumColorKeys", g.ColorKeyCount);
+                fields[4 + 3 * Slots] = ("m_NumAlphaKeys", g.AlphaKeyCount);
                 Fields(fields);
             }
 
@@ -780,7 +777,7 @@ namespace UnityEngine
                     case Shape.Gradient:
                         if (node.Kind != JsonKind.Object) return existing;
                         return BuiltinReaders.Gradient((key, missing) => node.Get(key) is JsonNode n ? (int)n.Number : missing,
-                            key => node.Get(key) is JsonNode c ? new Color(F(c, "r"), F(c, "g"), F(c, "b"), F(c, "a")) : Color.white);
+                            (key, missing) => node.Get(key) is JsonNode c ? new Color(F(c, "r"), F(c, "g"), F(c, "b"), F(c, "a")) : missing);
                     case Shape.AnimationCurve:
                     {
                         if (node.Kind != JsonKind.Object) return existing;

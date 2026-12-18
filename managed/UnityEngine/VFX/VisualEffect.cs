@@ -836,13 +836,7 @@ namespace UnityEngine.VFX
             return Copy(found) ?? new AnimationCurve();
         }
 
-        internal static Gradient Copy(Gradient g)
-        {
-            if (g == null) return null;
-            var copy = new Gradient { mode = g.mode, colorSpace = g.colorSpace };
-            copy.SetKeys(g.colorKeys, g.alphaKeys);
-            return copy;
-        }
+        internal static Gradient Copy(Gradient g) => g?.Clone();
 
         internal static AnimationCurve Copy(AnimationCurve c)
         {

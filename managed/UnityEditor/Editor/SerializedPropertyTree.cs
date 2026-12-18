@@ -775,11 +775,7 @@ namespace Unbound.Runtime
                 case AnimationCurve curve:
                     return new AnimationCurve(curve.keys) { preWrapMode = curve.preWrapMode, postWrapMode = curve.postWrapMode };
                 case Gradient gradient:
-                {
-                    var copy = new Gradient { mode = gradient.mode, colorSpace = gradient.colorSpace };
-                    copy.SetKeys(gradient.colorKeys, gradient.alphaKeys);
-                    return copy;
-                }
+                    return gradient.Clone();
                 case RectOffset offset:
                     return new RectOffset(offset.left, offset.right, offset.top, offset.bottom);
                 default:

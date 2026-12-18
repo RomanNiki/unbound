@@ -49,8 +49,15 @@ namespace UnityEngine
     {
         internal const int kMaxKeys = 8;
 
-        private GradientColorKey[] m_ColorKeys;
-        private GradientAlphaKey[] m_AlphaKeys;
+        // Fixed 8-slot backing storage matching Unity 6000.0.71f1's serialized layout:
+        // key0..key7 (RGB = color key, A = alpha key), ctime0..ctime7, atime0..atime7.
+        // Unused tail slots beyond m_ColorKeyCount / m_AlphaKeyCount are preserved across
+        // serialization and key mutations.
+        private readonly Color[] m_Slots = new Color[kMaxKeys];
+        private readonly ushort[] m_ColorTimes = new ushort[kMaxKeys];
+        private readonly ushort[] m_AlphaTimes = new ushort[kMaxKeys];
+        private int m_ColorKeyCount;
+        private int m_AlphaKeyCount;
         private GradientMode m_Mode = GradientMode.Blend;
         // A new gradient's colour space is not set (Unity 6000.0.71f1, tests/projects/uitkpainter).
         private ColorSpace m_ColorSpace = ColorSpace.Uninitialized;
@@ -58,40 +65,108 @@ namespace UnityEngine
         /// <summary>A white, opaque gradient (keys at 0 and 1).</summary>
         public Gradient()
         {
-            m_ColorKeys = new[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) };
-            m_AlphaKeys = new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(1f, 1f) };
+            ResetToDefaultWhite();
         }
 
         public GradientColorKey[] colorKeys
         {
-            get => (GradientColorKey[])m_ColorKeys.Clone();
-            set => m_ColorKeys = SortedColorKeys(value);
+            get
+            {
+                var keys = new GradientColorKey[m_ColorKeyCount];
+                for (int i = 0; i < m_ColorKeyCount; i++)
+                    keys[i] = ColorKeyAt(i);
+                return keys;
+            }
+            set
+            {
+                ValidateColorKeys(value);
+                ApplyColorKeys(value);
+            }
         }
 
         public GradientAlphaKey[] alphaKeys
         {
-            get => (GradientAlphaKey[])m_AlphaKeys.Clone();
-            set => m_AlphaKeys = SortedAlphaKeys(value);
+            get
+            {
+                var keys = new GradientAlphaKey[m_AlphaKeyCount];
+                for (int i = 0; i < m_AlphaKeyCount; i++)
+                    keys[i] = AlphaKeyAt(i);
+                return keys;
+            }
+            set
+            {
+                ValidateAlphaKeys(value);
+                ApplyAlphaKeys(value);
+            }
         }
 
-        internal int ColorKeyCount => m_ColorKeys.Length;
-        internal GradientColorKey ColorKeyAt(int index) => m_ColorKeys[index];
-        internal int AlphaKeyCount => m_AlphaKeys.Length;
-        internal GradientAlphaKey AlphaKeyAt(int index) => m_AlphaKeys[index];
+        internal int ColorKeyCount => m_ColorKeyCount;
+        internal GradientColorKey ColorKeyAt(int index) =>
+            new GradientColorKey(new Color(m_Slots[index].r, m_Slots[index].g, m_Slots[index].b, 1f), m_ColorTimes[index] / KeySteps);
+        internal int AlphaKeyCount => m_AlphaKeyCount;
+        internal GradientAlphaKey AlphaKeyAt(int index) =>
+            new GradientAlphaKey(m_Slots[index].a, m_AlphaTimes[index] / KeySteps);
+
+        internal Color RawKeyAt(int index) => m_Slots[index];
+        internal ushort RawColorTimeAt(int index) => m_ColorTimes[index];
+        internal ushort RawAlphaTimeAt(int index) => m_AlphaTimes[index];
+
+        internal void SetRawSlot(int index, Color rgba, ushort colorTime, ushort alphaTime)
+        {
+            m_Slots[index] = rgba;
+            m_ColorTimes[index] = colorTime;
+            m_AlphaTimes[index] = alphaTime;
+        }
+
+        internal void SetRawCountsAndMetadata(int colorCount, int alphaCount, GradientMode mode, ColorSpace colorSpace)
+        {
+            m_ColorKeyCount = Math.Clamp(colorCount, 0, kMaxKeys);
+            m_AlphaKeyCount = Math.Clamp(alphaCount, 0, kMaxKeys);
+            m_Mode = mode;
+            m_ColorSpace = colorSpace;
+        }
+
+        internal Gradient Clone()
+        {
+            var copy = new Gradient();
+            Array.Copy(m_Slots, copy.m_Slots, kMaxKeys);
+            Array.Copy(m_ColorTimes, copy.m_ColorTimes, kMaxKeys);
+            Array.Copy(m_AlphaTimes, copy.m_AlphaTimes, kMaxKeys);
+            copy.m_ColorKeyCount = m_ColorKeyCount;
+            copy.m_AlphaKeyCount = m_AlphaKeyCount;
+            copy.m_Mode = m_Mode;
+            copy.m_ColorSpace = m_ColorSpace;
+            return copy;
+        }
 
         internal void CopyKeysAndModeFrom(Gradient other)
         {
             if (other == null) throw new ArgumentNullException(nameof(other));
             if (ReferenceEquals(this, other)) return;
-            m_ColorKeys = (GradientColorKey[])other.m_ColorKeys.Clone();
-            m_AlphaKeys = (GradientAlphaKey[])other.m_AlphaKeys.Clone();
+            Array.Copy(other.m_Slots, m_Slots, kMaxKeys);
+            Array.Copy(other.m_ColorTimes, m_ColorTimes, kMaxKeys);
+            Array.Copy(other.m_AlphaTimes, m_AlphaTimes, kMaxKeys);
+            m_ColorKeyCount = other.m_ColorKeyCount;
+            m_AlphaKeyCount = other.m_AlphaKeyCount;
             m_Mode = other.m_Mode;
         }
 
         internal void ResetToDefaultWhite()
         {
-            m_ColorKeys = new[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) };
-            m_AlphaKeys = new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(1f, 1f) };
+            m_Slots[0] = Color.white;
+            m_Slots[1] = Color.white;
+            for (int i = 2; i < kMaxKeys; i++) m_Slots[i] = default;
+            m_ColorTimes[0] = 0;
+            m_ColorTimes[1] = 65535;
+            m_AlphaTimes[0] = 0;
+            m_AlphaTimes[1] = 65535;
+            for (int i = 2; i < kMaxKeys; i++)
+            {
+                m_ColorTimes[i] = 0;
+                m_AlphaTimes[i] = 0;
+            }
+            m_ColorKeyCount = 2;
+            m_AlphaKeyCount = 2;
             m_Mode = GradientMode.Blend;
         }
 
@@ -110,58 +185,90 @@ namespace UnityEngine
 
         public void SetKeys(GradientColorKey[] colorKeys, GradientAlphaKey[] alphaKeys)
         {
-            GradientColorKey[] c = SortedColorKeys(colorKeys);
-            GradientAlphaKey[] a = SortedAlphaKeys(alphaKeys);
-            m_ColorKeys = c;
-            m_AlphaKeys = a;
+            ValidateColorKeys(colorKeys);
+            ValidateAlphaKeys(alphaKeys);
+            ApplyColorKeys(colorKeys);
+            ApplyAlphaKeys(alphaKeys);
         }
 
-        private static GradientColorKey[] SortedColorKeys(GradientColorKey[] keys)
+        private static void ValidateColorKeys(GradientColorKey[] keys)
         {
             if (keys == null)
                 throw new ArgumentNullException("colorKeys");
             if (keys.Length > kMaxKeys)
                 throw new ArgumentException("Gradient can have at most " + kMaxKeys + " color keys.", "colorKeys");
-            var copy = (GradientColorKey[])keys.Clone();
-            for (int i = 1; i < copy.Length; i++)
-            {
-                GradientColorKey k = copy[i];
-                int j = i - 1;
-                while (j >= 0 && copy[j].time > k.time)
-                {
-                    copy[j + 1] = copy[j];
-                    j--;
-                }
-                copy[j + 1] = k;
-            }
-            for (int i = 0; i < copy.Length; i++) copy[i].time = StoredTime(copy[i].time);
-            return copy;
         }
 
-        /// <summary>A key's time as it is kept: in steps of 1/65535 (0.25 reads back as
-        /// 0.2500038; Unity 6000.0.71f1, tests/projects/uitkpainter).</summary>
-        static float StoredTime(float time) => KeyStep(time) / KeySteps;
-
-        private static GradientAlphaKey[] SortedAlphaKeys(GradientAlphaKey[] keys)
+        private static void ValidateAlphaKeys(GradientAlphaKey[] keys)
         {
             if (keys == null)
                 throw new ArgumentNullException("alphaKeys");
             if (keys.Length > kMaxKeys)
                 throw new ArgumentException("Gradient can have at most " + kMaxKeys + " alpha keys.", "alphaKeys");
-            var copy = (GradientAlphaKey[])keys.Clone();
-            for (int i = 1; i < copy.Length; i++)
+        }
+
+        private void ApplyColorKeys(GradientColorKey[] keys)
+        {
+            int count = keys.Length;
+            for (int i = 0; i < count; i++)
             {
-                GradientAlphaKey k = copy[i];
+                Color c = keys[i].color;
+                m_Slots[i].r = c.r;
+                m_Slots[i].g = c.g;
+                m_Slots[i].b = c.b;
+                m_ColorTimes[i] = QuantizeTime(keys[i].time);
+            }
+            for (int i = 1; i < count; i++)
+            {
+                float r = m_Slots[i].r, g = m_Slots[i].g, b = m_Slots[i].b;
+                ushort t = m_ColorTimes[i];
                 int j = i - 1;
-                while (j >= 0 && copy[j].time > k.time)
+                while (j >= 0 && m_ColorTimes[j] > t)
                 {
-                    copy[j + 1] = copy[j];
+                    m_Slots[j + 1].r = m_Slots[j].r;
+                    m_Slots[j + 1].g = m_Slots[j].g;
+                    m_Slots[j + 1].b = m_Slots[j].b;
+                    m_ColorTimes[j + 1] = m_ColorTimes[j];
                     j--;
                 }
-                copy[j + 1] = k;
+                m_Slots[j + 1].r = r;
+                m_Slots[j + 1].g = g;
+                m_Slots[j + 1].b = b;
+                m_ColorTimes[j + 1] = t;
             }
-            for (int i = 0; i < copy.Length; i++) copy[i].time = StoredTime(copy[i].time);
-            return copy;
+            m_ColorKeyCount = count;
+        }
+
+        private void ApplyAlphaKeys(GradientAlphaKey[] keys)
+        {
+            int count = keys.Length;
+            for (int i = 0; i < count; i++)
+            {
+                m_Slots[i].a = keys[i].alpha;
+                m_AlphaTimes[i] = QuantizeTime(keys[i].time);
+            }
+            for (int i = 1; i < count; i++)
+            {
+                float a = m_Slots[i].a;
+                ushort t = m_AlphaTimes[i];
+                int j = i - 1;
+                while (j >= 0 && m_AlphaTimes[j] > t)
+                {
+                    m_Slots[j + 1].a = m_Slots[j].a;
+                    m_AlphaTimes[j + 1] = m_AlphaTimes[j];
+                    j--;
+                }
+                m_Slots[j + 1].a = a;
+                m_AlphaTimes[j + 1] = t;
+            }
+            m_AlphaKeyCount = count;
+        }
+
+        private static ushort QuantizeTime(float time)
+        {
+            if (!(time > 0f)) return 0;
+            if (time >= 1f) return 65535;
+            return (ushort)(int)(time * KeySteps + 0.5f);
         }
 
         /// <summary>
@@ -188,56 +295,59 @@ namespace UnityEngine
 
         private Color EvaluateColor(float time, bool rounded)
         {
-            GradientColorKey[] keys = m_ColorKeys;
-            if (keys.Length == 0)
+            int count = m_ColorKeyCount;
+            if (count == 0)
                 return Color.white;
-            int last = keys.Length - 1;
-            GradientColorKey k0, k1;
+            int last = count - 1;
+            Color k0, k1;
             float t;
-            if (time <= keys[0].time || time >= keys[last].time)
+            float firstTime = m_ColorTimes[0] / KeySteps;
+            float lastTime = m_ColorTimes[last] / KeySteps;
+            if (time <= firstTime || time >= lastTime)
             {
-                k0 = k1 = time <= keys[0].time ? keys[0] : keys[last];
+                int idx = time <= firstTime ? 0 : last;
+                k0 = k1 = new Color(m_Slots[idx].r, m_Slots[idx].g, m_Slots[idx].b, 1f);
                 t = 0f;
             }
             else
             {
-                float step = Step(time, KeyStep(keys[0].time), KeyStep(keys[last].time));
+                float step = Step(time, m_ColorTimes[0], m_ColorTimes[last]);
                 int i = 1;
-                while (i < last && KeyStep(keys[i].time) < step)
+                while (i < last && m_ColorTimes[i] < step)
                     i++;
-                k0 = keys[i - 1];
-                k1 = keys[i];
+                k0 = new Color(m_Slots[i - 1].r, m_Slots[i - 1].g, m_Slots[i - 1].b, 1f);
+                k1 = new Color(m_Slots[i].r, m_Slots[i].g, m_Slots[i].b, 1f);
                 if (m_Mode == GradientMode.Fixed)
-                    return k1.color;
-                t = Fraction(step, k0.time, k1.time);
+                    return k1;
+                t = Fraction(step, m_ColorTimes[i - 1], m_ColorTimes[i]);
             }
             // PerceptualBlend goes through Oklab also at and beyond the end keys (6000.0.71f1,
             // tests/projects/particlecurves gradient/struct/perceptual); Blend and Fixed return the
             // keys' own values.
             if (m_Mode == GradientMode.PerceptualBlend)
-                return PerceptualLerp(k0.color, k1.color, t, m_ColorSpace == ColorSpace.Linear, rounded);
-            return Color.LerpUnclamped(k0.color, k1.color, t);
+                return PerceptualLerp(k0, k1, t, m_ColorSpace == ColorSpace.Linear, rounded);
+            return Color.LerpUnclamped(k0, k1, t);
         }
 
         private float EvaluateAlpha(float time)
         {
-            GradientAlphaKey[] keys = m_AlphaKeys;
-            if (keys.Length == 0)
+            int count = m_AlphaKeyCount;
+            if (count == 0)
                 return 1f;
-            if (time <= keys[0].time)
-                return keys[0].alpha;
-            int last = keys.Length - 1;
-            if (time >= keys[last].time)
-                return keys[last].alpha;
+            if (time <= m_AlphaTimes[0] / KeySteps)
+                return m_Slots[0].a;
+            int last = count - 1;
+            if (time >= m_AlphaTimes[last] / KeySteps)
+                return m_Slots[last].a;
 
-            float step = Step(time, KeyStep(keys[0].time), KeyStep(keys[last].time));
+            float step = Step(time, m_AlphaTimes[0], m_AlphaTimes[last]);
             int i = 1;
-            while (i < last && KeyStep(keys[i].time) < step)
+            while (i < last && m_AlphaTimes[i] < step)
                 i++;
-            GradientAlphaKey k0 = keys[i - 1], k1 = keys[i];
+            float a0 = m_Slots[i - 1].a, a1 = m_Slots[i].a;
             if (m_Mode == GradientMode.Fixed)
-                return k1.alpha;
-            return k0.alpha + (k1.alpha - k0.alpha) * Fraction(step, k0.time, k1.time);
+                return a1;
+            return a0 + (a1 - a0) * Fraction(step, m_AlphaTimes[i - 1], m_AlphaTimes[i]);
         }
 
         // Key times are kept in steps of 1/65535 and a time is looked up in those steps: the
@@ -249,17 +359,12 @@ namespace UnityEngine
         static float Step(float time, float first, float last) => Math.Min(Math.Max(time * KeySteps, first), last);
 
         /// <summary>How far <paramref name="step"/> is from one key to the next, at most 1.</summary>
-        static float Fraction(float step, float from, float to)
-        {
-            float a = KeyStep(from), b = KeyStep(to);
-            return Math.Min((step - a) / Math.Max(b - a, MinKeySpan), 1f);
-        }
+        static float Fraction(float step, float a, float b) =>
+            Math.Min((step - a) / Math.Max(b - a, MinKeySpan), 1f);
 
         const float KeySteps = 65535f;
         /// <summary>The smallest step span a fraction divides by.</summary>
         const float MinKeySpan = 1e-6f;
-
-        static float KeyStep(float time) => (int)(Mathf.Clamp01(time) * KeySteps + 0.5f);
 
         // Interpolation in Oklab (Bjorn Ottosson, 2020) between colors given in sRGB or linear, in
         // single precision as the 6000.0.71f1 Editor computes it: the cube-rooted LMS values are
@@ -321,13 +426,17 @@ namespace UnityEngine
             if (ReferenceEquals(this, other))
                 return true;
             if (m_Mode != other.m_Mode || m_ColorSpace != other.m_ColorSpace ||
-                m_ColorKeys.Length != other.m_ColorKeys.Length || m_AlphaKeys.Length != other.m_AlphaKeys.Length)
+                m_ColorKeyCount != other.m_ColorKeyCount || m_AlphaKeyCount != other.m_AlphaKeyCount)
                 return false;
-            for (int i = 0; i < m_ColorKeys.Length; i++)
-                if (!m_ColorKeys[i].time.Equals(other.m_ColorKeys[i].time) || !m_ColorKeys[i].color.Equals(other.m_ColorKeys[i].color))
+            for (int i = 0; i < m_ColorKeyCount; i++)
+                if (m_ColorTimes[i] != other.m_ColorTimes[i]
+                    || !m_Slots[i].r.Equals(other.m_Slots[i].r)
+                    || !m_Slots[i].g.Equals(other.m_Slots[i].g)
+                    || !m_Slots[i].b.Equals(other.m_Slots[i].b))
                     return false;
-            for (int i = 0; i < m_AlphaKeys.Length; i++)
-                if (!m_AlphaKeys[i].time.Equals(other.m_AlphaKeys[i].time) || !m_AlphaKeys[i].alpha.Equals(other.m_AlphaKeys[i].alpha))
+            for (int i = 0; i < m_AlphaKeyCount; i++)
+                if (m_AlphaTimes[i] != other.m_AlphaTimes[i]
+                    || !m_Slots[i].a.Equals(other.m_Slots[i].a))
                     return false;
             return true;
         }

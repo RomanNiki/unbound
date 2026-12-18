@@ -1367,6 +1367,135 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void GradientYamlAndJsonRoundTripPreserveUnusedTailSlotsAcrossLoadCloneAndKeyMutation()
+        {
+            // Measured on Unity 6000.0.71f1 Editor: Gradient stores fixed 8-slot backing arrays;
+            // YAML/JSON read and write transfer all 8 slots, and SetKeys/colorKeys/alphaKeys
+            // overwrite only [0..count) while leaving unused tail slots untouched.
+            const string TailGradientYaml =
+                "gradient:\n" +
+                "  serializedVersion: 2\n" +
+                "  key0: {r: 1, g: 0.5, b: 0.25, a: 1}\n" +
+                "  key1: {r: 0.2, g: 0.4, b: 0.6, a: 0.5}\n" +
+                "  key2: {r: 0.7882353, g: 0.24313726, b: 0, a: 0.3}\n" +
+                "  key3: {r: 1, g: 0.85490197, b: 0.3764706, a: 0}\n" +
+                "  key4: {r: 0, g: 0, b: 0, a: 0}\n" +
+                "  key5: {r: 0, g: 0, b: 0, a: 0}\n" +
+                "  key6: {r: 0, g: 0, b: 0, a: 0}\n" +
+                "  key7: {r: 0, g: 0, b: 0, a: 0}\n" +
+                "  ctime0: 0\n" +
+                "  ctime1: 65535\n" +
+                "  ctime2: 49151\n" +
+                "  ctime3: 55898\n" +
+                "  ctime4: 0\n" +
+                "  ctime5: 0\n" +
+                "  ctime6: 0\n" +
+                "  ctime7: 0\n" +
+                "  atime0: 0\n" +
+                "  atime1: 32768\n" +
+                "  atime2: 65535\n" +
+                "  atime3: 0\n" +
+                "  atime4: 0\n" +
+                "  atime5: 0\n" +
+                "  atime6: 0\n" +
+                "  atime7: 0\n" +
+                "  m_Mode: 0\n" +
+                "  m_ColorSpace: -1\n" +
+                "  m_NumColorKeys: 2\n" +
+                "  m_NumAlphaKeys: 2\n";
+
+            var holder = ScriptableObject.CreateInstance<SavedKinds>();
+            try
+            {
+                var node = ParseYamlNode(TailGradientYaml);
+                holder.gradient = BuiltinReaders.Gradient(node.Get("gradient"));
+
+                // 1. Untouched YAML round-trip preserves all 8 slots verbatim.
+                var untouchedYaml = Fields(UnityYamlWriter.Write(new Object[] { holder }));
+                Assert.Contains("    key2: {r: 0.7882353, g: 0.24313726, b: 0, a: 0.3}\n", untouchedYaml);
+                Assert.Contains("    key3: {r: 1, g: 0.85490197, b: 0.3764706, a: 0}\n", untouchedYaml);
+                Assert.Contains("    ctime2: 49151\n", untouchedYaml);
+                Assert.Contains("    ctime3: 55898\n", untouchedYaml);
+                Assert.Contains("    atime2: 65535\n", untouchedYaml);
+
+                // Equals ignores unused tail slots when active keys match.
+                var activeOnly = new Gradient();
+                activeOnly.SetKeys(holder.gradient.colorKeys, holder.gradient.alphaKeys);
+                Assert.True(holder.gradient.Equals(activeOnly));
+
+                // Clone / ParticleCopies preserve tail slots too.
+                var cloned = ParticleCopies.Gradient(holder.gradient);
+                Assert.Equal(holder.gradient.RawKeyAt(2), cloned.RawKeyAt(2));
+                Assert.Equal(49151, cloned.RawColorTimeAt(2));
+                Assert.Equal(55898, cloned.RawColorTimeAt(3));
+                Assert.Equal(65535, cloned.RawAlphaTimeAt(2));
+
+                // JSON round-trip preserves tail slots verbatim.
+                string json = JsonUtility.ToJson(holder);
+                Assert.Contains("\"ctime2\":49151", json);
+                Assert.Contains("\"ctime3\":55898", json);
+                Assert.Contains("\"atime2\":65535", json);
+                var jsonHolder = ScriptableObject.CreateInstance<SavedKinds>();
+                try
+                {
+                    JsonUtility.FromJsonOverwrite(json, jsonHolder);
+                    Assert.Equal(json, JsonUtility.ToJson(jsonHolder));
+                }
+                finally { Object.DestroyImmediate(jsonHolder); }
+
+                // 2. Mutation control: SetKeys with 2 new keys overwrites [0..1] and preserves [2..7].
+                holder.gradient.SetKeys(
+                    new[] { new GradientColorKey(new Color(0.1f, 0.2f, 0.3f, 1f), 0f), new GradientColorKey(new Color(0.9f, 0.8f, 0.7f, 1f), 1f) },
+                    new[] { new GradientAlphaKey(0.8f, 0f), new GradientAlphaKey(0.2f, 1f) });
+                var mutatedYaml = Fields(UnityYamlWriter.Write(new Object[] { holder }));
+                Assert.Contains("    key0: {r: 0.1, g: 0.2, b: 0.3, a: 0.8}\n", mutatedYaml);
+                Assert.Contains("    key1: {r: 0.9, g: 0.8, b: 0.7, a: 0.2}\n", mutatedYaml);
+                Assert.Contains("    key2: {r: 0.7882353, g: 0.24313726, b: 0, a: 0.3}\n", mutatedYaml);
+                Assert.Contains("    key3: {r: 1, g: 0.85490197, b: 0.3764706, a: 0}\n", mutatedYaml);
+                Assert.Contains("    ctime2: 49151\n", mutatedYaml);
+                Assert.Contains("    ctime3: 55898\n", mutatedYaml);
+                Assert.Contains("    atime1: 65535\n", mutatedYaml);
+                Assert.Contains("    atime2: 65535\n", mutatedYaml);
+
+                // 3. Grow-then-shrink control via colorKeys/alphaKeys setters leaves slot 2 intact.
+                var shrunk = new Gradient();
+                shrunk.SetKeys(
+                    new[] { new GradientColorKey(Color.red, 0f), new GradientColorKey(Color.green, 0.5f), new GradientColorKey(Color.blue, 1f) },
+                    new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0.4f, 0.5f), new GradientAlphaKey(0.1f, 1f) });
+                shrunk.colorKeys = new[] { new GradientColorKey(Color.yellow, 0f), new GradientColorKey(Color.cyan, 1f) };
+                shrunk.alphaKeys = new[] { new GradientAlphaKey(0.9f, 0f), new GradientAlphaKey(0.7f, 1f) };
+                holder.gradient = shrunk;
+                var shrunkYaml = Fields(UnityYamlWriter.Write(new Object[] { holder }));
+                Assert.Contains("    key2: {r: 0, g: 0, b: 1, a: 0.1}\n", shrunkYaml);
+                Assert.Contains("    ctime2: 65535\n", shrunkYaml);
+                Assert.Contains("    atime2: 65535\n", shrunkYaml);
+                Assert.Contains("    m_NumColorKeys: 2\n", shrunkYaml);
+                Assert.Contains("    m_NumAlphaKeys: 2\n", shrunkYaml);
+
+                // 4. Partial YAML omitting tail slots defaults key2..key7 to zero/clear, not white.
+                var partialNode = ParseYamlNode(
+                    "gradient:\n" +
+                    "  serializedVersion: 2\n" +
+                    "  key0: {r: 1, g: 0, b: 0, a: 1}\n" +
+                    "  key1: {r: 0, g: 0, b: 1, a: 0.5}\n" +
+                    "  ctime0: 0\n" +
+                    "  ctime1: 65535\n" +
+                    "  atime0: 0\n" +
+                    "  atime1: 65535\n" +
+                    "  m_NumColorKeys: 2\n" +
+                    "  m_NumAlphaKeys: 2\n");
+                var partial = BuiltinReaders.Gradient(partialNode.Get("gradient"));
+                Assert.Equal(default, partial.RawKeyAt(2));
+                Assert.Equal(0, partial.RawColorTimeAt(2));
+                Assert.Equal(0, partial.RawAlphaTimeAt(2));
+            }
+            finally
+            {
+                Object.DestroyImmediate(holder);
+            }
+        }
+
         sealed class UnresolvedReferenceResolver : IReferenceResolver
         {
             public Object Resolve(ObjectRef reference, Type expected) => null;
