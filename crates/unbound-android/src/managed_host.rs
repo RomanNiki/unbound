@@ -2715,7 +2715,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 2;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 3;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -3163,6 +3163,11 @@ pub(crate) fn encode_boot_config_binary(
     w.write_len(facade_names.len());
     for name in facade_names {
         w.write_str(name);
+    }
+
+    w.write_len(manifest.shader_defines.len());
+    for def in &manifest.shader_defines {
+        w.write_str(def);
     }
 
     w.buf
@@ -5421,6 +5426,11 @@ InputManager:
         manifest
             .shader_headers
             .insert("Custom/Unlit".into(), "Shader \"Custom/Unlit\" {}".into());
+        manifest.shader_defines = vec![
+            "SHADER_API_MOBILE".into(),
+            "UNITY_NO_DXT5nm".into(),
+            "UNITY_NO_SCREENSPACE_SHADOWS".into(),
+        ];
 
         let builtins = serde_json::json!({
             "extra": {
@@ -5463,6 +5473,7 @@ InputManager:
         assert!(as_lossy.contains("Game.Core.PluginMono"));
         assert!(as_lossy.contains("Game.Core.Bootstrap"));
         assert!(as_lossy.contains("Sprites-Default"));
+        assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",

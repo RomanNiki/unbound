@@ -531,6 +531,8 @@ struct PackManifest {
     transparency_sort_mode: i32,
     transparency_sort_axis: [f32; 3],
     tier_use_hdr: [bool; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shader_defines: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shader_headers: BTreeMap<String, String>,
     /// True when `runtime_initializers` was pre-baked at build time from ECMA-335 metadata so
@@ -1212,6 +1214,11 @@ pub(crate) fn build_android_with_runtime(
                 )
                 .hdr,
         ],
+        shader_defines: settings
+            .shader_defines("Android", unbound_compat::GraphicsDevice::Vulkan)
+            .into_iter()
+            .map(String::from)
+            .collect(),
         shader_headers,
         has_runtime_initializer_manifest,
         runtime_initializers,

@@ -68,6 +68,10 @@ pub struct AndroidPackManifest {
     /// Android unless overridden in `GraphicsSettings.asset` `m_TierSettings`).
     #[serde(default)]
     pub tier_use_hdr: [bool; 3],
+    /// Built-in platform shader defines resolved for the Android build target (e.g.
+    /// `SHADER_API_MOBILE`, `UNITY_NO_DXT5nm`, `UNITY_NO_SCREENSPACE_SHADOWS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_defines: Vec<String>,
     /// Compact ShaderLab pass/queue headers keyed by declared shader name (matching iOS `resources.json`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shader_headers: BTreeMap<String, String>,
@@ -261,6 +265,7 @@ impl Default for AndroidPackManifest {
             transparency_sort_mode: 0,
             transparency_sort_axis: default_transparency_sort_axis(),
             tier_use_hdr: [false; 3],
+            shader_defines: Vec::new(),
             shader_headers: BTreeMap::new(),
             has_runtime_initializer_manifest: false,
             runtime_initializers: Vec::new(),
@@ -450,6 +455,11 @@ mod tests {
                 file_id: 11400000,
             }],
             tier_use_hdr: [false, true, false],
+            shader_defines: vec![
+                "SHADER_API_MOBILE".into(),
+                "UNITY_NO_DXT5nm".into(),
+                "UNITY_NO_SCREENSPACE_SHADOWS".into(),
+            ],
             ..AndroidPackManifest::default()
         };
         let json = serde_json::to_vec(&manifest).unwrap();

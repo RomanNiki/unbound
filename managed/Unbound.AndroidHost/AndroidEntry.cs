@@ -46,6 +46,7 @@ internal sealed class AndroidBootConfig
     public int TransparencySortMode { get; set; }
     public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
     public bool[] TierUseHdr { get; set; } = new[] { false, false, false };
+    public List<string> ShaderDefines { get; set; } = new();
     public Dictionary<string, Dictionary<long, AndroidBuiltinEntry>> Builtins { get; set; } = new();
     public List<string> Features { get; set; } = new();
     public bool HasFeatures { get; set; }
@@ -857,6 +858,8 @@ public static unsafe class AndroidEntry
                 GraphicsSettings.SetActivePlatformTierHDR(cfg.TierUseHdr[0], cfg.TierUseHdr[1], cfg.TierUseHdr[2]);
             else
                 GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
+            if (cfg.ShaderDefines.Count > 0)
+                GraphicsSettings.SetPlatformShaderDefines(cfg.ShaderDefines);
 
             ConfigureInputAxes(cfg);
             SeedBuiltinResources(cfg.Builtins);
@@ -1545,7 +1548,7 @@ public static unsafe class AndroidEntry
             throw new InvalidDataException("Invalid Android binary boot config magic");
         var r = new BootBinReader(data.Slice(4));
         uint version = r.ReadU32();
-        if (version != 1 && version != 2)
+        if (version < 1 || version > 3)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1751,6 +1754,16 @@ public static unsafe class AndroidEntry
                 cfg.FacadeNames.Capacity = facadeCount;
                 for (int i = 0; i < facadeCount; i++)
                     cfg.FacadeNames.Add(r.ReadStr());
+            }
+        }
+        if (version >= 3)
+        {
+            int defineCount = r.ReadLen();
+            if (defineCount > 0)
+            {
+                cfg.ShaderDefines.Capacity = defineCount;
+                for (int i = 0; i < defineCount; i++)
+                    cfg.ShaderDefines.Add(r.ReadStr());
             }
         }
         return cfg;
