@@ -138,7 +138,7 @@ namespace Unbound.Runtime
 
         internal delegate Texture2D SpotCookieLoader(out bool registered);
 
-        static Texture2D LoadDefaultSpotCookie(out bool registered)
+        internal static Texture2D LoadDefaultSpotCookie(out bool registered)
         {
             registered = BuiltinResources.DefaultPaths.TryGetValue(("Soft.psd", Texture2DClassId), out var fileId);
             return registered ? BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, fileId) as Texture2D : null;
@@ -182,8 +182,24 @@ namespace Unbound.Runtime
                 }
                 if (s_SpotCookie != null) return s_SpotCookie;
             }
+            s_SpotCookie = CreateProceduralSpotCookie(HideFlags.HideAndDontSave);
+            s_SpotCookieFallback = true;
+            return s_SpotCookie;
+        }
+
+        /// <summary>Procedural linear RGBA32 radial spot-light cookie matching Unity's built-in
+        /// `Soft.psd` falloff (opaque center, smooth radial rolloff to 0 at every border texel,
+        /// Clamp + Bilinear) for standalone players and headless runs without `unity default resources`.</summary>
+        internal static Texture2D CreateProceduralSpotCookie(HideFlags hideFlags = HideFlags.HideAndDontSave)
+        {
             const int size = 64;
-            s_SpotCookie = new Texture2D(size, size, TextureFormat.RGBA32, false, true) { name = "Soft", wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave };
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false, true)
+            {
+                name = "Soft",
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                hideFlags = hideFlags,
+            };
             var pixels = new Color32[size * size];
             for (int y = 0; y < size; y++)
                 for (int x = 0; x < size; x++)
@@ -194,10 +210,9 @@ namespace Unbound.Runtime
                     byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(a * 255f), 0, 255);
                     pixels[y * size + x] = new Color32(b, b, b, b);
                 }
-            s_SpotCookie.SetPixels32(pixels);
-            s_SpotCookie.Apply();
-            s_SpotCookieFallback = true;
-            return s_SpotCookie;
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            return tex;
         }
 
         /// <summary>The lights a camera's objects can get.</summary>

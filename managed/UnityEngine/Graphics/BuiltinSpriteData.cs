@@ -21,6 +21,9 @@ namespace Unbound.Runtime
         const int SpriteClassId = 213;
         const int Texture2DClassId = 28;
         const int MaterialClassId = 21;
+        // Unity built-in default spot cookie `Soft.psd` in `unity default resources`
+        // (`data/profiles/builtin-6000.0.json`, fileID 10001).
+        const long DefaultSoftCookieFileId = 10001;
 
         static string Identity(string type, string guid, long fileId, string name) =>
             $"built-in {type} '{name}' ({{fileID: {fileId}, guid: {guid}}})";
@@ -44,12 +47,26 @@ namespace Unbound.Runtime
             return tex;
         }
 
+        static Texture2D s_StandaloneSoftCookieTexture;
+
+        static Texture2D StandaloneSoftCookieTexture()
+        {
+            if (s_StandaloneSoftCookieTexture != null) return s_StandaloneSoftCookieTexture;
+            var tex = ForwardLights.CreateProceduralSpotCookie(HideFlags.None);
+            tex.IsPersistentAsset = true;
+            s_StandaloneSoftCookieTexture = tex;
+            return tex;
+        }
+
         internal static Texture2D LoadTexture(string guid, long fileId, string name)
         {
             if (ProjectInfo.IsStandalonePlayer)
             {
                 if (name == "Default-Particle" || name == "Default-ParticleSystem")
                     return StandaloneDefaultParticleTexture();
+                if (name == "Soft" || name == "Soft.psd"
+                    || (fileId == DefaultSoftCookieFileId && string.Equals(guid, BuiltinShaders.DefaultGuid, StringComparison.OrdinalIgnoreCase)))
+                    return StandaloneSoftCookieTexture();
                 return StandaloneWhiteTexture(name);
             }
             var identity = Identity("Texture2D", guid, fileId, name);
