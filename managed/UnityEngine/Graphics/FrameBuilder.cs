@@ -1775,6 +1775,8 @@ namespace Unbound.Runtime
             {
                 if (target != null && ui)
                 {
+                    if (resizedScreen)
+                        CanvasSystem.DriveRootRects();
                     Canvas.ForceUpdateCanvases();
                     if (resizedScreen)
                         OverlayPanels?.SyncScreenLayout();
@@ -1808,14 +1810,14 @@ namespace Unbound.Runtime
                             var saved = GfxStream.Current;
                             GfxStream.Viewport(fullScreen);
                             GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                            EmitOverlayItems(panels, true);
+                            EmitOverlayItems(panels, true, in ortho);
                             GfxStream.Restore(saved);
                         }
                         else
                         {
                             SetupCamera(rtHandle, fullScreen, CameraClearFlags.Nothing, Color.clear,
                                 Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                            EmitOverlayItems(panels, intoTarget);
+                            EmitOverlayItems(panels, intoTarget, in ortho);
                         }
                     }
                     if (tOv != 0L) StageProfile.AddOverlayTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tOv);
@@ -1857,6 +1859,7 @@ namespace Unbound.Runtime
                     Screen.PopTemporarySize(prevScreenSize);
                     if (ui)
                     {
+                        CanvasSystem.DriveRootRects();
                         Canvas.ForceUpdateCanvases();
                         OverlayPanels?.SyncScreenLayout();
                     }
@@ -1883,11 +1886,11 @@ namespace Unbound.Runtime
 
         /// <summary>The collected overlay canvas draws with UI Toolkit panels (null: none) sorted
         /// among them.</summary>
-        static void EmitOverlayItems(IOverlayPanels panels, bool intoCurrentTarget)
+        static void EmitOverlayItems(IOverlayPanels panels, bool intoCurrentTarget, in Matrix4x4 ortho)
         {
             if (panels == null)
             {
-                EmitItems(0, s_Items.Count);
+                EmitOverlaySlice(0, s_Items.Count, in ortho);
                 return;
             }
             panels.Begin();
@@ -1895,12 +1898,36 @@ namespace Unbound.Runtime
             for (int i = 0; i < s_Items.Count; i++)
             {
                 if (i > 0 && s_Items[i].SortingOrder == s_Items[i - 1].SortingOrder) continue;
-                EmitItems(from, i);
+                EmitOverlaySlice(from, i, in ortho);
                 from = i;
                 panels.RenderBefore(s_Items[i].SortingOrder, intoCurrentTarget);
             }
-            EmitItems(from, s_Items.Count);
+            EmitOverlaySlice(from, s_Items.Count, in ortho);
             panels.RenderBefore(float.MaxValue, intoCurrentTarget);
+        }
+
+        /// <summary>Emits ScreenSpaceOverlay canvas draws in [<paramref name="from"/>..<paramref name="to"/>)
+        /// with <c>unity_ObjectToWorld</c> set to identity and <c>UNITY_MATRIX_P</c> set to
+        /// <c>ortho * rootCanvas.localToWorldMatrix</c> (matching Unity 6000.0.71f1), so shaders
+        /// that transform canvas-local vertices by <c>unity_ObjectToWorld</c> and a canvas-to-world
+        /// matrix (or derive pixel scale from <c>UNITY_MATRIX_P</c>) match Unity.</summary>
+        static void EmitOverlaySlice(int from, int to, in Matrix4x4 ortho)
+        {
+            if (from >= to) return;
+            var items = CollectionsMarshal.AsSpan(s_Items);
+            int runStart = from;
+            while (runStart < to)
+            {
+                var canvasToWorld = items[runStart].Model;
+                int runEnd = runStart + 1;
+                while (runEnd < to && items[runEnd].Model == canvasToWorld)
+                    runEnd++;
+                for (int j = runStart; j < runEnd; j++)
+                    items[j].Model = Matrix4x4.identity;
+                GfxStream.Camera(Matrix4x4.identity, ortho * canvasToWorld, GfxStream.CameraOverlay);
+                EmitItems(runStart, runEnd);
+                runStart = runEnd;
+            }
         }
 
         /// <summary>OnRenderObject on every script with it.</summary>
