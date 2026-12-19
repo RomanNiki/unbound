@@ -301,9 +301,16 @@ pub fn font_data(unity_data: &Path, path_id: i64) -> Result<Vec<u8>> {
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).context("bad font data"))
-        .collect()
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        anyhow::bail!("bad font data: odd hex length");
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).context("bad font data: non-utf8 hex")?;
+        out.push(u8::from_str_radix(s, 16).context("bad font data")?);
+    }
+    Ok(out)
 }
 
 /// The OS font family names listed in a font's `m_FontNames` (used by OS-referenced Editor fonts

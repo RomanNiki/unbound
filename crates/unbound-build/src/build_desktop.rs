@@ -900,8 +900,17 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     let mut synthesized_rp_globals: Vec<(String, String, i64)> = Vec::new();
     let mut sico_hierarchy_overrides: HashMap<Guid, PathBuf> = HashMap::new();
-    let sico_hierarchy_scratch =
-        std::env::temp_dir().join(format!("unbound-desktop-sico-hier-{}", std::process::id()));
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let sico_hierarchy_scratch = TempDirCleanup(
+        std::env::temp_dir().join(format!("unbound-desktop-sico-hier-{}", std::process::id())),
+    );
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
             || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
@@ -937,7 +946,7 @@ pub(crate) fn build_desktop_with_runtime(
                 &asset_db,
                 &discovered,
                 &paths.data_dir,
-                &sico_hierarchy_scratch,
+                &sico_hierarchy_scratch.0,
                 &mut pack_result,
                 &mut extra_shader_files,
             )?;
@@ -993,9 +1002,7 @@ pub(crate) fn build_desktop_with_runtime(
         &mut pack_result.scenes,
         &mut pack_result.assets,
     )?;
-    if sico_hierarchy_scratch.exists() {
-        let _ = fs::remove_dir_all(&sico_hierarchy_scratch);
-    }
+    drop(sico_hierarchy_scratch);
     bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`

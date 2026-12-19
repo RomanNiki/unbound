@@ -989,8 +989,12 @@ impl StandalonePack {
 
     pub fn asset_by_path(&self, path: &str) -> Option<&DesktopPackedAsset> {
         let mut norm = path.replace('\\', "/");
-        if let Some(rest) = norm.strip_prefix("project://database/") {
-            norm = rest.to_string();
+        const SCHEME: &str = "project://database/";
+        if norm
+            .get(..SCHEME.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
+        {
+            norm = norm[SCHEME.len()..].to_string();
         }
         if let Some(idx) = norm.find('?') {
             norm.truncate(idx);
@@ -2030,7 +2034,7 @@ impl Drop for StandaloneGame {
 }
 
 /// Percent-decodes UTF-8 `%XX` escapes in a Unity/USS asset path (`Curse%20Casual.ttf` -> `Curse Casual.ttf`).
-fn percent_decode_path(input: &str) -> String {
+pub fn percent_decode_path(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2201,5 +2205,49 @@ mod tests {
             percent_decode_path("Assets/100%ZZ.png"),
             "Assets/100%ZZ.png"
         );
+    }
+
+    #[test]
+    fn asset_by_path_strips_mixed_case_project_database_scheme_query_fragment_and_percent() {
+        let dir = std::env::temp_dir().join(format!("unbound-sp-path-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".into(),
+            scenes: Vec::new(),
+            assets: vec![DesktopPackedAsset {
+                guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                unity_path: "Assets/Game/Fonts/Curse Casual.ttf".into(),
+                pack_path: "assets/Assets/Game/Fonts/Curse Casual.ttf".into(),
+                kind: "font".into(),
+                main_file_id: 12800000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            }],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: DesktopAudioSettings::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        let pack = StandalonePack::open(&dir, None).unwrap();
+
+        let hit = pack.asset_by_path(
+            "project://Database/Assets/Game/Fonts/Curse%20Casual.ttf?fileID=12800000&guid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#Curse%20Casual",
+        );
+        assert_eq!(
+            hit.map(|a| a.guid.as_str()),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(
+            pack.asset_by_path("project://DATABASE/Assets/Missing.ttf")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

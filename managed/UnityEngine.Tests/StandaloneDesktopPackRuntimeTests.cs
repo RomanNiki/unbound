@@ -134,6 +134,19 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ScriptedArtifactReader_RejectsOversizedSiczPayload()
+        {
+            var raw = new byte[4096];
+            raw[0] = (byte)'S'; raw[1] = (byte)'I'; raw[2] = (byte)'C'; raw[3] = (byte)'O';
+            byte[] compressed = ScriptedArtifactReader.CompressPayload(raw);
+            Assert.True(compressed.Length < raw.Length);
+            bool ok = ScriptedArtifactReader.TryUnwrapPayload(compressed, 512, out var unwrapped, out var error);
+            Assert.False(ok);
+            Assert.Null(unwrapped);
+            Assert.Contains("exceeds limit", error);
+        }
+
+        [Fact]
         public void UxmlAttributeValues_UnknownNonLocalizationStructStillReportsProblem()
         {
             string problem = UxmlAttributeValues.Problem(typeof(UnityEngine.Localization.Tables.TestLocalizationTableStub), "TestElement", "stub");

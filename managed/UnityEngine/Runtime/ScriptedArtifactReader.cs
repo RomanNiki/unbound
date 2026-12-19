@@ -136,7 +136,14 @@ namespace Unbound.Runtime
             return ms.Length < rawPayload.Length ? ms.ToArray() : rawPayload;
         }
 
-        static bool TryUnwrapPayload(byte[] payload, out byte[] raw, out string error)
+        /// <summary>Maximum allowed decompressed size for a <c>SICZ</c> payload (512 MiB),
+        /// matching the bounds enforced on <c>UTZ1</c> / <c>UDOC</c> envelopes.</summary>
+        internal const int MaxDecompressedSiczBytes = 512 * 1024 * 1024;
+
+        static bool TryUnwrapPayload(byte[] payload, out byte[] raw, out string error) =>
+            TryUnwrapPayload(payload, MaxDecompressedSiczBytes, out raw, out error);
+
+        internal static bool TryUnwrapPayload(byte[] payload, int maxDecompressedBytes, out byte[] raw, out string error)
         {
             raw = null;
             error = null;
@@ -161,7 +168,19 @@ namespace Unbound.Runtime
                 using var src = new MemoryStream(payload, 4, payload.Length - 4, writable: false);
                 using var deflate = new DeflateStream(src, CompressionMode.Decompress);
                 using var dst = new MemoryStream();
-                deflate.CopyTo(dst);
+                var buffer = new byte[65536];
+                int total = 0;
+                int read;
+                while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (read > maxDecompressedBytes - total)
+                    {
+                        error = $"SICZ decompressed payload exceeds limit ({maxDecompressedBytes} bytes)";
+                        return false;
+                    }
+                    dst.Write(buffer, 0, read);
+                    total += read;
+                }
                 raw = dst.ToArray();
                 if (raw.Length < 16)
                 {

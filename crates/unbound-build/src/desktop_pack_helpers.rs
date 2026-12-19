@@ -349,6 +349,7 @@ pub(crate) fn apply_baked_sico_assets(
         entry.pack_path = new_pack;
         entry.kind = "sico".to_string();
         entry.main_file_id = sico.main_file_id;
+        entry.texture = None;
         applied += 1;
 
         if !sico.hierarchy_path.is_empty()
@@ -897,7 +898,7 @@ fn normalize_ui_ref(raw: &str, source_dir: &str) -> Option<UiTextRef> {
         .next()
         .unwrap_or("")
         .replace('\\', "/");
-    let decoded = percent_decode(&path_only);
+    let decoded = unbound_runtime::standalone_pack::percent_decode_path(&path_only);
     let trimmed = decoded.trim();
     if trimmed.is_empty() {
         return guid.map(|g| UiTextRef {
@@ -938,34 +939,6 @@ fn normalize_dot_segments(path: &str) -> String {
         }
     }
     parts.join("/")
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
