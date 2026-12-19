@@ -8,7 +8,8 @@
 //! the `com.unity3d.player.{UnityPlayer,UnityPlayerActivity}` compatibility shim into
 //! `classes.dex`, and packages, aligns, signs, and verifies the resulting `.apk`.
 use crate::build_android_gradle::{
-    self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
+    self, AndroidDisplayManifestConfig, GradleProjectConfig, GradleSigningConfig,
+    ManifestMergeOptions,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -1254,6 +1255,8 @@ pub(crate) fn build_android_with_runtime(
 
     let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
 
+    let display_manifest = AndroidDisplayManifestConfig::from_settings(settings);
+
     // Optional Gradle project export (`--export-gradle`).
     let mut post_generate_gradle_ran_on: Option<PathBuf> = None;
     if let Some(gradle_out) = &args.export_gradle {
@@ -1268,6 +1271,7 @@ pub(crate) fn build_android_with_runtime(
             target_sdk: toolchain.target_sdk,
             screen_orientation,
             is_game: settings.android_is_game,
+            display: display_manifest,
             has_app_icon,
             abis: &abis,
             toolchain: &toolchain,
@@ -1362,6 +1366,7 @@ pub(crate) fn build_android_with_runtime(
                     target_sdk: toolchain.target_sdk,
                     screen_orientation,
                     is_game: settings.android_is_game,
+                    display: display_manifest,
                     has_app_icon,
                     abis: &abis,
                     toolchain: &toolchain,
@@ -1473,6 +1478,7 @@ pub(crate) fn build_android_with_runtime(
             target_sdk: toolchain.target_sdk,
             screen_orientation,
             is_game: settings.android_is_game,
+            display: display_manifest,
             has_app_icon,
             for_gradle_agp8: false,
             plugin_manifests: &plugins.manifests,

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -142,6 +143,22 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         }
     }
 
+    private static final int DISPLAY_CUTOUT_MODE_ALWAYS = 3;
+
+    private boolean shouldRenderOutsideSafeArea() {
+        try {
+            ApplicationInfo appInfo =
+                    getPackageManager()
+                            .getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA);
+            if (appInfo != null && appInfo.metaData != null) {
+                return appInfo.metaData.getBoolean("unity.render-outside-safearea", false);
+            }
+        } catch (Exception ignored) {
+            // Fall through to Unity's default when metadata is absent.
+        }
+        return false;
+    }
+
     @SuppressWarnings("deprecation")
     private void applyImmersiveFullscreen() {
         Window window = getWindow();
@@ -151,8 +168,20 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             WindowManager.LayoutParams lp = window.getAttributes();
-            lp.layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            if (Build.VERSION.SDK_INT >= 35) {
+                // Android 15 (API 35) always renders into display cutout areas (matches Unity 6000.0).
+                lp.layoutInDisplayCutoutMode = DISPLAY_CUTOUT_MODE_ALWAYS;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                lp.layoutInDisplayCutoutMode =
+                        shouldRenderOutsideSafeArea()
+                                ? DISPLAY_CUTOUT_MODE_ALWAYS
+                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            } else {
+                lp.layoutInDisplayCutoutMode =
+                        shouldRenderOutsideSafeArea()
+                                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            }
             window.setAttributes(lp);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

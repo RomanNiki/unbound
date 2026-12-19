@@ -1333,6 +1333,69 @@ pub fn generate_google_services_xml_from_str(
 // Rich XML-Aware `AndroidManifest.xml` Merger
 // =============================================================================
 
+/// Android launcher window display and aspect-ratio manifest settings derived from `PlayerSettings`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AndroidDisplayManifestConfig {
+    /// `PlayerSettings.Android.resizeableActivity` (`android:resizeableActivity` on launcher `<activity>`).
+    pub resizeable_activity: bool,
+    /// Explicit max aspect ratio to declare (`android:maxAspectRatio` and `android.max_aspect`):
+    /// `Some(1.86)` for LegacyWideScreen (mode 0), `None` for NativeAspect (mode 1),
+    /// `Some(android_max_aspect_ratio)` for Custom (mode 2, when finite and > 0).
+    pub max_aspect_ratio: Option<f32>,
+    /// Explicit min aspect ratio to declare (`android:minAspectRatio` on launcher `<activity>`):
+    /// `Some(android_min_aspect_ratio)` for Custom (mode 2, when finite and > 1.0).
+    pub min_aspect_ratio: Option<f32>,
+    /// `PlayerSettings.Android.renderOutsideSafeArea` (`unity.render-outside-safearea` meta-data).
+    pub render_outside_safe_area: bool,
+}
+
+impl Default for AndroidDisplayManifestConfig {
+    fn default() -> Self {
+        Self {
+            resizeable_activity: true,
+            max_aspect_ratio: None,
+            min_aspect_ratio: None,
+            render_outside_safe_area: true,
+        }
+    }
+}
+
+impl AndroidDisplayManifestConfig {
+    /// Legacy Wide Screen aspect ratio cap (`androidSupportedAspectRatio == 0`).
+    pub const LEGACY_MAX_ASPECT_RATIO: f32 = 1.86;
+
+    pub fn from_settings(settings: &unbound_project::Settings) -> Self {
+        let (max_aspect_ratio, min_aspect_ratio) = match settings.android_supported_aspect_ratio {
+            0 => (Some(Self::LEGACY_MAX_ASPECT_RATIO), None),
+            2 => (
+                (settings.android_max_aspect_ratio.is_finite()
+                    && settings.android_max_aspect_ratio > 0.0)
+                    .then_some(settings.android_max_aspect_ratio),
+                (settings.android_min_aspect_ratio.is_finite()
+                    && settings.android_min_aspect_ratio > 1.0)
+                    .then_some(settings.android_min_aspect_ratio),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            resizeable_activity: settings.android_resizeable_activity,
+            max_aspect_ratio,
+            min_aspect_ratio,
+            render_outside_safe_area: settings.android_render_outside_safe_area,
+        }
+    }
+}
+
+fn format_aspect_ratio(ratio: f32) -> String {
+    let raw = format!("{ratio:.4}");
+    let trimmed = raw.trim_end_matches('0');
+    if let Some(whole) = trimmed.strip_suffix('.') {
+        format!("{whole}.0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Options for generating the merged `AndroidManifest.xml`.
 pub struct ManifestMergeOptions<'a> {
     pub package_name: &'a str,
@@ -1342,6 +1405,7 @@ pub struct ManifestMergeOptions<'a> {
     pub target_sdk: u32,
     pub screen_orientation: &'a str,
     pub is_game: bool,
+    pub display: AndroidDisplayManifestConfig,
     /// When `true`, emits `android:icon="@mipmap/ic_launcher"` on `<application>` (unless a
     /// plugin manifest already specifies `android:icon`).
     pub has_app_icon: bool,
@@ -1510,8 +1574,12 @@ pub fn merge_manifest_strings(
                         let is_launcher = child.raw.contains("android.intent.action.MAIN")
                             && child.raw.contains("android.intent.category.LAUNCHER");
                         if is_launcher {
-                            custom_launcher_activity =
-                                Some(ensure_lib_name_meta(&child.raw, opts.screen_orientation));
+                            custom_launcher_activity = Some(ensure_lib_name_meta(
+                                &child.raw,
+                                opts.screen_orientation,
+                                opts.display,
+                                opts.target_sdk,
+                            ));
                         } else {
                             activities.push(child.raw);
                         }
@@ -1562,13 +1630,52 @@ pub fn merge_manifest_strings(
         top_extra.push('\n');
     }
 
+    meta_data
+        .entry("unity.render-outside-safearea".to_string())
+        .or_insert_with(|| {
+            format!(
+                "<meta-data android:name=\"unity.render-outside-safearea\" android:value=\"{}\" />",
+                if opts.display.render_outside_safe_area {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        });
+    if let Some(max_ratio) = opts.display.max_aspect_ratio {
+        let ratio_str = format_aspect_ratio(max_ratio);
+        meta_data
+            .entry("android.max_aspect".to_string())
+            .or_insert_with(|| {
+                format!(
+                    "<meta-data android:name=\"android.max_aspect\" android:value=\"{ratio_str}\" />"
+                )
+            });
+    }
+
     let launcher_activity = custom_launcher_activity.unwrap_or_else(|| {
+        let mut aspect_attrs = String::new();
+        if let Some(max_ratio) = opts.display.max_aspect_ratio {
+            aspect_attrs.push_str(&format!(
+                "\n    android:maxAspectRatio=\"{}\"",
+                format_aspect_ratio(max_ratio)
+            ));
+        }
+        if opts.target_sdk >= 29
+            && let Some(min_ratio) = opts.display.min_aspect_ratio
+        {
+            aspect_attrs.push_str(&format!(
+                "\n    android:minAspectRatio=\"{}\"",
+                format_aspect_ratio(min_ratio)
+            ));
+        }
         format!(
             r#"<activity
     android:name="com.unity3d.player.UnityPlayerActivity"
     android:exported="true"
     android:launchMode="singleTask"
     android:screenOrientation="{orientation}"
+    android:resizeableActivity="{resizeable}"{aspect_attrs}
     android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density">
     <meta-data android:name="android.app.lib_name" android:value="unbound" />
     <intent-filter>
@@ -1576,7 +1683,13 @@ pub fn merge_manifest_strings(
         <category android:name="android.intent.category.LAUNCHER" />
     </intent-filter>
 </activity>"#,
-            orientation = opts.screen_orientation
+            orientation = opts.screen_orientation,
+            resizeable = if opts.display.resizeable_activity {
+                "true"
+            } else {
+                "false"
+            },
+            aspect_attrs = aspect_attrs,
         )
     });
 
@@ -1649,16 +1762,46 @@ pub fn merge_manifest_strings(
     ))
 }
 
-fn ensure_lib_name_meta(activity_xml: &str, screen_orientation: &str) -> String {
+fn ensure_lib_name_meta(
+    activity_xml: &str,
+    screen_orientation: &str,
+    display: AndroidDisplayManifestConfig,
+    target_sdk: u32,
+) -> String {
     let mut out = activity_xml.to_string();
     // Android 12+ (`targetSdk >= 31`) requires explicit `android:exported="true"` on activities
     // with intent-filters (such as the launcher activity), and we apply PlayerSettings screen
-    // orientation when the project manifest's launcher activity does not override it.
+    // orientation, resizeableActivity, and aspect-ratio bounds when the project manifest's
+    // launcher activity does not override them.
     if let Some(tag_end) = out.find('>') {
         let header = out[..tag_end].to_string();
         let mut extra_attrs = String::new();
         if !header.contains("android:exported=") {
             extra_attrs.push_str(" android:exported=\"true\"");
+        }
+        if !header.contains("android:resizeableActivity=") {
+            extra_attrs.push_str(if display.resizeable_activity {
+                " android:resizeableActivity=\"true\""
+            } else {
+                " android:resizeableActivity=\"false\""
+            });
+        }
+        if let Some(max_ratio) = display.max_aspect_ratio
+            && !header.contains("android:maxAspectRatio=")
+        {
+            extra_attrs.push_str(&format!(
+                " android:maxAspectRatio=\"{}\"",
+                format_aspect_ratio(max_ratio)
+            ));
+        }
+        if target_sdk >= 29
+            && let Some(min_ratio) = display.min_aspect_ratio
+            && !header.contains("android:minAspectRatio=")
+        {
+            extra_attrs.push_str(&format!(
+                " android:minAspectRatio=\"{}\"",
+                format_aspect_ratio(min_ratio)
+            ));
         }
         if !screen_orientation.is_empty() {
             let attr_match = header
@@ -2008,6 +2151,7 @@ pub struct GradleProjectConfig<'a> {
     pub target_sdk: u32,
     pub screen_orientation: &'a str,
     pub is_game: bool,
+    pub display: AndroidDisplayManifestConfig,
     pub has_app_icon: bool,
     pub abis: &'a [AndroidAbi],
     pub toolchain: &'a AndroidToolchain,
@@ -2171,6 +2315,7 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         target_sdk: cfg.target_sdk,
         screen_orientation: cfg.screen_orientation,
         is_game: cfg.is_game,
+        display: cfg.display,
         has_app_icon: cfg.has_app_icon,
         for_gradle_agp8: true,
         plugin_manifests: &cfg.plugins.project_manifests,
@@ -4061,6 +4206,7 @@ mod tests {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             for_gradle_agp8: false,
             plugin_manifests: &[],
@@ -4301,6 +4447,7 @@ PluginImporter:
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             for_gradle_agp8: true,
             plugin_manifests: &[],
@@ -4393,6 +4540,7 @@ PluginImporter:
                 target_sdk: 35,
                 screen_orientation: "sensorLandscape",
                 is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
                 has_app_icon: true,
                 for_gradle_agp8: false,
                 plugin_manifests: &[],
@@ -4421,6 +4569,7 @@ PluginImporter:
                 target_sdk: 35,
                 screen_orientation: "portrait",
                 is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
                 has_app_icon: false,
                 for_gradle_agp8: false,
                 plugin_manifests: &[],
@@ -4439,6 +4588,7 @@ PluginImporter:
                 target_sdk: 35,
                 screen_orientation: "portrait",
                 is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
                 has_app_icon: true,
                 for_gradle_agp8: false,
                 plugin_manifests: &[],
@@ -4638,6 +4788,7 @@ PluginImporter:
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -4921,6 +5072,7 @@ dependencies {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -4962,6 +5114,7 @@ dependencies {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -5065,6 +5218,7 @@ dependencies {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -5101,18 +5255,19 @@ dependencies {
     #[test]
     fn launcher_activity_replaces_default_full_sensor_with_player_settings_orientation() {
         let activity = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="fullSensor"><intent-filter><action android:name="android.intent.action.MAIN" /></intent-filter></activity>"#;
-        let updated = ensure_lib_name_meta(activity, "sensorLandscape");
+        let display = AndroidDisplayManifestConfig::default();
+        let updated = ensure_lib_name_meta(activity, "sensorLandscape", display, 35);
         assert!(updated.contains("android:screenOrientation=\"sensorLandscape\""));
         assert!(!updated.contains("android:screenOrientation=\"fullSensor\""));
 
         // Explicit non-default orientation (e.g. portrait) in a project manifest is preserved.
         let explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="portrait"></activity>"#;
-        let kept = ensure_lib_name_meta(explicit, "sensorLandscape");
+        let kept = ensure_lib_name_meta(explicit, "sensorLandscape", display, 35);
         assert!(kept.contains("android:screenOrientation=\"portrait\""));
 
         // Single-quoted screenOrientation attributes are handled without duplication.
         let single_default = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='fullSensor'></activity>"#;
-        let single_updated = ensure_lib_name_meta(single_default, "sensorLandscape");
+        let single_updated = ensure_lib_name_meta(single_default, "sensorLandscape", display, 35);
         assert!(single_updated.contains("android:screenOrientation='sensorLandscape'"));
         assert_eq!(
             single_updated.matches("android:screenOrientation=").count(),
@@ -5120,7 +5275,7 @@ dependencies {
         );
 
         let single_explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='portrait'></activity>"#;
-        let single_kept = ensure_lib_name_meta(single_explicit, "sensorLandscape");
+        let single_kept = ensure_lib_name_meta(single_explicit, "sensorLandscape", display, 35);
         assert!(single_kept.contains("android:screenOrientation='portrait'"));
         assert_eq!(single_kept.matches("android:screenOrientation=").count(), 1);
     }
@@ -5333,6 +5488,7 @@ android {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: false,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -5447,6 +5603,7 @@ android {
             target_sdk: 35,
             screen_orientation: "portrait",
             is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
             has_app_icon: true,
             abis: &[AndroidAbi::Arm64V8a],
             toolchain: &toolchain,
@@ -5511,6 +5668,190 @@ android {
                 "updateUnityCommandLineArguments(launchIntent.getStringExtra(\"unity\"))"
             ),
             "UnityPlayerActivity.onCreate must pass launch intent's unity extra through updateUnityCommandLineArguments"
+        );
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.render-outside-safearea"),
+            "UnityPlayerActivity.java must read unity.render-outside-safearea metadata for display cutout mode"
+        );
+    }
+
+    #[test]
+    fn manifest_emits_resizeable_activity_aspect_ratios_and_safe_area_metadata() {
+        // 1) Custom launcher activity without resizeableActivity + NativeAspect (mode 1) +
+        //    plugin-declared android.max_aspect="2.1": must emit resizeableActivity="false"
+        //    and unity.render-outside-safearea="false" while keeping the plugin's max_aspect.
+        let project_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity android:name="com.example.CustomActivity" android:exported="true" android:screenOrientation="fullSensor">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <meta-data android:name="android.max_aspect" android:value="2.1" />
+  </application>
+</manifest>"#;
+        let mut settings = unbound_project::Settings::default();
+        settings.android_resizeable_activity = false;
+        settings.android_supported_aspect_ratio = 1; // NativeAspect
+        settings.android_max_aspect_ratio = 2.4;
+        settings.android_min_aspect_ratio = 1.0;
+        settings.android_render_outside_safe_area = false;
+        let display_native = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert_eq!(display_native.max_aspect_ratio, None);
+        assert_eq!(display_native.min_aspect_ratio, None);
+
+        let merged_native = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_native,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[project_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            merged_native.contains(r#"android:resizeableActivity="false""#),
+            "{merged_native}"
+        );
+        assert!(
+            !merged_native.contains("android:maxAspectRatio="),
+            "NativeAspect mode must not inject android:maxAspectRatio:\n{merged_native}"
+        );
+        assert!(
+            merged_native.contains(r#"android:name="android.max_aspect" android:value="2.1""#),
+            "Plugin android.max_aspect metadata must be preserved:\n{merged_native}"
+        );
+        assert!(
+            merged_native.contains(
+                r#"<meta-data android:name="unity.render-outside-safearea" android:value="false" />"#
+            ),
+            "{merged_native}"
+        );
+
+        // 2) LegacyWideScreen (mode 0) emits 1.86 cap on default launcher & metadata.
+        settings.android_supported_aspect_ratio = 0;
+        let display_legacy = AndroidDisplayManifestConfig::from_settings(&settings);
+        let merged_legacy = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_legacy,
+                has_app_icon: false,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_legacy.contains(r#"android:maxAspectRatio="1.86""#),
+            "{merged_legacy}"
+        );
+        assert!(
+            merged_legacy.contains(
+                r#"<meta-data android:name="android.max_aspect" android:value="1.86" />"#
+            ),
+            "{merged_legacy}"
+        );
+
+        // 3) Custom (mode 2) emits both maxAspectRatio and minAspectRatio (on API >= 29).
+        settings.android_supported_aspect_ratio = 2;
+        settings.android_max_aspect_ratio = 2.1;
+        settings.android_min_aspect_ratio = 1.33;
+        settings.android_render_outside_safe_area = true;
+        let display_custom = AndroidDisplayManifestConfig::from_settings(&settings);
+        let merged_custom = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_custom,
+                has_app_icon: false,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_custom.contains(r#"android:maxAspectRatio="2.1""#),
+            "{merged_custom}"
+        );
+        assert!(
+            merged_custom.contains(r#"android:minAspectRatio="1.33""#),
+            "{merged_custom}"
+        );
+        assert!(
+            merged_custom.contains(
+                r#"<meta-data android:name="unity.render-outside-safearea" android:value="true" />"#
+            ),
+            "{merged_custom}"
+        );
+
+        // 4) Control: explicit plugin overrides on launcher activity / metadata are preserved.
+        let override_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity android:name="com.example.OverrideActivity" android:resizeableActivity="true" android:maxAspectRatio="2.3">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <meta-data android:name="unity.render-outside-safearea" android:value="false" />
+  </application>
+</manifest>"#;
+        let merged_override = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_custom,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[override_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            merged_override.contains(r#"android:resizeableActivity="true""#),
+            "{merged_override}"
+        );
+        assert!(
+            !merged_override.contains(r#"android:resizeableActivity="false""#),
+            "{merged_override}"
+        );
+        assert!(
+            merged_override.contains(r#"android:maxAspectRatio="2.3""#),
+            "{merged_override}"
+        );
+        assert!(
+            merged_override.contains(
+                r#"<meta-data android:name="unity.render-outside-safearea" android:value="false" />"#
+            ),
+            "{merged_override}"
         );
     }
 }

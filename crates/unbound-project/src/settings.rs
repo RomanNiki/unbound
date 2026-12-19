@@ -54,6 +54,17 @@ pub struct Settings {
     pub android_target_sdk_version: i32,
     /// `PlayerSettings.Android.androidIsGame` (`AndroidIsGame`).
     pub android_is_game: bool,
+    /// `PlayerSettings.Android.resizeableActivity` (`androidResizeableActivity`, default `true`).
+    pub android_resizeable_activity: bool,
+    /// `PlayerSettings.Android.supportedAspectRatioMode` (`androidSupportedAspectRatio`:
+    /// `0` = LegacyWideScreen (1.86), `1` = NativeAspect (default), `2` = Custom).
+    pub android_supported_aspect_ratio: i32,
+    /// `PlayerSettings.Android.maxAspectRatio` (`androidMaxAspectRatio`, default `2.4`).
+    pub android_max_aspect_ratio: f32,
+    /// `PlayerSettings.Android.minAspectRatio` (`androidMinAspectRatio`, default `1.0`).
+    pub android_min_aspect_ratio: f32,
+    /// `PlayerSettings.Android.renderOutsideSafeArea` (`androidRenderOutsideSafeArea`, default `true`).
+    pub android_render_outside_safe_area: bool,
     /// Default app icon texture GUID from `m_BuildTargetIcons` (`""`) or `defaultIcon`.
     pub default_icon_guid: Option<String>,
     /// Best Android app icon texture GUID from `m_BuildTargetPlatformIcons` / `m_BuildTargetIcons`.
@@ -534,6 +545,11 @@ impl Settings {
     pub fn read(project: &Path) -> Result<Self> {
         let dir = project.join("ProjectSettings");
         let mut settings = Settings::default();
+        settings.android_resizeable_activity = true;
+        settings.android_supported_aspect_ratio = 1;
+        settings.android_max_aspect_ratio = 2.4;
+        settings.android_min_aspect_ratio = 1.0;
+        settings.android_render_outside_safe_area = true;
         if let Some(player) = first_document(&dir.join("ProjectSettings.asset"))? {
             let body = &player.body;
             settings.product_name = body
@@ -596,7 +612,18 @@ impl Settings {
                 |key: &str, default: i64| body.get(key).and_then(Value::as_i64).unwrap_or(default);
             // .NET Standard 2.1 is the default of projects Unity 2021.2+ creates.
             settings.default_api_compatibility = int("apiCompatibilityLevel", 6);
-            let flag = |key: &str| body.get(key).and_then(Value::as_i64).unwrap_or(1) != 0;
+            let flag = |key: &str| {
+                body.get(key)
+                    .and_then(|v| v.as_i64().map(|n| n != 0).or_else(|| v.as_bool()))
+                    .unwrap_or(true)
+            };
+            let float = |key: &str, default: f32| {
+                body.get(key)
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(default)
+            };
             settings.default_orientation = body
                 .get("defaultScreenOrientation")
                 .or_else(|| body.get("defaultInterfaceOrientation"))
@@ -660,6 +687,11 @@ impl Settings {
             settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
             settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
             settings.android_is_game = flag("AndroidIsGame");
+            settings.android_resizeable_activity = flag("androidResizeableActivity");
+            settings.android_supported_aspect_ratio = int("androidSupportedAspectRatio", 1) as i32;
+            settings.android_max_aspect_ratio = float("androidMaxAspectRatio", 2.4);
+            settings.android_min_aspect_ratio = float("androidMinAspectRatio", 1.0);
+            settings.android_render_outside_safe_area = flag("androidRenderOutsideSafeArea");
             parse_app_icon_guids(&body, &mut settings);
             for (key, map) in [
                 (
@@ -1515,5 +1547,41 @@ mod tests {
         let empty = Settings::default();
         assert_eq!(empty.icon_guid_for("Android"), None);
         assert_eq!(empty.icon_guid_for("iOS"), None);
+    }
+
+    #[test]
+    fn android_window_display_and_aspect_ratio_settings_parse_with_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-display-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        // Missing ProjectSettings.asset falls back to Unity 6000.0 defaults.
+        let defaults = Settings::read(&dir).unwrap();
+        assert!(defaults.android_resizeable_activity);
+        assert_eq!(defaults.android_supported_aspect_ratio, 1);
+        assert!((defaults.android_max_aspect_ratio - 2.4).abs() < 1e-5);
+        assert!((defaults.android_min_aspect_ratio - 1.0).abs() < 1e-5);
+        assert!(defaults.android_render_outside_safe_area);
+
+        // Explicit Android display & aspect-ratio values override defaults.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n  androidResizeableActivity: 0\n  \
+             androidSupportedAspectRatio: 2\n  androidMaxAspectRatio: 2.1\n  \
+             androidMinAspectRatio: 1.33\n  androidRenderOutsideSafeArea: 0\n",
+        )
+        .unwrap();
+        let custom = Settings::read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(!custom.android_resizeable_activity);
+        assert_eq!(custom.android_supported_aspect_ratio, 2);
+        assert!((custom.android_max_aspect_ratio - 2.1).abs() < 1e-5);
+        assert!((custom.android_min_aspect_ratio - 1.33).abs() < 1e-5);
+        assert!(!custom.android_render_outside_safe_area);
     }
 }
