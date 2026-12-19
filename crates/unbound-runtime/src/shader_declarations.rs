@@ -81,11 +81,7 @@ pub fn shader_settings(
     unbound_shaders::Settings {
         includes: unbound_shaders::Includes {
             project: project.root.clone(),
-            packages: project
-                .packages
-                .iter()
-                .map(|p| (p.name.clone(), p.root.clone()))
-                .collect(),
+            packages: project.shader_include_packages(),
             cg_includes,
         },
         // `UNITY_VERSION`: the release's numbers written one after another (6000.0.71: 6000071).

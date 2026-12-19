@@ -228,6 +228,14 @@ pub fn build(project: &Project) -> Result<PathBuf> {
         if !target.exists() {
             link(&package.root, &target)?;
         }
+        if package.virtual_path_alias()
+            && let Some(orig) = &package.replaces
+        {
+            let alias_target = packages.join(orig);
+            if !alias_target.exists() {
+                link(&package.root, &alias_target)?;
+            }
+        }
     }
     // Preserve literal directory names for embedded packages inside Packages/ (for example
     // `Packages/com.example.pkg@1.0.0`) so Editor build scripts resolving paths relative to the
@@ -684,7 +692,11 @@ pub fn package_infos(project: &Project) -> Vec<Json> {
         .map(|p| {
             package_info(
                 p,
-                direct.contains(&p.name) || p.source == PackageSource::Embedded,
+                direct.contains(&p.name)
+                    || p.replaces
+                        .as_ref()
+                        .is_some_and(|orig| direct.contains(orig))
+                    || p.source == PackageSource::Embedded,
             )
         })
         .collect()
@@ -713,7 +725,7 @@ fn package_info(package: &Package, direct: bool) -> Json {
         .unwrap_or_default();
     // UnityEditor.PackageManager.PackageSource values.
     let source = match package.source {
-        PackageSource::Registry => 1,
+        PackageSource::Registry | PackageSource::Unbound => 1,
         PackageSource::BuiltIn => 2,
         PackageSource::Embedded => 3,
         PackageSource::Local => 4,
@@ -783,6 +795,7 @@ mod tests {
         let opts = OpenOptions {
             library_redirect: Some(PathBuf::from("../..")),
             read_only: true,
+            ..Default::default()
         };
         let project = Project::open_with_options(&clone, &opts).unwrap();
         let view = build(&project).unwrap();
@@ -830,6 +843,7 @@ mod tests {
         let standalone_opts = OpenOptions {
             library_redirect: Some(PathBuf::from("../shared-lib")),
             read_only: true,
+            ..Default::default()
         };
         let standalone = Project::open_with_options(&main, &standalone_opts).unwrap();
         let standalone_view = build(&standalone).unwrap();
@@ -1322,5 +1336,105 @@ mod tests {
         std::fs::set_permissions(&ro_source_file, restore).unwrap();
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn project_view_mounts_virtual_package_alias_and_rebuilds_cleanly_on_provider_switch() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-view-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        let unity_pkg = base.join("unity-pkg/com.unity.sample");
+        let unbound_pkg = base.join("unbound-pkg/com.unbound.sample");
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        std::fs::create_dir_all(root.join("Packages")).unwrap();
+        std::fs::create_dir_all(&unity_pkg).unwrap();
+        std::fs::create_dir_all(&unbound_pkg).unwrap();
+        std::fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.sample":"2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(unity_pkg.join("Marker.txt"), "from-unity").unwrap();
+        std::fs::write(unbound_pkg.join("Marker.txt"), "from-unbound").unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let make_project = |pkg: Package| Project {
+            root: root.clone(),
+            assets: root.join("Assets"),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: base.join("install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages: vec![pkg],
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let unbound_proj = make_project(Package {
+            name: "com.unbound.sample".into(),
+            version: "2.1.0".into(),
+            source: PackageSource::Unbound,
+            root: unbound_pkg.clone(),
+            testable: false,
+            replaces: Some("com.unity.sample".into()),
+            replaced_requested_version: Some("2.0.0".into()),
+            compat_version: Some("2.1.0".into()),
+            compat: Some(unbound_project::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.sample".into(),
+                compat_version: "2.1.0".into(),
+                supported_versions: ">=2.0.0 <3.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: Default::default(),
+                guid_map: Default::default(),
+            }),
+        });
+
+        let view = build(&unbound_proj).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(view.join("Packages/com.unbound.sample/Marker.txt")).unwrap(),
+            "from-unbound"
+        );
+        assert_eq!(
+            std::fs::read_to_string(view.join("Packages/com.unity.sample/Marker.txt")).unwrap(),
+            "from-unbound"
+        );
+        // Project's own Packages/ folder must stay clean (no com.unbound.* symlink there).
+        assert!(!root.join("Packages/com.unbound.sample").exists());
+        assert!(!root.join("Packages/com.unity.sample").exists());
+
+        // Switching back to Unity rebuilds the view cleanly without stale com.unbound.sample links.
+        let unity_proj = make_project(Package {
+            name: "com.unity.sample".into(),
+            version: "2.0.0".into(),
+            source: PackageSource::Registry,
+            root: unity_pkg.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        });
+        let view2 = build(&unity_proj).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(view2.join("Packages/com.unity.sample/Marker.txt")).unwrap(),
+            "from-unity"
+        );
+        assert!(!view2.join("Packages/com.unbound.sample").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -6051,3 +6051,101 @@ float4 frag(v2f i) : SV_Target {
         "_DetailIntensity must remain bound in uniforms"
     );
 }
+
+#[test]
+fn shader_include_virtual_package_alias_compiles_and_invalidates_precache_on_switch() {
+    let base = std::env::temp_dir().join(format!(
+        "unbound-shader-pkg-alias-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let unity_pkg = base.join("unity/com.unity.sample");
+    let unbound_pkg = base.join("unbound/com.unbound.sample");
+    let cache_dir = base.join("shader-cache");
+    std::fs::create_dir_all(unity_pkg.join("ShaderLibrary")).unwrap();
+    std::fs::create_dir_all(unbound_pkg.join("ShaderLibrary")).unwrap();
+    std::fs::create_dir_all(base.join("Assets")).unwrap();
+
+    std::fs::write(
+        unity_pkg.join("ShaderLibrary/Helper.hlsl"),
+        "float4 SampleTint() { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        unbound_pkg.join("ShaderLibrary/Helper.hlsl"),
+        "float4 SampleTint() { return float4(0.0, 1.0, 0.0, 1.0); }\n",
+    )
+    .unwrap();
+
+    let prog = Program {
+        file: base.join("Assets/UsesAlias.shader"),
+        source: r#"
+#pragma vertex vert
+#pragma fragment frag
+#include "Packages/com.unity.sample/ShaderLibrary/Helper.hlsl"
+
+struct appdata { float4 pos : POSITION; };
+struct v2f { float4 pos : SV_POSITION; };
+
+v2f vert(appdata v) {
+    v2f o;
+    o.pos = v.pos;
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target {
+    return SampleTint();
+}
+"#
+        .into(),
+        cg: false,
+        light_mode: None,
+    };
+
+    let unity_settings = Settings {
+        includes: Includes {
+            project: base.clone(),
+            packages: vec![("com.unity.sample".into(), unity_pkg.clone())],
+            cg_includes: None,
+        },
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    let unbound_settings = Settings {
+        includes: Includes {
+            project: base.clone(),
+            packages: vec![
+                ("com.unbound.sample".into(), unbound_pkg.clone()),
+                ("com.unity.sample".into(), unbound_pkg.clone()),
+            ],
+            cg_includes: None,
+        },
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let key_unity = crate::precache::pragmas_key(&unity_settings, &prog, true);
+    let key_unbound = crate::precache::pragmas_key(&unbound_settings, &prog, true);
+    assert_ne!(
+        key_unity, key_unbound,
+        "precache key must invalidate when switching unity <-> unbound package include roots"
+    );
+
+    let mut compiler_unity = ShaderCompiler::new(unity_settings).unwrap();
+    let out_unity = compiler_unity
+        .compile(&prog, &[], true)
+        .expect("unity shader must compile");
+
+    let mut compiler_unbound = ShaderCompiler::new(unbound_settings).unwrap();
+    let out_unbound = compiler_unbound
+        .compile(&prog, &[], true)
+        .expect("aliased com.unbound.* shader include must compile");
+
+    assert_ne!(
+        out_unity.fragment, out_unbound.fragment,
+        "switched provider must recompile against com.unbound.sample's Helper.hlsl rather than reusing unity cache"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
