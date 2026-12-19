@@ -9154,7 +9154,7 @@ enum MainTypePeek {
 }
 
 const MAIN_TYPE_CACHE_MAGIC: &[u8; 8] = b"UBMTC001";
-const MAIN_TYPE_CACHE_VERSION: u32 = 1;
+const MAIN_TYPE_CACHE_VERSION: u32 = 2;
 const MAIN_TYPE_CACHE_FILE: &str = "MainTypeCache.bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9163,6 +9163,7 @@ struct MainTypeStamp {
     file_mtime_ns: u128,
     meta_size: u64,
     meta_mtime_ns: u128,
+    identity_hash: u64,
     kind_tag: u8,
 }
 
@@ -9198,16 +9199,37 @@ fn stat_size_mtime(path: &Path) -> (u64, u128) {
     (meta.len(), mtime_ns)
 }
 
-fn main_type_stamp(kind: &str, file: &Path) -> MainTypeStamp {
-    let (file_size, file_mtime_ns) = stat_size_mtime(file);
-    let mut meta_os = file.as_os_str().to_owned();
+fn fnv1a_64_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn main_type_stamp(kind: &str, asset: &unbound_project::assetdb::Asset) -> MainTypeStamp {
+    let (file_size, file_mtime_ns) = stat_size_mtime(&asset.file);
+    let mut meta_os = asset.file.as_os_str().to_owned();
     meta_os.push(".meta");
     let (meta_size, meta_mtime_ns) = stat_size_mtime(Path::new(&meta_os));
+    // Include file name (for multi-doc YAML stem selection) and resolved importer name (for
+    // IHV vs TextureImporter distinction) so renames or importer changes invalidate the cache.
+    let file_name = asset
+        .file
+        .file_name()
+        .map(|n| n.as_encoded_bytes())
+        .unwrap_or(&[]);
+    let importer = asset_importer(asset);
+    let mut identity_hash = 0xcbf29ce484222325u64;
+    identity_hash = fnv1a_64_mix(identity_hash, file_name);
+    identity_hash = fnv1a_64_mix(identity_hash, &[0]);
+    identity_hash = fnv1a_64_mix(identity_hash, importer.as_bytes());
     MainTypeStamp {
         file_size,
         file_mtime_ns,
         meta_size,
         meta_mtime_ns,
+        identity_hash,
         kind_tag: main_type_kind_tag(kind),
     }
 }
@@ -9233,13 +9255,13 @@ impl MainTypeCache {
             return None;
         }
         let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-        if count > (bytes.len() - 16) / 66 {
+        if count > (bytes.len() - 16) / 74 {
             return None;
         }
         let mut entries = HashMap::with_capacity(count);
         let mut pos = 16usize;
         for _ in 0..count {
-            if bytes.len().saturating_sub(pos) < 16 + 8 + 16 + 8 + 16 + 1 + 1 {
+            if bytes.len().saturating_sub(pos) < 16 + 8 + 16 + 8 + 16 + 8 + 1 + 1 {
                 return None;
             }
             let guid = Guid(u128::from_le_bytes(bytes[pos..pos + 16].try_into().ok()?));
@@ -9252,6 +9274,8 @@ impl MainTypeCache {
             pos += 8;
             let meta_mtime_ns = u128::from_le_bytes(bytes[pos..pos + 16].try_into().ok()?);
             pos += 16;
+            let identity_hash = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            pos += 8;
             let kind_tag = bytes[pos];
             pos += 1;
             let peek_tag = bytes[pos];
@@ -9305,6 +9329,7 @@ impl MainTypeCache {
                         file_mtime_ns,
                         meta_size,
                         meta_mtime_ns,
+                        identity_hash,
                         kind_tag,
                     },
                     peek,
@@ -9325,6 +9350,7 @@ impl MainTypeCache {
             out.extend_from_slice(&entry.stamp.file_mtime_ns.to_le_bytes());
             out.extend_from_slice(&entry.stamp.meta_size.to_le_bytes());
             out.extend_from_slice(&entry.stamp.meta_mtime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.identity_hash.to_le_bytes());
             out.push(entry.stamp.kind_tag);
             match &entry.peek {
                 MainTypePeek::Fallback => out.push(0),
@@ -9390,7 +9416,7 @@ fn peek_main_type_cached(
         return MainTypePeek::Fallback;
     }
     ensure_main_type_cache_loaded(s);
-    let stamp = main_type_stamp(kind, &asset.file);
+    let stamp = main_type_stamp(kind, asset);
     if stamp.file_mtime_ns != 0
         && let Some(cache) = s.main_type_cache.read_or_recover().as_ref()
         && let Some(entry) = cache.entries.get(&asset.guid)
@@ -9542,7 +9568,7 @@ fn encode_main_types_batch_from_map(
     use rayon::prelude::*;
 
     let inspect_one = |(kind, asset): &(&'static str, unbound_project::assetdb::Asset)| -> (Guid, MainTypePeek, Option<CachedMainTypeEntry>) {
-        let stamp = main_type_stamp(kind, &asset.file);
+        let stamp = main_type_stamp(kind, asset);
         if stamp.file_mtime_ns != 0
             && let Some(map) = cached_map
             && let Some(entry) = map.get(&asset.guid)
@@ -9652,7 +9678,7 @@ fn encode_asset_scripts_batch_from_map(
     };
 
     let inspect_one = |asset: &unbound_project::assetdb::Asset| -> (Guid, String, i64, Option<CachedMainTypeEntry>) {
-        let stamp = main_type_stamp("yaml", &asset.file);
+        let stamp = main_type_stamp("yaml", asset);
         if stamp.file_mtime_ns != 0
             && let Some(map) = cached_map
             && let Some(entry) = map.get(&asset.guid)
@@ -13454,6 +13480,31 @@ mod tests {
             i64::from_le_bytes(sblob[70..78].try_into().unwrap()),
             11500000
         );
+
+        // Renaming a multi-doc YAML asset preserves GUID, size, and mtime, yet must invalidate
+        // MainTypeCache because file stem selection changes which document is main.
+        let multi_a = dir.join("DocA.asset");
+        let multi_b = dir.join("DocB.asset");
+        std::fs::write(
+            &multi_a,
+            "%YAML 1.1\n--- !u!114 &11400001\nMonoBehaviour:\n  m_Name: DocA\n  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n--- !u!114 &11400002\nMonoBehaviour:\n  m_Name: DocB\n  m_Script: {fileID: 11500000, guid: 22222222222222222222222222222222, type: 3}\n",
+        )
+        .unwrap();
+        let g_multi = Guid(0x4444_4444_4444_4444_4444_4444_4444_4444);
+        let blob_a = super::encode_main_types_batch_with_cache(
+            &mut cache,
+            &[(
+                "yaml",
+                make_asset(g_multi, "Assets/DocA.asset", multi_a.clone()),
+            )],
+        );
+        assert_eq!(&blob_a[42..74], b"11111111111111111111111111111111");
+        std::fs::rename(&multi_a, &multi_b).unwrap();
+        let blob_b = super::encode_main_types_batch_with_cache(
+            &mut cache,
+            &[("yaml", make_asset(g_multi, "Assets/DocB.asset", multi_b))],
+        );
+        assert_eq!(&blob_b[42..74], b"22222222222222222222222222222222");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

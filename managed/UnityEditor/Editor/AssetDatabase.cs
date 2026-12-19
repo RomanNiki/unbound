@@ -851,8 +851,9 @@ namespace UnityEditor
                         s_MainTypeCache[guid] = new MainTypePeekEntry(6, classId, scriptGuid, scriptFileId);
                         if (classId == EngineTypes.MonoBehaviourId)
                         {
-                            long effectiveFileId = scriptFileId != 0 ? scriptFileId : (!string.IsNullOrEmpty(scriptGuid) ? MonoScript.ScriptFileId : 0);
-                            s_ScriptOfAsset[guid] = (scriptGuid, effectiveFileId);
+                            s_ScriptOfAsset[guid] = scriptFileId != 0 && !string.IsNullOrEmpty(scriptGuid)
+                                ? (scriptGuid, scriptFileId)
+                                : (null, 0);
                         }
                         else
                         {

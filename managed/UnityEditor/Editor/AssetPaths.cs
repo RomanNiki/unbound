@@ -57,18 +57,43 @@ namespace Unbound.Runtime
 
         /// <summary>A name the asset database skips, as the engine's (a leading '.', a trailing
         /// '~', <c>cvs</c> in any case, <c>.tmp</c> files).</summary>
-        internal static bool HiddenName(string name) =>
-            name.StartsWith(".", StringComparison.Ordinal) || name.EndsWith("~", StringComparison.Ordinal)
-            || string.Equals(name, "cvs", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".tmp", StringComparison.Ordinal);
+        internal static bool HiddenName(string name) => HiddenName(name.AsSpan());
+
+        internal static bool HiddenName(ReadOnlySpan<char> name) =>
+            name.StartsWith(".") || name.EndsWith("~")
+            || name.Equals("cvs", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith(".tmp", StringComparison.Ordinal);
 
         /// <summary>Whether a project path has a hidden name below its root.</summary>
-        internal static bool Hidden(string path) => path.Split('/').Skip(1).Any(HiddenName);
+        internal static bool Hidden(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            var span = path.AsSpan();
+            int slash = span.IndexOf('/');
+            if (slash < 0) return false;
+            int pos = slash + 1;
+            while (pos <= span.Length)
+            {
+                int next = span.Slice(pos).IndexOf('/');
+                var seg = next < 0 ? span.Slice(pos) : span.Slice(pos, next);
+                if (HiddenName(seg)) return true;
+                if (next < 0) break;
+                pos += next + 1;
+            }
+            return false;
+        }
 
         static readonly string[] s_FolderPlugins = { ".bundle", ".framework", ".xcframework", ".plugin", ".androidlib" };
 
         /// <summary>A folder the Editor imports as one plug-in asset.</summary>
-        internal static bool FolderPlugin(string path) =>
-            s_FolderPlugins.Any(e => path.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+        internal static bool FolderPlugin(string path) => FolderPlugin(path.AsSpan());
+
+        internal static bool FolderPlugin(ReadOnlySpan<char> path)
+        {
+            for (int i = 0; i < s_FolderPlugins.Length; i++)
+                if (path.EndsWith(s_FolderPlugins[i].AsSpan(), StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
 
         /// <summary>Whether the Editor writes at <paramref name="path"/>: below a root the project
         /// holds (Assets, an embedded or local package), not a root itself, not hidden, not inside
@@ -80,14 +105,26 @@ namespace Unbound.Runtime
             foreach (var root in roots)
             {
                 if (string.Equals(root.Path, path, StringComparison.OrdinalIgnoreCase)) return false;
-                if (path.StartsWith(root.Path + "/", StringComparison.OrdinalIgnoreCase) && (best == null || root.Path.Length > best.Value.Path.Length))
+                if (path.Length > root.Path.Length
+                    && path[root.Path.Length] == '/'
+                    && path.StartsWith(root.Path, StringComparison.OrdinalIgnoreCase)
+                    && (best == null || root.Path.Length > best.Value.Path.Length))
                     best = root;
             }
             if (best?.Editable != true) return false;
-            var inner = path.Substring(best.Value.Path.Length + 1).Split('/');
-            for (int i = 0; i < inner.Length - 1; i++)
-                if (FolderPlugin(inner[i])) return false;
-            return true;
+            return !HasFolderPluginAncestor(path.AsSpan(best.Value.Path.Length + 1));
+        }
+
+        internal static bool HasFolderPluginAncestor(ReadOnlySpan<char> relative)
+        {
+            int pos = 0;
+            while (true)
+            {
+                int next = relative.Slice(pos).IndexOf('/');
+                if (next < 0) return false;
+                if (FolderPlugin(relative.Slice(pos, next))) return true;
+                pos += next + 1;
+            }
         }
 
         static readonly Regex s_GuidLine = new Regex("^guid: [0-9a-fA-F]{32}(?=\\r?$)", RegexOptions.Multiline);

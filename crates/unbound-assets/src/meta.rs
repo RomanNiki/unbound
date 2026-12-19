@@ -376,11 +376,26 @@ pub fn peek_main_object(file: &std::path::Path) -> MainObjectPeek {
     if f.seek(SeekFrom::Start(0)).is_err() {
         return MainObjectPeek::Unsupported;
     }
-    peek_yaml_main_object_reader(
-        std::io::BufReader::with_capacity(64 * 1024, f),
+    let mut skipped_for_meta_id = false;
+    let first = peek_yaml_main_object_reader(
+        std::io::BufReader::with_capacity(64 * 1024, &mut f),
         meta_main_id,
         stem,
-    )
+        &mut skipped_for_meta_id,
+    );
+    if skipped_for_meta_id {
+        if f.seek(SeekFrom::Start(0)).is_err() {
+            return first;
+        }
+        let mut ignored = false;
+        return peek_yaml_main_object_reader(
+            std::io::BufReader::with_capacity(64 * 1024, f),
+            None,
+            stem,
+            &mut ignored,
+        );
+    }
+    first
 }
 
 /// Reads only the header + metadata prefix of a binary Unity `SerializedFile` (skipping the bulk
@@ -392,19 +407,14 @@ fn read_serialized_metadata_prefix(
 ) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX_METADATA_PREFIX: usize = 16 * 1024 * 1024;
+    // `SerializedFile::parse` reads only the header plus `metadata_size` bytes (48 + metadata_size
+    // for v22+, 20 + metadata_size for older versions) and never touches the object data section.
     let meta_end: usize = if version >= 22 {
         if head.len() < 48 {
             return None;
         }
         let metadata_size = u32::from_be_bytes([head[20], head[21], head[22], head[23]]) as usize;
-        let data_offset = u64::from_be_bytes([
-            head[32], head[33], head[34], head[35], head[36], head[37], head[38], head[39],
-        ]);
-        let end = 48usize.checked_add(metadata_size)?;
-        // `SerializedFile::parse` never reads past `max(48 + metadata_size, data_offset)` for
-        // metadata; clamp to `48 + metadata_size` when data starts further out.
-        let _ = data_offset;
-        end
+        48usize.checked_add(metadata_size)?
     } else {
         let metadata_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         20usize.checked_add(metadata_size)?
@@ -469,17 +479,30 @@ pub fn peek_yaml_main_object(
     meta_main_id: Option<i64>,
     file_stem: &str,
 ) -> MainObjectPeek {
-    peek_yaml_main_object_reader(
+    let mut skipped_for_meta_id = false;
+    let first = peek_yaml_main_object_reader(
         std::io::BufReader::new(text.as_bytes()),
         meta_main_id,
         file_stem,
-    )
+        &mut skipped_for_meta_id,
+    );
+    if skipped_for_meta_id {
+        let mut ignored = false;
+        return peek_yaml_main_object_reader(
+            std::io::BufReader::new(text.as_bytes()),
+            None,
+            file_stem,
+            &mut ignored,
+        );
+    }
+    first
 }
 
 fn peek_yaml_main_object_reader<R: std::io::BufRead>(
     mut reader: R,
     meta_main_id: Option<i64>,
     file_stem: &str,
+    skipped_for_meta_id: &mut bool,
 ) -> MainObjectPeek {
     let mut docs: Vec<YamlDocSummary> = Vec::new();
     let mut current: Option<YamlDocSummary> = None;
@@ -490,15 +513,28 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
     let mut script_flow_buf: Option<String> = None;
     let mut raw_bytes: Vec<u8> = Vec::new();
     let mut first_line = true;
+    let mut skipped_any_for_meta_id = false;
 
     loop {
+        let mut skip_due_to_meta_id = false;
         let can_skip_body = skip_doc
             || current.as_ref().is_some_and(|d| {
-                !in_script_block
-                    && script_flow_buf.is_none()
-                    && ((meta_main_id.is_some() && meta_main_id != Some(d.file_id))
-                        || (d.seen_name && (d.class_id != 114 || d.seen_script)))
+                if in_script_block || script_flow_buf.is_some() {
+                    return false;
+                }
+                let done_fields = d.seen_name && (d.class_id != 114 || d.seen_script);
+                if done_fields {
+                    return true;
+                }
+                if meta_main_id.is_some() && meta_main_id != Some(d.file_id) {
+                    skip_due_to_meta_id = true;
+                    return true;
+                }
+                false
             });
+        if skip_due_to_meta_id {
+            skipped_any_for_meta_id = true;
+        }
         raw_bytes.clear();
         let n = if can_skip_body {
             let mut saw_nul = false;
@@ -708,6 +744,9 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
 
     if docs.is_empty() {
         return MainObjectPeek::EmptyOrInvalid;
+    }
+    if skipped_any_for_meta_id {
+        *skipped_for_meta_id = true;
     }
     let chosen = if docs.len() == 1 {
         &docs[0]
@@ -1634,6 +1673,34 @@ mod tests {
                 script_file_id: 11500000,
             })
         );
+
+        // 1b. Stale/unmatched mainObjectFileID in .meta falls back to full scan without losing
+        // file_stem matching or MonoBehaviour m_Script references.
+        let stale_meta = dir.join("Target.asset.meta");
+        std::fs::write(
+            &stale_meta,
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nNativeFormatImporter:\n  mainObjectFileID: 99999999\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peek_main_object(&multi),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400002,
+                script_guid: Some("22222222222222222222222222222222".into()),
+                script_file_id: 11500000,
+            })
+        );
+        assert_eq!(
+            peek_yaml_main_object(&yaml, Some(99999999), "Target"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400002,
+                script_guid: Some("22222222222222222222222222222222".into()),
+                script_file_id: 11500000,
+            })
+        );
+        let _ = std::fs::remove_file(&stale_meta);
 
         // 2. NUL byte inside the skipped body still reports EmptyOrInvalid.
         let mut bad_yaml = Vec::from(

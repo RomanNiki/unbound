@@ -18,7 +18,9 @@ namespace UnityEditor
     /// What the project's import at a session's start imports, as the Editor's import at its
     /// start does (matches the Unity 6000.0.71f1 Editor, tests/projects/firstimport): every asset
     /// of a project opened for the first time (no import record), else the assets new or changed
-    /// since the last session (their file or their <c>.meta</c>; a file only touched is not), with
+    /// since the last session (their file or their <c>.meta</c>; a file only touched is not, except
+    /// an uncached asset larger than 64 KiB whose first-open hash was deferred, which hashes and
+    /// upgrades on its first mtime change — see <c>docs/COMPATIBILITY_GAPS.md</c>), with
     /// the assets deleted and those moved (same GUID, another path, not listed as imported unless
     /// changed). The assets are those of the asset database (<c>Assets</c> and its files and
     /// folders, the packages' files and folders) and the project's settings files
@@ -353,10 +355,12 @@ namespace UnityEditor
             s_Unseen.Clear();
         }
 
-        /// <summary>AssetDatabase.Refresh: the assets of the database whose file or .meta changed
-        /// since the session last saw them (a file only touched has not), in the database's order;
-        /// the session view takes them in. Assets new to the session view are taken in without
-        /// being listed (the refresh lists them as new), and so is what a folder write held.</summary>
+        /// <summary>AssetDatabase.Refresh: the editable assets of the database whose file or .meta
+        /// changed since the session last saw them (a file only touched has not once hashed; an
+        /// uncached >64 KiB asset whose first-open hash was deferred upgrades to BLAKE3 on its
+        /// first mtime change), in the database's order; the session view takes them in. Assets new
+        /// to the session view are taken in without being listed (the refresh lists them as new),
+        /// and so is what a folder write held.</summary>
         internal static List<string> ChangedSinceSeen()
         {
             var changed = new List<string>();

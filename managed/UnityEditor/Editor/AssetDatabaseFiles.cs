@@ -338,8 +338,25 @@ namespace UnityEditor
 
         /// <summary>Whether the Editor writes at <paramref name="path"/>: inside <c>Assets</c> or a
         /// package the project holds; never a root itself, nor a registry or built-in package.</summary>
-        internal static bool Editable(string path) =>
-            AssetPaths.Editable(Roots.Select(r => (r.Path, r.Editable)), path);
+        internal static bool Editable(string path)
+        {
+            if (string.IsNullOrEmpty(path) || AssetPaths.Hidden(path)) return false;
+            var roots = Roots;
+            Root best = null;
+            for (int i = 0; i < roots.Length; i++)
+            {
+                var r = roots[i];
+                var rp = r.Path;
+                if (string.Equals(rp, path, StringComparison.OrdinalIgnoreCase)) return false;
+                if (path.Length > rp.Length
+                    && path[rp.Length] == '/'
+                    && path.StartsWith(rp, StringComparison.OrdinalIgnoreCase)
+                    && (best == null || rp.Length > best.Path.Length))
+                    best = r;
+            }
+            if (best == null || !best.Editable) return false;
+            return !AssetPaths.HasFolderPluginAncestor(path.AsSpan(best.Path.Length + 1));
+        }
 
         /// <summary>Whether a path is in a package the project does not hold (built-in, registry, Git).</summary>
         static bool InReadOnlyPackage(string path) =>
