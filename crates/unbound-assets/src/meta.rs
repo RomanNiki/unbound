@@ -326,11 +326,11 @@ const MAIN_OBJECT_CLASS_PRIORITY: &[i32] = &[
 /// Peeks the main object's class ID (and `m_Script` reference for class 114) of a YAML or binary
 /// native-format asset without constructing a YAML DOM or loading any referenced assets.
 pub fn peek_main_object(file: &std::path::Path) -> MainObjectPeek {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(file) else {
         return MainObjectPeek::Unsupported;
     };
-    let mut head = [0u8; 20];
+    let mut head = [0u8; 48];
     let mut head_len = 0;
     while head_len < head.len() {
         let Ok(n) = f.read(&mut head[head_len..]) else {
@@ -357,22 +357,68 @@ pub fn peek_main_object(file: &std::path::Path) -> MainObjectPeek {
     if !looks_yaml && head_len >= 20 {
         let version = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
         if (9..=30).contains(&version) {
-            let Ok(bytes) = std::fs::read(file) else {
-                return MainObjectPeek::Unsupported;
-            };
-            if let Ok(sf) = crate::serialized::SerializedFile::parse(&bytes) {
+            if let Some(bytes) = read_serialized_metadata_prefix(&mut f, &head[..head_len], version)
+                && let Ok(sf) = crate::serialized::SerializedFile::parse(&bytes)
+            {
+                return select_binary_main_object(&sf, meta_main_id);
+            }
+            if let Ok(bytes) = std::fs::read(file)
+                && let Ok(sf) = crate::serialized::SerializedFile::parse(&bytes)
+            {
                 return select_binary_main_object(&sf, meta_main_id);
             }
         }
     }
-    if !looks_yaml && head[..head_len].contains(&0) {
+    if !looks_yaml && head[..head_len.min(20)].contains(&0) {
         return MainObjectPeek::EmptyOrInvalid;
     }
 
-    let Ok(file_for_read) = std::fs::File::open(file) else {
+    if f.seek(SeekFrom::Start(0)).is_err() {
         return MainObjectPeek::Unsupported;
+    }
+    peek_yaml_main_object_reader(
+        std::io::BufReader::with_capacity(64 * 1024, f),
+        meta_main_id,
+        stem,
+    )
+}
+
+/// Reads only the header + metadata prefix of a binary Unity `SerializedFile` (skipping the bulk
+/// serialized object payload, e.g. 90+ MB `LightingData.asset` blobs).
+fn read_serialized_metadata_prefix(
+    file: &mut std::fs::File,
+    head: &[u8],
+    version: u32,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_METADATA_PREFIX: usize = 16 * 1024 * 1024;
+    let meta_end: usize = if version >= 22 {
+        if head.len() < 48 {
+            return None;
+        }
+        let metadata_size = u32::from_be_bytes([head[20], head[21], head[22], head[23]]) as usize;
+        let data_offset = u64::from_be_bytes([
+            head[32], head[33], head[34], head[35], head[36], head[37], head[38], head[39],
+        ]);
+        let end = 48usize.checked_add(metadata_size)?;
+        // `SerializedFile::parse` never reads past `max(48 + metadata_size, data_offset)` for
+        // metadata; clamp to `48 + metadata_size` when data starts further out.
+        let _ = data_offset;
+        end
+    } else {
+        let metadata_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        20usize.checked_add(metadata_size)?
     };
-    peek_yaml_main_object_reader(std::io::BufReader::new(file_for_read), meta_main_id, stem)
+    if meta_end == 0 || meta_end > MAX_METADATA_PREFIX {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta_end.max(head.len()));
+    buf.extend_from_slice(head);
+    if buf.len() < meta_end {
+        let remaining = meta_end - buf.len();
+        file.take(remaining as u64).read_to_end(&mut buf).ok()?;
+    }
+    Some(buf)
 }
 
 fn select_binary_main_object(
@@ -411,6 +457,7 @@ struct YamlDocSummary {
     class_id: i32,
     file_id: i64,
     name: String,
+    seen_name: bool,
     script_guid: Option<String>,
     script_file_id: i64,
     seen_script: bool,
@@ -445,9 +492,26 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
     let mut first_line = true;
 
     loop {
+        let can_skip_body = skip_doc
+            || current.as_ref().is_some_and(|d| {
+                !in_script_block
+                    && script_flow_buf.is_none()
+                    && ((meta_main_id.is_some() && meta_main_id != Some(d.file_id))
+                        || (d.seen_name && (d.class_id != 114 || d.seen_script)))
+            });
         raw_bytes.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut raw_bytes) else {
-            return MainObjectPeek::Unsupported;
+        let n = if can_skip_body {
+            let mut saw_nul = false;
+            match read_next_yaml_doc_header(&mut reader, &mut raw_bytes, &mut saw_nul) {
+                Ok(_) if saw_nul => return MainObjectPeek::EmptyOrInvalid,
+                Ok(n) => n,
+                Err(_) => return MainObjectPeek::Unsupported,
+            }
+        } else {
+            match reader.read_until(b'\n', &mut raw_bytes) {
+                Ok(n) => n,
+                Err(_) => return MainObjectPeek::Unsupported,
+            }
         };
         if n == 0 {
             break;
@@ -502,6 +566,7 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
                         class_id: cid,
                         file_id: fid,
                         name: String::new(),
+                        seen_name: false,
                         script_guid: None,
                         script_file_id: 0,
                         seen_script: false,
@@ -618,10 +683,11 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
                     script_flow_buf = Some(value.to_string());
                 }
             }
-        } else if doc.name.is_empty()
+        } else if !doc.seen_name
             && let Some(rest) = field.strip_prefix("m_Name:")
         {
             doc.name = unquote_yaml_scalar(strip_yaml_inline_comment(rest).trim());
+            doc.seen_name = true;
         }
     }
 
@@ -654,6 +720,51 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
         script_guid: chosen.script_guid.clone(),
         script_file_id: chosen.script_file_id,
     })
+}
+
+/// Scans directly through buffered bytes until the next line starting with `--- !u!`, avoiding
+/// per-line UTF-8 decoding and YAML field parsing across large animation/font/terrain bodies.
+fn read_next_yaml_doc_header<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    saw_nul: &mut bool,
+) -> std::io::Result<usize> {
+    let mut at_line_start = true;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if at_line_start && buf[0] == b'-' {
+            out.clear();
+            let n = reader.read_until(b'\n', out)?;
+            if out.contains(&0) {
+                *saw_nul = true;
+                return Ok(0);
+            }
+            if n == 0 || out.starts_with(b"--- !u!") {
+                return Ok(n);
+            }
+            at_line_start = out.ends_with(b"\n");
+            continue;
+        }
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            if buf[..nl].contains(&0) {
+                *saw_nul = true;
+                return Ok(0);
+            }
+            reader.consume(nl + 1);
+            at_line_start = true;
+        } else {
+            if buf.contains(&0) {
+                *saw_nul = true;
+                return Ok(0);
+            }
+            let len = buf.len();
+            reader.consume(len);
+            at_line_start = false;
+        }
+    }
 }
 
 fn select_yaml_main_doc<'a>(docs: &'a [YamlDocSummary], file_stem: &str) -> &'a YamlDocSummary {
@@ -1491,6 +1602,101 @@ mod tests {
         assert!(!summary.has_importer_override);
         assert_eq!(summary.importer_override_hash, None);
         assert_eq!(summary.main_object_file_id, Some(2100000));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_main_object_skips_large_yaml_bodies_and_binary_payloads() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-meta-peek-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multi-doc YAML with a large body in doc 1 before doc 2 (matches file stem).
+        let mut yaml = String::from(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400001\nMonoBehaviour:\n  m_Name: Helper\n  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n  m_Curve:\n",
+        );
+        for i in 0..4000 {
+            yaml.push_str(&format!("  - time: {i}\n    value: 1.5\n"));
+        }
+        yaml.push_str(
+            "--- !u!114 &11400002\nMonoBehaviour:\n  m_Name: Target\n  m_Script: {fileID: 11500000, guid: 22222222222222222222222222222222, type: 3}\n",
+        );
+        let multi = dir.join("Target.asset");
+        std::fs::write(&multi, yaml.as_bytes()).unwrap();
+        assert_eq!(
+            peek_main_object(&multi),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400002,
+                script_guid: Some("22222222222222222222222222222222".into()),
+                script_file_id: 11500000,
+            })
+        );
+
+        // 2. NUL byte inside the skipped body still reports EmptyOrInvalid.
+        let mut bad_yaml = Vec::from(
+            b"%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Bad\n  m_Padding: " as &[u8],
+        );
+        bad_yaml.extend_from_slice(&vec![b'a'; 1024]);
+        bad_yaml.push(0);
+        bad_yaml.extend_from_slice(b"\n");
+        let bad_path = dir.join("Bad.mat");
+        std::fs::write(&bad_path, &bad_yaml).unwrap();
+        assert_eq!(peek_main_object(&bad_path), MainObjectPeek::EmptyOrInvalid);
+
+        // 3. Binary v22 SerializedFile with a 1 MiB payload after metadata: prefix read succeeds.
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"6000.0.71f1\0");
+        meta.extend_from_slice(&5u32.to_le_bytes()); // target platform
+        meta.push(0); // enable_type_tree = false
+        meta.extend_from_slice(&1u32.to_le_bytes()); // 1 type
+        meta.extend_from_slice(&1120i32.to_le_bytes()); // LightingDataAsset class_id
+        meta.push(0); // is_stripped
+        meta.extend_from_slice(&(-1i16).to_le_bytes()); // script_type_index
+        meta.extend_from_slice(&[0u8; 16]); // old_type_hash
+        meta.extend_from_slice(&1u32.to_le_bytes()); // 1 object
+        while !meta.len().is_multiple_of(4) {
+            meta.push(0);
+        }
+        meta.extend_from_slice(&112000000i64.to_le_bytes()); // path_id
+        meta.extend_from_slice(&0u64.to_le_bytes()); // byte_start
+        meta.extend_from_slice(&(1024u32 * 1024).to_le_bytes()); // byte_size = 1 MiB
+        meta.extend_from_slice(&0u32.to_le_bytes()); // type_index
+        meta.extend_from_slice(&0u32.to_le_bytes()); // script_types
+        meta.extend_from_slice(&0u32.to_le_bytes()); // externals
+        meta.extend_from_slice(&0u32.to_le_bytes()); // ref_types
+        meta.push(0); // user_information
+
+        let header_and_meta = 48usize + meta.len();
+        let data_offset = header_and_meta.next_multiple_of(16) as u64;
+        let payload_len = 1024usize * 1024;
+        let file_size = data_offset + payload_len as u64;
+        let mut bin = Vec::with_capacity(file_size as usize);
+        bin.extend_from_slice(&0u32.to_be_bytes());
+        bin.extend_from_slice(&0u32.to_be_bytes());
+        bin.extend_from_slice(&22u32.to_be_bytes()); // version 22
+        bin.extend_from_slice(&0u32.to_be_bytes());
+        bin.push(0); // little-endian
+        bin.extend_from_slice(&[0u8; 3]);
+        bin.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        bin.extend_from_slice(&file_size.to_be_bytes());
+        bin.extend_from_slice(&data_offset.to_be_bytes());
+        bin.extend_from_slice(&0u64.to_be_bytes());
+        bin.extend_from_slice(&meta);
+        bin.resize(data_offset as usize + payload_len, 0xCC);
+        let bin_path = dir.join("LightingData.asset");
+        std::fs::write(&bin_path, &bin).unwrap();
+        assert_eq!(
+            peek_main_object(&bin_path),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 1120,
+                file_id: 112000000,
+                script_guid: None,
+                script_file_id: 0,
+            })
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

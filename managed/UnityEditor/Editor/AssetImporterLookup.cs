@@ -76,6 +76,7 @@ namespace UnityEditor
                 }
             }
             if (!Native.IsReady && string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return null;
+            long traceStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var guid = AssetDatabase.AssetPathToGUID(path);
             AssetImporter importer = null;
             if (!string.IsNullOrEmpty(guid))
@@ -84,6 +85,7 @@ namespace UnityEditor
                 catch (Exception e) { Debug.LogWarning($"Unbound: the importer of {path}: {e.Message}"); }
             }
             s_ByPath[path] = importer;
+            if (traceStart != 0) Trace.Perf("AssetImporter.GetAtPath(miss)", traceStart);
             return importer;
         }
 

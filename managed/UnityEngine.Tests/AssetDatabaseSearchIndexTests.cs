@@ -228,5 +228,40 @@ namespace UnityEngine.Tests
                 AssetDatabase.Invalidate();
             }
         }
+
+        [Fact]
+        public void CleanNativeUnloadedMainTypeResolvesWithoutImporterLookupAndRespectsOverrides()
+        {
+            const string listing =
+                "[{\"guid\":\"00000000000000005000000000000000\",\"path\":\"Assets\",\"kind\":\"folder\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000001\",\"path\":\"Assets/Plugins/Lib.dll\",\"kind\":\"plugin\",\"effectiveKind\":\"plugin\",\"importer\":\"PluginImporter\",\"metaImporter\":\"PluginImporter\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000002\",\"path\":\"Assets/csc.rsp\",\"kind\":\"unknown\",\"effectiveKind\":\"unknown\",\"importer\":\"DefaultImporter\",\"metaImporter\":\"DefaultImporter\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000003\",\"path\":\"Assets/Code.cs\",\"kind\":\"script\",\"effectiveKind\":\"script\",\"importer\":\"MonoImporter\",\"metaImporter\":\"MonoImporter\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000007\",\"path\":\"Packages/com.example/MinimalMeta.cs\",\"kind\":\"script\",\"effectiveKind\":\"script\",\"importer\":\"MonoImporter\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000004\",\"path\":\"Assets/Note.txt\",\"kind\":\"text\",\"effectiveKind\":\"text\",\"importer\":\"TextScriptImporter\",\"metaImporter\":\"TextScriptImporter\",\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000005\",\"path\":\"Assets/Overridden.dll\",\"kind\":\"plugin\",\"effectiveKind\":\"plugin\",\"importer\":\"PluginImporter\",\"metaImporter\":\"PluginImporter\",\"importerOverride\":true,\"labels\":[]}," +
+                "{\"guid\":\"00000000000000005000000000000006\",\"path\":\"Assets/MismatchedMeta.txt\",\"kind\":\"text\",\"effectiveKind\":\"text\",\"importer\":\"TextScriptImporter\",\"metaImporter\":\"DefaultImporter\",\"labels\":[]}]";
+
+            using var _ = AssetDatabase.ListForTests(listing);
+            try
+            {
+                // Clean native entries (including minimal .meta files omitting the importer section)
+                // resolve directly without needing Native.IsReady or .meta reads.
+                Assert.Equal(typeof(DefaultAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/Plugins/Lib.dll"));
+                Assert.Equal(typeof(DefaultAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/csc.rsp"));
+                Assert.Equal(typeof(MonoScript), AssetDatabase.GetMainAssetTypeAtPath("Assets/Code.cs"));
+                Assert.Equal(typeof(MonoScript), AssetDatabase.GetMainAssetTypeAtPath("Packages/com.example/MinimalMeta.cs"));
+                Assert.Equal(typeof(TextAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/Note.txt"));
+
+                // Controls: importerOverride or mismatched metaImporter bypasses the cleanNative fast path
+                // (returning null offline because no native runtime/disk meta exists to load them).
+                Assert.Null(AssetDatabase.GetMainAssetTypeAtPath("Assets/Overridden.dll"));
+                Assert.Null(AssetDatabase.GetMainAssetTypeAtPath("Assets/MismatchedMeta.txt"));
+            }
+            finally
+            {
+                AssetDatabase.Invalidate();
+            }
+        }
     }
 }

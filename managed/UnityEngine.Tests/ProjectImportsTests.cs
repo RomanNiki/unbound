@@ -1469,6 +1469,35 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void DeferredContentHashRoundTripsThroughBinaryImportRecord()
+        {
+            var entries = new List<ProjectImports.Entry>
+            {
+                new ProjectImports.Entry
+                {
+                    Path = "Assets/BigTexture.png",
+                    Guid = "0123456789abcdef0123456789abcdef",
+                    Size = 2 * 1024 * 1024,
+                    Time = 638500000000000000L,
+                    Hash = ProjectImports.ContentHash.Deferred,
+                    MetaSize = 512,
+                    MetaTime = 638500000000000100L,
+                    MetaHash = ProjectImports.ContentHash.FromBlake3(new byte[32]),
+                },
+            };
+
+            ProjectImports.Save(Record, entries);
+            var loaded = ProjectImports.Load(Record);
+            Assert.NotNull(loaded);
+            Assert.Single(loaded);
+            Assert.Equal(ProjectImports.ContentHashKind.Deferred, loaded[0].Hash.Kind);
+            Assert.Equal(ProjectImports.ContentHash.Deferred, loaded[0].Hash);
+            Assert.Equal(ProjectImports.ContentHashKind.Blake3, loaded[0].MetaHash.Kind);
+            Assert.Equal(entries[0].Size, loaded[0].Size);
+            Assert.Equal(entries[0].Time, loaded[0].Time);
+        }
+
         sealed class LogCapture : ILogHandler
         {
             internal readonly List<string> Lines = new List<string>();

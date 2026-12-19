@@ -252,13 +252,16 @@ namespace UnityEditor
             bool containsNoAssets = imported.Length == 0 && deleted.Length == 0 && moved.Length == 0 && movedFrom.Length == 0;
             object[] arguments = { imported, deleted, moved, movedFrom };
             object[] withReload = { imported, deleted, moved, movedFrom, didDomainReload };
+            bool tracePerf = Trace.PerfOn;
             foreach (var method in Ordered(callbacks))
             {
                 bool reloadForm = method.GetParameters().Length == 5;
                 if (!reloadForm && containsNoAssets) continue;
+                long start = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 try { method.Invoke(null, reloadForm ? withReload : arguments); }
                 catch (TargetInvocationException e) { Debug.LogException(e.InnerException ?? e); }
                 catch (Exception e) { Debug.LogException(e); }
+                if (tracePerf) Trace.Perf("OnPostprocessAllAssets " + method.DeclaringType?.FullName + "." + method.Name, start);
             }
         }
 

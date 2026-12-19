@@ -624,10 +624,16 @@ namespace UnityEditor
             // start in Edit mode before Play mode, whose reload lists nothing of it (matches the
             // Unity 6000.0.71f1 Editor, tests/projects/firstimport).
             t0 = EditorSession.PlayPerfNow();
+            bool tracePerf = Trace.PerfOn;
+            long tp = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var start = ProjectImports.TakeStart();
+            if (tracePerf) Trace.Perf("domainLoaded ProjectImports.TakeStart", tp);
             // The textures the import found give their sprites their IDs (written into their
             // .meta) before anything postprocesses them.
+            tp = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (start != null && !ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
+            if (tracePerf) Trace.Perf("domainLoaded SpriteImports.Imported", tp);
+            tp = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (start == null) AssetPostprocessing.DomainLoaded(deferred);
             else if (!enteredPlayMode) ProjectOpened(start, deferred);
             else
@@ -636,6 +642,7 @@ namespace UnityEditor
                 EditorSession.AsEditMode(() => ProjectOpened(start, null));
                 AssetPostprocessing.DomainLoaded(deferred);
             }
+            if (tracePerf) Trace.Perf("domainLoaded PostprocessAndCommit", tp);
             double msDomainLoaded = EditorSession.PlayPerfMs(t0);
             EditorSession.PlayPerfLog($"LoadEditorDomain total={EditorSession.PlayPerfMs(tAll):F1}ms regExt={msRegExt:F1}ms scan={msScan:F1}ms initOnLoad={msInitOnLoad:F1}ms enterPlay={msEnterPlay:F1}ms initMethods={msInitMethods:F1}ms didReload={msDidReload:F1}ms raiseAfter={msRaiseAfter:F1}ms prepImports={msPrepImports:F1}ms deferred={msDeferred:F1}ms domainLoaded={msDomainLoaded:F1}ms");
             if (abortOnStartupCompile && TryAbortForStartupCompile())

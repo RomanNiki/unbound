@@ -26,6 +26,8 @@ namespace UnityEditor
             public string Kind { get; set; }
             /// <summary>The importer the Editor gives the asset by its path.</summary>
             public string Importer { get; set; }
+            /// <summary>The importer section recorded in the asset's <c>.meta</c> file, if any.</summary>
+            public string MetaImporter { get; set; }
             public string[] Labels { get; set; }
             /// <summary>The AssetBundle name and variant its .meta gives it, in lower case.</summary>
             public string Bundle { get; set; }
@@ -717,8 +719,12 @@ namespace UnityEditor
         /// scenes, scripts, shaders, text/font files, USS/UXML, and YAML/binary native-format
         /// assets) without decoding pixels or loading referenced PPtr graphs. Any other asset is
         /// loaded to answer.</summary>
-        public static Type GetMainAssetTypeAtPath(string assetPath) =>
-            TryGetMainTypeUnloaded(assetPath, out var type) ? type : LoadMainAssetAtPath(assetPath)?.GetType();
+        public static Type GetMainAssetTypeAtPath(string assetPath)
+        {
+            long traceStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try { return TryGetMainTypeUnloaded(assetPath, out var type) ? type : LoadMainAssetAtPath(assetPath)?.GetType(); }
+            finally { if (traceStart != 0) Trace.Perf("AssetDatabase.GetMainAssetTypeAtPath", traceStart); }
+        }
 
         /// <summary>Optional test hook returning the JSON payload of <c>asset-main-type</c> by GUID
         /// when running managed unit tests without the native runtime.</summary>
@@ -745,7 +751,7 @@ namespace UnityEditor
                 entry = default;
                 return false;
             }
-            if (!s_MainTypeBatchLoaded && Native.HasCallBinary && ++s_SingleMainTypeMisses >= 16)
+            if (!s_MainTypeBatchLoaded && Native.HasCallBinary && ++s_SingleMainTypeMisses >= 4)
             {
                 PopulateMainTypesBatchNative(mode: 0);
                 if (s_MainTypeCache.TryGetValue(guid, out entry))
@@ -807,8 +813,17 @@ namespace UnityEditor
 
         static void PopulateMainTypesBatchNative(byte mode)
         {
-            if (mode == 0) s_MainTypeBatchLoaded = true;
-            else s_ScriptBatchLoaded = true;
+            if (mode == 0)
+            {
+                s_MainTypeBatchLoaded = true;
+                // Mode 0 already peeks every "yaml" asset (including all YAML .asset files), so
+                // populating s_ScriptOfAsset here avoids a redundant second batch scan in mode 1.
+                s_ScriptBatchLoaded = true;
+            }
+            else
+            {
+                s_ScriptBatchLoaded = true;
+            }
             try
             {
                 Native.CallBinary("asset-main-types-batch", mode == 0 ? "{\"mode\":0}" : "{\"mode\":1}", ReadOnlySpan<byte>.Empty, out var blob);
@@ -835,7 +850,14 @@ namespace UnityEditor
                         pos += 8;
                         s_MainTypeCache[guid] = new MainTypePeekEntry(6, classId, scriptGuid, scriptFileId);
                         if (classId == EngineTypes.MonoBehaviourId)
-                            s_ScriptOfAsset[guid] = (scriptGuid, scriptFileId);
+                        {
+                            long effectiveFileId = scriptFileId != 0 ? scriptFileId : (!string.IsNullOrEmpty(scriptGuid) ? MonoScript.ScriptFileId : 0);
+                            s_ScriptOfAsset[guid] = (scriptGuid, effectiveFileId);
+                        }
+                        else
+                        {
+                            s_ScriptOfAsset[guid] = (null, 0);
+                        }
                     }
                     else if (tag == 7)
                     {
@@ -852,6 +874,8 @@ namespace UnityEditor
                     else
                     {
                         s_MainTypeCache[guid] = new MainTypePeekEntry(tag);
+                        if ((tag == 0 || tag == 1) && s_ByGuid != null && s_ByGuid.TryGetValue(guid, out var entry) && entry.Kind == "yaml")
+                            s_ScriptOfAsset[guid] = (null, 0);
                     }
                 }
             }
@@ -867,14 +891,33 @@ namespace UnityEditor
             if (!s_ByPath.TryGetValue(path, out var e) || string.IsNullOrEmpty(e.Guid)) return false;
             if (MainTakenOut(path)) return true;
             if (AssetDatabaseRuntime.IsMainLoaded(e.Guid)) return false;
+            // A .meta that omits its importer section (common in Unity UPM packages) resolves to
+            // e.Importer in load_importer_settings, so an empty MetaImporter matches e.Importer.
+            bool metaMatchesImporter = string.IsNullOrEmpty(e.MetaImporter)
+                || string.Equals(e.MetaImporter, e.Importer, StringComparison.Ordinal);
+            bool cleanNative = !string.IsNullOrEmpty(e.EffectiveKind)
+                && e.EffectiveKind == e.Kind
+                && !e.ImporterOverride
+                && string.IsNullOrEmpty(e.ImporterGuid)
+                && metaMatchesImporter
+                && !ScriptedImports.MayAffectAsset(path, e.Importer, e.ImporterGuid, e.ImporterOverride)
+                && AssetImporter.TryGetCached(path) == null;
             switch (e.Kind)
             {
                 case "folder": type = typeof(DefaultAsset); return true;
                 case "model":
-                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(ModelImporter)) { type = typeof(GameObject); return true; }
+                    if ((cleanNative && e.Importer == "ModelImporter") || AssetImporter.GetAtPath(path)?.GetType() == typeof(ModelImporter))
+                    {
+                        type = typeof(GameObject);
+                        return true;
+                    }
                     return false;
                 case "audio":
-                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(AudioImporter)) { type = typeof(AudioClip); return true; }
+                    if ((cleanNative && e.Importer == "AudioImporter") || AssetImporter.GetAtPath(path)?.GetType() == typeof(AudioImporter))
+                    {
+                        type = typeof(AudioClip);
+                        return true;
+                    }
                     return false;
                 case "texture":
                     return TryMainTextureTypeUnloaded(path, e, out type);
@@ -889,10 +932,15 @@ namespace UnityEditor
                     return true;
                 case "scene": type = typeof(SceneAsset); return true;
                 case "script":
-                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(MonoImporter)) { type = typeof(MonoScript); return true; }
+                    if ((cleanNative && e.Importer == "MonoImporter") || AssetImporter.GetAtPath(path)?.GetType() == typeof(MonoImporter))
+                    {
+                        type = typeof(MonoScript);
+                        return true;
+                    }
                     return false;
                 case "shader":
-                    if (path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) && AssetImporter.GetAtPath(path)?.GetType() == typeof(ShaderImporter))
+                    if (path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase)
+                        && ((cleanNative && e.Importer == "ShaderImporter") || AssetImporter.GetAtPath(path)?.GetType() == typeof(ShaderImporter)))
                     {
                         type = typeof(Shader);
                         return true;
@@ -901,10 +949,16 @@ namespace UnityEditor
                 // By the importer the path and the .meta both name (a package manifest is a
                 // PackageManifest, a ScriptedImporter's asset its importer's main object).
                 case "text":
-                    if (e.Importer == "TextScriptImporter" && MetaImporter(path) == "TextScriptImporter") { type = typeof(TextAsset); return true; }
+                    if (e.Importer == "TextScriptImporter" && (cleanNative || MetaImporter(path) == "TextScriptImporter")) { type = typeof(TextAsset); return true; }
                     return false;
                 case "font":
-                    if (e.Importer == "TrueTypeFontImporter" && MetaImporter(path) == "TrueTypeFontImporter") { type = typeof(Font); return true; }
+                    if (e.Importer == "TrueTypeFontImporter" && (cleanNative || MetaImporter(path) == "TrueTypeFontImporter")) { type = typeof(Font); return true; }
+                    return false;
+                case "plugin":
+                    if (cleanNative && e.Importer == "PluginImporter") { type = typeof(DefaultAsset); return true; }
+                    return false;
+                case "unknown":
+                    if (cleanNative && e.Importer == "DefaultImporter") { type = typeof(DefaultAsset); return true; }
                     return false;
                 case "uss": type = typeof(UnityEngine.UIElements.StyleSheet); return true;
                 case "uxml": type = typeof(UnityEngine.UIElements.VisualTreeAsset); return true;
@@ -1248,6 +1302,13 @@ namespace UnityEditor
         /// <summary>`t:Type` (by asset type or script class, base classes included), `l:label`, and name
         /// words (all must appear in the file name), within the given folders.</summary>
         public static string[] FindAssets(string filter, string[] searchInFolders)
+        {
+            long traceStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try { return FindAssetsCore(filter, searchInFolders); }
+            finally { if (traceStart != 0) Trace.Perf("AssetDatabase.FindAssets", traceStart); }
+        }
+
+        static string[] FindAssetsCore(string filter, string[] searchInFolders)
         {
             var types = new List<string>();
             var names = new List<string>();
@@ -2340,8 +2401,13 @@ namespace UnityEditor
             // Asked for while the editor domain loads: it runs once the load has ended.
             if (EditorInitialization.DeferImport(path, options)) return;
             s_RefreshDepth++;
+            long traceStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try { ImportAssetCore(path, options); }
-            finally { s_RefreshDepth--; }
+            finally
+            {
+                s_RefreshDepth--;
+                if (traceStart != 0) Trace.Perf("AssetDatabase.ImportAsset", traceStart);
+            }
         }
 
         static void ImportAssetCore(string path, ImportAssetOptions options)

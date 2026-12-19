@@ -455,6 +455,7 @@ namespace UnityEditor
                 return;
             }
             s_RefreshDepth++;
+            long traceStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 using var write = SessionImports.Write();
@@ -463,17 +464,29 @@ namespace UnityEditor
                     Invalidate();
                     return;
                 }
-                AssetDatabaseRuntime.ClearInfoCache();
-                AssetDatabaseRuntime.BumpPrefabAssetRevision();
-                TextureImporter.InvalidateSourceCache(null);
-                UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
-                ClearMainTypeAndScriptCaches();
-                ApplyRefresh(Native.Call("asset-refresh", "{}"));
-                ReimportChanged(ProjectImports.ChangedSinceSeen());
+                if (!ProjectImports.HasSession)
+                {
+                    AssetDatabaseRuntime.ClearInfoCache();
+                    AssetDatabaseRuntime.BumpPrefabAssetRevision();
+                    TextureImporter.InvalidateSourceCache(null);
+                    UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
+                    ClearMainTypeAndScriptCaches();
+                    ApplyRefresh(Native.Call("asset-refresh", "{}"));
+                    return;
+                }
+                bool hadRefreshChanges = ApplyRefresh(Native.Call("asset-refresh", "{}"));
+                var changed = ProjectImports.ChangedSinceSeen();
+                if (hadRefreshChanges || changed.Count > 0)
+                {
+                    AssetDatabaseRuntime.BumpPrefabAssetRevision();
+                    UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
+                }
+                if (changed.Count > 0) ReimportChanged(changed);
             }
             finally
             {
                 s_RefreshDepth--;
+                if (traceStart != 0) Trace.Perf("AssetDatabase.Refresh", traceStart);
             }
         }
 
@@ -494,6 +507,8 @@ namespace UnityEditor
                 var guid = AssetPathToGUID(path);
                 if (string.IsNullOrEmpty(guid)) continue;
                 InvalidateDependencyHash(guid, path);
+                AssetDatabaseRuntime.InvalidateInfo(guid, path);
+                TextureImporter.InvalidateSourceCache(guid);
                 InvalidateMainTypeAndScriptForGuid(guid);
                 // A folder has nothing to import again; scripts go to the compilation (and are not
                 // reported: SessionImports).
@@ -595,7 +610,7 @@ namespace UnityEditor
         }
 
         /// <summary>The listing brought up to date with what a refresh found changed.</summary>
-        internal static void ApplyRefresh(string json) => ApplyRefresh(JsonSerializer.Deserialize<ImportResult>(json, s_Json)?.Assets, session: true);
+        internal static bool ApplyRefresh(string json) => ApplyRefresh(JsonSerializer.Deserialize<ImportResult>(json, s_Json)?.Assets, session: true);
 
         /// <summary>The assets the engine imported when the project's ScriptedImporters became
         /// known (files left without a .meta as the project opened): listed, as imports of the
@@ -612,7 +627,7 @@ namespace UnityEditor
                     Unbound.Runtime.ScriptedImports.WriteOwnSection(asset.Path);
         }
 
-        static void ApplyRefresh(Imported[] changes, bool session)
+        static bool ApplyRefresh(Imported[] changes, bool session)
         {
             using var write = SessionImports.Write();
             changes ??= Array.Empty<Imported>();
@@ -674,6 +689,7 @@ namespace UnityEditor
                 if (session) AssetPostprocessing.PreprocessNewAsset(change.Path, change.Kind, change.Guid);
                 else AssetPostprocessing.NoteStartupNewMeta(change.Path);
             }
+            return changes.Length > 0;
         }
 
         /// <summary>Holds back imports (Refresh, ImportAsset of new files) until the matching

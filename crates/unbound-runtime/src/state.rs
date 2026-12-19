@@ -145,6 +145,8 @@ pub struct RuntimeState {
     texture_importer_rev: AtomicU64,
     /// Parsed `.meta` summaries keyed by `.meta` path and validated by `(mtime_ns, size, ino)`.
     meta_summaries: RwLock<HashMap<PathBuf, (u128, u64, u64, unbound_assets::meta::MetaSummary)>>,
+    /// Stamp-keyed persistent cache for header-only `MainTypePeek` results (`MainTypeCache.bin`).
+    main_type_cache: RwLock<Option<MainTypeCache>>,
     /// Cached YAML fallback main object file IDs keyed by asset path and `(mtime_ns, size, ino)`.
     yaml_main_ids: RwLock<HashMap<PathBuf, (u128, u64, u64, i64)>>,
     texture_mip_biases: RwLock<HashMap<u64, f32>>,
@@ -698,6 +700,7 @@ impl RuntimeState {
             *self.resources.write_or_recover() = resources_of(&db);
         }
         self.meta_summaries.write_or_recover().clear();
+        *self.main_type_cache.write_or_recover() = None;
         self.yaml_main_ids.write_or_recover().clear();
         self.texture_source_by_guid.write_or_recover().clear();
         *self.db_fingerprint.write_or_recover() = None;
@@ -1835,6 +1838,7 @@ pub(crate) fn initialize_with_db_and_watcher(
         texture_source_by_guid: RwLock::new(HashMap::new()),
         texture_importer_rev: AtomicU64::new(0),
         meta_summaries: RwLock::new(HashMap::new()),
+        main_type_cache: RwLock::new(None),
         yaml_main_ids: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
@@ -2081,6 +2085,8 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
         file: &'a Path,
         kind: &'static str,
         importer: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        meta_importer: Option<&'a str>,
         labels: &'a [String],
         bundle: &'a str,
         variant: &'a str,
@@ -2115,6 +2121,7 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
                 file: &a.file,
                 kind: listed_kind(a),
                 importer: asset_importer(a),
+                meta_importer: a.importer.as_deref(),
                 labels: &a.labels,
                 bundle: &a.bundle.name,
                 variant: &a.bundle.variant,
@@ -2948,7 +2955,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 .by_guid(Guid::parse(&r.guid).context("bad guid")?)
                 .context("no such asset")?;
             let (kind, _) = effective_kind(s, asset);
-            let answer = match peek_main_type_for_asset(kind, asset) {
+            let answer = match peek_main_type_cached(s, kind, asset) {
                 MainTypePeek::Default => json!({ "status": "default" }),
                 MainTypePeek::Texture2D => json!({ "status": "texture", "shape": "2d" }),
                 MainTypePeek::Cubemap => json!({ "status": "texture", "shape": "cube" }),
@@ -6793,6 +6800,7 @@ fn set_scripted_importers(request: &str) -> Result<String> {
         })
         .collect();
     let s = state();
+    let first = s.scripted_extensions.read_or_recover().is_none();
     let mut stale = Vec::new();
     {
         let db = s.db();
@@ -6817,22 +6825,22 @@ fn set_scripted_importers(request: &str) -> Result<String> {
             let Some(declared) = declared else {
                 continue;
             };
-            let meta_path = format!("{}.meta", asset.file.display());
-            if let Ok(meta_text) = std::fs::read_to_string(&meta_path) {
-                let summary = unbound_assets::meta::parse_summary(&meta_text);
-                if let Some((guid, file_id)) = summary.scripted_importer {
-                    let named = (guid.to_ascii_lowercase(), file_id);
-                    if registry.loaded.contains(&named.0)
-                        && named != declared
-                        && !summary.has_importer_override
-                    {
-                        stale.push(asset.path.clone());
-                    }
+            let summary = if first {
+                meta_summary_from_asset(asset)
+            } else {
+                meta_summary(s, &asset.file)
+            };
+            if let Some((guid, file_id)) = summary.scripted_importer {
+                let named = (guid.to_ascii_lowercase(), file_id);
+                if registry.loaded.contains(&named.0)
+                    && named != declared
+                    && !summary.has_importer_override
+                {
+                    stale.push(asset.path.clone());
                 }
             }
         }
     }
-    let first = s.scripted_extensions.read_or_recover().is_none();
     *s.scripted_extensions.write_or_recover() = Some(registry);
     s.scene_prefetch.lock_or_recover().clear(0);
     s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
@@ -7918,20 +7926,24 @@ impl RuntimeState {
         }
         let mut index = self.builtin_shaders.write_or_recover();
         let map = index.get_or_insert_with(|| {
-            let mut map = HashMap::new();
+            use rayon::prelude::*;
+            let mut paths = Vec::new();
             for root in &self.builtin_shader_roots {
                 for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
                     let path = entry.path();
-                    if path.extension().is_none_or(|e| e != "shader") {
-                        continue;
+                    if path.extension().is_some_and(|e| e == "shader") {
+                        paths.push(path.to_path_buf());
                     }
-                    let Ok(text) = std::fs::read_to_string(path) else {
-                        continue;
-                    };
-                    if let Some(declared) = declared_shader_name(&text) {
-                        map.entry(declared.to_string())
-                            .or_insert_with(|| path.to_path_buf());
-                    }
+                }
+            }
+            let names: Vec<Option<String>> = paths
+                .par_iter()
+                .map(|path| read_declared_shader_name_prefix(path))
+                .collect();
+            let mut map = HashMap::with_capacity(paths.len());
+            for (path, declared) in paths.into_iter().zip(names) {
+                if let Some(declared) = declared {
+                    map.entry(declared).or_insert(path);
                 }
             }
             map
@@ -8015,6 +8027,31 @@ fn is_shader_source_path(path: &str) -> bool {
 /// comments, or leading include blocks).
 fn declared_shader_name(text: &str) -> Option<&str> {
     unbound_shaders::shader_tags::declared_shader_name(text)
+}
+
+fn read_declared_shader_name_prefix(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const PREFIX_BYTES: usize = 4096;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; PREFIX_BYTES];
+    let mut len = 0;
+    while len < buf.len() {
+        let n = file.read(&mut buf[len..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    if let Ok(prefix) = std::str::from_utf8(&buf[..len])
+        && let Some(name) = declared_shader_name(prefix)
+    {
+        return Some(name.to_string());
+    }
+    if len < buf.len() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    declared_shader_name(&text).map(str::to_string)
 }
 
 /// Whether the project renders in gamma color space (ProjectSettings' m_ActiveColorSpace 0, the
@@ -9100,6 +9137,7 @@ fn decode_bundle_base64(text: &str) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MainTypePeek {
     Fallback,
     Default,
@@ -9113,6 +9151,266 @@ enum MainTypePeek {
         script_guid: Option<String>,
         script_file_id: i64,
     },
+}
+
+const MAIN_TYPE_CACHE_MAGIC: &[u8; 8] = b"UBMTC001";
+const MAIN_TYPE_CACHE_VERSION: u32 = 1;
+const MAIN_TYPE_CACHE_FILE: &str = "MainTypeCache.bin";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainTypeStamp {
+    file_size: u64,
+    file_mtime_ns: u128,
+    meta_size: u64,
+    meta_mtime_ns: u128,
+    kind_tag: u8,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMainTypeEntry {
+    stamp: MainTypeStamp,
+    peek: MainTypePeek,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MainTypeCache {
+    entries: HashMap<Guid, CachedMainTypeEntry>,
+}
+
+fn main_type_kind_tag(kind: &str) -> u8 {
+    match kind {
+        "texture" => 1,
+        "yaml" => 2,
+        _ => 0,
+    }
+}
+
+fn stat_size_mtime(path: &Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime_ns)
+}
+
+fn main_type_stamp(kind: &str, file: &Path) -> MainTypeStamp {
+    let (file_size, file_mtime_ns) = stat_size_mtime(file);
+    let mut meta_os = file.as_os_str().to_owned();
+    meta_os.push(".meta");
+    let (meta_size, meta_mtime_ns) = stat_size_mtime(Path::new(&meta_os));
+    MainTypeStamp {
+        file_size,
+        file_mtime_ns,
+        meta_size,
+        meta_mtime_ns,
+        kind_tag: main_type_kind_tag(kind),
+    }
+}
+
+fn main_type_cache_path(project_root: &Path) -> PathBuf {
+    unbound_project::unbound_dir(project_root).join(MAIN_TYPE_CACHE_FILE)
+}
+
+impl MainTypeCache {
+    fn load(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        Self::decode(&bytes).unwrap_or_default()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 16 || &bytes[0..8] != MAIN_TYPE_CACHE_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        if version != MAIN_TYPE_CACHE_VERSION {
+            return None;
+        }
+        let count = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        if count > (bytes.len() - 16) / 66 {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count);
+        let mut pos = 16usize;
+        for _ in 0..count {
+            if bytes.len().saturating_sub(pos) < 16 + 8 + 16 + 8 + 16 + 1 + 1 {
+                return None;
+            }
+            let guid = Guid(u128::from_le_bytes(bytes[pos..pos + 16].try_into().ok()?));
+            pos += 16;
+            let file_size = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            pos += 8;
+            let file_mtime_ns = u128::from_le_bytes(bytes[pos..pos + 16].try_into().ok()?);
+            pos += 16;
+            let meta_size = u64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+            pos += 8;
+            let meta_mtime_ns = u128::from_le_bytes(bytes[pos..pos + 16].try_into().ok()?);
+            pos += 16;
+            let kind_tag = bytes[pos];
+            pos += 1;
+            let peek_tag = bytes[pos];
+            pos += 1;
+            let peek = match peek_tag {
+                0 => MainTypePeek::Fallback,
+                1 => MainTypePeek::Default,
+                2 => MainTypePeek::Texture2D,
+                3 => MainTypePeek::Cubemap,
+                4 => MainTypePeek::Texture2DArray,
+                5 => MainTypePeek::Texture3D,
+                6 => {
+                    if bytes.len().saturating_sub(pos) < 4 + 8 + 1 + 8 {
+                        return None;
+                    }
+                    let class_id = i32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+                    pos += 4;
+                    let file_id = i64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+                    pos += 8;
+                    let sg_len = bytes[pos] as usize;
+                    pos += 1;
+                    if bytes.len().saturating_sub(pos) < sg_len + 8 {
+                        return None;
+                    }
+                    let script_guid = if sg_len > 0 {
+                        Some(
+                            std::str::from_utf8(&bytes[pos..pos + sg_len])
+                                .ok()?
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    pos += sg_len;
+                    let script_file_id = i64::from_le_bytes(bytes[pos..pos + 8].try_into().ok()?);
+                    pos += 8;
+                    MainTypePeek::Object {
+                        class_id,
+                        file_id,
+                        script_guid,
+                        script_file_id,
+                    }
+                }
+                _ => return None,
+            };
+            entries.insert(
+                guid,
+                CachedMainTypeEntry {
+                    stamp: MainTypeStamp {
+                        file_size,
+                        file_mtime_ns,
+                        meta_size,
+                        meta_mtime_ns,
+                        kind_tag,
+                    },
+                    peek,
+                },
+            );
+        }
+        (pos == bytes.len()).then_some(Self { entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.entries.len() * 80);
+        out.extend_from_slice(MAIN_TYPE_CACHE_MAGIC);
+        out.extend_from_slice(&MAIN_TYPE_CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (guid, entry) in &self.entries {
+            out.extend_from_slice(&guid.0.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.file_size.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.file_mtime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.meta_size.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.meta_mtime_ns.to_le_bytes());
+            out.push(entry.stamp.kind_tag);
+            match &entry.peek {
+                MainTypePeek::Fallback => out.push(0),
+                MainTypePeek::Default => out.push(1),
+                MainTypePeek::Texture2D => out.push(2),
+                MainTypePeek::Cubemap => out.push(3),
+                MainTypePeek::Texture2DArray => out.push(4),
+                MainTypePeek::Texture3D => out.push(5),
+                MainTypePeek::Object {
+                    class_id,
+                    file_id,
+                    script_guid,
+                    script_file_id,
+                } => {
+                    out.push(6);
+                    out.extend_from_slice(&class_id.to_le_bytes());
+                    out.extend_from_slice(&file_id.to_le_bytes());
+                    let sg = script_guid.as_deref().unwrap_or("");
+                    let sg_bytes = sg.as_bytes();
+                    let sg_len = sg_bytes.len().min(255);
+                    out.push(sg_len as u8);
+                    out.extend_from_slice(&sg_bytes[..sg_len]);
+                    out.extend_from_slice(&script_file_id.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    fn save(&self, path: &Path) {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let data = self.encode();
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("bin.{}.{seq}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &data).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn ensure_main_type_cache_loaded(s: &RuntimeState) {
+    if s.main_type_cache.read_or_recover().is_some() {
+        return;
+    }
+    let loaded = MainTypeCache::load(&main_type_cache_path(&s.project_root));
+    let mut guard = s.main_type_cache.write_or_recover();
+    if guard.is_none() {
+        *guard = Some(loaded);
+    }
+}
+
+fn peek_main_type_cached(
+    s: &RuntimeState,
+    kind: &str,
+    asset: &unbound_project::assetdb::Asset,
+) -> MainTypePeek {
+    if !matches!(kind, "texture" | "yaml") {
+        return MainTypePeek::Fallback;
+    }
+    ensure_main_type_cache_loaded(s);
+    let stamp = main_type_stamp(kind, &asset.file);
+    if stamp.file_mtime_ns != 0
+        && let Some(cache) = s.main_type_cache.read_or_recover().as_ref()
+        && let Some(entry) = cache.entries.get(&asset.guid)
+        && entry.stamp == stamp
+    {
+        return entry.peek.clone();
+    }
+    let peek = peek_main_type_for_asset(kind, asset);
+    if stamp.file_mtime_ns != 0
+        && let Some(cache) = s.main_type_cache.write_or_recover().as_mut()
+    {
+        cache.entries.insert(
+            asset.guid,
+            CachedMainTypeEntry {
+                stamp,
+                peek: peek.clone(),
+            },
+        );
+    }
+    peek
 }
 
 fn peek_main_type_for_asset(kind: &str, asset: &unbound_project::assetdb::Asset) -> MainTypePeek {
@@ -9175,8 +9473,9 @@ fn asset_main_types_batch_binary(request: &str, _blob: &[u8]) -> Result<Vec<u8>>
     };
     let s = state();
     let db = s.db();
+    ensure_main_type_cache_loaded(s);
     if r.mode == 1 {
-        let targets: Vec<(Guid, PathBuf)> = db
+        let targets: Vec<unbound_project::assetdb::Asset> = db
             .iter()
             .filter(|a| {
                 !a.is_folder
@@ -9185,9 +9484,9 @@ fn asset_main_types_batch_binary(request: &str, _blob: &[u8]) -> Result<Vec<u8>>
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
             })
-            .map(|a| (a.guid, a.file.clone()))
+            .cloned()
             .collect();
-        return Ok(encode_asset_scripts_batch(&targets));
+        return Ok(encode_asset_scripts_batch_cached(s, &targets));
     }
     let targets: Vec<(&'static str, unbound_project::assetdb::Asset)> = db
         .iter()
@@ -9195,31 +9494,83 @@ fn asset_main_types_batch_binary(request: &str, _blob: &[u8]) -> Result<Vec<u8>>
             if a.is_folder {
                 return None;
             }
-            let (kind, _) = effective_kind(s, a);
+            let summary = meta_summary_from_asset(a);
+            let (kind, _) = effective_kind_with_summary(s, a, Some(&summary));
             matches!(kind, "texture" | "yaml").then(|| (kind, a.clone()))
         })
         .collect();
-    Ok(encode_main_types_batch(&targets))
+    Ok(encode_main_types_batch_cached(s, &targets))
 }
 
-fn encode_main_types_batch(targets: &[(&'static str, unbound_project::assetdb::Asset)]) -> Vec<u8> {
+#[cfg(test)]
+fn encode_main_types_batch_with_cache(
+    cache: &mut MainTypeCache,
+    targets: &[(&'static str, unbound_project::assetdb::Asset)],
+) -> Vec<u8> {
+    let (blob, updates) = encode_main_types_batch_from_map(Some(&cache.entries), targets);
+    for (guid, entry) in updates {
+        cache.entries.insert(guid, entry);
+    }
+    blob
+}
+
+fn encode_main_types_batch_cached(
+    s: &RuntimeState,
+    targets: &[(&'static str, unbound_project::assetdb::Asset)],
+) -> Vec<u8> {
+    let cache_guard = s.main_type_cache.read_or_recover();
+    let (blob, updates) =
+        encode_main_types_batch_from_map(cache_guard.as_ref().map(|c| &c.entries), targets);
+    drop(cache_guard);
+
+    if !updates.is_empty() {
+        let mut guard = s.main_type_cache.write_or_recover();
+        if let Some(cache) = guard.as_mut() {
+            for (guid, entry) in updates {
+                cache.entries.insert(guid, entry);
+            }
+            cache.save(&main_type_cache_path(&s.project_root));
+        }
+    }
+    blob
+}
+
+fn encode_main_types_batch_from_map(
+    cached_map: Option<&HashMap<Guid, CachedMainTypeEntry>>,
+    targets: &[(&'static str, unbound_project::assetdb::Asset)],
+) -> (Vec<u8>, Vec<(Guid, CachedMainTypeEntry)>) {
     use rayon::prelude::*;
 
-    let results: Vec<(Guid, MainTypePeek)> = if targets.len() >= 16 {
-        targets
-            .par_iter()
-            .map(|(kind, asset)| (asset.guid, peek_main_type_for_asset(kind, asset)))
-            .collect()
-    } else {
-        targets
-            .iter()
-            .map(|(kind, asset)| (asset.guid, peek_main_type_for_asset(kind, asset)))
-            .collect()
+    let inspect_one = |(kind, asset): &(&'static str, unbound_project::assetdb::Asset)| -> (Guid, MainTypePeek, Option<CachedMainTypeEntry>) {
+        let stamp = main_type_stamp(kind, &asset.file);
+        if stamp.file_mtime_ns != 0
+            && let Some(map) = cached_map
+            && let Some(entry) = map.get(&asset.guid)
+            && entry.stamp == stamp
+        {
+            return (asset.guid, entry.peek.clone(), None);
+        }
+        let peek = peek_main_type_for_asset(kind, asset);
+        let updated = (stamp.file_mtime_ns != 0).then(|| CachedMainTypeEntry {
+            stamp,
+            peek: peek.clone(),
+        });
+        (asset.guid, peek, updated)
     };
 
+    let results: Vec<(Guid, MainTypePeek, Option<CachedMainTypeEntry>)> = if targets.len() >= 16 {
+        targets.par_iter().map(inspect_one).collect()
+    } else {
+        targets.iter().map(inspect_one).collect()
+    };
+
+    let mut updates = Vec::new();
     let mut out = Vec::with_capacity(4 + results.len() * 40);
     out.extend_from_slice(&(results.len() as u32).to_le_bytes());
-    for (guid, peek) in results {
+    for (guid, peek, updated) in results {
+        if let Some(entry) = updated {
+            updates.push((guid, entry));
+        }
         let guid_hex = guid.to_string();
         out.extend_from_slice(guid_hex.as_bytes());
         match peek {
@@ -9246,33 +9597,89 @@ fn encode_main_types_batch(targets: &[(&'static str, unbound_project::assetdb::A
             }
         }
     }
-    out
+    (out, updates)
 }
 
-fn encode_asset_scripts_batch(targets: &[(Guid, PathBuf)]) -> Vec<u8> {
+#[cfg(test)]
+fn encode_asset_scripts_batch_with_cache(
+    cache: &mut MainTypeCache,
+    targets: &[unbound_project::assetdb::Asset],
+) -> Vec<u8> {
+    let (blob, updates) = encode_asset_scripts_batch_from_map(Some(&cache.entries), targets);
+    for (guid, entry) in updates {
+        cache.entries.insert(guid, entry);
+    }
+    blob
+}
+
+fn encode_asset_scripts_batch_cached(
+    s: &RuntimeState,
+    targets: &[unbound_project::assetdb::Asset],
+) -> Vec<u8> {
+    let cache_guard = s.main_type_cache.read_or_recover();
+    let (blob, updates) =
+        encode_asset_scripts_batch_from_map(cache_guard.as_ref().map(|c| &c.entries), targets);
+    drop(cache_guard);
+
+    if !updates.is_empty() {
+        let mut guard = s.main_type_cache.write_or_recover();
+        if let Some(cache) = guard.as_mut() {
+            for (guid, entry) in updates {
+                cache.entries.insert(guid, entry);
+            }
+            cache.save(&main_type_cache_path(&s.project_root));
+        }
+    }
+    blob
+}
+
+fn encode_asset_scripts_batch_from_map(
+    cached_map: Option<&HashMap<Guid, CachedMainTypeEntry>>,
+    targets: &[unbound_project::assetdb::Asset],
+) -> (Vec<u8>, Vec<(Guid, CachedMainTypeEntry)>) {
     use rayon::prelude::*;
 
-    let results: Vec<(Guid, String, i64)> = if targets.len() >= 16 {
-        targets
-            .par_iter()
-            .map(|(guid, file)| {
-                let (script, file_id) = read_asset_script_ref(file).unwrap_or_default();
-                (*guid, script, file_id)
-            })
-            .collect()
-    } else {
-        targets
-            .iter()
-            .map(|(guid, file)| {
-                let (script, file_id) = read_asset_script_ref(file).unwrap_or_default();
-                (*guid, script, file_id)
-            })
-            .collect()
+    let extract_script = |peek: &MainTypePeek| -> (String, i64) {
+        match peek {
+            MainTypePeek::Object {
+                class_id: 114,
+                script_guid: Some(g),
+                script_file_id,
+                ..
+            } if !g.is_empty() && *script_file_id != 0 => (g.clone(), *script_file_id),
+            _ => (String::new(), 0),
+        }
     };
 
+    let inspect_one = |asset: &unbound_project::assetdb::Asset| -> (Guid, String, i64, Option<CachedMainTypeEntry>) {
+        let stamp = main_type_stamp("yaml", &asset.file);
+        if stamp.file_mtime_ns != 0
+            && let Some(map) = cached_map
+            && let Some(entry) = map.get(&asset.guid)
+            && entry.stamp == stamp
+        {
+            let (sg, sf) = extract_script(&entry.peek);
+            return (asset.guid, sg, sf, None);
+        }
+        let peek = peek_main_type_for_asset("yaml", asset);
+        let (sg, sf) = extract_script(&peek);
+        let updated = (stamp.file_mtime_ns != 0).then(|| CachedMainTypeEntry { stamp, peek });
+        (asset.guid, sg, sf, updated)
+    };
+
+    let results: Vec<(Guid, String, i64, Option<CachedMainTypeEntry>)> = if targets.len() >= 16 {
+        targets.par_iter().map(inspect_one).collect()
+    } else {
+        targets.iter().map(inspect_one).collect()
+    };
+
+    let mut updates = Vec::new();
     let mut out = Vec::with_capacity(4 + results.len() * 48);
     out.extend_from_slice(&(results.len() as u32).to_le_bytes());
-    for (guid, script, file_id) in results {
+    for (guid, script, file_id, updated) in results {
+        if let Some(entry) = updated {
+            updates.push((guid, entry));
+        }
         let guid_hex = guid.to_string();
         out.extend_from_slice(guid_hex.as_bytes());
         out.push(7);
@@ -9282,7 +9689,7 @@ fn encode_asset_scripts_batch(targets: &[(Guid, PathBuf)]) -> Vec<u8> {
         out.extend_from_slice(&sg_bytes[..sg_len]);
         out.extend_from_slice(&file_id.to_le_bytes());
     }
-    out
+    (out, updates)
 }
 
 /// Binary `project-imports-stat` (`Native.CallBinary`): parallel file `stat` + SIMD BLAKE3
@@ -9358,6 +9765,10 @@ fn project_imports_stat_binary_with_cache(
     const STATUS_UNCHANGED: u8 = 2;
     const STATUS_BLAKE3: u8 = 3;
     const STATUS_UNREADABLE: u8 = 4;
+    const STATUS_DEFERRED: u8 = 5;
+    const FLAG_HAS_KNOWN: u8 = 1;
+    const FLAG_ALLOW_DEFERRED_LARGE: u8 = 2;
+    const PROJECT_IMPORTS_DEFER_HASH_BYTES: u64 = 64 * 1024;
 
     if blob.len() < 4 {
         anyhow::bail!("project-imports-stat blob truncated (missing count)");
@@ -9370,6 +9781,7 @@ fn project_imports_stat_binary_with_cache(
     struct Item<'a> {
         path: &'a str,
         has_known: bool,
+        allow_deferred_large: bool,
         known_size: i64,
         known_ticks: i64,
     }
@@ -9386,7 +9798,9 @@ fn project_imports_stat_binary_with_cache(
         let path = std::str::from_utf8(&blob[pos..pos + path_len])
             .context("project-imports-stat path is not UTF-8")?;
         pos += path_len;
-        let has_known = blob[pos] != 0;
+        let flags = blob[pos];
+        let has_known = (flags & FLAG_HAS_KNOWN) != 0;
+        let allow_deferred_large = (flags & FLAG_ALLOW_DEFERRED_LARGE) != 0;
         pos += 1;
         let known_size = i64::from_le_bytes(blob[pos..pos + 8].try_into().unwrap());
         pos += 8;
@@ -9395,6 +9809,7 @@ fn project_imports_stat_binary_with_cache(
         items.push(Item {
             path,
             has_known,
+            allow_deferred_large,
             known_size,
             known_ticks,
         });
@@ -9431,6 +9846,9 @@ fn project_imports_stat_binary_with_cache(
             && let Some(hash) = c.cached_hash(path, mtime_ns, size_u64)
         {
             return (STATUS_BLAKE3, size, ticks, hash, None);
+        }
+        if item.allow_deferred_large && size_u64 > PROJECT_IMPORTS_DEFER_HASH_BYTES {
+            return (STATUS_DEFERRED, size, ticks, [0u8; 32], None);
         }
         match hash_file_blake3(path, size_u64) {
             Ok((hash, read_len)) => {
@@ -10692,6 +11110,7 @@ mod tests {
             texture_source_by_guid: RwLock::new(HashMap::new()),
             texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
+            main_type_cache: RwLock::new(None),
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
@@ -12254,6 +12673,7 @@ mod tests {
             texture_source_by_guid: RwLock::new(HashMap::new()),
             texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
+            main_type_cache: RwLock::new(None),
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
@@ -12858,6 +13278,56 @@ mod tests {
             blake3::hash(b"changed content!").as_bytes().as_slice()
         );
 
+        // First-open deferred hashing (FLAG_ALLOW_DEFERRED_LARGE = 2):
+        // files > 64 KiB not yet in AssetCache return STATUS_DEFERRED (5), while <= 64 KiB
+        // files still hash immediately, and subsequent warm opens with matching (size, ticks)
+        // return STATUS_UNCHANGED (2).
+        let uncached_large = dir.join("uncached_large.bin");
+        let uncached_bytes = vec![0xA5u8; 128 * 1024];
+        std::fs::write(&uncached_large, &uncached_bytes).unwrap();
+        let uncached_s = uncached_large.to_string_lossy().into_owned();
+        let encode_flags = |entries: &[(&str, u8, i64, i64)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for &(p, flags, sz, ticks) in entries {
+                buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(flags);
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&ticks.to_le_bytes());
+            }
+            buf
+        };
+        let req_defer = encode_flags(&[(&small_s, 2, -1, 0), (&uncached_s, 2, -1, 0)]);
+        let resp_defer =
+            super::project_imports_stat_binary_with_cache(&req_defer, Some(&cache)).unwrap();
+        assert_eq!(resp_defer[0], 3); // small file still hashed
+        let defer_rec = &resp_defer[49..98];
+        assert_eq!(defer_rec[0], 5); // STATUS_DEFERRED for > 64 KiB uncached file
+        let defer_sz = i64::from_le_bytes(defer_rec[1..9].try_into().unwrap());
+        let defer_ticks = i64::from_le_bytes(defer_rec[9..17].try_into().unwrap());
+        assert_eq!(defer_sz, uncached_bytes.len() as i64);
+
+        // Warm open with known deferred stamp returns STATUS_UNCHANGED (2).
+        let req_warm = encode_flags(&[(&uncached_s, 1, defer_sz, defer_ticks)]);
+        let resp_warm =
+            super::project_imports_stat_binary_with_cache(&req_warm, Some(&cache)).unwrap();
+        assert_eq!(resp_warm[0], 2);
+
+        // Modifying the deferred file triggers real BLAKE3 hashing on next scan.
+        let mut modified_bytes = uncached_bytes.clone();
+        modified_bytes[0] ^= 0xFF;
+        modified_bytes.push(1);
+        std::fs::write(&uncached_large, &modified_bytes).unwrap();
+        let req_mod = encode_flags(&[(&uncached_s, 1, defer_sz, defer_ticks)]);
+        let resp_mod =
+            super::project_imports_stat_binary_with_cache(&req_mod, Some(&cache)).unwrap();
+        assert_eq!(resp_mod[0], 3);
+        assert_eq!(
+            &resp_mod[17..49],
+            blake3::hash(&modified_bytes).as_bytes().as_slice()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12917,7 +13387,8 @@ mod tests {
                 make_asset(g_empty, "Assets/Empty.asset", empty_file.clone()),
             ),
         ];
-        let blob = super::encode_main_types_batch(&targets);
+        let mut cache = super::MainTypeCache::default();
+        let blob = super::encode_main_types_batch_with_cache(&mut cache, &targets);
         assert_eq!(u32::from_le_bytes(blob[0..4].try_into().unwrap()), 3);
         let mut pos = 4usize;
 
@@ -12961,8 +13432,19 @@ mod tests {
         pos += 1;
         assert_eq!(pos, blob.len());
 
-        // Mode 1: script-only batch
-        let sblob = super::encode_asset_scripts_batch(&[(g_so, so_file)]);
+        // Persistent binary cache round-trip and version rejection.
+        let encoded = cache.encode();
+        let decoded = super::MainTypeCache::decode(&encoded).expect("valid cache decodes");
+        assert_eq!(decoded.entries.len(), 3);
+        let mut wrong_version = encoded.clone();
+        wrong_version[8..12].copy_from_slice(&999u32.to_le_bytes());
+        assert!(super::MainTypeCache::decode(&wrong_version).is_none());
+
+        // Mode 1: script-only batch using the warmed cache.
+        let sblob = super::encode_asset_scripts_batch_with_cache(
+            &mut cache,
+            &[make_asset(g_so, "Assets/Cfg.asset", so_file)],
+        );
         assert_eq!(u32::from_le_bytes(sblob[0..4].try_into().unwrap()), 1);
         assert_eq!(&sblob[4..36], g_so.to_string().as_bytes());
         assert_eq!(sblob[36], 7);

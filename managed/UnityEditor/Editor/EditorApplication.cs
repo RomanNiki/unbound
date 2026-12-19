@@ -282,10 +282,13 @@ namespace UnityEditor
             var calls = delayCall;
             delayCall = null;
             if (calls == null) return;
+            bool tracePerf = Trace.PerfOn;
             foreach (var call in Delegate.EnumerateInvocationList(calls))
             {
+                long start = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 try { call(); }
                 catch (Exception e) { Debug.LogException(e); }
+                if (tracePerf) Trace.Perf("EditorApplication.delayCall " + call.Method.DeclaringType?.FullName + "." + call.Method.Name, start);
             }
         }
 

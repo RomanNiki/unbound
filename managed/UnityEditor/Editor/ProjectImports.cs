@@ -34,7 +34,7 @@ namespace UnityEditor
     internal static class ProjectImports
     {
         /// <summary>The record's format; a record of another format is not used (a first open).</summary>
-        internal const int FormatVersion = 3;
+        internal const int FormatVersion = 4;
         const int LegacyJsonFormatVersion = 1;
         internal const string RecordFile = "ImportRecord.bin";
         internal const string LegacyRecordFile = "ImportRecord.json";
@@ -56,6 +56,9 @@ namespace UnityEditor
             Sha256 = 3,
             Other = 4,
             Blake3 = 5,
+            /// <summary>First-open large asset whose content hash was deferred until its size or
+            /// timestamp changes (warm opens match on size+time; any change computes BLAKE3).</summary>
+            Deferred = 6,
         }
 
         /// <summary>Compact content hash value avoiding per-asset 64-char hex string allocations.</summary>
@@ -71,6 +74,7 @@ namespace UnityEditor
             internal static readonly ContentHash Empty = default;
             internal static readonly ContentHash Folder = new ContentHash(ContentHashKind.Folder);
             internal static readonly ContentHash Unreadable = new ContentHash(ContentHashKind.Unreadable);
+            internal static readonly ContentHash Deferred = new ContentHash(ContentHashKind.Deferred);
 
             ContentHash(ContentHashKind kind)
             {
@@ -236,6 +240,7 @@ namespace UnityEditor
         /// what Unbound wrote and imported): a Refresh imports again what changed on disk since
         /// (null: no project, nothing is compared).</summary>
         static Dictionary<string, Entry> s_Session;
+        internal static bool HasSession => s_Session != null;
         /// <summary>What Unbound wrote since the session view last took it in (a folder with
         /// everything it holds): taken in again without being reported.</summary>
         static readonly HashSet<string> s_Unseen = new HashSet<string>(StringComparer.Ordinal);
@@ -364,6 +369,7 @@ namespace UnityEditor
             var knowns = new List<Entry>(paths.Length);
             foreach (var path in paths)
             {
+                if (!AssetDatabase.Editable(path)) continue;
                 var file = Physical(root, packages, path);
                 if (file == null) continue;
                 s_Session.TryGetValue(path, out var known);
@@ -573,7 +579,7 @@ namespace UnityEditor
                 if (froms != null) froms[i] = from;
                 knownForAsset[i] = before ?? from;
             }
-            var entries = ObserveBatch(assets, knownForAsset);
+            var entries = ObserveBatch(assets, knownForAsset, allowDeferredLarge: old == null);
             now = new List<Entry>(count);
             bool exact = old != null && old.Count == count;
             for (int i = 0; i < count; i++)
@@ -615,11 +621,11 @@ namespace UnityEditor
             return Observe(a, known);
         }
 
-        static Entry[] ObserveBatch(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns)
+        static Entry[] ObserveBatch(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns, bool allowDeferredLarge = false)
         {
             int count = assets.Count;
             if (count == 0) return Array.Empty<Entry>();
-            if (Native.HasCallBinary && TryObserveBatchNative(assets, knowns, out var nativeEntries))
+            if (Native.HasCallBinary && TryObserveBatchNative(assets, knowns, allowDeferredLarge, out var nativeEntries))
                 return nativeEntries;
             var entries = new Entry[count];
             if (count >= 64 && Environment.ProcessorCount > 1)
@@ -649,9 +655,11 @@ namespace UnityEditor
 
         static ReadOnlySpan<byte> MetaSuffixUtf8 => ".meta"u8;
 
-        static bool TryObserveBatchNative(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns, out Entry[] entries)
+        static bool TryObserveBatchNative(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns, bool allowDeferredLarge, out Entry[] entries)
         {
             const int respEntryBytes = 1 + 8 + 8 + 32;
+            const byte FlagHasKnown = 1;
+            const byte FlagAllowDeferredLarge = 2;
             int count = assets.Count;
             int itemCount = count * 2;
             byte[] resp;
@@ -672,10 +680,12 @@ namespace UnityEditor
                 {
                     var file = assets[i].File;
                     var k = knowns[i];
-                    bool hasKnownFile = k != null && (k.Hash.Kind == ContentHashKind.Blake3 || k.Hash.Kind == ContentHashKind.Sha256);
+                    bool hasKnownFile = k != null && (k.Hash.Kind == ContentHashKind.Blake3 || k.Hash.Kind == ContentHashKind.Sha256 || k.Hash.Kind == ContentHashKind.Deferred);
                     bool hasKnownMeta = k != null && (k.MetaHash.Kind == ContentHashKind.Blake3 || k.MetaHash.Kind == ContentHashKind.Sha256);
-                    WriteNativeStatRequest(req, ref pos, file, appendMeta: false, hasKnownFile, k?.Size ?? -1, k?.Time ?? 0);
-                    WriteNativeStatRequest(req, ref pos, file, appendMeta: true, hasKnownMeta, k?.MetaSize ?? -1, k?.MetaTime ?? 0);
+                    byte fileFlags = (byte)((hasKnownFile ? FlagHasKnown : 0) | (allowDeferredLarge ? FlagAllowDeferredLarge : 0));
+                    byte metaFlags = hasKnownMeta ? FlagHasKnown : (byte)0;
+                    WriteNativeStatRequest(req, ref pos, file, appendMeta: false, fileFlags, k?.Size ?? -1, k?.Time ?? 0);
+                    WriteNativeStatRequest(req, ref pos, file, appendMeta: true, metaFlags, k?.MetaSize ?? -1, k?.MetaTime ?? 0);
                 }
                 Native.CallBinary("project-imports-stat", "{}", req, out resp);
             }
@@ -724,7 +734,7 @@ namespace UnityEditor
             return true;
         }
 
-        static void WriteNativeStatRequest(byte[] req, ref int pos, string file, bool appendMeta, bool hasKnown, long knownSize, long knownTime)
+        static void WriteNativeStatRequest(byte[] req, ref int pos, string file, bool appendMeta, byte flags, long knownSize, long knownTime)
         {
             if (string.IsNullOrEmpty(file))
             {
@@ -745,7 +755,7 @@ namespace UnityEditor
                     pos += MetaSuffixUtf8.Length;
                 }
             }
-            req[pos++] = hasKnown ? (byte)1 : (byte)0;
+            req[pos++] = flags;
             BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownSize);
             pos += 8;
             BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownTime);
@@ -772,6 +782,7 @@ namespace UnityEditor
                 2 => knownHash,
                 3 => ContentHash.FromBlake3(rec.Slice(17, 32)),
                 4 => ContentHash.Unreadable,
+                5 => ContentHash.Deferred,
                 _ => ContentHash.Empty,
             };
             // Migrated legacy SHA-256 entry whose mtime/size changed: compare SHA-256 before
@@ -1228,6 +1239,9 @@ namespace UnityEditor
                     return true;
                 case ContentHashKind.Unreadable:
                     hash = ContentHash.Unreadable;
+                    return true;
+                case ContentHashKind.Deferred:
+                    hash = ContentHash.Deferred;
                     return true;
                 case ContentHashKind.Sha256:
                     if (data.Length - pos < 32) return false;
