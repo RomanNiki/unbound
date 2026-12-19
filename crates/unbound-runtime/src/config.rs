@@ -378,6 +378,7 @@ pub(crate) fn assembly_configs<'a>(
     let mut assemblies = Vec::new();
     let mut plugins: BTreeSet<PathBuf> = BTreeSet::new();
     let mut class_cache = ScriptClassCache::load(&project.unbound_dir().join("Imports"));
+    let file_aliases = project.compat_guid_aliases_by_file();
     // A response file's `-r` may name a plugin no assembly references otherwise (one with Auto
     // Reference off): it loads like the others; class library references do not.
     let mut project_plugins: Option<BTreeSet<PathBuf>> =
@@ -402,7 +403,7 @@ pub(crate) fn assembly_configs<'a>(
                     .cloned(),
             );
         }
-        let resolved: Vec<(Json, Option<(String, CachedScriptClass)>)> = script
+        let resolved: Vec<(Vec<Json>, Option<(String, CachedScriptClass)>)> = script
             .sources
             .par_iter()
             .filter_map(|s| {
@@ -439,15 +440,49 @@ pub(crate) fn assembly_configs<'a>(
                     Some((namespace, name)) => (Some(namespace), name),
                     None => (None, stem.clone()),
                 };
-                Some((
-                    json!({ "fileName": stem, "className": class_name, "guid": guid, "namespace": namespace }),
-                    update,
-                ))
+                // Emit `unbound-compat.json` alias GUIDs BEFORE the primary `.meta` GUID so
+                // `GameDomain.IndexSourceScripts` registers both in `s_ScriptsByGuid` while
+                // keeping the canonical `.meta` GUID in `guidByType`.
+                let mut entries = Vec::with_capacity(1);
+                if let Some(db) = db {
+                    for alias in db.alias_guids_for_path(&s.path) {
+                        let alias_str = alias.to_string();
+                        if alias_str != guid {
+                            entries.push(json!({
+                                "fileName": stem,
+                                "className": class_name,
+                                "guid": alias_str,
+                                "namespace": namespace
+                            }));
+                        }
+                    }
+                } else if let Some(aliases) = file_aliases
+                    .get(&s.file)
+                    .or_else(|| file_aliases.get(&unbound_project::landing(&s.file)))
+                {
+                    for alias_str in aliases {
+                        if alias_str != &guid {
+                            entries.push(json!({
+                                "fileName": stem,
+                                "className": class_name,
+                                "guid": alias_str,
+                                "namespace": namespace
+                            }));
+                        }
+                    }
+                }
+                entries.push(json!({
+                    "fileName": stem,
+                    "className": class_name,
+                    "guid": guid,
+                    "namespace": namespace
+                }));
+                Some((entries, update))
             })
             .collect();
         let mut scripts = Vec::with_capacity(resolved.len());
-        for (entry, update) in resolved {
-            scripts.push(entry);
+        for (entries, update) in resolved {
+            scripts.extend(entries);
             if let Some((key, cached)) = update {
                 class_cache.insert(key, cached);
             }
@@ -654,7 +689,7 @@ pub fn prepare_with_scan(
             unbound_compat::InputHandling::InputSystem => 1,
             unbound_compat::InputHandling::Both => 2,
         },
-        "executionOrders": execution_orders(&graph, db),
+        "executionOrders": execution_orders(project, &graph, db),
         "builtins": builtins(project),
         "builtinRemovedPaths": builtin_removed_paths(project),
         "sortingLayers": sorting_layers(project),
@@ -1155,17 +1190,25 @@ fn input_axes(project: &Project) -> Vec<Json> {
     axes
 }
 
-/// `executionOrder` of every script `.meta` (MonoImporter), by script GUID.
+/// `executionOrder` of every script `.meta` (MonoImporter), by script GUID (including
+/// `unbound-compat.json` `guidMap` aliases).
 pub(crate) fn execution_orders(
+    project: &Project,
     graph: &unbound_project::Graph,
     db: Option<&unbound_project::AssetDb>,
 ) -> BTreeMap<String, i64> {
     let mut orders = BTreeMap::new();
+    let file_aliases = db.is_none().then(|| project.compat_guid_aliases_by_file());
     for assembly in &graph.assemblies {
         for source in &assembly.sources {
-            if let Some(asset) = db.and_then(|db| db.by_path(&source.path)) {
+            if let Some(db) = db
+                && let Some(asset) = db.by_path(&source.path)
+            {
                 if asset.execution_order != 0 {
                     orders.insert(asset.guid.to_string(), asset.execution_order);
+                    for alias in db.alias_guids_for_path(&source.path) {
+                        orders.insert(alias.to_string(), asset.execution_order);
+                    }
                 }
                 continue;
             }
@@ -1183,6 +1226,14 @@ pub(crate) fn execution_orders(
                 && let Some(guid) = meta_guid(&source.file)
             {
                 orders.insert(guid, order);
+                if let Some(aliases) = file_aliases.as_ref().and_then(|m| {
+                    m.get(&source.file)
+                        .or_else(|| m.get(&unbound_project::landing(&source.file)))
+                }) {
+                    for alias in aliases {
+                        orders.insert(alias.clone(), order);
+                    }
+                }
             }
         }
     }
@@ -1575,6 +1626,133 @@ mod mobile_hint_tests {
         std::fs::write(imports.join(SCRIPT_CLASS_CACHE_FILE), b"BAD!truncated").unwrap();
         let recovered = ScriptClassCache::load(&imports);
         assert!(recovered.entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assembly_configs_and_execution_orders_emit_compat_guid_aliases_before_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-config-guid-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let pkg_root = dir.join("unbound-store/com.unbound.sample");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(pkg_root.join("Runtime")).unwrap();
+
+        std::fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"com.unbound.sample","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_root.join("Runtime/Unity.Sample.asmdef"),
+            r#"{"name":"Unity.Sample"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_root.join("Runtime/Unity.Sample.asmdef.meta"),
+            "fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nAssemblyDefinitionImporter:\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_root.join("Runtime/Widget.cs"),
+            "namespace SamplePkg { public class Widget {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_root.join("Runtime/Widget.cs.meta"),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nMonoImporter:\n  executionOrder: -75\n",
+        )
+        .unwrap();
+
+        let mut guid_map = BTreeMap::new();
+        guid_map.insert(
+            "11111111111111111111111111111111".to_string(),
+            "Runtime/Widget.cs".to_string(),
+        );
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let install_data = dir.join("UnityEditor/Data");
+        std::fs::create_dir_all(install_data.join("Managed/UnityEngine")).unwrap();
+        let project = Project {
+            root: dir.clone(),
+            assets,
+            packages_root: dir.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: install_data,
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages: vec![unbound_project::Package {
+                name: "com.unbound.sample".into(),
+                version: "2.0.0".into(),
+                source: unbound_project::PackageSource::Unbound,
+                root: pkg_root,
+                testable: false,
+                replaces: Some("com.unity.sample".into()),
+                replaced_requested_version: Some("2.0.0".into()),
+                compat_version: Some("2.0.0".into()),
+                compat: Some(unbound_project::UnboundCompat {
+                    schema_version: 1,
+                    replaces: "com.unity.sample".into(),
+                    compat_version: "2.0.0".into(),
+                    supported_versions: ">=2.0.0 <3.0.0".into(),
+                    virtual_path_alias: true,
+                    asmdef_guid_map: BTreeMap::new(),
+                    guid_map,
+                }),
+            }],
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let db = project.asset_db();
+        let graph = project
+            .script_graph(unbound_compat::CompileMode::Player, "Standalone")
+            .unwrap();
+        let configs = assembly_configs(
+            &project,
+            &graph,
+            [("Unity.Sample", None, None)],
+            Some(&db),
+            Some(&[]),
+        )
+        .unwrap();
+        let scripts = configs[0]["scripts"].as_array().unwrap();
+        let guids: Vec<&str> = scripts
+            .iter()
+            .map(|s| s["guid"].as_str().unwrap())
+            .collect();
+        // Alias GUID must precede primary `.meta` GUID so GameDomain keeps primary in guidByType.
+        assert_eq!(
+            guids,
+            vec![
+                "11111111111111111111111111111111",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ]
+        );
+        assert_eq!(scripts[0]["className"], "Widget");
+        assert_eq!(scripts[0]["namespace"], "SamplePkg");
+
+        let orders = execution_orders(&project, &graph, Some(&db));
+        assert_eq!(
+            orders.get("11111111111111111111111111111111").copied(),
+            Some(-75)
+        );
+        assert_eq!(
+            orders.get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").copied(),
+            Some(-75)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

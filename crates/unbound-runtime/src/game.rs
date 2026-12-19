@@ -502,6 +502,9 @@ fn packages_manifest_stamp(
         project.root.join("Packages/packages-lock.json"),
         project.root.join("ProjectSettings/ProjectVersion.txt"),
         project.root.join("Packages"),
+        project
+            .unbound_dir()
+            .join(unbound_project::packages::PROJECT_PROVIDER_CONFIG),
     ];
     let mut pkg_jsons: Vec<std::path::PathBuf> = project
         .packages
@@ -1255,7 +1258,7 @@ impl Game {
             Some(&db),
             Some(&self.cached_plugins),
         )?;
-        let execution_orders = crate::config::execution_orders(&graph, Some(&db));
+        let execution_orders = crate::config::execution_orders(&self.project, &graph, Some(&db));
         let ms_meta = t0.elapsed().as_secs_f64() * 1000.0;
         let payload = serde_json::json!({
             "compile": request,
