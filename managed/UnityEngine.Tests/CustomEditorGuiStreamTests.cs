@@ -1122,5 +1122,205 @@ namespace UnityEngine.Tests
             var singleChar = AssetDatabase.FindAssets("Dark?????.tss", new[] { "Assets/UI" });
             Assert.Single(singleChar);
         }
+
+        static List<GuiStreamCommand> RecordExplicitRectCollection(
+            int scopeId,
+            bool drawOuterBackground,
+            GameObject[] items,
+            bool spaceBetweenItems = false)
+        {
+            EditorGuiStream.SetCurrentWindowSize(340f, 600f);
+            return EditorGuiStream.Record(scopeId, null, () =>
+            {
+                var listRect = EditorGUILayout.BeginVertical();
+                if (drawOuterBackground)
+                    EditorGUI.DrawRect(listRect, new Color(0.14f, 0.14f, 0.14f, 1f));
+
+                for (int i = 0; i < items.Length; i++)
+                {
+                    if (spaceBetweenItems && i > 0)
+                        EditorGUILayout.Space(2f);
+
+                    var itemRect = EditorGUILayout.BeginVertical();
+                    var rowBg = (i & 1) == 0
+                        ? new Color(0.18f, 0.18f, 0.18f, 1f)
+                        : new Color(0.20f, 0.20f, 0.20f, 1f);
+                    EditorGUI.DrawRect(itemRect, rowBg);
+
+                    // Left drag handle (explicit rect at x+4).
+                    var handleRect = new Rect(itemRect.x + 4f, itemRect.y + 2f, 18f, 18f);
+                    GUI.Label(handleRect, "≡");
+
+                    // Nested item-value container containing only an explicit-rect object field.
+                    EditorGUILayout.BeginVertical();
+                    var reserved = GUILayoutUtility.GetRect(240f, 22f, GUILayout.ExpandWidth(true));
+                    var fieldRect = new Rect(itemRect.x + 30f, reserved.y + 2f, MathF.Max(120f, itemRect.width - 64f), 18f);
+                    using (EditorGuiStream.ExplicitRectScope())
+                    {
+                        EditorGUI.ObjectField(fieldRect, GUIContent.none, items[i], typeof(GameObject), true);
+                    }
+                    EditorGUILayout.EndVertical();
+
+                    // Right remove button (explicit rect near xMax).
+                    var removeRect = new Rect(itemRect.xMax - 24f, itemRect.y + 2f, 20f, 18f);
+                    GUI.Button(removeRect, "X");
+
+                    EditorGUILayout.EndVertical();
+                }
+
+                EditorGUILayout.EndVertical();
+            }, out _);
+        }
+
+        [Fact]
+        public void PopulatedExplicitRectCollectionPromotesIntoUnifiedTransparentCanvasAndAlignsRows()
+        {
+            var go0 = new GameObject("InstallerA");
+            var go1 = new GameObject("InstallerB");
+            try
+            {
+                // Case 1: Outer background + nested explicit-rect-only item rows (zero flow leaves).
+                var cmds = RecordExplicitRectCollection(12360, drawOuterBackground: true, new[] { go0, go1 });
+
+                var canvases = cmds.FindAll(c => c.Kind == "canvas_begin");
+                Assert.Single(canvases);
+                Assert.True(canvases[0].Rect.HasValue);
+                Assert.True(canvases[0].Color.HasValue && canvases[0].Color.Value.a == 0f);
+                // Two ~22px rows must stay compact (~44px), with no ~48-50px extra empty dark strip.
+                Assert.InRange(canvases[0].Rect.Value.height, 40f, 64f);
+                Assert.DoesNotContain(cmds, c => c.Kind == "vertical_begin" || c.Kind == "vertical_end");
+
+                var handles = cmds.FindAll(c => c.Kind == "label" && c.Text == "≡");
+                var fields = cmds.FindAll(c => c.Kind == "object_field");
+                var removes = cmds.FindAll(c => c.Kind == "button" && c.Text == "X");
+                Assert.Equal(2, handles.Count);
+                Assert.Equal(2, fields.Count);
+                Assert.Equal(2, removes.Count);
+
+                for (int i = 0; i < 2; i++)
+                {
+                    Assert.True(handles[i].Rect.HasValue);
+                    Assert.True(fields[i].Rect.HasValue);
+                    Assert.True(removes[i].Rect.HasValue);
+                    var hr = handles[i].Rect.Value;
+                    var fr = fields[i].Rect.Value;
+                    var rr = removes[i].Rect.Value;
+                    // Drag handle, object field, and remove button share the exact same horizontal row.
+                    Assert.True(MathF.Abs(hr.y - fr.y) <= 2f, $"Item {i} handle y={hr.y} vs field y={fr.y}");
+                    Assert.True(MathF.Abs(rr.y - fr.y) <= 2f, $"Item {i} remove y={rr.y} vs field y={fr.y}");
+                    Assert.True(hr.x < fr.x && fr.x < rr.x, $"Item {i} x order broken: handle={hr.x}, field={fr.x}, remove={rr.x}");
+                    Assert.True(rr.x >= 280f, $"Item {i} remove button must sit on the right edge, got x={rr.x}");
+                }
+                Assert.True(fields[1].Rect.Value.y >= fields[0].Rect.Value.y + 18f);
+                // First item starts near the top of the unified canvas (behind the outer background rect_fill, not pushed down by ~48px).
+                Assert.InRange(fields[0].Rect.Value.y, 0f, 8f);
+
+                // Control A: drawOuterBackground = false keeps outer vertical flow and promotes each item row cleanly
+                // (adjacent promoted rows coalesce into one tight transparent canvas inside the outer vertical).
+                var noBgCmds = RecordExplicitRectCollection(12361, drawOuterBackground: false, new[] { go0, go1 });
+                Assert.Single(noBgCmds.FindAll(c => c.Kind == "vertical_begin"));
+                var coalescedCanvases = noBgCmds.FindAll(c => c.Kind == "canvas_begin");
+                Assert.Single(coalescedCanvases);
+                Assert.True(coalescedCanvases[0].Rect.HasValue);
+                Assert.True(coalescedCanvases[0].Color.HasValue && coalescedCanvases[0].Color.Value.a == 0f);
+                Assert.InRange(coalescedCanvases[0].Rect.Value.height, 40f, 64f);
+                var noBgHandles = noBgCmds.FindAll(c => c.Kind == "label" && c.Text == "≡");
+                var noBgFields = noBgCmds.FindAll(c => c.Kind == "object_field");
+                var noBgRemoves = noBgCmds.FindAll(c => c.Kind == "button" && c.Text == "X");
+                Assert.Equal(2, noBgHandles.Count);
+                Assert.Equal(2, noBgFields.Count);
+                Assert.Equal(2, noBgRemoves.Count);
+                for (int i = 0; i < 2; i++)
+                {
+                    var hr = noBgHandles[i].Rect.Value;
+                    var fr = noBgFields[i].Rect.Value;
+                    var rr = noBgRemoves[i].Rect.Value;
+                    Assert.True(MathF.Abs(hr.y - fr.y) <= 2f);
+                    Assert.True(MathF.Abs(rr.y - fr.y) <= 2f);
+                    Assert.True(hr.x < fr.x && fr.x < rr.x);
+                }
+                Assert.True(noBgFields[1].Rect.Value.y >= noBgFields[0].Rect.Value.y + 18f);
+
+                // Control B: drawOuterBackground = false with a flow space between rows promotes each item row into its own transparent canvas.
+                var spacedCmds = RecordExplicitRectCollection(12365, drawOuterBackground: false, new[] { go0, go1 }, spaceBetweenItems: true);
+                Assert.Single(spacedCmds.FindAll(c => c.Kind == "vertical_begin"));
+                var rowCanvases = spacedCmds.FindAll(c => c.Kind == "canvas_begin");
+                Assert.Equal(2, rowCanvases.Count);
+                foreach (var rc in rowCanvases)
+                {
+                    Assert.True(rc.Rect.HasValue);
+                    Assert.True(rc.Color.HasValue && rc.Color.Value.a == 0f);
+                    Assert.InRange(rc.Rect.Value.height, 18f, 32f);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(go0);
+                Object.DestroyImmediate(go1);
+            }
+        }
+
+        [Fact]
+        public void StandalonePositionedContainerAndDisallowedNestedContainersAreNotPromoted()
+        {
+            EditorGuiStream.SetCurrentWindowSize(340f, 600f);
+
+            // Negative control 1: standalone positioned BeginVertical { DrawRect(...); } stays unpromoted (Color == null).
+            var standaloneCmds = EditorGuiStream.Record(12362, null, () =>
+            {
+                var boxRect = EditorGUILayout.BeginVertical();
+                var r = GUILayoutUtility.GetRect(120f, 40f, GUILayout.Width(120f), GUILayout.Height(40f));
+                EditorGUI.DrawRect(r, new Color(0.2f, 0.3f, 0.4f, 1f));
+                // Also an empty nested container with zero drawables must not trigger promotion.
+                EditorGUILayout.BeginVertical();
+                EditorGUILayout.EndVertical();
+                EditorGUILayout.EndVertical();
+                _ = boxRect;
+            }, out _);
+
+            Assert.Contains(standaloneCmds, c => c.Kind == "vertical_begin");
+            var standaloneCanvases = standaloneCmds.FindAll(c => c.Kind == "canvas_begin");
+            Assert.Single(standaloneCanvases);
+            Assert.Null(standaloneCanvases[0].Color);
+
+            // Negative control 2: container with nested scroll_begin is NOT promoted.
+            Vector2 scrollPos = Vector2.zero;
+            var scrollCmds = EditorGuiStream.Record(12363, null, () =>
+            {
+                var outer = EditorGUILayout.BeginVertical();
+                EditorGUI.DrawRect(outer, new Color(0.15f, 0.15f, 0.15f, 1f));
+                scrollPos = EditorGUILayout.BeginScrollView(scrollPos);
+                using (EditorGuiStream.ExplicitRectScope())
+                {
+                    var r = GUILayoutUtility.GetRect(100f, 20f);
+                    GUI.Label(r, "Scrolled");
+                }
+                EditorGUILayout.EndScrollView();
+                EditorGUILayout.EndVertical();
+            }, out _);
+
+            Assert.Contains(scrollCmds, c => c.Kind == "scroll_begin");
+            Assert.Contains(scrollCmds, c => c.Kind == "vertical_begin");
+            Assert.DoesNotContain(scrollCmds, c => c.Kind == "canvas_begin" && c.Color.HasValue && c.Color.Value.a == 0f);
+
+            // Negative control 3: container with nested multi-line foldout_begin (FoldoutHeaderGroup) is NOT promoted.
+            var multiFoldoutCmds = EditorGuiStream.Record(12364, null, () =>
+            {
+                var outer = EditorGUILayout.BeginVertical();
+                EditorGUI.DrawRect(outer, new Color(0.15f, 0.15f, 0.15f, 1f));
+                EditorGUILayout.BeginFoldoutHeaderGroup(true, "MultiLineGroup");
+                using (EditorGuiStream.ExplicitRectScope())
+                {
+                    var r = GUILayoutUtility.GetRect(100f, 20f);
+                    GUI.Label(r, "ChildInsideFoldout");
+                }
+                EditorGUILayout.EndFoldoutHeaderGroup();
+                EditorGUILayout.EndVertical();
+            }, out _);
+
+            Assert.Contains(multiFoldoutCmds, c => c.Kind == "foldout_begin" && c.Label == "MultiLineGroup");
+            Assert.Contains(multiFoldoutCmds, c => c.Kind == "vertical_begin");
+            Assert.DoesNotContain(multiFoldoutCmds, c => c.Kind == "canvas_begin" && c.Color.HasValue && c.Color.Value.a == 0f);
+        }
     }
 }

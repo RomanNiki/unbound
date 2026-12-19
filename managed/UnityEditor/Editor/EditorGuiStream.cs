@@ -1347,6 +1347,7 @@ namespace Unbound.Editor
 
             bool hasDirectPositionedOverlap = false;
             bool hasFlowLeaf = false;
+            bool hasNestedContainerWithDrawables = false;
             int nestedContainerDepth = 0;
 
             for (int k = openIdx + 1; k < closeIdx; k++)
@@ -1383,6 +1384,8 @@ namespace Unbound.Editor
                     if (!IsValidLayoutRect(c.LayoutRect))
                         return false;
                     hasFlowLeaf = true;
+                    if (nestedContainerDepth > 0)
+                        hasNestedContainerWithDrawables = true;
                     k++;
                     continue;
                 }
@@ -1391,15 +1394,19 @@ namespace Unbound.Editor
                 {
                     if (nestedContainerDepth == 0 && RectsOverlapOrTouch(containerRect, c.Rect.Value))
                         hasDirectPositionedOverlap = true;
+                    else if (nestedContainerDepth > 0)
+                        hasNestedContainerWithDrawables = true;
                     continue;
                 }
 
                 if (!IsCanvasRenderableLeaf(kind) || !IsValidLayoutRect(c.LayoutRect))
                     return false;
                 hasFlowLeaf = true;
+                if (nestedContainerDepth > 0)
+                    hasNestedContainerWithDrawables = true;
             }
 
-            if (!hasDirectPositionedOverlap || !hasFlowLeaf)
+            if (!hasDirectPositionedOverlap || (!hasFlowLeaf && !hasNestedContainerWithDrawables))
                 return false;
 
             if (raw[openIdx].Kind == "box_begin")
@@ -1470,8 +1477,9 @@ namespace Unbound.Editor
         }
 
         /// <summary>Promotes IMGUI layout containers that mix flow controls (labels, foldouts,
-        /// fields) with overlapping explicit-rect draws (buttons, icons, borders, backgrounds)
-        /// into a single unified coordinate space using the real Layout-pass rects.</summary>
+        /// fields) or nested promotable containers with overlapping explicit-rect draws (buttons,
+        /// icons, borders, backgrounds) into a single unified coordinate space using the real
+        /// Layout-pass rects.</summary>
         static List<GuiStreamCommand> PromoteMixedLayoutContainers(List<GuiStreamCommand> raw)
         {
             if (raw == null || raw.Count == 0) return raw;
