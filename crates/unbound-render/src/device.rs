@@ -148,20 +148,14 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         );
     }
 
-    let mut features = adapter.features();
-    if adapter_info.device_type == wgpu::DeviceType::DiscreteGpu {
-        // Avoid allocating GPU-visible primary buffers across PCIe on discrete GPUs.
-        features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-    }
+    let features = safe_desktop_features(adapter.features(), adapter_info.device_type);
     let limits = adapter.limits();
 
-    // SAFETY: Experimental features are only requested when the adapter itself advertised them.
-    let experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
     let (device, queue) = match block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: None,
         required_features: features,
         required_limits: limits,
-        experimental_features,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
         // GPU memory in blocks sized to what is used, not the large blocks of the default
         // (`Performance`): avoids holding hundreds of megabytes of unused allocator block space.
         memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -194,6 +188,23 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         instance,
         pipeline_cache,
     })
+}
+
+/// Desktop GPU features to request from `advertised`: preserves every standard and native
+/// non-experimental feature while stripping `all_experimental_mask()` (ray tracing, mesh shaders,
+/// cooperative matrices), which Unbound does not use and which cause Vulkan drivers to load large
+/// optional runtimes (`libnvidia-rtcore`, `libcuda`) and allocate additional host memory. Also
+/// strips `MAPPABLE_PRIMARY_BUFFERS` on discrete GPUs to avoid PCIe host-visible primary buffers.
+pub fn safe_desktop_features(
+    advertised: wgpu::Features,
+    device_type: wgpu::DeviceType,
+) -> wgpu::Features {
+    let mut features = advertised.difference(wgpu::Features::all_experimental_mask());
+    if device_type == wgpu::DeviceType::DiscreteGpu {
+        // Avoid allocating GPU-visible primary buffers across PCIe on discrete GPUs.
+        features.remove(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+    }
+    features
 }
 
 /// Optional GPU features safe to request on mobile adapters (Android Vulkan/GLES and iOS Metal)
@@ -790,5 +801,40 @@ mod tests {
             safe_mobile_features(wgpu::Features::empty()),
             wgpu::Features::empty()
         );
+    }
+
+    #[test]
+    fn safe_desktop_features_excludes_experimental_and_discrete_mappable_primary() {
+        let advertised = wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::POLYGON_MODE_LINE
+            | wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::PASSTHROUGH_SHADERS
+            | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
+            | wgpu::Features::EXPERIMENTAL_MESH_SHADER
+            | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+
+        let discrete = safe_desktop_features(advertised, wgpu::DeviceType::DiscreteGpu);
+        assert!(discrete.contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        assert!(discrete.contains(wgpu::Features::FLOAT32_FILTERABLE));
+        assert!(discrete.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8));
+        assert!(discrete.contains(wgpu::Features::POLYGON_MODE_LINE));
+        assert!(discrete.contains(wgpu::Features::PIPELINE_CACHE));
+        assert!(discrete.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(discrete.contains(wgpu::Features::PASSTHROUGH_SHADERS));
+        assert!(!discrete.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
+        assert!(
+            !discrete.intersects(wgpu::Features::all_experimental_mask()),
+            "desktop device must not enable experimental features"
+        );
+
+        // Control: integrated GPUs keep MAPPABLE_PRIMARY_BUFFERS while still stripping experimental.
+        let integrated = safe_desktop_features(advertised, wgpu::DeviceType::IntegratedGpu);
+        assert!(integrated.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
+        assert!(!integrated.intersects(wgpu::Features::all_experimental_mask()));
     }
 }
