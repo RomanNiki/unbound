@@ -29,7 +29,8 @@ use crate::desktop_pe::{
     PePatchOptions, PeSubsystem, PeVersionInfo, build_ico_from_path, patch_pe_resources,
 };
 use crate::desktop_templates::{
-    PLAYBACK_ENGINES_ENV, PlaybackPlatform, TemplateResolveOptions, resolve_playback_engine,
+    PLAYBACK_ENGINES_ENV, PlaybackPlatform, TemplateResolveOptions, TemplateSource,
+    resolve_playback_engine,
 };
 use crate::shader_precompile::{PrecompileTarget, precompile_project_shaders};
 use crate::targets::current_host_os;
@@ -1033,8 +1034,14 @@ pub(crate) fn build_desktop_with_runtime(
     fs::write(paths.data_dir.join("boot.ubc"), boot_cfg.encode_ubc1())?;
 
     // 6. Stage slim native `unbound-player` binary directly as `<ProductName>[.exe]` (stripping
-    //    debug info in host release builds), slim `managed-player/`, and target CoreCLR `dotnet/`.
-    stage_player_binary(&paths, args.target, &playback.player_binary, is_dev)?;
+    //    debug info only for local host release builds), slim `managed-player/`, and target CoreCLR `dotnet/`.
+    stage_player_binary(
+        &paths,
+        args.target,
+        &playback.player_binary,
+        is_dev,
+        playback.from_template,
+    )?;
     stage_managed_player(&paths, args.target, &playback.managed_dir, is_dev)?;
     stage_bundled_dotnet(&playback.dotnet_dir, args.target, &paths.dotnet_dir)?;
 
@@ -1096,6 +1103,14 @@ pub(crate) fn build_desktop_with_runtime(
         paths.data_dir.join("manifest.json"),
         serde_json::to_string_pretty(&manifest)?,
     )?;
+
+    // Ad-hoc sign the completed macOS `.app` bundle on macOS hosts after all bundle files
+    // (`Contents/MacOS/<Executable>`, `Info.plist`, `PkgInfo`, and `Contents/Resources/**`)
+    // have been written so `codesign --verify --deep --strict` passes without re-signing
+    // nested already-signed `.NET` dylibs.
+    if args.target == DesktopTarget::Macos {
+        sign_macos_app_bundle(&paths.bundle_root)?;
+    }
 
     if callbacks_state.has_postprocess() {
         let rt = managed_runtime.get_or_init()?;
@@ -3151,6 +3166,7 @@ struct DesktopPlaybackPayload {
     player_binary: PathBuf,
     managed_dir: PathBuf,
     dotnet_dir: PathBuf,
+    from_template: bool,
 }
 
 fn validate_managed_payload_ready(managed_dir: &Path, target: DesktopTarget) -> Result<()> {
@@ -3214,6 +3230,7 @@ fn resolve_desktop_playback_payload(
             player_binary,
             managed_dir,
             dotnet_dir,
+            from_template: false,
         });
     }
 
@@ -3239,6 +3256,7 @@ fn resolve_desktop_playback_payload(
         player_binary: template.player_binary,
         managed_dir: template.managed_dir,
         dotnet_dir,
+        from_template: template.source != TemplateSource::DevTargetDir,
     })
 }
 
@@ -3294,11 +3312,26 @@ fn locate_local_player_binary() -> Result<PathBuf> {
         })
 }
 
+/// Returns `true` when the staged player executable should be stripped on this host.
+///
+/// Only local host release builds built outside a pre-packaged PlaybackEngine template are
+/// stripped: cross-OS binaries cannot be passed to the host `strip` tool, development builds
+/// retain debug data, and pre-packaged templates are already stripped by `tools/release/package.py`
+/// (re-stripping a macOS template binary would invalidate its ad-hoc Mach-O code signature).
+fn should_strip_staged_binary(
+    target: DesktopTarget,
+    development: bool,
+    from_template: bool,
+) -> bool {
+    !development && !from_template && target.is_current_host()
+}
+
 fn stage_player_binary(
     paths: &DesktopOutputPaths,
     target: DesktopTarget,
     player_src: &Path,
     development: bool,
+    from_template: bool,
 ) -> Result<()> {
     let player_src = fs::canonicalize(player_src).unwrap_or_else(|_| player_src.to_path_buf());
     if let Some(parent) = paths.executable_path.parent() {
@@ -3315,18 +3348,76 @@ fn stage_player_binary(
         set_executable(&paths.executable_path)?;
     }
 
-    // Only strip when targeting the current host OS so cross-OS PE / Mach-O / ELF binaries are
-    // never passed to an incompatible host `strip` tool.
-    if !development && target.is_current_host() {
-        strip_staged_binary(&paths.executable_path);
+    if should_strip_staged_binary(target, development, from_template) {
+        strip_staged_binary(&paths.executable_path)?;
     }
     Ok(())
 }
 
-fn strip_staged_binary(path: &Path) {
+#[cfg(target_os = "macos")]
+fn ad_hoc_codesign_macos(path: &Path, label: &str) -> Result<()> {
+    let output = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(path)
+        .output()
+        .with_context(|| format!("invoking `codesign` for {label} at {}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        bail!(
+            "`codesign --force --sign -` failed for {label} at {} (status: {}){}",
+            path.display(),
+            output.status,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Ad-hoc signs a staged macOS `.app` bundle on macOS hosts so `Contents/MacOS/<Executable>`,
+/// `Info.plist`, and `Contents/Resources/**` are sealed into `Contents/_CodeSignature/CodeResources`
+/// without touching nested already-signed `.NET` dylibs.
+fn sign_macos_app_bundle(bundle_root: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("strip").arg("-x").arg(path).status();
+        ad_hoc_codesign_macos(bundle_root, "macOS .app bundle")?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle_root;
+    }
+    Ok(())
+}
+
+fn strip_staged_binary(path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match Command::new("strip").arg("-x").arg(path).status() {
+            Ok(status) if status.success() => {
+                ad_hoc_codesign_macos(path, "stripped player executable")?;
+            }
+            Ok(status) => {
+                tracing::warn!(
+                    "strip -x failed for {} (status: {status}); leaving executable unstripped",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "failed to invoke `strip -x` for {}: {err}; leaving executable unstripped",
+                    path.display()
+                );
+            }
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -3343,6 +3434,7 @@ fn strip_staged_binary(path: &Path) {
     {
         let _ = path;
     }
+    Ok(())
 }
 
 fn is_physx_native_library(file_name: &str) -> bool {
@@ -4565,10 +4657,22 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         let out_dir = base.join("Out");
 
         write_cross_os_project_fixture(&proj_dir, "Cross Mac App", "Unbound Studio", "3.1.0", true);
+        let macos_player_bytes: Vec<u8> = {
+            #[cfg(target_os = "macos")]
+            {
+                // On macOS hosts `build_desktop` ad-hoc signs the resulting `.app` bundle via
+                // `codesign`, which requires a valid Mach-O executable.
+                fs::read(std::env::current_exe().unwrap()).unwrap()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                b"\xCF\xFA\xED\xFEMACH_O_ARM64_PLAYER".to_vec()
+            }
+        };
         write_synthetic_playback_engine(
             &tpl_dir,
             PlaybackPlatform::MacosArm64,
-            b"\xCF\xFA\xED\xFEMACH_O_ARM64_PLAYER",
+            &macos_player_bytes,
         );
 
         let report = build_desktop(&DesktopBuildArgs {
@@ -4612,6 +4716,29 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&macos_exec).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "macOS executable must have 0o755 permissions");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            fs::read(&macos_exec).unwrap(),
+            macos_player_bytes,
+            "cross-OS macOS template binary bytes must be preserved verbatim"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                contents.join("_CodeSignature/CodeResources").is_file(),
+                "macOS host build must ad-hoc sign the .app bundle"
+            );
+            let verify = Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&report.artifact_path)
+                .output()
+                .unwrap();
+            assert!(
+                verify.status.success(),
+                "codesign --verify --deep --strict failed: {}",
+                String::from_utf8_lossy(&verify.stderr)
+            );
         }
 
         // Pure-Rust .icns generated cleanly without iconutil.
@@ -5023,5 +5150,90 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_strip_staged_binary_only_runs_for_local_host_release_builds() {
+        let all_targets = [
+            DesktopTarget::Macos,
+            DesktopTarget::Linux,
+            DesktopTarget::Windows,
+        ];
+        let host_target = all_targets
+            .into_iter()
+            .find(|t| t.is_current_host())
+            .expect("current host OS must map to a supported DesktopTarget");
+
+        // Local host release build: strip runs.
+        assert!(should_strip_staged_binary(host_target, false, false));
+
+        // Development builds never strip.
+        assert!(!should_strip_staged_binary(host_target, true, false));
+        assert!(!should_strip_staged_binary(host_target, true, true));
+
+        // Pre-packaged PlaybackEngine templates never re-strip (preserves macOS ad-hoc signature).
+        assert!(!should_strip_staged_binary(host_target, false, true));
+
+        // Cross-OS targets never run host `strip`.
+        for other in all_targets.into_iter().filter(|t| *t != host_target) {
+            assert!(!should_strip_staged_binary(other, false, false));
+            assert!(!should_strip_staged_binary(other, false, true));
+            assert!(!should_strip_staged_binary(other, true, false));
+            assert!(!should_strip_staged_binary(other, true, true));
+        }
+    }
+
+    #[test]
+    fn stage_player_binary_preserves_template_bytes_verbatim_in_release_builds() {
+        let host_target = [
+            DesktopTarget::Macos,
+            DesktopTarget::Linux,
+            DesktopTarget::Windows,
+        ]
+        .into_iter()
+        .find(|t| t.is_current_host())
+        .expect("current host OS must map to a supported DesktopTarget");
+
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds07-stage-player-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let current_exe = std::env::current_exe().unwrap();
+        let src_bytes = fs::read(&current_exe).unwrap();
+
+        // 1. Pre-packaged PlaybackEngine template: release staging must preserve bytes verbatim
+        //    without running `strip`.
+        let tpl_out = base.join("from-template");
+        let tpl_paths = resolve_desktop_output_paths(host_target, &tpl_out, "TemplateApp").unwrap();
+        stage_player_binary(&tpl_paths, host_target, &current_exe, false, true).unwrap();
+        assert_eq!(
+            fs::read(&tpl_paths.executable_path).unwrap(),
+            src_bytes,
+            "staging a pre-packaged PlaybackEngine template binary must not modify its bytes"
+        );
+
+        // 2. Local host release build control (`from_template = false`): stripping runs and on
+        //    macOS the stripped executable is immediately ad-hoc re-signed.
+        let local_out = base.join("from-local");
+        let local_paths =
+            resolve_desktop_output_paths(host_target, &local_out, "LocalApp").unwrap();
+        stage_player_binary(&local_paths, host_target, &current_exe, false, false).unwrap();
+        assert!(local_paths.executable_path.is_file());
+        #[cfg(target_os = "macos")]
+        {
+            let verify = Command::new("codesign")
+                .args(["--verify", "--strict"])
+                .arg(&local_paths.executable_path)
+                .output()
+                .unwrap();
+            assert!(
+                verify.status.success(),
+                "locally stripped macOS player binary must retain a valid ad-hoc signature: {}",
+                String::from_utf8_lossy(&verify.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -333,6 +333,85 @@ class PackageHelperTests(unittest.TestCase):
                     names,
                 )
 
+    def test_strip_binary_for_host_macos_strips_resigns_and_verifies_in_order(self):
+        binary = Path('/tmp/fake/unbound-player')
+
+        # 1. Darwin + macos-arm64: strips debug info, immediately ad-hoc re-signs, and verifies.
+        calls = []
+
+        def record_run(cmd, **kwargs):
+            calls.append((cmd, kwargs.get('check')))
+            return mock.Mock(returncode=0, stdout='')
+
+        with mock.patch.object(package.host, 'system', return_value='Darwin'), \
+                mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+            package._strip_binary_for_host(binary, 'macos-arm64')
+
+        self.assertEqual(
+            calls,
+            [
+                (['strip', '-S', binary], True),
+                (['codesign', '--force', '--sign', '-', binary], True),
+                (['codesign', '--verify', '--strict', binary], True),
+            ],
+        )
+
+        # 2. Control: non-Darwin host or cross-OS platform does not invoke macOS strip/codesign.
+        calls.clear()
+        with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+            package._strip_binary_for_host(binary, 'macos-arm64')
+        self.assertEqual(calls, [])
+
+        calls.clear()
+        with mock.patch.object(package.host, 'system', return_value='Darwin'), \
+                mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+            package._strip_binary_for_host(binary, 'windows-x86_64')
+        self.assertEqual(calls, [])
+
+    def test_playback_engine_macos_on_darwin_strips_and_codesigns_player_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = _make_fake_target(root, 'macos-arm64')
+            dotnet = _make_fake_dotnet(root, 'macos-arm64', '10.0.12')
+            out = root / 'dist'
+            recorded = []
+
+            def fake_run(cmd, **_kwargs):
+                recorded.append([str(c) for c in cmd])
+                if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                    Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.host, 'system', return_value='Darwin'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=fake_run), \
+                    mock.patch.object(package, 'verify_macos_dylib_install_names', return_value=[]):
+                archive = package.package_playback_engine(
+                    platform_name='macos-arm64',
+                    out=out,
+                    target=target,
+                    version='6.0.5',
+                    dotnet_root_override=dotnet,
+                )
+
+            self.assertEqual(archive.name, 'unbound-player-macos-arm64.tar.gz')
+            strip_idx = next(
+                i for i, cmd in enumerate(recorded)
+                if cmd[:2] == ['strip', '-S'] and cmd[2].endswith('bin/unbound-player')
+            )
+            sign_idx = next(
+                i for i, cmd in enumerate(recorded)
+                if cmd[:4] == ['codesign', '--force', '--sign', '-']
+                and cmd[4].endswith('bin/unbound-player')
+            )
+            verify_idx = next(
+                i for i, cmd in enumerate(recorded)
+                if cmd[:3] == ['codesign', '--verify', '--strict']
+                and cmd[3].endswith('bin/unbound-player')
+            )
+            self.assertEqual(sign_idx, strip_idx + 1)
+            self.assertEqual(verify_idx, sign_idx + 1)
+
 
 if __name__ == '__main__':
     unittest.main()

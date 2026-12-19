@@ -336,6 +336,7 @@ def _strip_binary_for_host(packed_binary, platform_name):
     if host.system() == 'Darwin' and platform_name.startswith('macos-'):
         subprocess.run(['strip', '-S', packed_binary], check=True)
         subprocess.run(['codesign', '--force', '--sign', '-', packed_binary], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', packed_binary], check=True)
     elif host.system() == 'Linux' and platform_name.startswith('linux-'):
         subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
 
