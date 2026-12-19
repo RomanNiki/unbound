@@ -2944,3 +2944,274 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn detached_mid_frame_mesh_reupload_and_builtin_material_cache_render_both_draws_in_one_submit() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir =
+        std::env::temp_dir().join(format!("unbound-detached-mesh-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+    std::fs::write(
+        tmp_dir.join("VCol.shader"),
+        r#"
+Shader "Tests/DetachedVCol" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.color = v.color; return o; }
+        float4 frag(v2f i) : SV_Target { return i.color; }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    let rt_h = 9101u64;
+    let mesh_h = 9102u64;
+    let mat_h = 9103u64;
+    let make_rect = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| {
+        use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+        let c = Vector4 {
+            x: color[0],
+            y: color[1],
+            z: color[2],
+            w: color[3],
+        };
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: x0,
+                    y: y0,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x1,
+                    y: y0,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x1,
+                    y: y1,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x0,
+                    y: y1,
+                    z: 0.5,
+                },
+            ],
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![c, c, c, c],
+            uv: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                base_vertex: 0,
+                topology: 0,
+            }],
+        }
+    };
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 16,
+            height: 16,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/DetachedVCol".into(),
+            ..Default::default()
+        },
+    ));
+    // Left half red.
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        make_rect(-1.0, -1.0, 0.0, 1.0, [1.0, 0.0, 0.0, 1.0]),
+    ));
+    renderer.flush_deferred();
+
+    let draw_cmd = Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: 0,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    });
+
+    let submits_before = renderer.submit_count();
+    // Explicitly test with SrpBatching(false) (Built-in RP default).
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SrpBatching(false),
+            Command::SetTarget {
+                color: rt_h,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            draw_cmd.clone(),
+        ]
+        .into(),
+    );
+    assert_eq!(renderer.submit_count(), submits_before);
+    // Built-in RP draw (SrpBatching(false)) must populate per-material srp_cache.
+    assert!(
+        renderer
+            .resources
+            .materials
+            .get(&mat_h)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .is_some(),
+        "Built-in RP draw with SrpBatching(false) must populate per-material cache"
+    );
+
+    // Mid-frame UploadMesh re-upload to bottom-right green: ZERO mid-frame flush.
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        make_rect(0.0, -1.0, 1.0, 0.0, [0.0, 1.0, 0.0, 1.0]),
+    ));
+    assert_eq!(renderer.submit_count(), submits_before);
+    renderer.execute(vec![draw_cmd.clone()].into());
+    assert_eq!(renderer.submit_count(), submits_before);
+
+    // Mid-frame UploadMeshDeformed moves the same green vertex colors to top-right: ZERO flush.
+    use crate::protocol::Vector3;
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_h,
+        positions: vec![
+            Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.5,
+            },
+        ],
+        normals: vec![],
+        tangents: vec![],
+    });
+    assert_eq!(renderer.submit_count(), submits_before);
+    renderer.execute(vec![draw_cmd, Command::EndFrame].into());
+    assert_eq!(
+        renderer.submit_count(),
+        submits_before + 1,
+        "all 3 draws across UploadMesh + UploadMeshDeformed must coalesce into 1 submission"
+    );
+    assert!(
+        !renderer.resources.mesh_buffer_pool.is_empty(),
+        "retired mesh buffers must recycle into mesh_buffer_pool after submit"
+    );
+
+    let left_px = renderer.read_pixels(rt_h, [3, 8, 1, 1], false).unwrap();
+    let bot_right_px = renderer.read_pixels(rt_h, [12, 3, 1, 1], false).unwrap();
+    let top_right_px = renderer.read_pixels(rt_h, [12, 12, 1, 1], false).unwrap();
+    assert_eq!(
+        left_px,
+        vec![255, 0, 0, 255],
+        "first draw must keep original red geometry"
+    );
+    assert_eq!(
+        bot_right_px,
+        vec![0, 255, 0, 255],
+        "second draw must render detached green geometry"
+    );
+    assert_eq!(
+        top_right_px,
+        vec![0, 255, 0, 255],
+        "deformed draw must preserve static green vertex colors"
+    );
+}

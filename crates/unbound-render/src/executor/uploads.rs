@@ -29,6 +29,26 @@ pub(super) const MAX_POOLED_PASSES_CAP: usize = 512;
 pub(super) const TRANSIENT_GPU_CACHE_IDLE_FRAMES: u64 = 60;
 /// Idle frames before unused GrabPass/framebuffer-fetch textures are released from VRAM.
 pub(super) const GRAB_TEXTURE_IDLE_FRAMES: u64 = 120;
+/// Maximum detached dynamic mesh buffers retained in the cross-frame reuse pool.
+const MAX_POOLED_MESH_BUFFERS: usize = 32;
+/// Maximum total VRAM bytes held in the detached dynamic mesh buffer pool.
+const MAX_POOLED_MESH_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
+const MESH_VERTEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX
+    .union(wgpu::BufferUsages::STORAGE)
+    .union(wgpu::BufferUsages::COPY_SRC);
+const MESH_EXTRA_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::STORAGE);
+const MESH_INDEX_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::STORAGE);
+
+/// GPU-to-GPU static vertex section copy scheduled when detaching a deformed mesh mid-frame.
+pub(super) struct MeshSectionCopy {
+    pub(super) source: wgpu::Buffer,
+    pub(super) destination: wgpu::Buffer,
+    pub(super) offset: u64,
+    pub(super) size: u64,
+}
 
 /// A range of bytes uploaded once per submission via [`staging::StagingRing`] and copied
 /// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
@@ -356,6 +376,8 @@ impl UnityRenderer {
                 mesh_buffers: HashMap::default(),
                 mesh_buffer_meshes: Default::default(),
                 mesh_build_scratch: Vec::new(),
+                mesh_buffer_pool: Vec::new(),
+                mesh_buffer_pool_bytes: 0,
                 zero_extra: None,
                 textures: HashMap::default(),
                 full_resolution: HashMap::default(),
@@ -454,6 +476,8 @@ impl UnityRenderer {
                 pre_stage_copies: Vec::new(),
                 pre_stage_direct_chunks: Vec::new(),
                 pre_stage_direct_copies: Vec::new(),
+                pre_stage_mesh_copies: Vec::new(),
+                retired_mesh_buffers: Vec::new(),
                 pre_stage_direct_targets: Default::default(),
                 pre_stage_direct_bytes: 0,
                 pre_stage_buffer_handles: Default::default(),
@@ -811,6 +835,7 @@ impl UnityRenderer {
         !self.batch.deferred_passes.is_empty()
             || !self.batch.pre_stage_copies.is_empty()
             || !self.batch.pre_stage_direct_copies.is_empty()
+            || !self.batch.pre_stage_mesh_copies.is_empty()
     }
 
     pub(super) fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
@@ -837,6 +862,8 @@ impl UnityRenderer {
             self.batch.staging_ring.return_mapped_unused(dc.chunk);
         }
         self.batch.pre_stage_direct_copies.clear();
+        self.batch.pre_stage_mesh_copies.clear();
+        self.recycle_retired_mesh_buffers();
         self.batch.pre_stage_direct_targets.clear();
         self.batch.pre_stage_direct_bytes = 0;
         self.batch.pre_stage_buffer_handles.clear();
@@ -948,11 +975,75 @@ impl UnityRenderer {
         }
     }
 
+    fn take_pooled_mesh_buffer(
+        &mut self,
+        usage: wgpu::BufferUsages,
+        min_size: u64,
+    ) -> Option<wgpu::Buffer> {
+        let max_acceptable = min_size.max(4096).saturating_mul(4);
+        let mut best_idx: Option<usize> = None;
+        let mut best_size = u64::MAX;
+        for (idx, (u, buf)) in self.resources.mesh_buffer_pool.iter().enumerate() {
+            let sz = buf.size();
+            if *u == usage && sz >= min_size && sz <= max_acceptable && sz < best_size {
+                best_idx = Some(idx);
+                best_size = sz;
+            }
+        }
+        best_idx.map(|idx| {
+            let (_, buf) = self.resources.mesh_buffer_pool.swap_remove(idx);
+            self.resources.mesh_buffer_pool_bytes = self
+                .resources
+                .mesh_buffer_pool_bytes
+                .saturating_sub(buf.size());
+            buf
+        })
+    }
+
+    fn retire_mesh_buffer(&mut self, usage: wgpu::BufferUsages, buffer: wgpu::Buffer) {
+        self.batch.retired_mesh_buffers.push((usage, buffer));
+    }
+
+    fn recycle_retired_mesh_buffers(&mut self) {
+        for (usage, buf) in self.batch.retired_mesh_buffers.drain(..) {
+            let sz = buf.size();
+            if sz > MAX_COALESCED_UPLOAD_BYTES as u64 {
+                continue;
+            }
+            while !self.resources.mesh_buffer_pool.is_empty()
+                && (self.resources.mesh_buffer_pool.len() >= MAX_POOLED_MESH_BUFFERS
+                    || self.resources.mesh_buffer_pool_bytes.saturating_add(sz)
+                        > MAX_POOLED_MESH_BUFFER_BYTES)
+            {
+                let (_, evicted) = self.resources.mesh_buffer_pool.remove(0);
+                self.resources.mesh_buffer_pool_bytes = self
+                    .resources
+                    .mesh_buffer_pool_bytes
+                    .saturating_sub(evicted.size());
+            }
+            if self.resources.mesh_buffer_pool_bytes.saturating_add(sz)
+                <= MAX_POOLED_MESH_BUFFER_BYTES
+            {
+                self.resources.mesh_buffer_pool_bytes =
+                    self.resources.mesh_buffer_pool_bytes.saturating_add(sz);
+                self.resources.mesh_buffer_pool.push((usage, buf));
+            }
+        }
+    }
+
+    #[inline]
+    fn mesh_requires_flush(&self, handle: u64) -> bool {
+        self.batch.pending_mesh_handles.contains(&handle)
+            && (self.mesh_has_gpu_indices(handle)
+                || self.resources.mesh_buffer_meshes.contains(&handle))
+    }
+
     /// Drains all buffered GLES uploads inside the caller's already-pinned EGL context.
     pub(super) fn drain_pending_gles_uploads_in_pin(&mut self) {
         if self.batch.pending_gles_uploads.is_empty() {
             return;
         }
+        let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
         let mut queued = std::mem::take(&mut self.batch.pending_gles_uploads);
         self.batch.pending_gles_upload_bytes = 0;
         for upload in queued.drain(..) {
@@ -963,6 +1054,11 @@ impl UnityRenderer {
                 queued.shrink_to(Self::MAX_PENDING_GLES_UPLOADS);
             }
             self.batch.pending_gles_uploads = queued;
+        }
+        if let Some(t0) = perf_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            self.frame.perf.upload_us += us;
+            self.frame.perf.gles_drain_us += us;
         }
     }
 
@@ -999,12 +1095,10 @@ impl UnityRenderer {
             Upload::UploadMesh(handle, _)
             | Upload::UploadMeshPrepacked(handle, _)
             | Upload::UploadMeshDeformed { handle, .. }
-            | Upload::UploadMeshDeformedNative { handle, .. } => {
-                self.batch.pending_mesh_handles.contains(handle)
-            }
+            | Upload::UploadMeshDeformedNative { handle, .. } => self.mesh_requires_flush(*handle),
             Upload::UploadMeshPrepackedBatch(meshes) => meshes
                 .iter()
-                .any(|(handle, _)| self.batch.pending_mesh_handles.contains(handle)),
+                .any(|(handle, _)| self.mesh_requires_flush(*handle)),
             Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
                 self.texture_upload_needs_flush(*handle)
             }
@@ -1177,6 +1271,11 @@ impl UnityRenderer {
         match existing {
             Some(buffer) if buffer.size() >= size => {
                 if !data.is_empty() {
+                    if !self.batch.pre_stage_mesh_copies.is_empty() {
+                        self.batch
+                            .pre_stage_mesh_copies
+                            .retain(|c| c.destination != buffer);
+                    }
                     if self.stage_direct_write(&buffer, 0, data) {
                         return buffer;
                     }
@@ -1273,6 +1372,10 @@ impl UnityRenderer {
         mut mesh: crate::protocol::owned::PrepackedMesh,
     ) {
         let _mesh_scope = crate::stage_profile::scope_mesh();
+        let detached = self.batch.pending_mesh_handles.remove(&handle);
+        if detached && self.batch.last_pending_mesh == handle {
+            self.batch.last_pending_mesh = 0;
+        }
         // Steady-state fast path for dynamic particle/trail meshes whose existing GPU buffers
         // already cover the new upload: stage directly in place without removing/reinserting the
         // `GpuMesh`, allocating a fresh `Vec<SubMesh>`, or churning `wgpu::Buffer` handles.
@@ -1292,7 +1395,8 @@ impl UnityRenderer {
             && i_slot <= MAX_COALESCED_UPLOAD_BYTES
             && staged_bytes.saturating_add(v_slot).saturating_add(i_slot)
                 <= MAX_STAGING_BATCH_BYTES;
-        if both_fit_staging
+        if !detached
+            && both_fit_staging
             && mesh.extra_vertices.is_none()
             && !self.mesh_has_gpu_indices(handle)
             && let Some((vertex_buf, index_buf)) =
@@ -1356,32 +1460,56 @@ impl UnityRenderer {
             Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
             None => (None, None, None),
         };
+        let (reuse_vertex, reuse_extra, reuse_index) = if detached {
+            if let Some(b) = old_vertex {
+                self.retire_mesh_buffer(MESH_VERTEX_USAGE, b);
+            }
+            if let Some(b) = old_extra {
+                self.retire_mesh_buffer(MESH_EXTRA_USAGE, b);
+            }
+            if let Some(b) = old_index {
+                self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
+            }
+            let extra_need = mesh.extra_vertices.as_ref().map(|e| {
+                (std::mem::size_of_val(e.as_slice()) as u64)
+                    .max(16)
+                    .next_multiple_of(4)
+            });
+            (
+                self.take_pooled_mesh_buffer(MESH_VERTEX_USAGE, v_size),
+                extra_need.and_then(|sz| self.take_pooled_mesh_buffer(MESH_EXTRA_USAGE, sz)),
+                self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, i_size),
+            )
+        } else {
+            (old_vertex, old_extra, old_index)
+        };
         let extra = mesh.extra_vertices.take().map(|e| {
             self.write_mesh_buffer(
-                old_extra,
+                reuse_extra,
                 bytemuck::cast_slice(&e),
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                MESH_EXTRA_USAGE,
                 "unbound extra vertices",
             )
         });
         let vertex = self.write_mesh_buffer(
-            old_vertex,
+            reuse_vertex,
             &mesh.vertex_bytes,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            MESH_VERTEX_USAGE,
             "unbound vertices",
         );
-        let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
-            && old_index
+        let keep_gpu_indices = !detached
+            && self.mesh_has_gpu_indices(handle)
+            && reuse_index
                 .as_ref()
                 .is_some_and(|buffer| buffer.size() >= (mesh.indices.len() as u64 * 4).max(16));
         self.invalidate_mesh_buffers(handle, keep_gpu_indices);
         let index = if keep_gpu_indices {
-            old_index.unwrap()
+            reuse_index.unwrap()
         } else {
             self.write_mesh_buffer(
-                old_index,
+                reuse_index,
                 bytemuck::cast_slice(&mesh.indices),
-                wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                MESH_INDEX_USAGE,
                 "unbound indices",
             )
         };
@@ -1443,7 +1571,7 @@ impl UnityRenderer {
         } else {
             None
         };
-        if self.has_pending_work() && self.batch.pending_mesh_handles.contains(&handle) {
+        if self.has_pending_work() && self.mesh_requires_flush(handle) {
             self.flush_deferred();
         }
         let staged = unbound_world::skinning::with_deformed_output(
@@ -1474,6 +1602,10 @@ impl UnityRenderer {
         tangents: &[[f32; 4]],
     ) {
         let _mesh_scope = crate::stage_profile::scope_mesh();
+        let detached = self.batch.pending_mesh_handles.remove(&handle);
+        if detached && self.batch.last_pending_mesh == handle {
+            self.batch.last_pending_mesh = 0;
+        }
         let n = positions.len();
         let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
             if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes {
@@ -1485,8 +1617,46 @@ impl UnityRenderer {
                 None
             }
         });
-        if let Some((vertex_buf, sections)) = target {
+        if let Some((mut vertex_buf, sections)) = target {
             if n > 0 {
+                if detached {
+                    let need_size = sections.total_bytes.max(16).next_multiple_of(4);
+                    let new_buf = self
+                        .take_pooled_mesh_buffer(MESH_VERTEX_USAGE, need_size)
+                        .unwrap_or_else(|| {
+                            let alloc_size =
+                                resources::buffer_alloc_size(sections.total_bytes as usize, true);
+                            self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("unbound vertices"),
+                                size: alloc_size,
+                                usage: MESH_VERTEX_USAGE | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            })
+                        });
+                    let uv0_len = sections.nt_offset.saturating_sub(sections.uv0_offset);
+                    if uv0_len > 0 {
+                        self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
+                            source: vertex_buf.clone(),
+                            destination: new_buf.clone(),
+                            offset: sections.uv0_offset,
+                            size: uv0_len,
+                        });
+                    }
+                    let tail_len = sections.total_bytes.saturating_sub(sections.cuv_offset);
+                    if tail_len > 0 {
+                        self.batch.pre_stage_mesh_copies.push(MeshSectionCopy {
+                            source: vertex_buf.clone(),
+                            destination: new_buf.clone(),
+                            offset: sections.cuv_offset,
+                            size: tail_len,
+                        });
+                    }
+                    if let Some(m) = self.resources.meshes.get_mut(&handle) {
+                        m.vertex = new_buf.clone();
+                    }
+                    self.retire_mesh_buffer(MESH_VERTEX_USAGE, vertex_buf);
+                    vertex_buf = new_buf;
+                }
                 let pos_slice: &[u8] = bytemuck::cast_slice(positions);
                 if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
                     self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
@@ -1563,6 +1733,10 @@ impl UnityRenderer {
             }
             Upload::UploadMesh(handle, mesh) => {
                 let _mesh_scope = crate::stage_profile::scope_mesh();
+                let detached = self.batch.pending_mesh_handles.remove(&handle);
+                if detached && self.batch.last_pending_mesh == handle {
+                    self.batch.last_pending_mesh = 0;
+                }
                 let sections = resources::VertexSections::of(mesh.positions.len() as u32);
                 let total_bytes = sections.total_bytes as usize;
                 let (indices, submeshes) = resources::build_mesh_indices_cow(&mesh);
@@ -1572,16 +1746,41 @@ impl UnityRenderer {
                     Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
                     None => (None, None, None),
                 };
+                let vertex_size = (total_bytes as u64).max(16).next_multiple_of(4);
+                let index_size = (indices.len() as u64 * 4).max(16).next_multiple_of(4);
+                let (reuse_vertex, reuse_extra, reuse_index) = if detached {
+                    if let Some(b) = old_vertex {
+                        self.retire_mesh_buffer(MESH_VERTEX_USAGE, b);
+                    }
+                    if let Some(b) = old_extra {
+                        self.retire_mesh_buffer(MESH_EXTRA_USAGE, b);
+                    }
+                    if let Some(b) = old_index {
+                        self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
+                    }
+                    let extra_need = extra_vertices.as_ref().map(|e| {
+                        (std::mem::size_of_val(e.as_slice()) as u64)
+                            .max(16)
+                            .next_multiple_of(4)
+                    });
+                    (
+                        self.take_pooled_mesh_buffer(MESH_VERTEX_USAGE, vertex_size),
+                        extra_need
+                            .and_then(|sz| self.take_pooled_mesh_buffer(MESH_EXTRA_USAGE, sz)),
+                        self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, index_size),
+                    )
+                } else {
+                    (old_vertex, old_extra, old_index)
+                };
                 let extra = extra_vertices.map(|e| {
                     self.write_mesh_buffer(
-                        old_extra,
+                        reuse_extra,
                         bytemuck::cast_slice(&e),
-                        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                        MESH_EXTRA_USAGE,
                         "unbound extra vertices",
                     )
                 });
-                let vertex_size = (total_bytes as u64).max(16).next_multiple_of(4);
-                let vertex = match old_vertex {
+                let vertex = match reuse_vertex {
                     Some(buffer) if buffer.size() >= vertex_size => {
                         let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
                         if scratch.len() < total_bytes {
@@ -1593,7 +1792,7 @@ impl UnityRenderer {
                         let buf = self.write_mesh_buffer(
                             Some(buffer),
                             &scratch,
-                            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                            MESH_VERTEX_USAGE,
                             "unbound vertices",
                         );
                         if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
@@ -1603,13 +1802,12 @@ impl UnityRenderer {
                         buf
                     }
                     other => {
-                        let alloc_size = resources::buffer_alloc_size(total_bytes, other.is_some());
+                        let alloc_size =
+                            resources::buffer_alloc_size(total_bytes, detached || other.is_some());
                         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("unbound vertices"),
                             size: alloc_size,
-                            usage: wgpu::BufferUsages::VERTEX
-                                | wgpu::BufferUsages::STORAGE
-                                | wgpu::BufferUsages::COPY_DST,
+                            usage: MESH_VERTEX_USAGE | wgpu::BufferUsages::COPY_DST,
                             mapped_at_creation: total_bytes > 0,
                         });
                         if total_bytes > 0 {
@@ -1633,18 +1831,19 @@ impl UnityRenderer {
                         buffer
                     }
                 };
-                let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
-                    && old_index
+                let keep_gpu_indices = !detached
+                    && self.mesh_has_gpu_indices(handle)
+                    && reuse_index
                         .as_ref()
                         .is_some_and(|buffer| buffer.size() >= (indices.len() as u64 * 4).max(16));
                 self.invalidate_mesh_buffers(handle, keep_gpu_indices);
                 let index = if keep_gpu_indices {
-                    old_index.unwrap()
+                    reuse_index.unwrap()
                 } else {
                     self.write_mesh_buffer(
-                        old_index,
+                        reuse_index,
                         bytemuck::cast_slice(&indices),
-                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                        MESH_INDEX_USAGE,
                         "unbound indices",
                     )
                 };

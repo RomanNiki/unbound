@@ -25,6 +25,7 @@ impl UnityRenderer {
         if ops.is_empty()
             && self.batch.pre_stage_copies.is_empty()
             && self.batch.pre_stage_direct_copies.is_empty()
+            && self.batch.pre_stage_mesh_copies.is_empty()
         {
             return false;
         }
@@ -206,6 +207,7 @@ impl UnityRenderer {
         if passes.is_empty()
             && self.batch.pre_stage_copies.is_empty()
             && self.batch.pre_stage_direct_copies.is_empty()
+            && self.batch.pre_stage_mesh_copies.is_empty()
         {
             for dc in self.batch.pre_stage_direct_chunks.drain(..) {
                 self.batch.staging_ring.return_mapped_unused(dc.chunk);
@@ -450,6 +452,16 @@ impl UnityRenderer {
                     copy.size,
                 );
             }
+        }
+        let mesh_section_copies = std::mem::take(&mut self.batch.pre_stage_mesh_copies);
+        for copy in &mesh_section_copies {
+            encoder.copy_buffer_to_buffer(
+                &copy.source,
+                copy.offset,
+                &copy.destination,
+                copy.offset,
+                copy.size,
+            );
         }
         if let Some(chunk) = ring_chunk.as_ref() {
             for copy in &self.batch.pre_stage_copies {

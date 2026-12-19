@@ -1243,9 +1243,22 @@ fn mesh_upload_hazard_flushes_only_when_referenced() {
     renderer.apply(Upload::UploadMesh(2, quad.clone()));
     assert_eq!(renderer.submit_count(), before);
 
-    // Uploading referenced mesh 1 MUST flush before overwriting its vertex/index buffers.
+    // Re-uploading referenced mesh 1 without compute/GraphicsBuffer bindings detaches into a
+    // fresh/pooled GPU buffer instead of forcing a mid-frame flush; the old buffer is retired
+    // until submission completes.
+    let old_vertex = renderer.resources.meshes[&1].vertex.clone();
+    renderer.apply(Upload::UploadMesh(1, quad.clone()));
+    assert_eq!(renderer.submit_count(), before);
+    assert_ne!(renderer.resources.meshes[&1].vertex, old_vertex);
+    assert!(!renderer.batch.retired_mesh_buffers.is_empty());
+
+    // Control: when a referenced mesh has active compute/GraphicsBuffer bindings, re-uploading
+    // MUST still flush before overwriting to preserve compute/draw ordering.
+    renderer.resources.mesh_buffer_meshes.insert(1);
+    renderer.batch.pending_mesh_handles.insert(1);
     renderer.apply(Upload::UploadMesh(1, quad));
     assert_eq!(renderer.submit_count(), before + 1);
+    renderer.resources.mesh_buffer_meshes.clear();
 }
 
 #[test]

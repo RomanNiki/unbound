@@ -567,6 +567,10 @@ struct ResourceTables {
     mesh_buffer_meshes: rustc_hash::FxHashSet<u64>,
     /// Reusable scratch buffer for packing mesh vertices into SoA sections without per-upload allocs.
     mesh_build_scratch: Vec<u8>,
+    /// Bounded pool of detached dynamic mesh buffers recycled after `encode_frame` submits,
+    /// avoiding mid-frame GPU flushes when a mesh handle is re-uploaded in the same frame.
+    mesh_buffer_pool: Vec<(wgpu::BufferUsages, wgpu::Buffer)>,
+    mesh_buffer_pool_bytes: u64,
     /// Zeros standing in for channels 4..7 of meshes without them.
     zero_extra: Option<wgpu::Buffer>,
     textures: HashMap<u64, GpuTexture>,
@@ -781,6 +785,13 @@ struct DrawBatchAndStagingState {
     pre_stage_direct_chunks: Vec<DirectPreStageChunk>,
     /// Pre-pass copies referencing [`Self::pre_stage_direct_chunks`].
     pre_stage_direct_copies: Vec<DirectPreStageCopy>,
+    /// Pre-pass GPU-to-GPU static vertex section copies for detached partial mesh deforms,
+    /// encoded immediately after [`Self::pre_stage_direct_copies`].
+    pre_stage_mesh_copies: Vec<MeshSectionCopy>,
+    /// Previous mesh buffers detached mid-frame so earlier planned draws keep reading their
+    /// original geometry without forcing a mid-frame submission; returned to `mesh_buffer_pool`
+    /// in [`UnityRenderer::reset_pending_batch`].
+    retired_mesh_buffers: Vec<(wgpu::BufferUsages, wgpu::Buffer)>,
     /// Buffers already targeted by [`Self::pre_stage_direct_copies`] in the current batch,
     /// allowing `stage_direct_write` to skip O(N) overlap scans on distinct mesh uploads.
     pre_stage_direct_targets: rustc_hash::FxHashSet<wgpu::Buffer>,
@@ -900,6 +911,9 @@ struct RenderPerfAccum {
     submit_us: u64,
     poll_us: u64,
     upload_us: u64,
+    gles_drain_us: u64,
+    srp_hits: u64,
+    srp_misses: u64,
     cmds: u64,
     draws: u64,
     setpass: u64,
@@ -1073,6 +1087,10 @@ impl Drop for UnityRenderer {
             self.batch.staging_ring.return_mapped_unused(dc.chunk);
         }
         self.batch.pre_stage_direct_copies.clear();
+        self.batch.pre_stage_mesh_copies.clear();
+        self.batch.retired_mesh_buffers.clear();
+        self.resources.mesh_buffer_pool.clear();
+        self.resources.mesh_buffer_pool_bytes = 0;
         self.batch.pre_stage_direct_targets.clear();
         self.batch.pre_stage_direct_bytes = 0;
         self.batch.staging_ring.clear();

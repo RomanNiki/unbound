@@ -620,8 +620,14 @@ impl UnityRenderer {
             break;
         }
         let Some(idx) = found else {
+            if crate::stage_profile::is_enabled() {
+                self.frame.perf.srp_misses += 1;
+            }
             return SimpleSrpResult::Miss;
         };
+        if crate::stage_profile::is_enabled() {
+            self.frame.perf.srp_hits += 1;
+        }
         if idx > 0 {
             mat.srp_cache[0..=idx].rotate_right(1);
         }
@@ -1176,8 +1182,7 @@ impl UnityRenderer {
         } else {
             !prop_summary.has_buffer_override
         };
-        let srp_eligible = self.state.srp_batching
-            && no_uav
+        let srp_eligible = no_uav
             && draw_instancing_mode != InstancingMode::MeshReplay
             && srp_buffers_ok
             && !prop_summary.has_mesh_batch_limits
