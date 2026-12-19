@@ -412,10 +412,79 @@ namespace Unbound.UIElements
             type == typeof(Length) || type == typeof(Gradient) || type == typeof(AnimationCurve)
             || type.FullName == "UnityEngine.UIElements.ToggleButtonGroupState";
 
+        /// <summary>In standalone players where Editor-only <c>UxmlAttributeConverter&lt;T&gt;</c>
+        /// assemblies are not loaded, <c>com.unity.localization</c>'s <c>TableReference</c> and
+        /// <c>TableEntryReference</c> UXML attributes (which Unity's Editor UXML importer bakes
+        /// ahead of time) are still parsed from raw UXML text.</summary>
+        static bool IsStandaloneLocalizationTableRef(Type type) =>
+            EditorHooks.Current.UxmlAttributeConverterGenericDefinition == null
+            && (type.FullName == "UnityEngine.Localization.Tables.TableReference"
+                || type.FullName == "UnityEngine.Localization.Tables.TableEntryReference");
+
+        static readonly Dictionary<Type, (MethodInfo FromString, MethodInfo FromLong)> s_LocalizationTableRefMethods =
+            new Dictionary<Type, (MethodInfo, MethodInfo)>();
+
+        static bool TryReadLocalizationTableRef(string text, Type type, out object result, out string error)
+        {
+            result = null;
+            error = null;
+            try
+            {
+                if (!s_LocalizationTableRefMethods.TryGetValue(type, out var methods))
+                {
+                    const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                    if (type.FullName == "UnityEngine.Localization.Tables.TableReference")
+                    {
+                        methods = (type.GetMethod("TableReferenceFromString", flags, null, new[] { typeof(string) }, null), null);
+                    }
+                    else
+                    {
+                        methods = (
+                            type.GetMethod("op_Implicit", flags, null, new[] { typeof(string) }, null),
+                            type.GetMethod("op_Implicit", flags, null, new[] { typeof(long) }, null));
+                    }
+                    s_LocalizationTableRefMethods[type] = methods;
+                }
+
+                if (type.FullName == "UnityEngine.Localization.Tables.TableReference")
+                {
+                    if (methods.FromString == null)
+                        return Fail(out error, text, "a valid TableReference");
+                    result = methods.FromString.Invoke(null, new object[] { text });
+                    return true;
+                }
+
+                // TableEntryReference: "Id(<long>)" converts via implicit long operator, otherwise string key.
+                if (methods.FromLong != null
+                    && text.StartsWith("Id(", StringComparison.OrdinalIgnoreCase)
+                    && text.EndsWith(")", StringComparison.Ordinal)
+                    && long.TryParse(
+                        text.Substring(3, text.Length - 4),
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var keyId))
+                {
+                    result = methods.FromLong.Invoke(null, new object[] { keyId });
+                    return true;
+                }
+                if (methods.FromString == null)
+                    return Fail(out error, text, "a valid TableEntryReference");
+                result = methods.FromString.Invoke(null, new object[] { text });
+                return true;
+            }
+            catch (Exception e)
+            {
+                var inner = e is TargetInvocationException { InnerException: { } x } ? x : e;
+                error = $"converting '{text}' to {type.Name} failed ({inner.GetType().Name}: {inner.Message})";
+                return false;
+            }
+        }
+
         /// <summary>Why values of <paramref name="type"/> cannot be read from UXML, or null.</summary>
         internal static string Problem(Type type, string elementName, string memberName)
         {
             if (UxmlTypeIndex.ConverterFor(type) != null) return null;
+            if (IsStandaloneLocalizationTableRef(type)) return null;
             if (s_Scalars.Contains(type) || type.IsEnum || typeof(Object).IsAssignableFrom(type) || type == typeof(Background)) return null;
             if (NotReadYet(type))
                 return $"[UxmlElement] '{elementName}' has a [UxmlAttribute] '{memberName}' of type '{type.Name}', which Unbound does not read from UXML yet.";
@@ -437,6 +506,7 @@ namespace Unbound.UIElements
             text ??= "";
             var converter = UxmlTypeIndex.ConverterFor(type);
             if (converter != null) return UxmlTypeIndex.TryConvert(converter, text, out result, out error);
+            if (IsStandaloneLocalizationTableRef(type)) return TryReadLocalizationTableRef(text, type, out result, out error);
             if (type == typeof(string))
             {
                 result = text;

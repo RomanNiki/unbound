@@ -256,6 +256,14 @@ namespace UnityEngine.Rendering
             s_StateVersion++;
         }
 
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            w.Bool("m_Enabled", m_Enabled);
+            w.Int("m_SortingLayerID", m_SortingLayerID);
+            w.Int("m_SortingOrder", m_SortingOrder);
+            w.Bool("m_SortAtRoot", m_SortAtRoot);
+        }
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (SortingGroup)source;

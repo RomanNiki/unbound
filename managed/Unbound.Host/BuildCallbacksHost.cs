@@ -150,16 +150,38 @@ internal sealed class BakeScriptedAssetItem
 {
     public string Guid { get; set; } = "";
     public string OutputPath { get; set; } = "";
+    public string SicoOutputPath { get; set; } = "";
+    public string HierarchyOutputPath { get; set; } = "";
 }
 
 internal sealed class BakeScriptedAssetsRequest
 {
     public List<BakeScriptedAssetItem> Assets { get; set; } = new();
+    public string FallbackOutputDir { get; set; } = "";
+}
+
+internal sealed class BakedSicoAssetResult
+{
+    public string Guid { get; set; } = "";
+    public string SicoPath { get; set; } = "";
+    public string HierarchyPath { get; set; } = "";
+    public long MainFileId { get; set; }
+    public List<string> ExternalGuids { get; set; } = new();
+}
+
+internal sealed class SynthesizedRpGlobalSettingsResult
+{
+    public string PipelineType { get; set; } = "";
+    public string Guid { get; set; } = "";
+    public long FileId { get; set; }
+    public string OutputPath { get; set; } = "";
 }
 
 internal sealed class BakeScriptedAssetsResponse
 {
     public List<string> BakedGuids { get; set; } = new();
+    public List<BakedSicoAssetResult> BakedSicoAssets { get; set; } = new();
+    public List<SynthesizedRpGlobalSettingsResult> SynthesizedRpGlobals { get; set; } = new();
 }
 
 internal sealed class RewriteMobileAssembliesRequest
@@ -592,8 +614,9 @@ public static class BuildCallbacksHost
     internal static BakeScriptedAssetsResponse BakeScriptedAssets(BakeScriptedAssetsRequest request)
     {
         var baked = new List<string>();
+        var bakedSico = new List<BakedSicoAssetResult>();
         if (request?.Assets == null || request.Assets.Count == 0)
-            return new BakeScriptedAssetsResponse { BakedGuids = baked };
+            return new BakeScriptedAssetsResponse { BakedGuids = baked, BakedSicoAssets = bakedSico };
 
         string prevCwd = Directory.GetCurrentDirectory();
         string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
@@ -619,6 +642,67 @@ public static class BuildCallbacksHost
                     var file = AssetDatabaseRuntime.LoadFile(item.Guid);
                     if (file == null || file.Objects.Count == 0) continue;
 
+                    bool needsSico = !string.IsNullOrEmpty(item.SicoOutputPath)
+                        && file.Objects.Values.Any(o =>
+                            o is UnityEngine.GameObject
+                            || o is UnityEngine.Sprite
+                            || o is UnityEngine.Texture2D
+                            || o is UnityEngine.Mesh
+                            || o is UnityEngine.SpeedTreeWindAsset);
+
+                    if (needsSico)
+                    {
+                        if (ScriptedArtifactObjectCodec.TrySerialize(
+                            file, file.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
+                        {
+                            var compressed = ScriptedArtifactReader.CompressPayload(payload);
+                            string? sicoParent = Path.GetDirectoryName(item.SicoOutputPath);
+                            if (!string.IsNullOrEmpty(sicoParent)) Directory.CreateDirectory(sicoParent);
+                            File.WriteAllBytes(item.SicoOutputPath, compressed);
+
+                            long mainFileId = 0;
+                            if (file.MainObject != null)
+                            {
+                                foreach (var kv in file.Objects)
+                                {
+                                    if (ReferenceEquals(kv.Value, file.MainObject))
+                                    {
+                                        mainFileId = kv.Key;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            string writtenHierarchy = "";
+                            if (file.MainObject is UnityEngine.GameObject root && !string.IsNullOrEmpty(item.HierarchyOutputPath))
+                            {
+                                try
+                                {
+                                    string hierarchyYaml = ImportedPrefabDocuments.Write(file, root);
+                                    string? hParent = Path.GetDirectoryName(item.HierarchyOutputPath);
+                                    if (!string.IsNullOrEmpty(hParent)) Directory.CreateDirectory(hParent);
+                                    File.WriteAllText(item.HierarchyOutputPath, hierarchyYaml, System.Text.Encoding.UTF8);
+                                    writtenHierarchy = item.HierarchyOutputPath;
+                                }
+                                catch (Exception he)
+                                {
+                                    UnityEngine.Debug.LogWarning($"Unbound: writing hierarchy YAML for ScriptedImporter asset {item.Guid} ({file.Path}) failed: {he.Message}");
+                                }
+                            }
+
+                            bakedSico.Add(new BakedSicoAssetResult
+                            {
+                                Guid = item.Guid.ToLowerInvariant(),
+                                SicoPath = item.SicoOutputPath,
+                                HierarchyPath = writtenHierarchy,
+                                MainFileId = mainFileId,
+                                ExternalGuids = externalGuids?.ToList() ?? new List<string>(),
+                            });
+                            continue;
+                        }
+                        UnityEngine.Debug.LogWarning($"Unbound: SICO serialization for ScriptedImporter asset {item.Guid} ({file.Path}) skipped ({skipReason}); falling back to YAML.");
+                    }
+
                     if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
                         continue;
 
@@ -638,18 +722,23 @@ public static class BuildCallbacksHost
             if (changedCwd && Directory.Exists(prevCwd))
                 Directory.SetCurrentDirectory(prevCwd);
         }
-        return new BakeScriptedAssetsResponse { BakedGuids = baked };
+        return new BakeScriptedAssetsResponse { BakedGuids = baked, BakedSicoAssets = bakedSico };
     }
 
     /// <summary>Populates missing <see cref="UnityEngine.Rendering.IRenderPipelineGraphicsSettings"/>
     /// containers (including <see cref="UnityEngine.Rendering.IRenderPipelineResources"/> such as
     /// SSAO shaders and BlueNoise textures) on each project <see cref="UnityEngine.Rendering.RenderPipelineGlobalSettings"/>
-    /// asset and writes the populated Unity YAML into the standalone player staging area.</summary>
+    /// asset and writes the populated Unity YAML into the standalone player staging area. Also
+    /// synthesizes default global settings for any configured <see cref="UnityEngine.Rendering.RenderPipelineAsset"/>
+    /// whose pipeline type has no registered global settings asset in <c>GraphicsSettings.asset</c>.</summary>
     internal static BakeScriptedAssetsResponse BakeRenderPipelineGlobalSettings(BakeScriptedAssetsRequest request)
     {
         var baked = new List<string>();
-        if (request?.Assets == null || request.Assets.Count == 0)
-            return new BakeScriptedAssetsResponse { BakedGuids = baked };
+        var synthesized = new List<SynthesizedRpGlobalSettingsResult>();
+        bool hasAssets = request?.Assets != null && request.Assets.Count > 0;
+        bool hasFallbackDir = !string.IsNullOrEmpty(request?.FallbackOutputDir);
+        if (!hasAssets && !hasFallbackDir)
+            return new BakeScriptedAssetsResponse { BakedGuids = baked, SynthesizedRpGlobals = synthesized };
 
         string prevCwd = Directory.GetCurrentDirectory();
         string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
@@ -659,27 +748,103 @@ public static class BuildCallbacksHost
         if (changedCwd) Directory.SetCurrentDirectory(workDir);
         try
         {
-            foreach (var item in request.Assets)
+            var coveredPipelineTypes = new HashSet<string>(StringComparer.Ordinal);
+            if (hasAssets)
             {
-                if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
-                try
+                foreach (var item in request!.Assets)
                 {
-                    var file = AssetDatabaseRuntime.LoadFile(item.Guid);
-                    if (file == null || file.MainObject is not UnityEngine.Rendering.RenderPipelineGlobalSettings settings)
-                        continue;
+                    if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
+                    try
+                    {
+                        var file = AssetDatabaseRuntime.LoadFile(item.Guid);
+                        if (file == null || file.MainObject is not UnityEngine.Rendering.RenderPipelineGlobalSettings settings)
+                            continue;
 
-                    UnityEditor.Rendering.EditorGraphicsSettings.PopulateRenderPipelineGraphicsSettings(settings);
-                    if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
-                        continue;
+                        UnityEditor.Rendering.EditorGraphicsSettings.PopulateRenderPipelineGraphicsSettings(settings);
+                        if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
+                            continue;
 
-                    string? parent = Path.GetDirectoryName(item.OutputPath);
-                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                    File.WriteAllText(item.OutputPath, yaml, System.Text.Encoding.UTF8);
-                    baked.Add(item.Guid.ToLowerInvariant());
+                        string? parent = Path.GetDirectoryName(item.OutputPath);
+                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        File.WriteAllText(item.OutputPath, yaml, System.Text.Encoding.UTF8);
+                        baked.Add(item.Guid.ToLowerInvariant());
+
+                        var supported = settings.GetType()
+                            .GetCustomAttribute<UnityEngine.Rendering.SupportedOnRenderPipelineAttribute>();
+                        if (supported?.renderPipelineTypes != null)
+                        {
+                            foreach (var rpAssetType in supported.renderPipelineTypes)
+                            {
+                                var rpType = UnityEditor.Rendering.RenderPipelineEditorUtility
+                                    .GetPipelineTypeFromPipelineAssetType(rpAssetType);
+                                if (!string.IsNullOrEmpty(rpType?.FullName))
+                                    coveredPipelineTypes.Add(rpType.FullName);
+                            }
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogWarning($"Unbound: baking RenderPipelineGlobalSettings {item.Guid} failed: {e.Message}");
+                    }
                 }
-                catch (Exception e)
+            }
+
+            if (hasFallbackDir)
+            {
+                var configuredPipelines = UnityEngine.Rendering.GraphicsSettings.allConfiguredRenderPipelines;
+                foreach (var pipelineAsset in configuredPipelines)
                 {
-                    UnityEngine.Debug.LogWarning($"Unbound: baking RenderPipelineGlobalSettings {item.Guid} failed: {e.Message}");
+                    if (pipelineAsset == null) continue;
+                    try
+                    {
+                        var rpAssetType = pipelineAsset.GetType();
+                        var pipelineType = UnityEditor.Rendering.RenderPipelineEditorUtility
+                            .GetPipelineTypeFromPipelineAssetType(rpAssetType);
+                        if (pipelineType == null || string.IsNullOrEmpty(pipelineType.FullName))
+                            continue;
+                        if (!coveredPipelineTypes.Add(pipelineType.FullName))
+                            continue;
+
+                        var settings = UnityEngine.Rendering.GraphicsSettings.GetSettingsForRenderPipeline(pipelineType);
+                        if (settings == null)
+                        {
+                            foreach (var candidate in UnityEditor.TypeCache.GetTypesDerivedFrom<UnityEngine.Rendering.RenderPipelineGlobalSettings>())
+                            {
+                                if (candidate.IsAbstract || candidate.IsGenericType) continue;
+                                if (!UnityEngine.Rendering.SupportedOnRenderPipelineAttribute
+                                    .IsTypeSupportedOnRenderPipeline(candidate, rpAssetType))
+                                    continue;
+                                settings = UnityEngine.ScriptableObject.CreateInstance(candidate)
+                                    as UnityEngine.Rendering.RenderPipelineGlobalSettings;
+                                if (settings != null) break;
+                            }
+                        }
+                        if (settings == null) continue;
+
+                        UnityEditor.Rendering.EditorGraphicsSettings.PopulateRenderPipelineGraphicsSettings(settings);
+                        const long defaultFileId = 11400000L;
+                        var singleObj = new Dictionary<long, UnityEngine.Object> { [defaultFileId] = settings };
+                        if (!EditorYamlWriter.TryWriteScriptedObjects(singleObj, settings, null, out long mainFileId, out string yaml))
+                            continue;
+
+                        var hash = System.Security.Cryptography.SHA256.HashData(
+                            System.Text.Encoding.UTF8.GetBytes("unbound:rp-global-settings:" + pipelineType.FullName));
+                        string synthGuid = Convert.ToHexString(hash.AsSpan(0, 16)).ToLowerInvariant();
+                        Directory.CreateDirectory(request!.FallbackOutputDir);
+                        string outPath = Path.Combine(request.FallbackOutputDir, $"{synthGuid}.asset");
+                        File.WriteAllText(outPath, yaml, System.Text.Encoding.UTF8);
+                        synthesized.Add(new SynthesizedRpGlobalSettingsResult
+                        {
+                            PipelineType = pipelineType.FullName,
+                            Guid = synthGuid,
+                            FileId = mainFileId != 0 ? mainFileId : defaultFileId,
+                            OutputPath = outPath,
+                        });
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogWarning($"Unbound: synthesizing fallback RenderPipelineGlobalSettings for {pipelineAsset.GetType().Name} failed: {e.Message}");
+                    }
                 }
             }
         }
@@ -688,7 +853,7 @@ public static class BuildCallbacksHost
             if (changedCwd && Directory.Exists(prevCwd))
                 Directory.SetCurrentDirectory(prevCwd);
         }
-        return new BakeScriptedAssetsResponse { BakedGuids = baked };
+        return new BakeScriptedAssetsResponse { BakedGuids = baked, SynthesizedRpGlobals = synthesized };
     }
 
     /// <summary>Applies all 11 desktop/mobile Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,

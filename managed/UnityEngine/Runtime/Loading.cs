@@ -2779,6 +2779,26 @@ namespace Unbound.Runtime
                             file.Objects[UnityEngine.U2D.SpriteAtlas.ImportedFileId] = atlas;
                         }
                         break;
+                    case "sico":
+                        try
+                        {
+                            var sicoBytes = !string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File)
+                                ? System.IO.File.ReadAllBytes(info.File)
+                                : null;
+                            if (sicoBytes == null)
+                            {
+                                Debug.LogWarning($"Unbound: baked scripted artifact '{info.Path}' is missing at '{info.File}'.");
+                            }
+                            else if (!ScriptedArtifactReader.TryDeserialize(sicoBytes, info.Path, guid, out file, out var sicoErr, Publish))
+                            {
+                                Debug.LogWarning($"Unbound: loading baked scripted artifact '{info.Path}': {sicoErr}");
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: loading baked scripted artifact '{info.Path}': {e.Message}");
+                        }
+                        break;
                     case "vfx":
                         // A graph's models look their asset up while they load and compile.
                         try

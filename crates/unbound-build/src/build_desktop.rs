@@ -891,8 +891,13 @@ pub(crate) fn build_desktop_with_runtime(
         &mut pack_result,
         &mut extra_shader_files,
     )?;
+    let mut synthesized_rp_globals: Vec<(String, String, i64)> = Vec::new();
+    let mut sico_hierarchy_overrides: HashMap<Guid, PathBuf> = HashMap::new();
+    let sico_hierarchy_scratch =
+        std::env::temp_dir().join(format!("unbound-desktop-sico-hier-{}", std::process::id()));
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
+            || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
             || has_desktop_scripted_importer_assets(&project_root, &pack_result.assets);
         if needs_editor_bake && !editor_domain_prepared {
             if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime {
@@ -910,19 +915,24 @@ pub(crate) fn build_desktop_with_runtime(
             }
         }
         if editor_domain_prepared && let Some(rt) = managed_runtime.as_ref() {
-            bake_desktop_rp_global_settings(
+            synthesized_rp_globals = bake_desktop_rp_global_settings(
                 rt,
                 &project,
+                &asset_db,
                 &discovered,
                 &paths.data_dir,
                 &mut pack_result,
                 &mut extra_shader_files,
             )?;
-            bake_desktop_scripted_importer_assets(
+            sico_hierarchy_overrides = bake_desktop_scripted_importer_assets(
                 rt,
-                &project_root,
+                &project,
+                &asset_db,
+                &discovered,
                 &paths.data_dir,
-                &mut pack_result.assets,
+                &sico_hierarchy_scratch,
+                &mut pack_result,
+                &mut extra_shader_files,
             )?;
         }
     }
@@ -971,9 +981,13 @@ pub(crate) fn build_desktop_with_runtime(
     bake_desktop_yaml_documents(
         &asset_db,
         &paths.data_dir,
+        &sico_hierarchy_overrides,
         &mut pack_result.scenes,
         &mut pack_result.assets,
     )?;
+    if sico_hierarchy_scratch.exists() {
+        let _ = fs::remove_dir_all(&sico_hierarchy_scratch);
+    }
     bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
@@ -1048,7 +1062,7 @@ pub(crate) fn build_desktop_with_runtime(
     );
     crate::desktop_pack_helpers::apply_post_preprocess_boot_overrides(
         &post_preprocess_preloaded,
-        &[],
+        &synthesized_rp_globals,
         &mut boot_cfg,
     )?;
     // Ensure Standalone OS & build-mode scripting defines match the compiled player assemblies.
@@ -1614,6 +1628,10 @@ pub(crate) fn stage_desktop_asset_entry(
 struct DesktopBakeScriptedAssetsResponse {
     #[serde(default)]
     baked_guids: Vec<String>,
+    #[serde(default)]
+    baked_sico_assets: Vec<crate::desktop_pack_helpers::BakedSicoAsset>,
+    #[serde(default)]
+    synthesized_rp_globals: Vec<crate::desktop_pack_helpers::SynthesizedRpGlobal>,
 }
 
 fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPackedAsset) -> bool {
@@ -1653,42 +1671,59 @@ fn has_desktop_scripted_importer_assets(
 /// baked into `.udoc` binaries.
 fn bake_desktop_scripted_importer_assets(
     runtime: &unbound_host::ManagedRuntime,
-    project_root: &Path,
+    project: &Project,
+    asset_db: &unbound_project::AssetDb,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
     data_dir: &Path,
-    assets: &mut [DesktopPackedAsset],
-) -> Result<()> {
+    hierarchy_scratch_dir: &Path,
+    pack_result: &mut DesktopPackResult,
+    extra_shader_files: &mut Vec<PathBuf>,
+) -> Result<HashMap<Guid, PathBuf>> {
     let mut items = Vec::new();
     let mut shadergraph_guids: BTreeSet<String> = BTreeSet::new();
     let scratch_dir =
         std::env::temp_dir().join(format!("unbound-desktop-scripted-{}", std::process::id()));
     let mut created_scratch = false;
 
-    for entry in assets.iter() {
-        if !is_desktop_scripted_importer_entry(project_root, entry) {
+    for entry in pack_result.assets.iter() {
+        if !is_desktop_scripted_importer_entry(&project.root, entry) {
             continue;
         }
         let lower_path = entry.unity_path.to_ascii_lowercase();
         let is_shadergraph =
             lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-        let output_path = if is_shadergraph {
+        let (output_path, sico_output_path, hierarchy_output_path) = if is_shadergraph {
             shadergraph_guids.insert(entry.guid.to_ascii_lowercase());
             if !created_scratch {
                 fs::create_dir_all(&scratch_dir)?;
                 created_scratch = true;
             }
-            scratch_dir.join(format!("{}.yaml", entry.guid))
+            (
+                scratch_dir.join(format!("{}.yaml", entry.guid)),
+                String::new(),
+                String::new(),
+            )
         } else if !entry.pack_path.is_empty() {
-            data_dir.join(&entry.pack_path)
+            let out = data_dir.join(&entry.pack_path);
+            let sico_out = data_dir.join(format!("{}.sico", entry.pack_path));
+            let hier_out = hierarchy_scratch_dir.join(format!("{}.prefab.yaml", entry.guid));
+            (
+                out,
+                sico_out.to_string_lossy().into_owned(),
+                hier_out.to_string_lossy().into_owned(),
+            )
         } else {
             continue;
         };
         items.push(json!({
             "guid": entry.guid,
             "outputPath": output_path.to_string_lossy(),
+            "sicoOutputPath": sico_output_path,
+            "hierarchyOutputPath": hierarchy_output_path,
         }));
     }
     if items.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
     let resp_res: Result<DesktopBakeScriptedAssetsResponse> = runtime
         .call("bake-scripted-assets", &json!({ "assets": items }))
@@ -1697,29 +1732,39 @@ fn bake_desktop_scripted_importer_assets(
         let _ = fs::remove_dir_all(&scratch_dir);
     }
     let resp = resp_res?;
-    if resp.baked_guids.is_empty() {
-        return Ok(());
-    }
-    let baked: BTreeSet<String> = resp
-        .baked_guids
-        .into_iter()
-        .map(|g| g.to_ascii_lowercase())
-        .collect();
-    for entry in assets.iter_mut() {
-        let lower = entry.guid.to_ascii_lowercase();
-        if baked.contains(&lower)
-            && !shadergraph_guids.contains(&lower)
-            && !entry.pack_path.is_empty()
-        {
-            entry.kind = "yaml".to_string();
-            entry.main_file_id = read_yaml_first_file_id(&data_dir.join(&entry.pack_path));
+    if !resp.baked_guids.is_empty() {
+        let baked: BTreeSet<String> = resp
+            .baked_guids
+            .into_iter()
+            .map(|g| g.to_ascii_lowercase())
+            .collect();
+        for entry in pack_result.assets.iter_mut() {
+            let lower = entry.guid.to_ascii_lowercase();
+            if baked.contains(&lower)
+                && !shadergraph_guids.contains(&lower)
+                && !entry.pack_path.is_empty()
+            {
+                entry.kind = "yaml".to_string();
+                entry.main_file_id = read_yaml_first_file_id(&data_dir.join(&entry.pack_path));
+            }
         }
+        println!(
+            "Baked {} ScriptedImporter asset(s) for desktop player",
+            baked.len()
+        );
     }
-    println!(
-        "Baked {} ScriptedImporter asset(s) for desktop player",
-        baked.len()
-    );
-    Ok(())
+    if resp.baked_sico_assets.is_empty() {
+        return Ok(HashMap::new());
+    }
+    crate::desktop_pack_helpers::apply_baked_sico_assets(
+        project,
+        asset_db,
+        discovered,
+        data_dir,
+        &resp.baked_sico_assets,
+        pack_result,
+        extra_shader_files,
+    )
 }
 
 fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
@@ -1756,14 +1801,16 @@ fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
 fn bake_desktop_rp_global_settings(
     runtime: &unbound_host::ManagedRuntime,
     project: &Project,
+    asset_db: &unbound_project::AssetDb,
     discovered: &crate::asset_discovery::DiscoveredAssets,
     data_dir: &Path,
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
-) -> Result<()> {
+) -> Result<Vec<(String, String, i64)>> {
     let global_guids = collect_rp_global_settings_guids(project);
-    if global_guids.is_empty() {
-        return Ok(());
+    let uses_custom_rp = crate::desktop_pack_helpers::project_uses_custom_render_pipeline(project);
+    if global_guids.is_empty() && !uses_custom_rp {
+        return Ok(Vec::new());
     }
 
     let mut items = Vec::new();
@@ -1779,69 +1826,61 @@ fn bake_desktop_rp_global_settings(
             staged_outputs.push(out_path);
         }
     }
-    if items.is_empty() {
-        return Ok(());
+    let fallback_dir = data_dir.join("assets/UnboundGenerated/RPGlobalSettings");
+    if items.is_empty() && !uses_custom_rp {
+        return Ok(Vec::new());
     }
 
     let resp: DesktopBakeScriptedAssetsResponse = runtime
-        .call("bake-rp-global-settings", &json!({ "assets": items }))
+        .call(
+            "bake-rp-global-settings",
+            &json!({
+                "assets": items,
+                "fallbackOutputDir": fallback_dir.to_string_lossy(),
+            }),
+        )
         .context("populating RenderPipelineGlobalSettings assets for desktop player")?;
-    if resp.baked_guids.is_empty() {
-        return Ok(());
-    }
 
-    // Collect any newly referenced GUIDs from the populated RenderPipelineGlobalSettings YAML
-    // (e.g. SSAO shader and BlueNoise256 textures) and stage them into the desktop pack.
-    let mut seen_guids: BTreeSet<String> = pack_result
-        .assets
-        .iter()
-        .map(|a| a.guid.to_ascii_lowercase())
-        .collect();
-    let standalone_lighting = project.settings.lighting_encodings("Standalone");
-    let mut extra_staged = 0usize;
-    for path in &staged_outputs {
-        let Ok(yaml) = fs::read_to_string(path) else {
-            continue;
-        };
-        for ref_guid in scan_yaml_guid_references(&yaml) {
-            if seen_guids.contains(&ref_guid) {
-                continue;
-            }
-            let Some(parsed) = Guid::parse(&ref_guid) else {
-                continue;
-            };
-            let Some(asset_path) = discovered.guid_to_path.get(&parsed) else {
-                continue;
-            };
-            if stage_desktop_asset_entry(
-                project,
-                discovered,
-                asset_path,
-                data_dir,
-                standalone_lighting,
-                &mut seen_guids,
-                pack_result,
-            )? {
-                extra_staged += 1;
-                if is_desktop_shader_source(asset_path)
-                    && !extra_shader_files.iter().any(|p| p == asset_path)
-                {
-                    extra_shader_files.push(asset_path.clone());
-                }
+    if !resp.baked_guids.is_empty() {
+        let mut ref_guids = Vec::new();
+        for path in &staged_outputs {
+            if let Ok(yaml) = fs::read_to_string(path) {
+                ref_guids.extend(scan_yaml_guid_references(&yaml));
             }
         }
+        let extra_staged = crate::desktop_pack_helpers::stage_transitive_guids(
+            project,
+            asset_db,
+            discovered,
+            data_dir,
+            ref_guids,
+            pack_result,
+            extra_shader_files,
+        )?;
+        if extra_staged > 0 {
+            pack_result
+                .assets
+                .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+        }
+        println!(
+            "Populated {} RenderPipelineGlobalSettings asset(s) (+{} resource(s)) for desktop player",
+            resp.baked_guids.len(),
+            extra_staged
+        );
     }
-    if extra_staged > 0 {
-        pack_result
-            .assets
-            .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+
+    if resp.synthesized_rp_globals.is_empty() {
+        return Ok(Vec::new());
     }
-    println!(
-        "Populated {} RenderPipelineGlobalSettings asset(s) (+{} resource(s)) for desktop player",
-        resp.baked_guids.len(),
-        extra_staged
-    );
-    Ok(())
+    crate::desktop_pack_helpers::stage_synthesized_rp_globals(
+        project,
+        asset_db,
+        discovered,
+        data_dir,
+        &resp.synthesized_rp_globals,
+        pack_result,
+        extra_shader_files,
+    )
 }
 
 /// Scans a Unity YAML document for 32-hex `guid: <hex>` asset references.
@@ -2173,6 +2212,7 @@ fn append_compat_desktop_asset_aliases(
 fn bake_desktop_yaml_documents(
     asset_db: &unbound_project::AssetDb,
     data_dir: &Path,
+    sico_hierarchy_overrides: &HashMap<Guid, PathBuf>,
     packed_scenes: &mut [DesktopPackedScene],
     assets: &mut [DesktopPackedAsset],
 ) -> Result<()> {
@@ -2183,6 +2223,11 @@ fn bake_desktop_yaml_documents(
         {
             by_guid.insert(guid, data_dir.join(&entry.pack_path));
         }
+    }
+    // Override baked SICO asset GUIDs with their exported GameObject hierarchy YAML so Prefab
+    // Variants and scene instances targeting ScriptedImporter prefabs (e.g. `.psb`) flatten cleanly.
+    for (guid, hierarchy_path) in sico_hierarchy_overrides {
+        by_guid.insert(*guid, hierarchy_path.clone());
     }
     // Seed `unbound-compat.json` alias GUIDs into `by_guid` so PrefabInstance flattening resolves
     // references to replaced `com.unbound.*` packages via their original Unity GUIDs.
@@ -4262,8 +4307,14 @@ mod tests {
         let mut packed =
             stage_desktop_scenes_and_assets(&project, &discovered, &scenes, &data_dir).unwrap();
         bake_desktop_models(&project, &asset_db, &data_dir, &mut packed.assets).unwrap();
-        bake_desktop_yaml_documents(&asset_db, &data_dir, &mut packed.scenes, &mut packed.assets)
-            .unwrap();
+        bake_desktop_yaml_documents(
+            &asset_db,
+            &data_dir,
+            &HashMap::new(),
+            &mut packed.scenes,
+            &mut packed.assets,
+        )
+        .unwrap();
         bake_desktop_textures(&project, &data_dir, &mut packed.assets).unwrap();
 
         assert_eq!(packed.scenes.len(), 1);

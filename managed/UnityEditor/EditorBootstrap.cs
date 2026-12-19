@@ -77,6 +77,8 @@ namespace UnityEditor
             unsafe { Native.RegisterDocumentSource(&ImportedPrefabDocuments.Write); }
             AssetDatabaseRuntime.Importers["scripted"] = ScriptedImports.Import;
             AssetDatabaseRuntime.Importers[Unbound.SpeedTree.SpeedTree8Imports.Kind] = Unbound.SpeedTree.SpeedTree8Imports.Import;
+            ScriptedArtifactReader.RememberGeneratedShaderFile = GeneratedShaders.RememberFile;
+            ScriptedArtifactReader.ReadSpeedTreeOutput = ScriptedArtifactObjectCodec.ReadSpeedTreeOutputShell;
 
             // 5. Register the full IEditorHooks implementation.
             EditorHooks.Register(EditorHooksImpl.Instance);

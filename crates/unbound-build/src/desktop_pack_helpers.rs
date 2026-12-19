@@ -14,6 +14,7 @@ use crate::build_desktop::{
     stage_desktop_asset_entry,
 };
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,316 @@ use unbound_project::settings::Settings as ProjectSettings;
 use unbound_project::{AssetDb, Project};
 use unbound_runtime::standalone_pack::{DesktopBootConfig, DesktopPackedAsset};
 use unbound_yaml::Guid;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BakedSicoAsset {
+    #[serde(default)]
+    pub(crate) guid: String,
+    #[serde(default)]
+    pub(crate) sico_path: String,
+    #[serde(default)]
+    pub(crate) hierarchy_path: String,
+    #[serde(default)]
+    pub(crate) main_file_id: i64,
+    #[serde(default)]
+    pub(crate) external_guids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SynthesizedRpGlobal {
+    #[serde(default)]
+    pub(crate) pipeline_type: String,
+    #[serde(default)]
+    pub(crate) guid: String,
+    #[serde(default)]
+    pub(crate) file_id: i64,
+    #[serde(default)]
+    pub(crate) output_path: String,
+}
+
+/// Returns true when `GraphicsSettings.asset` or any quality level in `QualitySettings.asset`
+/// references a custom `RenderPipelineAsset` (URP/HDRP/custom SRP).
+pub(crate) fn project_uses_custom_render_pipeline(project: &Project) -> bool {
+    let has_guid = |node: Option<&unbound_yaml::Value>| -> bool {
+        node.and_then(|v| v.get("guid"))
+            .and_then(unbound_yaml::Value::as_str)
+            .map(str::trim)
+            .is_some_and(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+
+    let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
+    if let Ok(docs) = unbound_scene::read_documents(&graphics_path) {
+        for doc in &docs {
+            if has_guid(doc.body.get("m_CustomRenderPipeline")) {
+                return true;
+            }
+        }
+    }
+    let quality_path = project.root.join("ProjectSettings/QualitySettings.asset");
+    if let Ok(docs) = unbound_scene::read_documents(&quality_path) {
+        for doc in &docs {
+            if let Some(levels) = doc
+                .body
+                .get("m_QualitySettings")
+                .and_then(unbound_yaml::Value::as_seq)
+            {
+                for level in levels {
+                    if has_guid(level.get("customRenderPipeline")) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Stages a set of seed GUIDs (and any GUIDs transitively referenced inside their YAML/prefab
+/// documents) into `pack_result.assets` and `extra_shader_files`. Returns the number of newly
+/// staged assets.
+pub(crate) fn stage_transitive_guids(
+    project: &Project,
+    asset_db: &AssetDb,
+    discovered: &DiscoveredAssets,
+    data_dir: &Path,
+    seed_guids: impl IntoIterator<Item = String>,
+    pack_result: &mut DesktopPackResult,
+    extra_shader_files: &mut Vec<PathBuf>,
+) -> Result<usize> {
+    let mut seen_guids: BTreeSet<String> = pack_result
+        .assets
+        .iter()
+        .map(|a| a.guid.to_ascii_lowercase())
+        .collect();
+    let standalone_lighting = project.settings.lighting_encodings("Standalone");
+    let mut queue: VecDeque<String> = seed_guids
+        .into_iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect();
+    let mut staged = 0usize;
+
+    while let Some(guid_str) = queue.pop_front() {
+        if seen_guids.contains(&guid_str) {
+            continue;
+        }
+        let Some(parsed) = Guid::parse(&guid_str) else {
+            continue;
+        };
+        let Some(disk_path) = discovered
+            .guid_to_path
+            .get(&parsed)
+            .or_else(|| asset_db.by_guid(parsed).map(|a| &a.file))
+        else {
+            continue;
+        };
+        if stage_desktop_asset_entry(
+            project,
+            discovered,
+            disk_path,
+            data_dir,
+            standalone_lighting,
+            &mut seen_guids,
+            pack_result,
+        )? {
+            staged += 1;
+            if is_desktop_shader_source(disk_path)
+                && !extra_shader_files.iter().any(|p| p == disk_path)
+            {
+                extra_shader_files.push(disk_path.to_path_buf());
+            }
+            if let Some(last) = pack_result.assets.last()
+                && matches!(last.kind.as_str(), "yaml" | "prefab")
+                && !last.pack_path.is_empty()
+                && let Ok(yaml) = fs::read_to_string(data_dir.join(&last.pack_path))
+            {
+                for ref_guid in scan_yaml_guid_references(&yaml) {
+                    if !seen_guids.contains(&ref_guid) {
+                        queue.push_back(ref_guid);
+                    }
+                }
+            }
+        }
+    }
+    Ok(staged)
+}
+
+/// Registers synthesized fallback `RenderPipelineGlobalSettings` YAML assets written by
+/// `bake-rp-global-settings` into `pack_result.assets`, stages all their transitive YAML GUID
+/// references (shaders, textures, resources), and returns `(pipeline_type, guid, file_id)` pairs
+/// for injection into `boot.ubc`.
+pub(crate) fn stage_synthesized_rp_globals(
+    project: &Project,
+    asset_db: &AssetDb,
+    discovered: &DiscoveredAssets,
+    data_dir: &Path,
+    synthesized: &[SynthesizedRpGlobal],
+    pack_result: &mut DesktopPackResult,
+    extra_shader_files: &mut Vec<PathBuf>,
+) -> Result<Vec<(String, String, i64)>> {
+    let mut overrides = Vec::new();
+    let mut ref_guids = Vec::new();
+
+    for item in synthesized {
+        let lower_guid = item.guid.trim().to_ascii_lowercase();
+        if lower_guid.len() != 32 || item.pipeline_type.trim().is_empty() {
+            continue;
+        }
+        let disk_path = PathBuf::from(&item.output_path);
+        if !disk_path.is_file() {
+            continue;
+        }
+        let rel_pack = disk_path
+            .strip_prefix(data_dir)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                format!("assets/UnboundGenerated/RPGlobalSettings/{lower_guid}.asset")
+            });
+        let target_path = data_dir.join(&rel_pack);
+        if target_path != disk_path {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&disk_path, &target_path)?;
+        }
+        if let Ok(yaml) = fs::read_to_string(&target_path) {
+            ref_guids.extend(scan_yaml_guid_references(&yaml));
+        }
+        if !pack_result
+            .assets
+            .iter()
+            .any(|a| a.guid.eq_ignore_ascii_case(&lower_guid))
+        {
+            let short_name = item.pipeline_type.rsplit('.').next().unwrap_or(&lower_guid);
+            let file_id = if item.file_id != 0 {
+                item.file_id
+            } else {
+                11400000
+            };
+            pack_result.assets.push(DesktopPackedAsset {
+                guid: lower_guid.clone(),
+                unity_path: format!("Assets/UnboundGenerated/RPGlobalSettings/{short_name}.asset"),
+                pack_path: rel_pack,
+                kind: "yaml".to_string(),
+                main_file_id: file_id,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            });
+        }
+        overrides.push((
+            item.pipeline_type.clone(),
+            lower_guid,
+            if item.file_id != 0 {
+                item.file_id
+            } else {
+                11400000
+            },
+        ));
+    }
+
+    let extra_staged = stage_transitive_guids(
+        project,
+        asset_db,
+        discovered,
+        data_dir,
+        ref_guids,
+        pack_result,
+        extra_shader_files,
+    )?;
+    if !overrides.is_empty() || extra_staged > 0 {
+        pack_result
+            .assets
+            .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+        println!(
+            "Synthesized {} fallback RenderPipelineGlobalSettings asset(s) (+{} resource(s)) for desktop player",
+            overrides.len(),
+            extra_staged
+        );
+    }
+    Ok(overrides)
+}
+
+/// Applies baked `SICO`/`SICZ` ScriptedImporter results onto `pack_result.assets`, stages any
+/// newly referenced external GUIDs, and returns a map of `Guid -> hierarchy_yaml_path` for
+/// Prefab Variant flattening in `bake_desktop_yaml_documents`.
+pub(crate) fn apply_baked_sico_assets(
+    project: &Project,
+    asset_db: &AssetDb,
+    discovered: &DiscoveredAssets,
+    data_dir: &Path,
+    baked_sico: &[BakedSicoAsset],
+    pack_result: &mut DesktopPackResult,
+    extra_shader_files: &mut Vec<PathBuf>,
+) -> Result<HashMap<Guid, PathBuf>> {
+    let mut hierarchy_overrides = HashMap::new();
+    let mut external_seeds = Vec::new();
+    let mut applied = 0usize;
+
+    let by_guid: HashMap<String, &BakedSicoAsset> = baked_sico
+        .iter()
+        .map(|b| (b.guid.trim().to_ascii_lowercase(), b))
+        .collect();
+
+    for entry in pack_result.assets.iter_mut() {
+        let lower = entry.guid.to_ascii_lowercase();
+        let Some(sico) = by_guid.get(&lower) else {
+            continue;
+        };
+        let sico_disk = PathBuf::from(&sico.sico_path);
+        if !sico_disk.is_file() {
+            continue;
+        }
+        let Ok(rel) = sico_disk.strip_prefix(data_dir) else {
+            continue;
+        };
+        let new_pack = rel.to_string_lossy().replace('\\', "/");
+        let old_pack = entry.pack_path.clone();
+        if !old_pack.is_empty() && old_pack != new_pack {
+            let _ = fs::remove_file(data_dir.join(&old_pack));
+        }
+        entry.pack_path = new_pack;
+        entry.kind = "sico".to_string();
+        entry.main_file_id = sico.main_file_id;
+        applied += 1;
+
+        if !sico.hierarchy_path.is_empty()
+            && let Some(parsed) = Guid::parse(&lower)
+        {
+            let hpath = PathBuf::from(&sico.hierarchy_path);
+            if hpath.is_file() {
+                hierarchy_overrides.insert(parsed, hpath);
+            }
+        }
+        for ext in &sico.external_guids {
+            external_seeds.push(ext.clone());
+        }
+    }
+
+    let extra_staged = stage_transitive_guids(
+        project,
+        asset_db,
+        discovered,
+        data_dir,
+        external_seeds,
+        pack_result,
+        extra_shader_files,
+    )?;
+    if extra_staged > 0 {
+        pack_result
+            .assets
+            .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+    }
+    if applied > 0 {
+        println!(
+            "Baked {applied} binary SICO ScriptedImporter asset(s) ({} prefab hierarchy override(s), +{extra_staged} external ref(s))",
+            hierarchy_overrides.len()
+        );
+    }
+    Ok(hierarchy_overrides)
+}
 
 const DEFAULT_UI_THEME_PATH: &str = "StyleSheets/Generated/Default.tss.asset";
 
@@ -253,57 +564,15 @@ pub(crate) fn stage_post_preprocess_preloaded_assets(
         return Ok(preloaded);
     }
 
-    let mut seen_guids: BTreeSet<String> = pack_result
-        .assets
-        .iter()
-        .map(|a| a.guid.to_ascii_lowercase())
-        .collect();
-    let standalone_lighting = project.settings.lighting_encodings("Standalone");
-    let mut queue: VecDeque<String> = preloaded.iter().map(|(g, _)| g.clone()).collect();
-    let mut staged = 0usize;
-
-    while let Some(guid_str) = queue.pop_front() {
-        if seen_guids.contains(&guid_str) {
-            continue;
-        }
-        let Some(parsed) = Guid::parse(&guid_str) else {
-            continue;
-        };
-        let Some(disk_path) = discovered
-            .guid_to_path
-            .get(&parsed)
-            .or_else(|| asset_db.by_guid(parsed).map(|a| &a.file))
-        else {
-            continue;
-        };
-        if stage_desktop_asset_entry(
-            project,
-            discovered,
-            disk_path,
-            data_dir,
-            standalone_lighting,
-            &mut seen_guids,
-            pack_result,
-        )? {
-            staged += 1;
-            if is_desktop_shader_source(disk_path)
-                && !extra_shader_files.iter().any(|p| p == disk_path)
-            {
-                extra_shader_files.push(disk_path.to_path_buf());
-            }
-            if let Some(last) = pack_result.assets.last()
-                && matches!(last.kind.as_str(), "yaml" | "prefab")
-                && !last.pack_path.is_empty()
-                && let Ok(yaml) = fs::read_to_string(data_dir.join(&last.pack_path))
-            {
-                for ref_guid in scan_yaml_guid_references(&yaml) {
-                    if !seen_guids.contains(&ref_guid) {
-                        queue.push_back(ref_guid);
-                    }
-                }
-            }
-        }
-    }
+    let staged = stage_transitive_guids(
+        project,
+        asset_db,
+        discovered,
+        data_dir,
+        preloaded.iter().map(|(g, _)| g.clone()),
+        pack_result,
+        extra_shader_files,
+    )?;
 
     if staged > 0 {
         pack_result
@@ -344,8 +613,12 @@ pub(crate) fn apply_post_preprocess_boot_overrides(
                 .or_insert_with(|| serde_json::json!({}));
             if let Some(map) = globals.as_object_mut() {
                 for (rp_type, guid, file_id) in synthesized_rp_globals {
-                    map.entry(rp_type.clone())
-                        .or_insert_with(|| serde_json::json!({ "guid": guid, "fileId": file_id }));
+                    if map.get(rp_type).is_none_or(serde_json::Value::is_null) {
+                        map.insert(
+                            rp_type.clone(),
+                            serde_json::json!({ "guid": guid, "fileId": file_id }),
+                        );
+                    }
                 }
             }
         }
@@ -691,6 +964,62 @@ mod tests {
         assert_eq!(
             refs[1].guid.as_deref(),
             Some("ba20239b830641c438e669230d818c7a")
+        );
+    }
+
+    #[test]
+    fn boot_overrides_merge_preloaded_and_synthesized_rp_globals_without_clobbering_existing() {
+        let mut cfg = DesktopBootConfig {
+            preloaded_assets: vec![("11111111111111111111111111111111".to_string(), 11400000)],
+            render_pipeline_json: serde_json::json!({
+                "globalSettings": {
+                    "ExistingRP": { "guid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "fileId": 11400000 },
+                    "NullRP": null
+                }
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        apply_post_preprocess_boot_overrides(
+            &[
+                ("11111111111111111111111111111111".to_string(), 11400000),
+                ("22222222222222222222222222222222".to_string(), 11400000),
+            ],
+            &[
+                (
+                    "ExistingRP".to_string(),
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    11400000,
+                ),
+                (
+                    "NullRP".to_string(),
+                    "cccccccccccccccccccccccccccccccc".to_string(),
+                    11400000,
+                ),
+                (
+                    "UnityEngine.Rendering.Universal.UniversalRenderPipeline".to_string(),
+                    "dddddddddddddddddddddddddddddddd".to_string(),
+                    11400000,
+                ),
+            ],
+            &mut cfg,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.preloaded_assets.len(), 2);
+        let rp: serde_json::Value = serde_json::from_str(&cfg.render_pipeline_json).unwrap();
+        let globals = rp["globalSettings"].as_object().unwrap();
+        assert_eq!(
+            globals["ExistingRP"]["guid"].as_str(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            globals["NullRP"]["guid"].as_str(),
+            Some("cccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(
+            globals["UnityEngine.Rendering.Universal.UniversalRenderPipeline"]["guid"].as_str(),
+            Some("dddddddddddddddddddddddddddddddd")
         );
     }
 }
