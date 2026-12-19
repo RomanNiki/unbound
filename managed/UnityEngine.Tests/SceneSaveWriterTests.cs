@@ -1445,6 +1445,42 @@ namespace UnityEngine.Tests
                 finally { Object.DestroyImmediate(instantiated); }
                 holder.gradient.colorSpace = ColorSpace.Uninitialized;
 
+                // LineRenderer clone and startColor mutation preserve unused tail slots.
+                var lineGo = new GameObject("LineGradHost");
+                GameObject clonedLineGo = null;
+                try
+                {
+                    var lr = lineGo.AddComponent<LineRenderer>();
+                    lr.colorGradient = holder.gradient.Clone();
+                    clonedLineGo = Object.Instantiate(lineGo);
+                    var clonedLr = clonedLineGo.GetComponent<LineRenderer>();
+                    Assert.Equal(holder.gradient.RawKeyAt(2), clonedLr.colorGradient.RawKeyAt(2));
+                    Assert.Equal(49151, clonedLr.colorGradient.RawColorTimeAt(2));
+                    Assert.Equal(65535, clonedLr.colorGradient.RawAlphaTimeAt(2));
+
+                    clonedLr.startColor = Color.green;
+                    Assert.Equal(holder.gradient.RawKeyAt(2), clonedLr.colorGradient.RawKeyAt(2));
+                    Assert.Equal(49151, clonedLr.colorGradient.RawColorTimeAt(2));
+                    Assert.Equal(65535, clonedLr.colorGradient.RawAlphaTimeAt(2));
+                }
+                finally
+                {
+                    if (clonedLineGo != null) Object.DestroyImmediate(clonedLineGo);
+                    Object.DestroyImmediate(lineGo);
+                }
+
+                // Gradient.CopyFrom (used by VFXExpressionValues.GetGradient) preserves tail slots and colorSpace.
+                var vfxCopy = new Gradient();
+                holder.gradient.colorSpace = ColorSpace.Linear;
+                vfxCopy.CopyFrom(holder.gradient);
+                Assert.Equal(ColorSpace.Linear, vfxCopy.colorSpace);
+                Assert.Equal(holder.gradient.RawKeyAt(2), vfxCopy.RawKeyAt(2));
+                Assert.Equal(holder.gradient.RawKeyAt(3), vfxCopy.RawKeyAt(3));
+                Assert.Equal(49151, vfxCopy.RawColorTimeAt(2));
+                Assert.Equal(55898, vfxCopy.RawColorTimeAt(3));
+                Assert.Equal(65535, vfxCopy.RawAlphaTimeAt(2));
+                holder.gradient.colorSpace = ColorSpace.Uninitialized;
+
                 // JSON round-trip preserves tail slots verbatim.
                 string json = JsonUtility.ToJson(holder);
                 Assert.Contains("\"ctime2\":49151", json);

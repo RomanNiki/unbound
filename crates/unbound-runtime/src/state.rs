@@ -1232,6 +1232,7 @@ impl RuntimeState {
         let mut reverified: Vec<(String, (u128, u64, u64), u128)> = Vec::new();
         let mut dirty_shaders: HashSet<String> = HashSet::new();
         let mut checked_pairs: HashSet<PathBuf> = HashSet::new();
+        let mut untracked_non_meta_vpaths: HashSet<String> = HashSet::new();
 
         for path in &dirty_paths {
             let Some(root) = roots.iter().find(|r| path.starts_with(r.dir)) else {
@@ -1241,7 +1242,9 @@ impl RuntimeState {
                 continue;
             };
             if rel.as_os_str().is_empty() {
-                if !root.dir.is_dir() {
+                if !std::fs::symlink_metadata(root.dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
                     return None;
                 }
                 continue;
@@ -1278,6 +1281,23 @@ impl RuntimeState {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("meta"));
 
+            if !is_meta {
+                let vpath = format!("{}/{}", root.virtual_path, unbound_project::unity_path(rel));
+                match db.by_path(&vpath) {
+                    Some(a) if a.is_folder => {
+                        // A tracked directory received a filesystem event (deleted, moved,
+                        // replaced by a regular file, or recreated): fall back to one clean
+                        // Tier 2 scan and resync watches so nested descendants are never
+                        // orphaned or missed.
+                        return None;
+                    }
+                    None => {
+                        untracked_non_meta_vpaths.insert(vpath);
+                    }
+                    Some(_) => {}
+                }
+            }
+
             match std::fs::symlink_metadata(path) {
                 Ok(lmeta) => {
                     if lmeta.file_type().is_symlink() {
@@ -1285,12 +1305,7 @@ impl RuntimeState {
                         return None;
                     }
                     if lmeta.is_dir() {
-                        let dir_vpath =
-                            format!("{}/{}", root.virtual_path, unbound_project::unity_path(rel));
-                        if db.by_path(&dir_vpath).is_some_and(|a| a.is_folder) {
-                            // An existing folder itself received a filesystem event (e.g. removed
-                            // and recreated, or renamed): fall back to one clean Tier 2 scan and
-                            // resync watches so nested descendants are never missed.
+                        if is_meta {
                             return None;
                         }
                         if !unbound_assets::new_meta::is_folder_plugin(path) {
@@ -1309,10 +1324,11 @@ impl RuntimeState {
                                 self.has_symlinks.store(true, Ordering::Relaxed);
                                 return None;
                             }
-                            for (sub_vpath, sub_meta, _sub_file) in sub_metas {
+                            for (sub_vpath, sub_meta, _sub_file, sub_is_dir) in sub_metas {
                                 let (is_chg, rev) = db.check_asset_meta_changed(
                                     &sub_vpath,
                                     &sub_meta,
+                                    sub_is_dir,
                                     true,
                                     scan_started_ns,
                                 );
@@ -1337,17 +1353,7 @@ impl RuntimeState {
                         }
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if !is_meta {
-                        let vpath =
-                            format!("{}/{}", root.virtual_path, unbound_project::unity_path(rel));
-                        if db.by_path(&vpath).is_some_and(|a| a.is_folder) {
-                            // A tracked directory was deleted or moved away; resync watches and
-                            // run one Tier 2 scan to drop all descendants cleanly.
-                            return None;
-                        }
-                    }
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
 
@@ -1399,9 +1405,11 @@ impl RuntimeState {
                 }
             } else if meta_exists {
                 let meta_was_dirty = dirty_paths.contains(&meta_file);
+                let asset_is_dir = asset_lmeta.as_ref().is_ok_and(|m| m.is_dir());
                 let (is_chg, rev) = db.check_asset_meta_changed(
                     &asset_vpath,
                     &meta_file,
+                    asset_is_dir,
                     meta_was_dirty,
                     scan_started_ns,
                 );
@@ -1424,6 +1432,12 @@ impl RuntimeState {
                     dirty_shaders.insert(asset_vpath);
                 }
             }
+        }
+
+        if db.has_any_descendant_of(&untracked_non_meta_vpaths) {
+            // A `.meta`-less directory with tracked descendants was moved, deleted, or replaced:
+            // fall back to Tier 2 so its descendants are never orphaned.
+            return None;
         }
 
         let mut changed: Vec<String> = changed_set.into_iter().collect();
@@ -1650,13 +1664,48 @@ pub fn current_db() -> Option<Arc<AssetDb>> {
     STATE.get().map(RuntimeState::db)
 }
 
+/// Starts the OS dirty-path watcher for a project's mutable roots before the initial [`AssetDb`]
+/// scan so filesystem edits during startup cannot be missed.
+pub(crate) fn start_asset_watcher(
+    project: &Project,
+) -> Option<crate::asset_watch::AssetRefreshWatcher> {
+    if project.open_options.read_only {
+        return None;
+    }
+    let scan_roots: Vec<PathBuf> = project
+        .project_roots()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    crate::asset_watch::AssetRefreshWatcher::new(
+        &scan_roots,
+        &unbound_project::unbound_dir(&project.root),
+    )
+}
+
 /// Sets up the state for a project; once per process.
 pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
-    initialize_with_db(project, project.asset_db())
+    let asset_watcher = start_asset_watcher(project);
+    initialize_with_db_and_watcher(project, project.asset_db(), asset_watcher)
 }
 
 /// Sets up the state for a project using an already-scanned [`AssetDb`]; once per process.
 pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static RuntimeState> {
+    let asset_watcher = start_asset_watcher(project);
+    if let Some(ref w) = asset_watcher {
+        // `db` was scanned before this watcher attached, so reconcile the startup window once.
+        w.mark_needs_full_scan();
+    }
+    initialize_with_db_and_watcher(project, db, asset_watcher)
+}
+
+/// Sets up the state for a project using an already-scanned [`AssetDb`] and a watcher started
+/// before the scan; once per process.
+pub(crate) fn initialize_with_db_and_watcher(
+    project: &Project,
+    db: AssetDb,
+    asset_watcher: Option<crate::asset_watch::AssetRefreshWatcher>,
+) -> Result<&'static RuntimeState> {
     let db = Arc::new(db);
     let locator: Locator = Box::new(move |guid| state().db().by_guid(guid).map(|a| a.file.clone()));
     let resources = resources_of(&db);
@@ -1703,10 +1752,7 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
     let asset_watcher = if project.open_options.read_only || has_symlinks {
         None
     } else {
-        crate::asset_watch::AssetRefreshWatcher::new(
-            &scan_roots,
-            &unbound_project::unbound_dir(&project.root),
-        )
+        asset_watcher
     };
     let state = RuntimeState {
         project_root: project.root.clone(),
@@ -13343,7 +13389,116 @@ mod tests {
         // 9. Explicit full refresh produces clean empty diff when steady.
         assert!(state.refresh_assets_impl(true).is_empty());
 
-        // 10. Symlinked directory created at runtime falls back to Tier 2 and detects edits inside
+        // 10. Creating `Assets/StreamingAssets/...` incrementally assigns `DefaultImporter`.
+        let streaming = assets.join("StreamingAssets");
+        std::fs::create_dir_all(&streaming).unwrap();
+        std::fs::write(streaming.join("Data.txt"), "stream-payload\n").unwrap();
+        let _ = state.refresh_assets();
+        assert_eq!(
+            state
+                .db()
+                .by_path("Assets/StreamingAssets/Data.txt")
+                .and_then(|a| a.importer.as_deref()),
+            Some("DefaultImporter"),
+            "incrementally created files under Assets/StreamingAssets must use DefaultImporter"
+        );
+
+        // 11. Replacing a tracked directory with a regular file (while keeping its `.meta`)
+        //     must drop all former descendants and update `is_folder` to `false`.
+        let replaced_dir = assets.join("ReplacedDir");
+        std::fs::create_dir_all(&replaced_dir).unwrap();
+        std::fs::write(replaced_dir.join("Ghost.txt"), "child\n").unwrap();
+        let _ = state.refresh_assets();
+        assert!(state.db().by_path("Assets/ReplacedDir").unwrap().is_folder);
+        assert!(state.db().by_path("Assets/ReplacedDir/Ghost.txt").is_some());
+        std::fs::remove_dir_all(&replaced_dir).unwrap();
+        std::fs::write(&replaced_dir, "now-a-file\n").unwrap();
+        let _ = state.refresh_assets();
+        assert!(
+            state.db().by_path("Assets/ReplacedDir/Ghost.txt").is_none(),
+            "replacing a tracked directory with a regular file must not leave ghost descendants"
+        );
+        assert!(
+            !state.db().by_path("Assets/ReplacedDir").unwrap().is_folder,
+            "replaced path must now be tracked as a regular file"
+        );
+
+        // 12. Moving a `.meta`-less directory with tracked children must drop old descendants
+        //     without leaving ghosts or causing GUID collisions.
+        let no_meta_dir = assets.join("NoMetaDir");
+        let no_meta_child_guid = "40404040404040404040404040404040";
+        std::fs::create_dir_all(&no_meta_dir).unwrap();
+        std::fs::write(no_meta_dir.join("Child.txt"), "child-v1\n").unwrap();
+        std::fs::write(
+            no_meta_dir.join("Child.txt.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {no_meta_child_guid}\nTextScriptImporter:\n  userData: \n"
+            ),
+        )
+        .unwrap();
+        let _ = state.refresh_assets();
+        // Remove the directory's own `.meta` and db entry to simulate an untracked/unmeasured
+        // parent folder whose children remain tracked in `AssetDb`.
+        let _ = std::fs::remove_file(assets.join("NoMetaDir.meta"));
+        {
+            let mut db_clone = (*state.db()).clone();
+            db_clone.remove_path("Assets/NoMetaDir");
+            *state.db.write_or_recover() = Arc::new(db_clone);
+        }
+        assert!(state.db().by_path("Assets/NoMetaDir").is_none());
+        assert!(state.db().by_path("Assets/NoMetaDir/Child.txt").is_some());
+        std::fs::rename(&no_meta_dir, assets.join("MovedNoMetaDir")).unwrap();
+        let _ = state.refresh_assets();
+        assert!(
+            state.db().by_path("Assets/NoMetaDir/Child.txt").is_none(),
+            "moving a .meta-less directory must remove its old tracked children"
+        );
+        assert_eq!(
+            state
+                .db()
+                .by_path("Assets/MovedNoMetaDir/Child.txt")
+                .map(|a| a.guid.to_string()),
+            Some(no_meta_child_guid.to_string()),
+            "moved child must retain its GUID without collision"
+        );
+
+        // 13. External deletion of `watcher-fence-*` recovers on the next full resync and
+        //     subsequent incremental drains succeed without timing out.
+        #[cfg(target_os = "linux")]
+        {
+            let unbound_dir = unbound_project::unbound_dir(&dir);
+            for entry in std::fs::read_dir(&unbound_dir).unwrap().flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("watcher-fence-")
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            std::fs::write(assets.join("FenceRecover1.txt"), "r1\n").unwrap();
+            let _ = state.refresh_assets();
+            assert!(state.db().by_path("Assets/FenceRecover1.txt").is_some());
+
+            // The watcher must now be healthy again with its fence re-watched.
+            std::fs::write(assets.join("FenceRecover2.txt"), "r2\n").unwrap();
+            let dirty = state
+                .asset_watcher
+                .as_ref()
+                .expect("linux watcher")
+                .drain_dirty();
+            assert!(
+                dirty
+                    .as_ref()
+                    .is_some_and(|d| d.contains(&assets.join("FenceRecover2.txt"))),
+                "after fence recovery, drain_dirty must succeed incrementally without timeout: {dirty:?}"
+            );
+            // Force a full refresh to consume FenceRecover2.txt since we already drained it.
+            let _ = state.refresh_assets_impl(true);
+            assert!(state.db().by_path("Assets/FenceRecover2.txt").is_some());
+        }
+
+        // 14. Symlinked directory created at runtime falls back to Tier 2 and detects edits inside
         //     the external symlink target.
         #[cfg(unix)]
         {
@@ -13380,6 +13535,136 @@ mod tests {
                 "edits inside external symlink target must be detected via Tier 2 fallback"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_assets_root_disables_watcher_and_detects_edits_via_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-symlink-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_assets = dir.join("RealAssets");
+        let project_dir = dir.join("ProjectView");
+        let assets_link = project_dir.join("Assets");
+        std::fs::create_dir_all(&real_assets).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::os::unix::fs::symlink(&real_assets, &assets_link).unwrap();
+
+        let guid = "50505050505050505050505050505050";
+        std::fs::write(real_assets.join("Item.txt"), "v1\n").unwrap();
+        std::fs::write(
+            real_assets.join("Item.txt.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid}\nTextScriptImporter:\n  userData: \n"),
+        )
+        .unwrap();
+
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets_link,
+            virtual_path: "Assets".to_string(),
+        }]);
+        assert!(
+            db.has_symlinks(),
+            "scanning a symlinked Assets root must set has_symlinks"
+        );
+        assert!(
+            crate::asset_watch::AssetRefreshWatcher::new(
+                std::slice::from_ref(&assets_link),
+                &unbound_project::unbound_dir(&project_dir),
+            )
+            .is_none(),
+            "AssetRefreshWatcher::new must reject symlinked roots"
+        );
+
+        let delta = unbound_project::assetdb::scan_changes_and_missing(
+            &db,
+            &[unbound_project::assetdb::Root {
+                dir: &assets_link,
+                virtual_path: "Assets".to_string(),
+            }],
+            |_| true,
+            unbound_assets::new_meta::is_folder_plugin,
+        );
+        assert!(
+            delta.saw_symlinks,
+            "scan_changes_and_missing must flag saw_symlinks for a symlinked root"
+        );
+
+        // Verify RuntimeState detects edits inside the symlinked root via Tier 2 fallback.
+        let db = Arc::new(db);
+        let resources = resources_of(&db);
+        let state = RuntimeState {
+            project_root: project_dir.clone(),
+            unity_data: project_dir.clone(),
+            asset_roots: vec![(assets_link.clone(), "Assets".to_string())],
+            scan_roots: vec![assets_link.clone()],
+            editable_roots: vec![assets_link.clone()],
+            read_only: false,
+            new_meta_measured: true,
+            guid_only_cubes: Default::default(),
+            scripted_extensions: RwLock::new(None),
+            release: "6000.0.71f1".to_string(),
+            startup_new_metas: Default::default(),
+            font_colr_native_hinting: true,
+            new_meta: unbound_assets::new_meta::MetaContext::default(),
+            remembered_guids: seed_remembered_guids(&db),
+            db: RwLock::new(db),
+            db_fingerprint: RwLock::new(None),
+            session_nonce: next_session_nonce(),
+            session_yaml_epoch: AtomicU64::new(0),
+            loader: DocumentLoader::new(Box::new(|_| None)),
+            resources: RwLock::new(resources),
+            texture_mip_biases: Default::default(),
+            backend: RwLock::new(Arc::new(NullBackend)),
+            imports: AssetCache::for_project(&project_dir),
+            texture_importer: RwLock::new(TextureImporter::default()),
+            model_importer: unbound_assets::ModelImporter::default(),
+            textures: RwLock::new(HashMap::new()),
+            texture_sources: RwLock::new(HashMap::new()),
+            texture_source_by_guid: RwLock::new(HashMap::new()),
+            texture_importer_rev: AtomicU64::new(0),
+            meta_summaries: RwLock::new(HashMap::new()),
+            yaml_main_ids: RwLock::new(HashMap::new()),
+            generated: RwLock::new(HashMap::new()),
+            shaders: RwLock::new(None),
+            startup_time: std::time::SystemTime::now(),
+            shader_file_cache: RwLock::new(None),
+            asset_watcher: None,
+            has_symlinks: AtomicBool::new(true),
+            builtin_shader_roots: Vec::new(),
+            builtin_shaders: RwLock::new(None),
+            audio_importer: RwLock::new(AudioImporter::default()),
+            audio_meta: Mutex::new(AudioMetaCache::load(
+                &unbound_project::unbound_dir(&project_dir).join("Imports"),
+            )),
+            loaded_audio_guids: Mutex::new(HashSet::new()),
+            scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
+            yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
+            loaded_atlas_blobs: RwLock::new(HashSet::new()),
+            models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+            models_non_empty: AtomicBool::new(false),
+            audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),
+            play_mode_atlases: None,
+            atlas_index: RwLock::new(None),
+            atlas_pack_lock: Mutex::new(()),
+            atlases: RwLock::new(None),
+            traced_texels: std::sync::Mutex::new(None),
+            shader_declarations: RwLock::new(None),
+            render_pipeline: RwLock::new(String::new()),
+        };
+
+        std::fs::write(real_assets.join("AddedUnderLink.txt"), "hello\n").unwrap();
+        let _ = state.refresh_assets();
+        assert!(
+            state.db().by_path("Assets/AddedUnderLink.txt").is_some(),
+            "edits inside a symlinked Assets root must be detected via Tier 2 fallback"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

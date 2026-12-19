@@ -943,7 +943,9 @@ impl Project {
         let per_root: Vec<RootScanBatch> = walk_roots
             .par_iter()
             .map(|(root_index, dir, virtual_path, mutable)| {
-                scan_root_dir(
+                let root_is_symlink =
+                    std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+                let mut batch = scan_root_dir(
                     *root_index,
                     dir,
                     virtual_path,
@@ -951,7 +953,9 @@ impl Project {
                     dir,
                     false,
                     is_folder_plugin,
-                )
+                );
+                batch.has_symlinks |= root_is_symlink;
+                batch
             })
             .collect();
 

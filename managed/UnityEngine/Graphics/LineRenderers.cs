@@ -69,12 +69,8 @@ namespace UnityEngine
             GenerateLightingData = GenerateLightingData,
         };
 
-        static Gradient CloneGradient(Gradient g)
-        {
-            var copy = new Gradient { mode = g.mode, colorSpace = g.colorSpace };
-            copy.SetKeys(g.colorKeys, g.alphaKeys);
-            return copy;
-        }
+        static Gradient CloneGradient(Gradient g) =>
+            g == null ? new Gradient() : g.Clone();
 
         // The start/end shortcuts edit the first and last keys (measured, tests/projects/lines api.*):
         // a one-key width curve keeps its key for the start and gains a key at 1 for the end; colors
@@ -125,7 +121,7 @@ namespace UnityEngine
             int ai = end == 0 ? 0 : alphas.Length - 1;
             colors[ci].color = new Color(stored.r, stored.g, stored.b, 1f);
             alphas[ai].alpha = stored.a;
-            var g = new Gradient { mode = ColorGradient.mode, colorSpace = ColorGradient.colorSpace };
+            var g = ColorGradient.Clone();
             g.SetKeys(colors, alphas);
             ColorGradient = g;
         }

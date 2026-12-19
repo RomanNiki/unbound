@@ -626,13 +626,14 @@ impl Game {
         let mut project = project.clone();
         apply_define_overrides(&mut project.settings);
         let scan_start = crate::stage_profile::is_enabled().then(Instant::now);
+        let asset_watcher = state::start_asset_watcher(&project);
         let (mut plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
         let scan_dur_ms = scan_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
         let runtime_start = crate::stage_profile::is_enabled().then(Instant::now);
         let runtime = ManagedRuntime::start()?;
         let runtime_start_ms = runtime_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
         let db_start = crate::stage_profile::is_enabled().then(Instant::now);
-        let runtime_state = state::initialize_with_db(&project, db)?;
+        let runtime_state = state::initialize_with_db_and_watcher(&project, db, asset_watcher)?;
         if let Some(s) = db_start {
             crate::stage_profile::emit_phase(
                 "asset_index_init",

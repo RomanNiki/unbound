@@ -56,6 +56,14 @@ fn parse_fence_seq(path: &Path, fence_dir: &Path) -> Option<u64> {
     name.strip_prefix(FENCE_PREFIX)?.parse::<u64>().ok()
 }
 
+/// True only for an actual directory on disk (not a symlink to a directory), since `notify`'s
+/// recursive inotify walker does not follow symlinks and would register zero watches on a
+/// symlinked root.
+#[cfg(target_os = "linux")]
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 /// Incremental dirty-path watcher for mutable project asset roots.
 pub(crate) struct AssetRefreshWatcher {
     #[cfg(target_os = "linux")]
@@ -84,7 +92,7 @@ impl AssetRefreshWatcher {
     /// be watched (callers fall back to the full single-pass parallel scan).
     #[cfg(target_os = "linux")]
     pub(crate) fn new(roots: &[PathBuf], fence_parent: &Path) -> Option<Self> {
-        if roots.is_empty() || !roots.iter().all(|r| r.is_dir()) {
+        if roots.is_empty() || !roots.iter().all(|r| is_real_dir(r)) {
             return None;
         }
         let id = NEXT_FENCE_ID.fetch_add(1, Ordering::Relaxed);
@@ -139,7 +147,11 @@ impl AssetRefreshWatcher {
                         }
                         continue;
                     }
-                    if matches!(event.kind, notify::EventKind::Other) {
+                    if matches!(
+                        event.kind,
+                        notify::EventKind::Other
+                            | notify::EventKind::Remove(notify::event::RemoveKind::Folder)
+                    ) {
                         guard.needs_full_scan = true;
                     } else {
                         guard.dirty_paths.insert(path);
@@ -241,6 +253,9 @@ impl AssetRefreshWatcher {
     /// nested children are created before `notify` attaches a watch to the new parent directory.
     #[cfg(target_os = "linux")]
     pub(crate) fn watch_subtree(&self, dir: &Path) -> bool {
+        if !is_real_dir(dir) {
+            return false;
+        }
         let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         watcher.watch(dir, RecursiveMode::Recursive).is_ok()
     }
@@ -261,20 +276,39 @@ impl AssetRefreshWatcher {
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn mark_needs_full_scan(&self) {}
 
-    /// Re-attaches recursive watches on all roots and clears `needs_full_scan` immediately before
-    /// a full scan runs, so any concurrent edit arriving during the scan is recorded into
-    /// `dirty_paths` rather than discarded. Marks `needs_full_scan = true` before unwatching so
+    /// Re-attaches recursive watches on all roots and the fence directory, then clears
+    /// `needs_full_scan` immediately before a full scan runs, so any concurrent edit arriving
+    /// during the scan is recorded into `dirty_paths` rather than discarded. Serializes with
+    /// `drain_dirty()` via `fence_seq` and marks `needs_full_scan = true` before unwatching so
     /// any failure during re-watching keeps the watcher safely in full-scan fallback mode.
     #[cfg(target_os = "linux")]
     pub(crate) fn resync_before_full_scan(&self) -> bool {
+        let seq_guard = self.fence_seq.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.needs_full_scan = true;
             guard.dirty_paths.clear();
         }
+        if !is_real_dir(&self.fence_dir) {
+            let _ = std::fs::remove_file(&self.fence_dir);
+            if std::fs::create_dir_all(&self.fence_dir).is_err() {
+                return false;
+            }
+        }
+        let current_fence = self.fence_dir.join(format!("{FENCE_PREFIX}{}", *seq_guard));
+        if !current_fence.exists() && std::fs::write(&current_fence, b"").is_err() {
+            return false;
+        }
         let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = watcher.unwatch(&self.fence_dir);
+        if watcher
+            .watch(&self.fence_dir, RecursiveMode::NonRecursive)
+            .is_err()
+        {
+            return false;
+        }
         for root in &self.roots {
-            if !root.is_dir() {
+            if !is_real_dir(root) {
                 return false;
             }
             let _ = watcher.unwatch(root);
@@ -286,6 +320,8 @@ impl AssetRefreshWatcher {
         let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.dirty_paths.clear();
         guard.needs_full_scan = false;
+        drop(guard);
+        drop(seq_guard);
         true
     }
 
