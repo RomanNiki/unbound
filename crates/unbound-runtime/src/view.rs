@@ -705,7 +705,8 @@ pub fn package_infos(project: &Project) -> Vec<Json> {
 fn package_info(package: &Package, direct: bool) -> Json {
     let manifest: Json = std::fs::read_to_string(package.root.join("package.json"))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        // A byte order mark is legal for the Package Manager, not for serde_json.
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
         .unwrap_or(Json::Null);
     let text = |key: &str| {
         manifest

@@ -517,7 +517,7 @@ fn package_dependencies(root: &Path) -> Vec<(String, String)> {
         #[serde(default)]
         dependencies: Option<Ordered>,
     }
-    std::fs::read(root.join("package.json"))
+    read_package_bytes(root)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Dependencies>(&bytes).ok())
         .and_then(|json| json.dependencies)
@@ -1585,7 +1585,7 @@ fn is_feature_package(root: &Path) -> bool {
         #[serde(default, rename = "type")]
         kind: serde_json::Value,
     }
-    std::fs::read(root.join("package.json"))
+    read_package_bytes(root)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ManifestKind>(&bytes).ok())
         .is_some_and(|package| package.kind == "feature")
@@ -1600,7 +1600,7 @@ fn feature_default_members(root: &Path) -> impl Iterator<Item = String> {
         #[serde(default)]
         dependencies: BTreeMap<String, String>,
     }
-    std::fs::read(root.join("package.json"))
+    read_package_bytes(root)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ManifestKind>(&bytes).ok())
         .filter(|package| package.kind == "feature")
@@ -2088,9 +2088,22 @@ fn tar_entries(data: &[u8]) -> Result<Vec<(String, u8, &[u8])>> {
 }
 
 fn read_package_json(root: &Path) -> Option<PackageJson> {
-    let bytes = std::fs::read(root.join("package.json")).ok()?;
+    let bytes = read_package_bytes(root).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
+
+/// A package's `package.json`, without the UTF-8 byte order mark editors often save it with:
+/// the Package Manager reads such a manifest (and the Editor compiles the package), where
+/// serde_json rejects the mark.
+fn read_package_bytes(root: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = std::fs::read(root.join("package.json"))?;
+    if bytes.starts_with(UTF8_BOM) {
+        bytes.drain(..UTF8_BOM.len());
+    }
+    Ok(bytes)
+}
+
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 struct IndexedCacheEntry {
     cache_idx: usize,
@@ -2420,6 +2433,26 @@ mod tests {
             "expected unresolved default member error, got: {err}"
         );
         std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn package_json_with_a_byte_order_mark_is_read() {
+        let root = std::env::temp_dir().join(format!("unbound-package-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut text = UTF8_BOM.to_vec();
+        text.extend_from_slice(
+            br#"{"name":"com.probe.bom","version":"1.2.3","dependencies":{"com.probe.dep":"1.0.0"}}"#,
+        );
+        std::fs::write(root.join("package.json"), text).unwrap();
+        let json = read_package_json(&root).unwrap();
+        assert_eq!(json.name, "com.probe.bom");
+        assert_eq!(json.version, "1.2.3");
+        assert_eq!(
+            json.dependencies.keys().collect::<Vec<_>>(),
+            ["com.probe.dep"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
