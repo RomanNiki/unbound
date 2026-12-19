@@ -882,6 +882,7 @@ impl PrecompiledShaderIndex {
         }
 
         let payload_len = file_len.saturating_sub(data_base);
+        let mut consumed_end = 0u64;
         for (idx, &(rel_offset, comp_len)) in toc.chunks.iter().enumerate() {
             let end = rel_offset
                 .checked_add(u64::from(comp_len))
@@ -891,6 +892,13 @@ impl PrecompiledShaderIndex {
                     "precompiled shader payload chunk #{idx} out of bounds (end {end} > payload {payload_len})"
                 );
             }
+            consumed_end = consumed_end.max(end);
+        }
+        if consumed_end != payload_len {
+            bail!(
+                "precompiled shader bundle has {} trailing payload byte(s)",
+                payload_len.saturating_sub(consumed_end)
+            );
         }
         let mut variant_locs = Vec::with_capacity(toc.variants.len());
         for v in &toc.variants {
@@ -1505,7 +1513,7 @@ fn pick_best_variant<'a>(
 }
 
 // -----------------------------------------------------------------------------
-// Compact little-endian binary codec for `shaders.ushader` (format v3)
+// Compact little-endian binary codec for `shaders.ushader` (format v4)
 // -----------------------------------------------------------------------------
 
 struct BinWriter {

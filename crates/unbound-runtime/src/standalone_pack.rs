@@ -940,7 +940,6 @@ pub struct StandalonePack {
     resources_by_key: HashMap<String, Vec<usize>>,
     shader_guid_by_name: HashMap<String, String>,
     texture_dimensions: Mutex<HashMap<String, (u32, u32)>>,
-    audio_guids_by_handle: Mutex<HashMap<u64, String>>,
 }
 
 impl StandalonePack {
@@ -995,7 +994,6 @@ impl StandalonePack {
             resources_by_key,
             shader_guid_by_name,
             texture_dimensions: Mutex::new(HashMap::new()),
-            audio_guids_by_handle: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1324,10 +1322,7 @@ impl StandalonePack {
         );
         clip.ambisonic = info.ambisonic != 0;
         clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
-        audio.add_backed_clip(handle, clip, lower.clone());
-        if let Ok(mut map) = self.audio_guids_by_handle.lock() {
-            map.insert(handle, lower);
-        }
+        audio.add_backed_clip(handle, clip, lower);
         Ok(info)
     }
 
@@ -1352,10 +1347,21 @@ impl StandalonePack {
         let pcm = crate::audio::mixer::prepare_clip_pcm(imported.samples);
         let (installed, displaced) = audio.set_clip_pcm(handle, pcm);
         drop(displaced);
-        if let Ok(mut map) = self.audio_guids_by_handle.lock() {
-            map.insert(handle, lower);
-        }
         Ok(installed)
+    }
+
+    /// Hydrates `handle` only if `audio` currently tracks it as an unloaded backed clip; already
+    /// loaded or unbacked (e.g. AssetBundle/procedural) clips return `Ok(true)` with zero disk I/O.
+    pub fn load_audio_clip_data_if_needed(
+        &self,
+        handle: u64,
+        audio: &crate::audio::Engine,
+        importer: &unbound_assets::audio::AudioImporter,
+    ) -> Result<bool> {
+        let Some(backing) = audio.clip_backing_if_unloaded(handle) else {
+            return Ok(true);
+        };
+        self.load_audio_clip_data(handle, &backing, audio, importer)
     }
 
     /// Dispatches standalone-pack-backed `Native.Call` RPCs. Returns `None` to fall through to
@@ -1363,7 +1369,7 @@ impl StandalonePack {
     /// `gamepads-poll`, `ime-*`, `clipboard-*`, `audio-*`, `bundle-*`, `video-*`, etc.).
     pub fn dispatch(
         &self,
-        state: &RuntimeState,
+        _state: &RuntimeState,
         method: &str,
         request: &str,
     ) -> Option<Result<String>> {
@@ -1389,7 +1395,6 @@ impl StandalonePack {
             "texture-raw" => Some(self.rpc_texture_raw(request)),
             "texture-source" => Some(self.rpc_texture_source(request)),
             "texture-layers" => Some(self.rpc_texture_layers(request)),
-            "audio-load-clip" => Some(self.rpc_audio_load_clip(state, request)),
             "lighting-data" => Some(self.rpc_lighting_data(request)),
             "realtime-gi-load" => Some(Ok("null".to_string())),
             "model-messages" => Some(Ok(r#"{"errors":[],"warnings":[]}"#.to_string())),
@@ -1789,32 +1794,6 @@ impl StandalonePack {
             .to_string());
         }
         Ok(json!({ "dimension": 2, "layers": 1 }).to_string())
-    }
-
-    fn rpc_audio_load_clip(&self, state: &RuntimeState, request: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Req {
-            handle: u64,
-            #[serde(default)]
-            guid: Option<String>,
-        }
-        let r: Req = serde_json::from_str(request)?;
-        let guid = match r.guid {
-            Some(g) if !g.is_empty() => g,
-            _ => self
-                .audio_guids_by_handle
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&r.handle).cloned())
-                .unwrap_or_default(),
-        };
-        let ok = if guid.is_empty() {
-            false
-        } else {
-            let importer = state.audio_importer_snapshot();
-            self.load_audio_clip_data(r.handle, &guid, &state.audio, &importer)?
-        };
-        Ok(json!({ "ok": ok }).to_string())
     }
 
     fn rpc_lighting_data(&self, request: &str) -> Result<String> {
@@ -2465,6 +2444,44 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(audio.clip_memory(), (2, pcm_samples.len() * 2));
+
+        // 5. Control: `audio-load-clip` must NOT be shadowed by `StandalonePack::dispatch`, so
+        // `state::load_audio_clip_data` handles both backed standalone clips (skipping disk I/O
+        // once loaded) and unbacked/AssetBundle clips (`add_clip_pcm`) identically.
+        let unbacked_pcm = crate::audio::mixer::prepare_clip_pcm(vec![0.25f32; 64]);
+        audio.add_clip_pcm(
+            30,
+            crate::audio::Clip::unloaded(1, 44_100, 64),
+            unbacked_pcm,
+        );
+        assert!(
+            audio.clip_backing_if_unloaded(30).is_none(),
+            "already-loaded unbacked/bundle clip must bypass standalone pack disk lookup"
+        );
+        assert!(
+            pack.load_audio_clip_data_if_needed(30, &audio, &importer)
+                .unwrap(),
+            "already-loaded unbacked clip should succeed without disk hydration"
+        );
+        assert!(
+            pack.load_audio_clip_data_if_needed(10, &audio, &importer)
+                .unwrap(),
+            "already-hydrated backed clip should be a no-op"
+        );
+        // Deleting the backing WAV on disk proves an already-hydrated clip does not re-read disk.
+        fs::remove_file(dir.join("assets/Assets/Audio/theme.wav")).unwrap();
+        assert!(
+            pack.load_audio_clip_data_if_needed(10, &audio, &importer)
+                .unwrap(),
+            "already-hydrated clip must not re-read disk"
+        );
+        // Meanwhile, the still-unloaded fallback clip (20) DOES hydrate cleanly through the shared path.
+        assert!(
+            pack.load_audio_clip_data_if_needed(20, &audio, &importer)
+                .unwrap(),
+            "unloaded standalone clip hydrates on demand"
+        );
+        assert!(audio.clip_backing_if_unloaded(20).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
