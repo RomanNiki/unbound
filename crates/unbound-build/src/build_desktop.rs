@@ -977,6 +977,7 @@ pub(crate) fn build_desktop_with_runtime(
         }
     );
     merge_precompiled_shader_headers(&shader_bundle_path, &mut pack_result.shader_headers)?;
+    crate::desktop_pack_helpers::reconcile_shadergraph_entries(&mut pack_result);
 
     // 4a. Bake models (.umesh v3), pre-flatten YAML/scenes (.udoc LZ4), and BCn/HDR textures (.utex v3).
     bake_desktop_models(
@@ -1645,14 +1646,18 @@ fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPacked
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_shadergraph =
         lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-    let src_path = project_root.join(&entry.unity_path);
-    if is_shadergraph || is_scripted_importer_meta(&src_path) {
+    if is_shadergraph {
         return true;
     }
-    if entry.kind != "text" && entry.kind != "unknown" {
+    if !matches!(entry.kind.as_str(), "text" | "unknown" | "texture") {
         return false;
     }
-    !src_path.is_file()
+    let src_path = project_root.join(&entry.unity_path);
+    if is_scripted_importer_meta(&src_path) {
+        return true;
+    }
+    entry.kind != "texture"
+        && !src_path.is_file()
         && entry.unity_path.starts_with("Packages/")
         && !matches!(
             Path::new(&entry.unity_path)

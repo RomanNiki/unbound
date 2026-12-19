@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 19;
+const PRECOMPILE_CACHE_VERSION: u32 = 20;
 
 /// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
 /// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
@@ -1181,6 +1181,42 @@ fn build_candidate_keyword_sets(
             ]);
             dynamic_extras.push(&[
                 "LIGHTMAP_ON",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
+                "_REFLECTION_PROBE_BOX_PROJECTION",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_FORWARD_PLUS",
+            ]);
+            dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
+                "_REFLECTION_PROBE_BOX_PROJECTION",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
                 "DIRLIGHTMAP_COMBINED",
                 "_MAIN_LIGHT_SHADOWS_CASCADE",
                 "_ADDITIONAL_LIGHTS",
@@ -2111,14 +2147,15 @@ fn project_uses_linear_color_space(project: &Project) -> bool {
         .join("ProjectSettings")
         .join("ProjectSettings.asset");
     let Ok(text) = fs::read_to_string(ps) else {
-        return true;
+        // Match `unbound_runtime::config` default (Gamma = 0) when ProjectSettings.asset is absent.
+        return false;
     };
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("m_ActiveColorSpace:") {
             return rest.trim() == "1";
         }
     }
-    true
+    false
 }
 
 pub fn detect_active_pipeline_for_project(project: &Project) -> String {

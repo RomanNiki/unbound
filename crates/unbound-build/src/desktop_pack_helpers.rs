@@ -261,6 +261,53 @@ pub(crate) fn stage_synthesized_rp_globals(
     Ok(overrides)
 }
 
+/// Reconciles `.shadergraph` asset entries and `shader_guids` against the real content-hashed
+/// shader names precompiled into `shaders.ushader` (e.g. `"Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906"`),
+/// removing any unhashed placeholder stub header that would shadow the compiled shader at runtime.
+pub(crate) fn reconcile_shadergraph_entries(pack_result: &mut DesktopPackResult) {
+    let compiled_keys: Vec<String> = pack_result.shader_headers.keys().cloned().collect();
+    let mut base_to_hashed: HashMap<String, String> = HashMap::new();
+    for key in &compiled_keys {
+        if let Some((base, hash)) = key.rsplit_once('#')
+            && hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            base_to_hashed
+                .entry(base.to_string())
+                .or_insert_with(|| key.clone());
+        }
+    }
+    if base_to_hashed.is_empty() {
+        return;
+    }
+
+    let mut stubs_to_remove: Vec<String> = Vec::new();
+    for entry in pack_result.assets.iter_mut() {
+        if !entry
+            .unity_path
+            .to_ascii_lowercase()
+            .ends_with(".shadergraph")
+        {
+            continue;
+        }
+        let Some(current_name) = entry.shader_name.as_deref() else {
+            continue;
+        };
+        if let Some(compiled_name) = base_to_hashed.get(current_name) {
+            let old = current_name.to_string();
+            entry.shader_name = Some(compiled_name.clone());
+            entry.main_name = Some(compiled_name.clone());
+            pack_result
+                .shader_guids
+                .insert(entry.guid.to_ascii_lowercase(), compiled_name.clone());
+            stubs_to_remove.push(old);
+        }
+    }
+    for stub in stubs_to_remove {
+        pack_result.shader_headers.remove(&stub);
+    }
+}
+
 /// Applies baked `SICO`/`SICZ` ScriptedImporter results onto `pack_result.assets`, stages any
 /// newly referenced external GUIDs, and returns a map of `Guid -> hierarchy_yaml_path` for
 /// Prefab Variant flattening in `bake_desktop_yaml_documents`.
@@ -1034,6 +1081,64 @@ mod tests {
         assert_eq!(
             globals["UnityEngine.Rendering.Universal.UniversalRenderPipeline"]["guid"].as_str(),
             Some("dddddddddddddddddddddddddddddddd")
+        );
+    }
+
+    #[test]
+    fn reconcile_shadergraph_entries_rewrites_custom_path_to_hashed_compiled_shader() {
+        let mut pack = DesktopPackResult {
+            scenes: Vec::new(),
+            assets: vec![DesktopPackedAsset {
+                guid: "cbd3e1cc4ae141c42a30e33b4d666a61".to_string(),
+                unity_path: "Packages/com.unity.render-pipelines.universal/Shaders/Nature/SpeedTree9_URP.shadergraph".to_string(),
+                pack_path: String::new(),
+                kind: "shader".to_string(),
+                main_file_id: 4800000,
+                main_name: Some("Universal Render Pipeline/Nature/SpeedTree9_URP".to_string()),
+                shader_name: Some("Universal Render Pipeline/Nature/SpeedTree9_URP".to_string()),
+                texture: None,
+            }],
+            shader_guids: [(
+                "cbd3e1cc4ae141c42a30e33b4d666a61".to_string(),
+                "Universal Render Pipeline/Nature/SpeedTree9_URP".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            shader_headers: [
+                (
+                    "Universal Render Pipeline/Nature/SpeedTree9_URP".to_string(),
+                    "Shader \"Universal Render Pipeline/Nature/SpeedTree9_URP\" { SubShader {} }"
+                        .to_string(),
+                ),
+                (
+                    "Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906".to_string(),
+                    "Shader \"Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906\" { Properties {} }"
+                        .to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        reconcile_shadergraph_entries(&mut pack);
+        assert_eq!(
+            pack.assets[0].shader_name.as_deref(),
+            Some("Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906")
+        );
+        assert_eq!(
+            pack.shader_guids
+                .get("cbd3e1cc4ae141c42a30e33b4d666a61")
+                .map(String::as_str),
+            Some("Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906")
+        );
+        assert!(
+            !pack
+                .shader_headers
+                .contains_key("Universal Render Pipeline/Nature/SpeedTree9_URP")
+        );
+        assert!(
+            pack.shader_headers
+                .contains_key("Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906")
         );
     }
 }

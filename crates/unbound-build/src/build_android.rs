@@ -3211,8 +3211,13 @@ pub(crate) fn extract_packed_shader_metadata(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Graph");
-        let name = format!("Shader Graphs/{stem}");
-        if let Ok(text) = fs::read_to_string(asset_path) {
+        let text = fs::read_to_string(asset_path).ok();
+        let name = crate::shader_precompile::declared_shadergraph_name_from_text(
+            asset_path,
+            text.as_deref(),
+        )
+        .unwrap_or_else(|| format!("Shader Graphs/{stem}"));
+        if let Some(text) = text {
             shader_headers.entry(name.clone()).or_insert_with(|| {
                 crate::build_ios_assets::synthesize_shadergraph_header(&name, &text)
             });
