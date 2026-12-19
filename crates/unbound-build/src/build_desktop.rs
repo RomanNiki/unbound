@@ -874,6 +874,23 @@ pub(crate) fn build_desktop_with_runtime(
         })
         .cloned()
         .collect();
+    let post_preprocess_preloaded =
+        crate::desktop_pack_helpers::stage_post_preprocess_preloaded_assets(
+            &project,
+            &asset_db,
+            &discovered,
+            &paths.data_dir,
+            &mut pack_result,
+            &mut extra_shader_files,
+        )?;
+    let _ = crate::desktop_pack_helpers::stage_ui_toolkit_text_references(
+        &project,
+        &asset_db,
+        &discovered,
+        &paths.data_dir,
+        &mut pack_result,
+        &mut extra_shader_files,
+    )?;
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
             || has_desktop_scripted_importer_assets(&project_root, &pack_result.assets);
@@ -970,8 +987,13 @@ pub(crate) fn build_desktop_with_runtime(
     // 4b. Bake `ProjectSettings/*.asset` into `<Data>/ProjectSettings/*.asset.udoc`.
     let project_settings_docs = bake_project_settings_docs(&project_root, &paths.data_dir)?;
 
-    // 4c. Bake built-in `LegacyRuntime.ttf` into `<Data>/Resources/LegacyRuntime.ttf`.
+    // 4c. Bake built-in `LegacyRuntime.ttf` and UI Toolkit default theme subset into `<Data>/Resources/`.
     stage_builtin_legacy_font(&project, &paths.data_dir)?;
+    let _ = crate::desktop_pack_helpers::stage_ui_default_theme(
+        &project,
+        &pack_result.assets,
+        &paths.data_dir,
+    )?;
 
     // 4d. Stage StreamingAssets (project + build processor callbacks + Addressables).
     let streaming_count = stage_desktop_streaming_assets(
@@ -1024,6 +1046,11 @@ pub(crate) fn build_desktop_with_runtime(
         device,
         &mut boot_cfg,
     );
+    crate::desktop_pack_helpers::apply_post_preprocess_boot_overrides(
+        &post_preprocess_preloaded,
+        &[],
+        &mut boot_cfg,
+    )?;
     // Ensure Standalone OS & build-mode scripting defines match the compiled player assemblies.
     normalize_standalone_target_defines(
         &mut boot_cfg.scripting_defines,
@@ -1356,7 +1383,7 @@ fn is_desktop_source_only_asset(path: &Path) -> bool {
     )
 }
 
-fn is_desktop_shader_source(path: &Path) -> bool {
+pub(crate) fn is_desktop_shader_source(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1384,11 +1411,11 @@ fn extract_compute_kernel_pragmas(path: &Path) -> String {
     out
 }
 
-struct DesktopPackResult {
-    scenes: Vec<DesktopPackedScene>,
-    assets: Vec<DesktopPackedAsset>,
-    shader_guids: BTreeMap<String, String>,
-    shader_headers: BTreeMap<String, String>,
+pub(crate) struct DesktopPackResult {
+    pub(crate) scenes: Vec<DesktopPackedScene>,
+    pub(crate) assets: Vec<DesktopPackedAsset>,
+    pub(crate) shader_guids: BTreeMap<String, String>,
+    pub(crate) shader_headers: BTreeMap<String, String>,
 }
 
 fn stage_desktop_scenes_and_assets(
@@ -1450,7 +1477,7 @@ fn stage_desktop_scenes_and_assets(
     Ok(pack_result)
 }
 
-fn stage_desktop_asset_entry(
+pub(crate) fn stage_desktop_asset_entry(
     project: &Project,
     discovered: &crate::asset_discovery::DiscoveredAssets,
     asset_path: &Path,
@@ -1818,7 +1845,7 @@ fn bake_desktop_rp_global_settings(
 }
 
 /// Scans a Unity YAML document for 32-hex `guid: <hex>` asset references.
-fn scan_yaml_guid_references(text: &str) -> BTreeSet<String> {
+pub(crate) fn scan_yaml_guid_references(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;

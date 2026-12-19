@@ -78,6 +78,38 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+/// Compresses an arbitrary byte slice into a `[magic (4B) | uncompressed_len (u32 LE) | lz4_block]`
+/// envelope for compact standalone data bundles.
+pub fn compress_lz4_envelope(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
+    let raw_len: u32 = payload
+        .len()
+        .try_into()
+        .context("LZ4 envelope payload exceeds 4 GiB")?;
+    let compressed = lz4_flex::block::compress(payload);
+    let mut out = Vec::with_capacity(HEADER_LEN + compressed.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+/// Decompresses a `[magic (4B) | uncompressed_len (u32 LE) | lz4_block]` envelope written by
+/// [`compress_lz4_envelope`], validating magic and `max_bytes`.
+pub fn decompress_lz4_envelope(magic: &[u8; 4], bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if bytes.len() < HEADER_LEN {
+        bail!("truncated LZ4 envelope header ({} bytes)", bytes.len());
+    }
+    if &bytes[..4] != magic {
+        bail!("invalid LZ4 envelope magic");
+    }
+    let uncompressed_len = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
+    if uncompressed_len > max_bytes {
+        bail!("LZ4 envelope uncompressed size {uncompressed_len} exceeds limit {max_bytes}");
+    }
+    lz4_flex::block::decompress(&bytes[HEADER_LEN..], uncompressed_len)
+        .map_err(|e| anyhow::anyhow!("decompressing LZ4 envelope payload: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

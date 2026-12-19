@@ -9,6 +9,7 @@ pub mod build_desktop;
 pub mod build_ios;
 pub mod build_ios_assets;
 pub mod desktop_icns;
+pub(crate) mod desktop_pack_helpers;
 pub mod desktop_pe;
 pub mod desktop_templates;
 pub mod execute_method;

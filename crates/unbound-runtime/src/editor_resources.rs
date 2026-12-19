@@ -5,8 +5,9 @@
 //! The install's other built-in resource files (`unity default resources`, `unity_builtin_extra`)
 //! are read the same way, by their built-in GUID and an object's file id.
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as Json, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use unbound_assets::serialized::SerializedFile;
@@ -20,6 +21,26 @@ pub const DEFAULT_GUID: &str = "0000000000000000e000000000000000";
 /// `unity_builtin_extra`.
 pub const EXTRA_GUID: &str = "0000000000000000f000000000000000";
 
+/// Relative path under `<Data>/` where standalone builds store the baked UI Toolkit default theme
+/// subset extracted from `unity editor resources` at build time.
+pub const BAKED_UI_THEME_REL_PATH: &str = "Resources/ui_default_theme.bin";
+const BAKED_EDITOR_RESOURCES_MAGIC: &[u8; 4] = b"UER1";
+const MAX_BAKED_EDITOR_RESOURCES_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct BakedEditorResourcesData {
+    /// Lower-case container path -> `(path_id, class_id)`.
+    paths: BTreeMap<String, (i64, i32)>,
+    /// `path_id` -> `{ "classId": i32, "fields": { ... } }`.
+    objects: BTreeMap<i64, Json>,
+}
+
+struct BakedEditorResources {
+    paths: HashMap<String, (i64, i32)>,
+    objects: HashMap<i64, Json>,
+    names: OnceLock<HashMap<String, (i64, i32)>>,
+}
+
 struct EditorResources {
     file: SerializedFile<'static>,
     /// Lower-case container path → path id.
@@ -28,17 +49,58 @@ struct EditorResources {
     names: OnceLock<HashMap<String, i64>>,
 }
 
-fn resources(unity_data: &Path) -> Result<&'static EditorResources> {
-    static RESOURCES: OnceLock<Result<EditorResources, String>> = OnceLock::new();
-    RESOURCES
-        .get_or_init(|| load(unity_data).map_err(|e| format!("{e:#}")))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("unity editor resources: {e}"))
+enum ResourceSource {
+    Installed(EditorResources),
+    Baked(BakedEditorResources),
 }
 
-fn load(unity_data: &Path) -> Result<EditorResources> {
-    let path = unity_data.join("Resources/unity editor resources");
-    let file = std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+fn resources(unity_data: &Path) -> Result<&'static ResourceSource> {
+    type Cache = HashMap<PathBuf, Result<&'static ResourceSource, String>>;
+    static RESOURCES: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let mut map = RESOURCES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry =
+        map.entry(unity_data.to_path_buf())
+            .or_insert_with(|| match load_source(unity_data) {
+                Ok(src) => Ok(Box::leak(Box::new(src))),
+                Err(e) => Err(format!("{e:#}")),
+            });
+    match entry {
+        Ok(src) => Ok(*src),
+        Err(e) => Err(anyhow::anyhow!("unity editor resources: {e}")),
+    }
+}
+
+fn load_source(unity_data: &Path) -> Result<ResourceSource> {
+    let installed_path = unity_data.join("Resources/unity editor resources");
+    if installed_path.is_file() {
+        return Ok(ResourceSource::Installed(load(&installed_path)?));
+    }
+    let baked_path = unity_data.join(BAKED_UI_THEME_REL_PATH);
+    if baked_path.is_file() {
+        let bytes = std::fs::read(&baked_path)
+            .with_context(|| format!("reading {}", baked_path.display()))?;
+        let raw = unbound_bundle::udoc::decompress_lz4_envelope(
+            BAKED_EDITOR_RESOURCES_MAGIC,
+            &bytes,
+            MAX_BAKED_EDITOR_RESOURCES_BYTES,
+        )
+        .with_context(|| format!("decoding {}", baked_path.display()))?;
+        let parsed: BakedEditorResourcesData = serde_json::from_slice(&raw)
+            .with_context(|| format!("parsing {}", baked_path.display()))?;
+        return Ok(ResourceSource::Baked(BakedEditorResources {
+            paths: parsed.paths.into_iter().collect(),
+            objects: parsed.objects.into_iter().collect(),
+            names: OnceLock::new(),
+        }));
+    }
+    load(&installed_path).map(ResourceSource::Installed)
+}
+
+fn load(path: &Path) -> Result<EditorResources> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     // Mapped once for the process: the file is large and only a few objects are read.
     let map = unsafe { memmap2::Mmap::map(&file) }?;
     let data: &'static [u8] = Box::leak(Box::new(map));
@@ -87,33 +149,63 @@ fn name_index(r: &EditorResources) -> &HashMap<String, i64> {
 /// The resource a bare name names (case-insensitively, without folder or extension):
 /// `{pathId, classId}` or null.
 pub fn find_by_name(unity_data: &Path, name: &str) -> Result<Json> {
-    let r = resources(unity_data)?;
-    Ok(match name_index(r).get(&name.to_lowercase()) {
-        Some(&id) => {
-            let class_id = r.file.info(id).map(|o| o.class_id).unwrap_or(0);
-            json!({ "pathId": id, "classId": class_id })
+    let key = name.to_lowercase();
+    match resources(unity_data)? {
+        ResourceSource::Installed(r) => Ok(match name_index(r).get(&key) {
+            Some(&id) => {
+                let class_id = r.file.info(id).map(|o| o.class_id).unwrap_or(0);
+                json!({ "pathId": id, "classId": class_id })
+            }
+            None => Json::Null,
+        }),
+        ResourceSource::Baked(b) => {
+            let names = b.names.get_or_init(|| {
+                let mut paths: Vec<(&String, &(i64, i32))> = b.paths.iter().collect();
+                paths.sort_by(|a, b| a.0.cmp(b.0));
+                let mut out = HashMap::new();
+                for (path, &pair) in paths {
+                    let file = path.rsplit('/').next().unwrap_or(path);
+                    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+                    out.entry(stem.to_string()).or_insert(pair);
+                }
+                out
+            });
+            Ok(match names.get(&key) {
+                Some(&(id, class_id)) => json!({ "pathId": id, "classId": class_id }),
+                None => Json::Null,
+            })
         }
-        None => Json::Null,
-    })
+    }
 }
 
 /// The object a resource path names: `{pathId, classId}` or null.
 pub fn find(unity_data: &Path, path: &str) -> Result<Json> {
-    let r = resources(unity_data)?;
     let key = path.replace('\\', "/").to_lowercase();
-    Ok(match r.container.get(&key) {
-        Some(&id) => {
-            let class_id = r.file.info(id).map(|o| o.class_id).unwrap_or(0);
-            json!({ "pathId": id, "classId": class_id })
-        }
-        None => Json::Null,
-    })
+    match resources(unity_data)? {
+        ResourceSource::Installed(r) => Ok(match r.container.get(&key) {
+            Some(&id) => {
+                let class_id = r.file.info(id).map(|o| o.class_id).unwrap_or(0);
+                json!({ "pathId": id, "classId": class_id })
+            }
+            None => Json::Null,
+        }),
+        ResourceSource::Baked(b) => Ok(match b.paths.get(&key) {
+            Some(&(id, class_id)) => json!({ "pathId": id, "classId": class_id }),
+            None => Json::Null,
+        }),
+    }
 }
 
 /// An object's fields as JSON (scalars as strings, byte arrays as hex, references as `{fileID, guid}`).
 pub fn object(unity_data: &Path, path_id: i64) -> Result<Json> {
-    let r = resources(unity_data)?;
-    object_of(&r.file, path_id, EDITOR_GUID)
+    match resources(unity_data)? {
+        ResourceSource::Installed(r) => object_of(&r.file, path_id, EDITOR_GUID),
+        ResourceSource::Baked(b) => b
+            .objects
+            .get(&path_id)
+            .cloned()
+            .with_context(|| format!("baked editor resource object {path_id} not found")),
+    }
 }
 
 /// An object of an installed built-in resource file by its built-in `guid` and `file_id`:
@@ -184,12 +276,31 @@ fn object_of(file: &SerializedFile, path_id: i64, self_guid: &str) -> Result<Jso
 
 /// The raw bytes of a font's `m_FontData`.
 pub fn font_data(unity_data: &Path, path_id: i64) -> Result<Vec<u8>> {
-    let r = resources(unity_data)?;
-    let value = r.file.read(path_id)?;
-    let hex = value
-        .get("m_FontData")
-        .and_then(Value::as_str)
-        .context("the object has no font data")?;
+    match resources(unity_data)? {
+        ResourceSource::Installed(r) => {
+            let value = r.file.read(path_id)?;
+            let hex = value
+                .get("m_FontData")
+                .and_then(Value::as_str)
+                .context("the object has no font data")?;
+            decode_hex_bytes(hex)
+        }
+        ResourceSource::Baked(b) => {
+            let obj = b
+                .objects
+                .get(&path_id)
+                .with_context(|| format!("baked editor resource font {path_id} not found"))?;
+            let hex = obj
+                .get("fields")
+                .and_then(|f| f.get("m_FontData"))
+                .and_then(Json::as_str)
+                .context("the baked object has no font data")?;
+            decode_hex_bytes(hex)
+        }
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     (0..hex.len() / 2)
         .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).context("bad font data"))
         .collect()
@@ -198,15 +309,166 @@ pub fn font_data(unity_data: &Path, path_id: i64) -> Result<Vec<u8>> {
 /// The OS font family names listed in a font's `m_FontNames` (used by OS-referenced Editor fonts
 /// such as `System Warning` or `System Normal Bold` that carry no embedded glyph data).
 pub fn font_names(unity_data: &Path, path_id: i64) -> Result<Vec<String>> {
-    let r = resources(unity_data)?;
-    let value = r.file.read(path_id)?;
-    let Some(seq) = value.get("m_FontNames").and_then(Value::as_seq) else {
-        return Ok(Vec::new());
+    match resources(unity_data)? {
+        ResourceSource::Installed(r) => {
+            let value = r.file.read(path_id)?;
+            let Some(seq) = value.get("m_FontNames").and_then(Value::as_seq) else {
+                return Ok(Vec::new());
+            };
+            Ok(seq
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect())
+        }
+        ResourceSource::Baked(b) => {
+            let Some(arr) = b
+                .objects
+                .get(&path_id)
+                .and_then(|o| o.get("fields"))
+                .and_then(|f| f.get("m_FontNames"))
+                .and_then(Json::as_array)
+            else {
+                return Ok(Vec::new());
+            };
+            Ok(arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect())
+        }
+    }
+}
+
+/// Extracts a compact LZ4-compressed `UER1` subset of `unity editor resources` containing the
+/// transitive closure of `root_paths` (including internal `EDITOR_GUID` object references and
+/// UI Toolkit StyleSheet `ResourcePath` + `@2x` assets) so standalone players can resolve
+/// `unity-theme://default` without an installed Unity Editor.
+pub fn export_baked_subset(unity_data: &Path, root_paths: &[&str]) -> Result<Vec<u8>> {
+    let mut paths: BTreeMap<String, (i64, i32)> = BTreeMap::new();
+    let mut objects: BTreeMap<i64, Json> = BTreeMap::new();
+    let mut path_queue: VecDeque<String> = VecDeque::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut id_queue: VecDeque<i64> = VecDeque::new();
+    let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
+
+    for &p in root_paths {
+        let key = p.replace('\\', "/").to_lowercase();
+        if seen_paths.insert(key.clone()) {
+            path_queue.push_back(key);
+        }
+    }
+
+    loop {
+        while let Some(path_key) = path_queue.pop_front() {
+            let found = find(unity_data, &path_key)?;
+            let Some(id) = found.get("pathId").and_then(Json::as_i64) else {
+                continue;
+            };
+            let class_id = found.get("classId").and_then(Json::as_i64).unwrap_or(0) as i32;
+            paths.insert(path_key, (id, class_id));
+            if id != 0 && seen_ids.insert(id) {
+                id_queue.push_back(id);
+            }
+        }
+        let Some(id) = id_queue.pop_front() else {
+            break;
+        };
+        let Ok(obj) = object(unity_data, id) else {
+            continue;
+        };
+        collect_editor_refs_from_json(&obj, &mut seen_ids, &mut id_queue);
+        collect_stylesheet_resource_paths(&obj, &mut seen_paths, &mut path_queue);
+        objects.insert(id, obj);
+    }
+
+    let payload = serde_json::to_vec(&BakedEditorResourcesData { paths, objects })?;
+    unbound_bundle::udoc::compress_lz4_envelope(BAKED_EDITOR_RESOURCES_MAGIC, &payload)
+}
+
+fn collect_editor_refs_from_json(val: &Json, seen: &mut BTreeSet<i64>, queue: &mut VecDeque<i64>) {
+    match val {
+        Json::Array(arr) => {
+            for item in arr {
+                collect_editor_refs_from_json(item, seen, queue);
+            }
+        }
+        Json::Object(map) => {
+            if let (Some(fid), Some(guid)) = (
+                map.get("fileID").and_then(Json::as_i64),
+                map.get("guid").and_then(Json::as_str),
+            ) && fid != 0
+                && guid.eq_ignore_ascii_case(EDITOR_GUID)
+                && seen.insert(fid)
+            {
+                queue.push_back(fid);
+            }
+            for v in map.values() {
+                collect_editor_refs_from_json(v, seen, queue);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_stylesheet_resource_paths(
+    obj: &Json,
+    seen_paths: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    let Some(fields) = obj.get("fields") else {
+        return;
     };
-    Ok(seq
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect())
+    let Some(strings) = fields.get("strings").and_then(Json::as_array) else {
+        return;
+    };
+    let Some(rules) = fields.get("m_Rules").and_then(Json::as_array) else {
+        return;
+    };
+    let mut enqueue_path = |raw: &str| {
+        let key = raw.replace('\\', "/").to_lowercase();
+        if !key.is_empty() && seen_paths.insert(key.clone()) {
+            queue.push_back(key.clone());
+        }
+        // Also queue `@2x` high-DPI sibling for textures (matching UiResources.ResolveResourcePaths).
+        if let Some(dot) = key.rfind('.')
+            && !key[..dot].ends_with("@2x")
+        {
+            let hi = format!("{}@2x{}", &key[..dot], &key[dot..]);
+            if seen_paths.insert(hi.clone()) {
+                queue.push_back(hi);
+            }
+        }
+    };
+    for rule in rules {
+        let Some(props) = rule.get("m_Properties").and_then(Json::as_array) else {
+            continue;
+        };
+        for prop in props {
+            let Some(vals) = prop.get("m_Values").and_then(Json::as_array) else {
+                continue;
+            };
+            for v in vals {
+                // StyleValueType.ResourcePath == 5
+                let is_res_path = v.get("m_ValueType").and_then(|vt| {
+                    vt.as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or_else(|| vt.as_i64())
+                }) == Some(5);
+                if !is_res_path {
+                    continue;
+                }
+                let Some(idx) = v.get("valueIndex").and_then(|vi| {
+                    vi.as_str()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .or_else(|| vi.as_u64().map(|u| u as usize))
+                }) else {
+                    continue;
+                };
+                if let Some(res_path) = strings.get(idx).and_then(Json::as_str) {
+                    enqueue_path(res_path);
+                }
+            }
+        }
+    }
 }
 
 fn guid_of_external(path: &str) -> &'static str {
@@ -526,5 +788,40 @@ mod tests {
                 "{self_guid}"
             );
         }
+    }
+
+    #[test]
+    fn baked_subset_round_trips_default_theme_without_editor_install() {
+        let Some(data) = installed() else { return };
+        let baked = export_baked_subset(&data, &["StyleSheets/Generated/Default.tss.asset"])
+            .expect("export default theme subset");
+        // Compact enough for standalone player packaging (< 2 MiB compressed).
+        assert!(
+            baked.len() < 2 * 1024 * 1024,
+            "unexpectedly large baked UI theme: {} bytes",
+            baked.len()
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-editor-res-baked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join(BAKED_UI_THEME_REL_PATH);
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&out, &baked).unwrap();
+
+        let ref_found = find(&data, "StyleSheets/Generated/Default.tss.asset").unwrap();
+        let cand_found = find(&dir, "StyleSheets/Generated/Default.tss.asset").unwrap();
+        assert_eq!(cand_found, ref_found);
+
+        let id = ref_found["pathId"].as_i64().unwrap();
+        let ref_obj = object(&data, id).unwrap();
+        let cand_obj = object(&dir, id).unwrap();
+        assert_eq!(cand_obj, ref_obj);
+        assert_eq!(
+            builtin_object(&AssetDb::default(), &dir, EDITOR_GUID, id).unwrap(),
+            ref_obj
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
