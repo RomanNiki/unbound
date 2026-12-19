@@ -31,6 +31,18 @@ struct Cli {
     /// `UNBOUND_PACKAGES` (`:`-separated).
     #[arg(long = "packages", global = true, value_name = "DIR")]
     packages: Vec<PathBuf>,
+    /// Package provider for non-module `com.unity.*` dependencies: `unity` (default), `hybrid`,
+    /// or `unbound` (strict). Same as `UNBOUND_PACKAGE_PROVIDER`.
+    #[arg(long = "package-provider", global = true, value_name = "PROVIDER")]
+    package_provider: Option<String>,
+    /// Override the package provider for one `com.unity.*` package (`<PKG>=<unity|hybrid|unbound>`);
+    /// repeatable. Same as `UNBOUND_PACKAGE_OVERRIDES` (comma-separated).
+    #[arg(long = "package-override", global = true, value_name = "PKG=PROVIDER")]
+    package_overrides: Vec<String>,
+    /// A directory containing clean-room `com.unbound.*` replacement packages; repeatable.
+    /// Same as `UNBOUND_UNBOUND_PACKAGES` (`:`-separated on Unix, `;`-separated on Windows).
+    #[arg(long = "unbound-packages", global = true, value_name = "DIR")]
+    unbound_packages: Vec<PathBuf>,
     /// Where Unbound keeps what it makes for the project (caches, the project view the game
     /// runs in, logs, test results) instead of `<project>/Library/Unbound`: relative to the
     /// project's folder, or absolute, which may be outside the project. Not in the project's
@@ -474,6 +486,10 @@ enum Command {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Audit every non-module `com.unity.*` package for `com.unbound.*` replacement readiness
+        /// (split by runtime vs editor-only).
+        #[arg(long)]
+        check_unbound_ready: bool,
     },
     /// Print the objects of a binary serialized file the Editor wrote with its type trees (a
     /// bake's LightingData.asset, a NavMesh.asset) as JSON: per object its class ID, file ID,
@@ -849,7 +865,15 @@ where
         if s == "--" {
             break;
         }
-        if matches!(s.as_ref(), "--unity" | "--packages" | "--project-data") {
+        if matches!(
+            s.as_ref(),
+            "--unity"
+                | "--packages"
+                | "--project-data"
+                | "--package-provider"
+                | "--package-override"
+                | "--unbound-packages"
+        ) {
             global_args.push(raw[i].clone());
             if let Some(val) = raw.get(i + 1) {
                 global_args.push(val.clone());
@@ -862,6 +886,9 @@ where
         if s.starts_with("--unity=")
             || s.starts_with("--packages=")
             || s.starts_with("--project-data=")
+            || s.starts_with("--package-provider=")
+            || s.starts_with("--package-override=")
+            || s.starts_with("--unbound-packages=")
         {
             global_args.push(raw[i].clone());
             i += 1;
@@ -1022,6 +1049,41 @@ fn main() -> anyhow::Result<()> {
         }
         let joined = std::env::join_paths(dirs)?;
         unsafe { std::env::set_var("UNBOUND_PACKAGES", joined) };
+    }
+    if let Some(provider_raw) = &cli.package_provider {
+        let parsed = unbound_project::PackageProvider::parse(provider_raw)?;
+        unsafe {
+            std::env::set_var(
+                unbound_project::packages::ENV_PACKAGE_PROVIDER,
+                parsed.as_str(),
+            )
+        };
+    }
+    if !cli.package_overrides.is_empty() {
+        let mut merged = match std::env::var(unbound_project::packages::ENV_PACKAGE_OVERRIDES) {
+            Ok(existing) if !existing.trim().is_empty() => {
+                unbound_project::PackagePolicy::parse_overrides_list(&existing)?
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
+        for spec in &cli.package_overrides {
+            let (pkg, prov) = unbound_project::PackagePolicy::parse_override(spec)?;
+            merged.insert(pkg, prov);
+        }
+        unsafe {
+            std::env::set_var(
+                unbound_project::packages::ENV_PACKAGE_OVERRIDES,
+                unbound_project::PackagePolicy::format_overrides_list(&merged),
+            )
+        };
+    }
+    if !cli.unbound_packages.is_empty() {
+        let mut dirs: Vec<PathBuf> = cli.unbound_packages.clone();
+        if let Some(existing) = std::env::var_os(unbound_project::packages::ENV_UNBOUND_PACKAGES) {
+            dirs.extend(std::env::split_paths(&existing));
+        }
+        let joined = std::env::join_paths(dirs)?;
+        unsafe { std::env::set_var(unbound_project::packages::ENV_UNBOUND_PACKAGES, joined) };
     }
     // A virtual player this process's launch guard started: its output into its own project data.
     if let Some(Command::Run { project, .. }) = &cli.command {
@@ -1207,7 +1269,12 @@ fn main() -> anyhow::Result<()> {
         Command::GenStubs { project } => commands::gen_stubs(&project),
         Command::ApiCheck { project, json } => commands::api_check(&project, json),
         Command::ApiDefaults { project } => commands::api_defaults(&project),
-        Command::Doctor { project, all, json } => doctor::doctor(&project, all, json),
+        Command::Doctor {
+            project,
+            all,
+            json,
+            check_unbound_ready,
+        } => doctor::doctor(&project, all, json, check_unbound_ready),
         Command::ApiGaps { project, top, json } => commands::api_gaps(&project, top, json),
         Command::Dump { file } => commands::dump(&file),
         Command::Test {
@@ -2508,5 +2575,66 @@ mod cli_tests {
         assert_eq!(resolve_project_target(&dir, None), "Standalone");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_package_provider_flags_alongside_packages_and_doctor() {
+        let parsed = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "--packages",
+            "/cache/unity-pkgs",
+            "--package-provider",
+            "hybrid",
+            "--package-override",
+            "com.unity.mathematics=unbound",
+            "--package-override",
+            "com.unity.ugui=unity",
+            "--unbound-packages",
+            "/opt/unbound-pkgs",
+            "doctor",
+            "--check-unbound-ready",
+            "-p",
+            "/tmp/proj",
+        ]))
+        .unwrap();
+
+        assert_eq!(parsed.packages, vec![PathBuf::from("/cache/unity-pkgs")]);
+        assert_eq!(parsed.package_provider.as_deref(), Some("hybrid"));
+        assert_eq!(
+            parsed.package_overrides,
+            vec![
+                "com.unity.mathematics=unbound".to_string(),
+                "com.unity.ugui=unity".to_string()
+            ]
+        );
+        assert_eq!(
+            parsed.unbound_packages,
+            vec![PathBuf::from("/opt/unbound-pkgs")]
+        );
+        match parsed.command {
+            Some(Command::Doctor {
+                check_unbound_ready,
+                ..
+            }) => assert!(check_unbound_ready),
+            _ => panic!("expected Doctor command"),
+        }
+
+        // Global flags before `build` work with `normalize_cli_args` and `=` syntax.
+        let build_cli = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "--package-provider=unbound",
+            "--unbound-packages=/opt/unbound-pkgs",
+            "build",
+            "--list-targets",
+        ]))
+        .unwrap();
+        assert_eq!(build_cli.package_provider.as_deref(), Some("unbound"));
+        assert!(matches!(
+            build_cli.command,
+            Some(Command::Build {
+                list_targets: true,
+                ..
+            })
+        ));
     }
 }

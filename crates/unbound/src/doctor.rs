@@ -304,9 +304,23 @@ fn some_files(files: &BTreeSet<String>, shown: usize) -> String {
     text
 }
 
-pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
+pub fn doctor(
+    args: &ProjectArgs,
+    all: bool,
+    as_json: bool,
+    check_unbound_ready: bool,
+) -> Result<()> {
     let start = Instant::now();
-    let project = Project::open(&args.project)?;
+    let project = Project::open_with_options(
+        &args.project,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
+    let unbound_readiness = (check_unbound_ready
+        || project.package_policy.provider == unbound_project::PackageProvider::Unbound)
+        .then(|| unbound_build::package_gate::audit_unbound_readiness(&project));
     let project_seconds = start.elapsed().as_secs_f64();
     let db = project.asset_db();
     let database_seconds = start.elapsed().as_secs_f64() - project_seconds;
@@ -430,6 +444,9 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
         let report = json!({
             "release": release,
             "target": target,
+            "packageProvider": project.package_policy.provider.as_str(),
+            "packageOverrides": project.package_policy.overrides,
+            "unboundReadiness": unbound_readiness,
             "analysisSeconds": {"project": project_seconds, "database": database_seconds, "inventory": inventory_seconds, "messages": message_seconds, "serializedFields": fields_seconds, "settings": settings_start.elapsed().as_secs_f64() - shaders_seconds, "shaders": shaders_seconds, "total": start.elapsed().as_secs_f64()},
             "hasTable": coverage.has_table,
             "classes": classes,
@@ -476,6 +493,47 @@ pub fn doctor(args: &ProjectArgs, all: bool, as_json: bool) -> Result<()> {
         project.root.display(),
         start.elapsed()
     );
+    println!("Package provider: {}", project.package_policy.provider);
+    if !project.package_policy.overrides.is_empty() {
+        println!(
+            "Package overrides: {}",
+            unbound_project::PackagePolicy::format_overrides_list(
+                &project.package_policy.overrides
+            )
+        );
+    }
+    if let Some(readiness) = &unbound_readiness {
+        println!(
+            "\nUnbound package readiness ({} replaced, {} runtime missing, {} editor-only missing):",
+            readiness.replaced.len(),
+            readiness.missing_runtime.len(),
+            readiness.missing_editor_only.len()
+        );
+        for rep in &readiness.replaced {
+            println!(
+                "  replaced: {} ({}) -> {} ({})",
+                rep.unity_name, rep.requested_version, rep.unbound_name, rep.unbound_version
+            );
+        }
+        if !readiness.missing_runtime.is_empty() {
+            println!("  Runtime com.unity.* packages lacking com.unbound.* replacement:");
+            for entry in &readiness.missing_runtime {
+                println!(
+                    "    - {} (requested {}, major.minor {}): {}",
+                    entry.name, entry.requested_version, entry.requested_major_minor, entry.reason
+                );
+            }
+        }
+        if !readiness.missing_editor_only.is_empty() {
+            println!("  Editor-only com.unity.* packages lacking com.unbound.* replacement:");
+            for entry in &readiness.missing_editor_only {
+                println!(
+                    "    - {} (requested {}, major.minor {}): {}",
+                    entry.name, entry.requested_version, entry.requested_major_minor, entry.reason
+                );
+            }
+        }
+    }
     let not_in_release = |e: &Entry| {
         if coverage.has_table && e.unity_name.is_none() {
             format!(" (not a class of Unity {release})")

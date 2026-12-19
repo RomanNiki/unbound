@@ -36,6 +36,17 @@ fn write_package_lock(project: &Project) {
         );
         return;
     }
+    if project
+        .packages
+        .iter()
+        .any(|p| p.source == unbound_project::PackageSource::Unbound)
+        || !project.unreplaced_unity_packages.is_empty()
+    {
+        tracing::warn!(
+            "Packages/packages-lock.json is not written: com.unbound.* package provider replacement is active"
+        );
+        return;
+    }
     match unbound_project::packages::lock_text(
         &project.root,
         &project.packages,
@@ -47,7 +58,7 @@ fn write_package_lock(project: &Project) {
             }
         }
         Ok(None) => tracing::warn!(
-            "Packages/packages-lock.json is not written: Unbound does not record Git or tarball packages there yet"
+            "Packages/packages-lock.json is not written: Unbound does not record Git, tarball, or com.unbound.* packages there"
         ),
         Err(e) => tracing::warn!("Packages/packages-lock.json is not written: {e:#}"),
     }
@@ -415,7 +426,13 @@ fn compile_resolved_passes(
 
 pub fn info(args: &ProjectArgs) -> Result<()> {
     let start = Instant::now();
-    let project = open(args)?;
+    let project = Project::open_with_options(
+        &args.project,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
     println!("project   {}", project.root.display());
     println!("unity     {}", project.version);
     println!(
@@ -435,11 +452,36 @@ pub fn info(args: &ProjectArgs) -> Result<()> {
     )
     .platforms;
     println!("modules   {}", modules.join(","));
+    println!("provider  {}", project.package_policy.provider);
+    if !project.package_policy.overrides.is_empty() {
+        let list = unbound_project::PackagePolicy::format_overrides_list(
+            &project.package_policy.overrides,
+        );
+        println!("overrides {list}");
+    }
     println!(
         "packages  {} resolved, {} missing",
         project.packages.len(),
         project.missing_packages.len()
     );
+    for pkg in &project.packages {
+        if let Some(orig) = &pkg.replaces {
+            let asked = pkg
+                .replaced_requested_version
+                .as_deref()
+                .unwrap_or_else(|| pkg.compat_version_or_version());
+            println!("  {orig} ({asked}) -> {} ({})", pkg.name, pkg.version);
+        }
+    }
+    for unreplaced in &project.unreplaced_unity_packages {
+        println!(
+            "  unreplaced {} ({}, major.minor {}): {}",
+            unreplaced.name,
+            unreplaced.requested_version,
+            unreplaced.requested_major_minor,
+            unreplaced.reason
+        );
+    }
     for (name, version, source) in &project.missing_packages {
         println!("  missing {name} {version} ({source})");
     }
