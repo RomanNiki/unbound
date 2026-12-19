@@ -229,6 +229,12 @@ impl Plugin {
         self.android_setting("CPU")
     }
 
+    /// The target desktop CPU architecture declared in `PluginImporter` for `platform`
+    /// (`Win64`, `Linux64`, `OSXUniversal` -> `x86_64`, `ARM64`, `AnyCPU`, `None`, ...), if set.
+    pub fn desktop_cpu(&self, platform: &str) -> Option<String> {
+        self.platform_setting(platform, "CPU")
+    }
+
     /// A setting of the iOS platform (`SDK`, `CPU`, `AddToEmbeddedBinaries`, `CompileFlags`,
     /// `FrameworkDependencies`, etc.).
     pub fn ios_setting(&self, key: &str) -> Option<String> {

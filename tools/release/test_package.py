@@ -278,6 +278,61 @@ class PackageHelperTests(unittest.TestCase):
                     for name in names:
                         self.assertNotIn('\\', name)
 
+    def test_playback_engine_prefers_slim_managed_player_and_validates_runtimeconfig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = _make_fake_target(root, 'windows-x86_64')
+            dotnet = _make_fake_dotnet(root, 'windows-x86_64', '10.0.12')
+            managed_player = target / 'managed-player'
+            managed_player.mkdir(parents=True)
+            for name in package.REQUIRED_PLAYER_HOST_MANAGED_FILES:
+                (managed_player / name).write_bytes(b'PLAYER_DLL')
+            (managed_player / 'unbound_physx.dll').write_bytes(b'PHYSX')
+
+            self.assertEqual(
+                package.validate_playback_managed_dir(managed_player, 'windows-x86_64'),
+                [],
+            )
+
+            # Control: missing Unbound.PlayerHost.runtimeconfig.json must be rejected.
+            (managed_player / 'Unbound.PlayerHost.runtimeconfig.json').unlink()
+            missing = package.validate_playback_managed_dir(managed_player, 'windows-x86_64')
+            self.assertTrue(
+                any('Unbound.PlayerHost.runtimeconfig.json' in m for m in missing),
+                missing,
+            )
+            (managed_player / 'Unbound.PlayerHost.runtimeconfig.json').write_bytes(b'{}')
+
+            out = root / 'dist'
+
+            def fake_run(cmd, **_kwargs):
+                if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                    Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                archive = package.package_playback_engine(
+                    platform_name='windows-x86_64',
+                    out=out,
+                    target=target,
+                    version='6.0.5',
+                    dotnet_root_override=dotnet,
+                )
+            with zipfile.ZipFile(archive, 'r') as zf:
+                names = set(zf.namelist())
+                self.assertIn(
+                    'unbound-player-windows-x86_64/managed/Unbound.PlayerHost.dll',
+                    names,
+                )
+                self.assertIn(
+                    'unbound-player-windows-x86_64/managed/unbound_physx.dll',
+                    names,
+                )
+                self.assertNotIn(
+                    'unbound-player-windows-x86_64/managed/Unbound.Host.dll',
+                    names,
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

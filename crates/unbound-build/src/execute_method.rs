@@ -534,25 +534,25 @@ pub fn parse_build_target_spec(spec: Option<&str>) -> (&'static str, i32) {
             "ios" | "ios-sim" | "ios-xcode" | "iphone" => return ("iOS", BUILD_TARGET_IOS),
             "android" => return ("Android", BUILD_TARGET_ANDROID),
             "macos" | "osx" | "osxuniversal" | "standaloneosx" => {
-                return ("Standalone", BUILD_TARGET_STANDALONE_OSX);
+                return ("StandaloneOSX", BUILD_TARGET_STANDALONE_OSX);
             }
             "linux" | "linux64" | "standalonelinux64" => {
-                return ("Standalone", BUILD_TARGET_STANDALONE_LINUX64);
+                return ("StandaloneLinux64", BUILD_TARGET_STANDALONE_LINUX64);
             }
             "windows" | "win" | "win64" | "standalonewindows64" => {
-                return ("Standalone", BUILD_TARGET_STANDALONE_WINDOWS64);
+                return ("StandaloneWindows64", BUILD_TARGET_STANDALONE_WINDOWS64);
             }
             "win32" | "standalonewindows" => {
-                return ("Standalone", BUILD_TARGET_STANDALONE_WINDOWS);
+                return ("StandaloneWindows64", BUILD_TARGET_STANDALONE_WINDOWS);
             }
             "webgl" => return ("WebGL", BUILD_TARGET_WEBGL),
             _ => {}
         }
     }
     match crate::targets::current_host_os() {
-        "macos" => ("Standalone", BUILD_TARGET_STANDALONE_OSX),
-        "windows" => ("Standalone", BUILD_TARGET_STANDALONE_WINDOWS64),
-        _ => ("Standalone", BUILD_TARGET_STANDALONE_LINUX64),
+        "macos" => ("StandaloneOSX", BUILD_TARGET_STANDALONE_OSX),
+        "windows" => ("StandaloneWindows64", BUILD_TARGET_STANDALONE_WINDOWS64),
+        _ => ("StandaloneLinux64", BUILD_TARGET_STANDALONE_LINUX64),
     }
 }
 
@@ -1157,15 +1157,15 @@ mod tests {
         );
         assert_eq!(
             parse_build_target_spec(Some("StandaloneOSX")),
-            ("Standalone", BUILD_TARGET_STANDALONE_OSX)
+            ("StandaloneOSX", BUILD_TARGET_STANDALONE_OSX)
         );
         assert_eq!(
             parse_build_target_spec(Some("StandaloneLinux64")),
-            ("Standalone", BUILD_TARGET_STANDALONE_LINUX64)
+            ("StandaloneLinux64", BUILD_TARGET_STANDALONE_LINUX64)
         );
         assert_eq!(
             parse_build_target_spec(Some("StandaloneWindows64")),
-            ("Standalone", BUILD_TARGET_STANDALONE_WINDOWS64)
+            ("StandaloneWindows64", BUILD_TARGET_STANDALONE_WINDOWS64)
         );
     }
 

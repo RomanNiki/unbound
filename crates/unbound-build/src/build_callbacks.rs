@@ -449,9 +449,7 @@ pub fn prepare_editor_build_callbacks(
 
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph_platform = match platform {
-        "StandaloneOSX" | "StandaloneLinux64" | "StandaloneWindows64" | "StandaloneWindows" => {
-            "Standalone"
-        }
+        "StandaloneWindows" => "StandaloneWindows64",
         other => other,
     };
     let graph =

@@ -109,6 +109,13 @@ impl DesktopTarget {
         }
     }
 
+    pub fn plugin_cpu(self) -> &'static str {
+        match self {
+            Self::Macos => "ARM64",
+            Self::Linux | Self::Windows => "x86_64",
+        }
+    }
+
     pub fn standalone_os_define(self) -> &'static str {
         match self {
             Self::Macos => "UNITY_STANDALONE_OSX",
@@ -568,7 +575,7 @@ pub(crate) fn build_desktop_with_runtime(
         };
         match crate::execute_method::try_run_build_player_handler(
             &project,
-            "Standalone",
+            args.target.build_target_name(),
             unity_target,
             crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
             &args.out,
@@ -3077,7 +3084,8 @@ fn compile_and_stage_desktop_managed(
         let Some(plugin) = unbound_project::plugins::native_plugin(path, &asset.path) else {
             continue;
         };
-        if !plugin.compatible_with(plugin_platform) {
+        if !plugin.compatible_with(plugin_platform) || !plugin_matches_desktop_cpu(&plugin, target)
+        {
             continue;
         }
         let Some(library) = unbound_project::plugins::native_library_file(path) else {
@@ -3126,10 +3134,45 @@ fn compile_and_stage_desktop_managed(
     ))
 }
 
+fn plugin_matches_desktop_cpu(
+    plugin: &unbound_project::plugins::Plugin,
+    target: DesktopTarget,
+) -> bool {
+    let Some(cpu) = plugin.desktop_cpu(target.plugin_platform()) else {
+        return true;
+    };
+    let trimmed = cpu.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("AnyCPU")
+        || trimmed.eq_ignore_ascii_case(target.plugin_cpu())
+}
+
 struct DesktopPlaybackPayload {
     player_binary: PathBuf,
     managed_dir: PathBuf,
     dotnet_dir: PathBuf,
+}
+
+fn validate_managed_payload_ready(managed_dir: &Path, target: DesktopTarget) -> Result<()> {
+    if managed_dir.join("Unbound.PlayerHost.dll").is_file() {
+        return Ok(());
+    }
+    let _ = unbound_host::player_managed_dir().with_context(|| {
+        format!(
+            "PlaybackEngine template managed directory '{}' lacks Unbound.PlayerHost.dll \
+             and no local slim managed-player/ host was found to bridge it",
+            managed_dir.display()
+        )
+    })?;
+    let target_physx = managed_dir.join(target.physx_library_name());
+    if !target_physx.is_file() {
+        bail!(
+            "legacy PlaybackEngine template managed directory '{}' is missing target native library '{}'",
+            managed_dir.display(),
+            target.physx_library_name()
+        );
+    }
+    Ok(())
 }
 
 fn resolve_desktop_playback_payload(
@@ -3138,6 +3181,22 @@ fn resolve_desktop_playback_payload(
 ) -> Result<DesktopPlaybackPayload> {
     let platform = PlaybackPlatform::from_desktop_target(target);
     let has_env_override = std::env::var_os(PLAYBACK_ENGINES_ENV).is_some_and(|v| !v.is_empty());
+
+    // Surface an explicit but broken `UNBOUND_PLAYER_BIN` override immediately rather than
+    // falling through silently to a different PlaybackEngine binary.
+    if target.is_current_host()
+        && playback_engine_dir.is_none()
+        && !has_env_override
+        && let Some(explicit) = std::env::var_os("UNBOUND_PLAYER_BIN").filter(|v| !v.is_empty())
+    {
+        let p = PathBuf::from(explicit);
+        if !p.is_file() {
+            bail!(
+                "UNBOUND_PLAYER_BIN points to '{}', which does not exist",
+                p.display()
+            );
+        }
+    }
 
     // Fast local dev path when targeting the current host OS with no explicit PlaybackEngine
     // override (falls back to `desktop_templates::resolve_playback_engine` when running from a
@@ -3161,6 +3220,7 @@ fn resolve_desktop_playback_payload(
     let mut opts = TemplateResolveOptions::for_platform(platform);
     opts.override_dir = playback_engine_dir.map(Path::to_path_buf);
     let template = resolve_playback_engine(&opts)?;
+    validate_managed_payload_ready(&template.managed_dir, target)?;
     let dotnet_dir = match template.dotnet_dir {
         Some(dir) => dir,
         None if target.is_current_host() => unbound_host::dotnet_root().with_context(|| {
@@ -3333,19 +3393,24 @@ fn stage_managed_player(
             }
         }
         let target_physx = managed_src.join(target.physx_library_name());
-        if target_physx.is_file() {
-            fs::copy(
-                &target_physx,
-                paths.managed_dir.join(target.physx_library_name()),
-            )
-            .with_context(|| {
-                format!(
-                    "staging target native library {} -> {}",
-                    target_physx.display(),
-                    paths.managed_dir.display()
-                )
-            })?;
+        if !target_physx.is_file() {
+            bail!(
+                "legacy PlaybackEngine managed directory '{}' is missing target native library '{}'",
+                managed_src.display(),
+                target.physx_library_name()
+            );
         }
+        fs::copy(
+            &target_physx,
+            paths.managed_dir.join(target.physx_library_name()),
+        )
+        .with_context(|| {
+            format!(
+                "staging target native library {} -> {}",
+                target_physx.display(),
+                paths.managed_dir.display()
+            )
+        })?;
     } else {
         bail!(
             "PlaybackEngine managed directory '{}' is missing Unbound.PlayerHost.dll",
@@ -3503,12 +3568,16 @@ fn patch_windows_player_executable(
         .as_deref()
         .and_then(|guid| resolve_icon_path_by_guid(project_root, guid))
     {
-        Some(src_icon) => Some(build_ico_from_path(&src_icon).with_context(|| {
-            format!(
-                "encoding Windows .ico from project icon {}",
-                src_icon.display()
-            )
-        })?),
+        Some(src_icon) => match build_ico_from_path(&src_icon) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                tracing::warn!(
+                    "failed to encode Windows .ico from {}: {err:#}; continuing without embedded icon",
+                    src_icon.display()
+                );
+                None
+            }
+        },
         None => None,
     };
 
@@ -4829,5 +4898,130 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_pe_patching_tolerates_unsupported_icon_format_and_keeps_version_info() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds04-win-psd-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_dir = base.join("Out");
+
+        write_cross_os_project_fixture(&proj_dir, "Psd Icon App", "Unbound", "1.5.0", false);
+        let guid_psd = "44444444444444444444444444444444";
+        fs::create_dir_all(proj_dir.join("Assets/Icons")).unwrap();
+        fs::write(proj_dir.join("Assets/Icons/AppIcon.psd"), b"8BPS_FAKE_PSD").unwrap();
+        fs::write(
+            proj_dir.join("Assets/Icons/AppIcon.psd.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_psd}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  companyName: Unbound\n  productName: Psd Icon App\n  bundleVersion: 1.5.0\n  m_BuildTargetIcons:\n  - m_BuildTarget: \n    m_Icons:\n    - m_Icon: {{fileID: 2800000, guid: {guid_psd}, type: 3}}\n      m_Width: 0\n      m_Height: 0\n      m_Kind: 0\n"
+            ),
+        )
+        .unwrap();
+
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, false);
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        let report = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir,
+            out: out_dir,
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .unwrap();
+
+        let patched = fs::read(&report.executable_path).unwrap();
+        crate::desktop_pe::validate_pe_invariants(&patched).unwrap();
+        assert_eq!(
+            crate::desktop_pe::inspect_pe(&patched).unwrap().subsystem,
+            PeSubsystem::WindowsGui
+        );
+        let tree = crate::desktop_pe::parse_pe_resources(&patched).unwrap();
+        assert!(tree.contains_key(&crate::desktop_pe::ResourceKey::Id(
+            crate::desktop_pe::RT_VERSION
+        )));
+        assert!(!tree.contains_key(&crate::desktop_pe::ResourceKey::Id(
+            crate::desktop_pe::RT_GROUP_ICON
+        )));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_native_plugin_cpu_filter_rejects_foreign_arch() {
+        let make_plugin = |path: &str, platform: &str, cpu: &str| {
+            let meta_yaml = format!(
+                "fileFormatVersion: 2\nguid: 1234567890abcdef1234567890abcdef\nPluginImporter:\n  platformData:\n    Any:\n      enabled: 0\n      settings: {{}}\n    {platform}:\n      enabled: 1\n      settings:\n        CPU: {cpu}\n"
+            );
+            let meta = unbound_yaml::parse_meta_value(&meta_yaml).unwrap();
+            unbound_project::plugins::native_plugin_from_meta(Path::new(path), path, &meta)
+        };
+
+        let win_x64 = make_plugin("Assets/Plugins/x86_64/foo.dll", "Win64", "x86_64");
+        let win_arm64 = make_plugin("Assets/Plugins/ARM64/foo.dll", "Win64", "ARM64");
+        let win_any = make_plugin("Assets/Plugins/foo.dll", "Win64", "AnyCPU");
+        assert!(plugin_matches_desktop_cpu(&win_x64, DesktopTarget::Windows));
+        assert!(!plugin_matches_desktop_cpu(
+            &win_arm64,
+            DesktopTarget::Windows
+        ));
+        assert!(plugin_matches_desktop_cpu(&win_any, DesktopTarget::Windows));
+
+        let mac_arm64 = make_plugin("Assets/Plugins/ARM64/libfoo.dylib", "OSXUniversal", "ARM64");
+        let mac_x64 = make_plugin(
+            "Assets/Plugins/x86_64/libfoo.dylib",
+            "OSXUniversal",
+            "x86_64",
+        );
+        assert!(plugin_matches_desktop_cpu(&mac_arm64, DesktopTarget::Macos));
+        assert!(!plugin_matches_desktop_cpu(&mac_x64, DesktopTarget::Macos));
+
+        let linux_x64 = make_plugin("Assets/Plugins/x86_64/libfoo.so", "Linux64", "x86_64");
+        let linux_arm64 = make_plugin("Assets/Plugins/ARM64/libfoo.so", "Linux64", "ARM64");
+        assert!(plugin_matches_desktop_cpu(&linux_x64, DesktopTarget::Linux));
+        assert!(!plugin_matches_desktop_cpu(
+            &linux_arm64,
+            DesktopTarget::Linux
+        ));
+    }
+
+    #[test]
+    fn validate_managed_payload_ready_fails_fast_when_legacy_template_lacks_target_physx() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ds04-legacy-physx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Unbound.Host.dll"), b"HOST").unwrap();
+        fs::write(dir.join("Unbound.Host.runtimeconfig.json"), b"{}").unwrap();
+        fs::write(dir.join("UnityEngine.CoreModule.dll"), b"CORE").unwrap();
+
+        let err = validate_managed_payload_ready(&dir, DesktopTarget::Windows)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unbound_physx.dll") || err.contains("Unbound.PlayerHost.dll"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
