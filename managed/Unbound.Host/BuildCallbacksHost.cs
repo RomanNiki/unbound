@@ -87,11 +87,18 @@ internal sealed class AdditionalStreamingAssetEntry
     public string TargetRelativePath { get; set; } = "";
 }
 
+internal sealed class PreloadedAssetEntry
+{
+    public string Guid { get; set; } = "";
+    public long FileId { get; set; }
+}
+
 internal sealed class RunBuildCallbacksResponse
 {
     public List<string> Invoked { get; set; } = new();
     public List<AdditionalStreamingAssetEntry> AdditionalStreamingAssets { get; set; } = new();
     public List<string> ExcludedPlugins { get; set; } = new();
+    public List<PreloadedAssetEntry> PreloadedAssets { get; set; } = new();
 }
 
 internal sealed class ImportScriptedAssetItem
@@ -158,6 +165,7 @@ internal sealed class BakeScriptedAssetsRequest
 {
     public List<BakeScriptedAssetItem> Assets { get; set; } = new();
     public string FallbackOutputDir { get; set; } = "";
+    public List<string> CustomPipelineGuids { get; set; } = new();
 }
 
 internal sealed class BakedSicoAssetResult
@@ -597,11 +605,34 @@ public static class BuildCallbacksHost
                 };
             }
 
+            var preloadedAssets = new List<PreloadedAssetEntry>();
+            if (string.Equals(request.Phase, "preprocess", StringComparison.OrdinalIgnoreCase))
+            {
+                var preloaded = UnityEditor.PlayerSettings.GetPreloadedAssets();
+                if (preloaded != null)
+                {
+                    foreach (var obj in preloaded)
+                    {
+                        if (obj == null) continue;
+                        if (AssetDatabaseRuntime.TryGetLocation(obj, out var g, out var fid)
+                            && !string.IsNullOrEmpty(g) && g.Length == 32 && fid != 0)
+                        {
+                            preloadedAssets.Add(new PreloadedAssetEntry
+                            {
+                                Guid = g.ToLowerInvariant(),
+                                FileId = fid,
+                            });
+                        }
+                    }
+                }
+            }
+
             return new RunBuildCallbacksResponse
             {
                 Invoked = invoked,
                 AdditionalStreamingAssets = additionalStreamingAssets,
                 ExcludedPlugins = excludedPlugins,
+                PreloadedAssets = preloadedAssets,
             };
         }
         finally
@@ -791,8 +822,27 @@ public static class BuildCallbacksHost
 
             if (hasFallbackDir)
             {
-                var configuredPipelines = UnityEngine.Rendering.GraphicsSettings.allConfiguredRenderPipelines;
-                foreach (var pipelineAsset in configuredPipelines)
+                var configuredList = new List<UnityEngine.Rendering.RenderPipelineAsset>();
+                var currentConfigured = UnityEngine.Rendering.GraphicsSettings.allConfiguredRenderPipelines;
+                if (currentConfigured.Length == 0)
+                {
+                    UnityEngine.Rendering.GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+                    currentConfigured = UnityEngine.Rendering.GraphicsSettings.allConfiguredRenderPipelines;
+                }
+                foreach (var p in currentConfigured)
+                    if (p != null && !configuredList.Contains(p)) configuredList.Add(p);
+                if (request?.CustomPipelineGuids != null)
+                {
+                    foreach (var rpGuid in request.CustomPipelineGuids)
+                    {
+                        if (string.IsNullOrWhiteSpace(rpGuid)) continue;
+                        var loaded = AssetDatabaseRuntime.LoadMain(rpGuid.Trim().ToLowerInvariant(), typeof(UnityEngine.Rendering.RenderPipelineAsset))
+                            as UnityEngine.Rendering.RenderPipelineAsset;
+                        if (loaded != null && !configuredList.Contains(loaded))
+                            configuredList.Add(loaded);
+                    }
+                }
+                foreach (var pipelineAsset in configuredList)
                 {
                     if (pipelineAsset == null) continue;
                     try

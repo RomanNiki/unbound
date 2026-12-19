@@ -78,11 +78,21 @@ pub struct AdditionalStreamingAsset {
     pub target_relative_path: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreloadedAssetRef {
+    #[serde(default)]
+    pub guid: String,
+    #[serde(default)]
+    pub file_id: i64,
+}
+
 #[derive(Debug, Default)]
 pub struct InvokeBuildCallbacksResult {
     pub invoked: Vec<String>,
     pub additional_streaming_assets: Vec<AdditionalStreamingAsset>,
     pub excluded_plugins: Vec<String>,
+    pub preloaded_assets: Vec<PreloadedAssetRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +104,8 @@ struct RunBuildCallbacksResponse {
     additional_streaming_assets: Vec<AdditionalStreamingAsset>,
     #[serde(default)]
     excluded_plugins: Vec<String>,
+    #[serde(default)]
+    preloaded_assets: Vec<PreloadedAssetRef>,
 }
 
 /// Returns `true` if `content` mentions Unity's Editor `InitializeOnLoad` /
@@ -634,6 +646,7 @@ pub fn invoke_build_callbacks_detailed(
         invoked: resp.invoked,
         additional_streaming_assets: resp.additional_streaming_assets,
         excluded_plugins: resp.excluded_plugins,
+        preloaded_assets: resp.preloaded_assets,
     })
 }
 

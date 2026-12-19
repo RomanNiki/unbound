@@ -51,21 +51,22 @@ pub(crate) struct SynthesizedRpGlobal {
     pub(crate) output_path: String,
 }
 
-/// Returns true when `GraphicsSettings.asset` or any quality level in `QualitySettings.asset`
-/// references a custom `RenderPipelineAsset` (URP/HDRP/custom SRP).
-pub(crate) fn project_uses_custom_render_pipeline(project: &Project) -> bool {
-    let has_guid = |node: Option<&unbound_yaml::Value>| -> bool {
+/// Returns all custom `RenderPipelineAsset` GUIDs configured in `GraphicsSettings.asset`
+/// (`m_CustomRenderPipeline`) and `QualitySettings.asset` (`m_QualitySettings[*].customRenderPipeline`).
+pub(crate) fn collect_custom_render_pipeline_guids(project: &Project) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let extract = |node: Option<&unbound_yaml::Value>| -> Option<String> {
         node.and_then(|v| v.get("guid"))
             .and_then(unbound_yaml::Value::as_str)
-            .map(str::trim)
-            .is_some_and(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
     };
 
     let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
     if let Ok(docs) = unbound_scene::read_documents(&graphics_path) {
         for doc in &docs {
-            if has_guid(doc.body.get("m_CustomRenderPipeline")) {
-                return true;
+            if let Some(g) = extract(doc.body.get("m_CustomRenderPipeline")) {
+                out.insert(g);
             }
         }
     }
@@ -78,14 +79,20 @@ pub(crate) fn project_uses_custom_render_pipeline(project: &Project) -> bool {
                 .and_then(unbound_yaml::Value::as_seq)
             {
                 for level in levels {
-                    if has_guid(level.get("customRenderPipeline")) {
-                        return true;
+                    if let Some(g) = extract(level.get("customRenderPipeline")) {
+                        out.insert(g);
                     }
                 }
             }
         }
     }
-    false
+    out.into_iter().collect()
+}
+
+/// Returns true when `GraphicsSettings.asset` or any quality level in `QualitySettings.asset`
+/// references a custom `RenderPipelineAsset` (URP/HDRP/custom SRP).
+pub(crate) fn project_uses_custom_render_pipeline(project: &Project) -> bool {
+    !collect_custom_render_pipeline_guids(project).is_empty()
 }
 
 /// Stages a set of seed GUIDs (and any GUIDs transitively referenced inside their YAML/prefab
@@ -537,27 +544,34 @@ pub(crate) fn stage_ui_toolkit_text_references(
 }
 
 /// Re-reads `ProjectSettings/ProjectSettings.asset` after `IPreprocessBuildWithReport` callbacks
-/// (which may call `PlayerSettings.SetPreloadedAssets(...)`, e.g. `LocalizationBuildPlayer`),
-/// stages any newly registered preloaded assets + their transitive YAML GUID dependencies, and
-/// returns the updated `(guid, file_id)` list for `boot.ubc`.
+/// and unions it with any in-memory `PlayerSettings.GetPreloadedAssets()` snapshot captured
+/// immediately after preprocess callbacks (e.g. `LocalizationBuildPlayer` registering
+/// `LocalizationSettings` without flushing `ProjectSettings.asset` to disk), stages any newly
+/// registered preloaded assets + their transitive YAML GUID dependencies, and returns the updated
+/// `(guid, file_id)` list for `boot.ubc`.
 pub(crate) fn stage_post_preprocess_preloaded_assets(
     project: &Project,
     asset_db: &AssetDb,
     discovered: &DiscoveredAssets,
     data_dir: &Path,
+    callback_preloaded: &[(String, i64)],
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
 ) -> Result<Vec<(String, i64)>> {
-    let fresh = match ProjectSettings::read(&project.root) {
-        Ok(s) => s,
-        Err(_) => return Ok(Vec::new()),
-    };
     let mut preloaded: Vec<(String, i64)> = Vec::new();
     let mut seen_pairs: BTreeSet<(String, i64)> = BTreeSet::new();
-    for (g, fid) in &fresh.preloaded_assets {
-        let key = (g.to_string(), *fid);
-        if seen_pairs.insert(key.clone()) {
-            preloaded.push(key);
+    for (g, fid) in callback_preloaded {
+        let lower = g.trim().to_ascii_lowercase();
+        if lower.len() == 32 && *fid != 0 && seen_pairs.insert((lower.clone(), *fid)) {
+            preloaded.push((lower, *fid));
+        }
+    }
+    if let Ok(fresh) = ProjectSettings::read(&project.root) {
+        for (g, fid) in &fresh.preloaded_assets {
+            let key = (g.to_string().to_ascii_lowercase(), *fid);
+            if seen_pairs.insert(key.clone()) {
+                preloaded.push(key);
+            }
         }
     }
     if preloaded.is_empty() {

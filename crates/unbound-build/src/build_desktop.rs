@@ -723,6 +723,7 @@ pub(crate) fn build_desktop_with_runtime(
         }
     };
     let mut additional_streaming_assets = Vec::new();
+    let mut callback_preloaded_assets: Vec<(String, i64)> = Vec::new();
     if callbacks_state.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
@@ -742,6 +743,11 @@ pub(crate) fn build_desktop_with_runtime(
             println!("Preprocess build callbacks: {}", pre.invoked.join(", "));
         }
         additional_streaming_assets = pre.additional_streaming_assets;
+        callback_preloaded_assets = pre
+            .preloaded_assets
+            .into_iter()
+            .map(|p| (p.guid, p.file_id))
+            .collect();
     }
 
     println!(
@@ -880,6 +886,7 @@ pub(crate) fn build_desktop_with_runtime(
             &asset_db,
             &discovered,
             &paths.data_dir,
+            &callback_preloaded_assets,
             &mut pack_result,
             &mut extra_shader_files,
         )?;
@@ -1638,22 +1645,23 @@ fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPacked
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_shadergraph =
         lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-    if !is_shadergraph && entry.kind != "text" && entry.kind != "unknown" {
+    let src_path = project_root.join(&entry.unity_path);
+    if is_shadergraph || is_scripted_importer_meta(&src_path) {
+        return true;
+    }
+    if entry.kind != "text" && entry.kind != "unknown" {
         return false;
     }
-    let src_path = project_root.join(&entry.unity_path);
-    is_shadergraph
-        || is_scripted_importer_meta(&src_path)
-        || (!src_path.is_file()
-            && entry.unity_path.starts_with("Packages/")
-            && !matches!(
-                Path::new(&entry.unity_path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref(),
-                Some("txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "md")
-            ))
+    !src_path.is_file()
+        && entry.unity_path.starts_with("Packages/")
+        && !matches!(
+            Path::new(&entry.unity_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "md")
+        )
 }
 
 fn has_desktop_scripted_importer_assets(
@@ -1808,7 +1816,9 @@ fn bake_desktop_rp_global_settings(
     extra_shader_files: &mut Vec<PathBuf>,
 ) -> Result<Vec<(String, String, i64)>> {
     let global_guids = collect_rp_global_settings_guids(project);
-    let uses_custom_rp = crate::desktop_pack_helpers::project_uses_custom_render_pipeline(project);
+    let custom_rp_guids =
+        crate::desktop_pack_helpers::collect_custom_render_pipeline_guids(project);
+    let uses_custom_rp = !custom_rp_guids.is_empty();
     if global_guids.is_empty() && !uses_custom_rp {
         return Ok(Vec::new());
     }
@@ -1837,6 +1847,7 @@ fn bake_desktop_rp_global_settings(
             &json!({
                 "assets": items,
                 "fallbackOutputDir": fallback_dir.to_string_lossy(),
+                "customPipelineGuids": custom_rp_guids,
             }),
         )
         .context("populating RenderPipelineGlobalSettings assets for desktop player")?;

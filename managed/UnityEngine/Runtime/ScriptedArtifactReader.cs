@@ -340,6 +340,12 @@ namespace Unbound.Runtime
                                 string asmName = br.ReadString();
                                 string yaml = br.ReadString();
                                 var soType = ResolveType(typeFullName, asmName);
+                                if (soType == null && !EditorHooks.IsEditorLoaded && fileId != mainFileId)
+                                {
+                                    // Skip Editor-only metadata sub-assets (e.g. importer state
+                                    // ScriptableObjects from *.Editor assemblies) in standalone players.
+                                    continue;
+                                }
                                 if (soType == null || soType.IsAbstract || !typeof(ScriptableObject).IsAssignableFrom(soType))
                                 {
                                     error = $"could not resolve ScriptableObject type {typeFullName}, {asmName}";
