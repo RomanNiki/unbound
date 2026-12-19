@@ -82,6 +82,10 @@ namespace UnityEditor
 
             // 5. Register the full IEditorHooks implementation.
             EditorHooks.Register(EditorHooksImpl.Instance);
+
+            // 6. The Editor has dispatched GUI events before any script's update runs: its master event
+            //    exists (Editor plugins read Event.s_Current through reflection outside OnGUI).
+            UnityEngine.Event.MakeMasterEventCurrent(0);
         }
     }
 

@@ -249,7 +249,7 @@ namespace UnityEngine.Tests
                     Save(typeof(FrameBuilder), "s_Sequence");
                     Save(typeof(GUIClip), "s_Stack", "s_Matrix", "s_Inverse", "s_Enabled");
                     Save(typeof(GUI), "s_Color", "s_Enabled");
-                    Save(typeof(Event), "s_Current");
+                    Save(typeof(Event), "s_Current", "s_Handled", "s_MasterEvent");
                     Save(typeof(GuiRender), "s_Materials", "s_ToGamma");
                     GuiRender.Clear();
                     restore.Add(GuiRender.Clear);

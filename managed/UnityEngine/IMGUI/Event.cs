@@ -31,7 +31,13 @@ namespace UnityEngine
 
         internal const float scrollWheelDeltaPerTick = 3f;
 
+        // Unity's private field (6000.0 IMGUIModule, set_current: `s_Current = value ?? s_MasterEvent`): once
+        // the master event exists it is never null, outside OnGUI too. Editor plugins read it through
+        // reflection from EditorApplication.update (vHierarchy reads its modifiers). Event.current answers
+        // s_Handled, which is null outside OnGUI as Unity's guiDepth check makes it.
         static Event s_Current;
+        static Event s_MasterEvent;
+        static Event s_Handled;
 
         [Obsolete("Use HandleUtility.GUIPointToWorldRay(Event.current.mousePosition);", true)]
         [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
@@ -69,8 +75,26 @@ namespace UnityEngine
         /// <summary>The event OnGUI is handling; null outside OnGUI.</summary>
         public static Event current
         {
-            get => s_Current;
-            set => s_Current = value;
+            get => s_Handled;
+            set
+            {
+                s_Handled = value;
+                // Unity's native code writes every event it dispatches into the master event; here the
+                // master event keeps a copy of the last one handled.
+                if (value != null && s_MasterEvent != null && !ReferenceEquals(value, s_MasterEvent)) s_MasterEvent.CopyFrom(value);
+                s_Current = value ?? s_MasterEvent;
+            }
+        }
+
+        /// <summary>
+        /// Creates the master event as Unity's Internal_MakeMasterEventCurrent does, and leaves it in
+        /// <c>s_Current</c> when no event is handled. Event.current is unchanged.
+        /// </summary>
+        internal static void MakeMasterEventCurrent(int displayIndex)
+        {
+            s_MasterEvent ??= new Event(displayIndex);
+            s_MasterEvent.m_DisplayIndex = displayIndex;
+            s_Current ??= s_MasterEvent;
         }
 
         public EventType rawType => m_Type;
