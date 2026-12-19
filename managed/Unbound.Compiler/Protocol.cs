@@ -60,6 +60,9 @@ public sealed class AssemblySpec
     /// <summary>Precompiled plugin DLLs.</summary>
     public List<string> Plugins { get; set; } = new();
     public List<string> Analyzers { get; set; } = new();
+    /// <summary>The analyzers' additional files from the project
+    /// (<c>*.&lt;Analyzer&gt;.additionalfile</c>), as the Editor hands them out.</summary>
+    public List<string> AdditionalFiles { get; set; } = new();
     public bool AllowUnsafe { get; set; }
     public bool NoEngineReferences { get; set; }
     /// <summary>Compiles against <see cref="CompileRequest.EngineReferences"/> rather than

@@ -62,6 +62,9 @@ pub struct AssemblySpec {
     pub references: Vec<String>,
     pub plugins: Vec<PathBuf>,
     pub analyzers: Vec<PathBuf>,
+    /// The analyzers' additional files (`*.<Analyzer>.additionalfile`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_files: Vec<PathBuf>,
     pub allow_unsafe: bool,
     pub no_engine_references: bool,
     /// Compiles against [`CompileRequest::engine_references`], not the runtime ones.
@@ -375,6 +378,7 @@ impl Project {
                     plugins
                 },
                 analyzers: a.analyzers.clone(),
+                additional_files: a.additional_files.iter().map(|f| f.file.clone()).collect(),
                 allow_unsafe: a.allow_unsafe,
                 no_engine_references: a.no_engine_references,
                 editor_only: a.editor_only,

@@ -715,6 +715,27 @@ fn compare_with_bee(project: &Project, graph: &unbound_project::Graph, bee: &Pat
             &our_analyzers,
             &mut differences,
         );
+
+        // Additional files: the Editor lists them by project path (`Assets/...`, `Packages/...`).
+        let their_additional: BTreeSet<String> = unity["AdditionalFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let our_additional: BTreeSet<String> = ours
+            .additional_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        report(
+            name,
+            "additional file",
+            &their_additional,
+            &our_additional,
+            &mut differences,
+        );
     }
     println!(
         "{} assemblies in Unity, {} in Unbound, {differences} differences",

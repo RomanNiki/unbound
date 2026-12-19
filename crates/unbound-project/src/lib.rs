@@ -587,28 +587,20 @@ fn scan_root_dir(
                 if !assetdb::is_special_default_imported_folder(&project_path) {
                     batch.dlls.push((path, project_path, mutable));
                 }
-            } else {
-                let kind = match ext {
-                    "asmdef" => Some(assemblies::ScannedScriptKind::Asmdef),
-                    "asmref" => Some(assemblies::ScannedScriptKind::Asmref),
-                    "cs" => Some(assemblies::ScannedScriptKind::Cs),
-                    _ => None,
+            } else if let Some(kind) = assemblies::ScannedScriptKind::of(ext) {
+                let relative = path.strip_prefix(root_dir).unwrap_or(&path);
+                let script_virtual_path = if kind.has_virtual_path() {
+                    format!("{virtual_path}/{}", unity_path(relative))
+                } else {
+                    String::new()
                 };
-                if let Some(kind) = kind {
-                    let relative = path.strip_prefix(root_dir).unwrap_or(&path);
-                    let script_virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
-                        format!("{virtual_path}/{}", unity_path(relative))
-                    } else {
-                        String::new()
-                    };
-                    batch.scripts.push(assemblies::ScannedScript {
-                        root_index,
-                        file: path.clone(),
-                        relative: relative.to_path_buf(),
-                        virtual_path: script_virtual_path,
-                        kind,
-                    });
-                }
+                batch.scripts.push(assemblies::ScannedScript {
+                    root_index,
+                    file: path.clone(),
+                    relative: relative.to_path_buf(),
+                    virtual_path: script_virtual_path,
+                    kind,
+                });
             }
         } else if is_dir {
             siblings.insert(name, true);
@@ -1364,11 +1356,13 @@ impl Project {
             if asset.is_folder {
                 continue;
             }
-            let kind = match asset.file.extension().and_then(|e| e.to_str()) {
-                Some("asmdef") => assemblies::ScannedScriptKind::Asmdef,
-                Some("asmref") => assemblies::ScannedScriptKind::Asmref,
-                Some("cs") => assemblies::ScannedScriptKind::Cs,
-                _ => continue,
+            let Some(kind) = asset
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(assemblies::ScannedScriptKind::of)
+            else {
+                continue;
             };
             let Some(&(root_index, _, root_dir)) = mutable_roots
                 .iter()
@@ -1387,7 +1381,7 @@ impl Project {
             {
                 continue;
             }
-            let virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
+            let virtual_path = if kind.has_virtual_path() {
                 asset.path.clone()
             } else {
                 String::new()

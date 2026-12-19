@@ -1473,6 +1473,8 @@ public sealed partial class CompilerService
                     builder.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
             }
         }
+        foreach (var file in spec.AdditionalFiles)
+            builder.Append("additionalfile ").Append(hashCache.GetFileIdentity(file)).Append('\n');
         builder.Append(request.ProjectPath).Append('\n');
         if (!string.IsNullOrEmpty(request.PackageFingerprint))
             builder.Append("packages ").Append(request.PackageFingerprint).Append('\n');
@@ -1596,12 +1598,12 @@ public sealed partial class CompilerService
         if (paths.Count == 0) return compilation;
         var options = (CSharpParseOptions?)compilation.SyntaxTrees.FirstOrDefault()?.Options
             ?? CommandLine(spec, request).Parse;
-        var key = string.Join("\n", paths) + "\n" + request.ProjectPath;
+        var key = string.Join("\n", paths) + "\n" + request.ProjectPath + SourceGenerators.AdditionalFilesKey(spec.AdditionalFiles);
         GeneratorDriver driver;
         if (state != null && state.Generators != null && state.GeneratorsKey == key)
             driver = state.Generators;
         else
-            driver = SourceGenerators.Driver(paths, spec.Name, request.ProjectPath, options);
+            driver = SourceGenerators.Driver(paths, spec.Name, request.ProjectPath, spec.AdditionalFiles, options);
         var result = SourceGenerators.Run(ref driver, compilation, diagnostics);
         if (state != null)
         {

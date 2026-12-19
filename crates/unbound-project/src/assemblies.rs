@@ -115,6 +115,9 @@ pub struct ScriptAssembly {
     /// `CompilationPipeline` does not list).
     pub plugins: Vec<PathBuf>,
     pub analyzers: Vec<PathBuf>,
+    /// Project files (`*.<Analyzer>.additionalfile`) given to the analyzers as additional files:
+    /// see [`assign_additional_files`].
+    pub additional_files: Vec<Source>,
     pub allow_unsafe: bool,
     pub no_engine_references: bool,
     /// Builds only for the Editor: Editor tooling, not loaded by the game.
@@ -148,9 +151,33 @@ pub enum ScannedScriptKind {
     Asmdef,
     Asmref,
     Cs,
+    /// `*.additionalfile`: an analyzer's additional file.
+    AdditionalFile,
 }
 
-/// Pre-walked `.asmdef`, `.asmref`, or `.cs` file in `WalkDir::sort_by_file_name()` order.
+impl ScannedScriptKind {
+    /// The kind of a script-graph input file, by its extension.
+    pub fn of(extension: &str) -> Option<Self> {
+        match extension {
+            "asmdef" => Some(Self::Asmdef),
+            "asmref" => Some(Self::Asmref),
+            "cs" => Some(Self::Cs),
+            ADDITIONAL_FILE_EXTENSION => Some(Self::AdditionalFile),
+            _ => None,
+        }
+    }
+
+    /// Whether the entry keeps its Unity virtual path (the others need only the file).
+    pub fn has_virtual_path(self) -> bool {
+        matches!(self, Self::Cs | Self::AdditionalFile)
+    }
+}
+
+/// The extension of the files the Editor hands to analyzers and source generators as additional
+/// files (`RoslynAdditionalFileImporter`).
+pub const ADDITIONAL_FILE_EXTENSION: &str = "additionalfile";
+
+/// Pre-walked `.asmdef`, `.asmref`, `.cs` or `.additionalfile` file in `WalkDir::sort_by_file_name()` order.
 #[derive(Debug, Clone)]
 pub struct ScannedScript {
     /// Index into `GraphInput::roots` (`0` = `Assets`, `1..` = packages in order).
@@ -240,6 +267,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
     let mut definitions: Vec<Definition> = Vec::new();
     let mut owners: HashMap<PathBuf, Owner> = HashMap::new();
     let mut scripts: Vec<(Source, bool)> = Vec::new(); // (source, in a package)
+    let mut additional_files: Vec<Source> = Vec::new();
 
     let mut handle_entry = |file: &Path,
                             kind: ScannedScriptKind,
@@ -291,6 +319,10 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
                     root.is_package,
                 ));
             }
+            ScannedScriptKind::AdditionalFile => additional_files.push(Source {
+                file: file.to_path_buf(),
+                path: virtual_path,
+            }),
         }
         Ok(())
     };
@@ -315,13 +347,14 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
                     continue;
                 }
                 let file = entry.path();
-                let kind = match file.extension().and_then(|e| e.to_str()) {
-                    Some("asmdef") => ScannedScriptKind::Asmdef,
-                    Some("asmref") => ScannedScriptKind::Asmref,
-                    Some("cs") => ScannedScriptKind::Cs,
-                    _ => continue,
+                let Some(kind) = file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(ScannedScriptKind::of)
+                else {
+                    continue;
                 };
-                let virtual_path = if kind == ScannedScriptKind::Cs {
+                let virtual_path = if kind.has_virtual_path() {
                     let relative = file.strip_prefix(&root.dir).unwrap_or(file);
                     format!("{}/{}", root.virtual_path, crate::unity_path(relative))
                 } else {
@@ -646,6 +679,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
             references,
             plugins,
             analyzers: Vec::new(),
+            additional_files: Vec::new(),
             allow_unsafe: def.json.allow_unsafe_code,
             no_engine_references: def.json.no_engine_references,
             editor_only: def.json.is_editor_only(),
@@ -708,6 +742,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
             references,
             plugins,
             analyzers: Vec::new(),
+            additional_files: Vec::new(),
             allow_unsafe: input.settings.allow_unsafe_code,
             no_engine_references: false,
             editor_only: kind.is_editor(),
@@ -725,6 +760,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
         &resolve_reference,
         &roots,
     );
+    assign_additional_files(&mut assemblies, additional_files);
     graph.assemblies = topological(assemblies)?;
     Ok(graph)
 }
@@ -1229,6 +1265,42 @@ fn assign_analyzers(
     }
 }
 
+/// The additional files of each assembly, as the Editor hands them out (Unity 6000.0,
+/// `RoslynAdditionalFileImporter`): `<name>.<Analyzer>.additionalfile` goes to the analyzers of
+/// every assembly that runs the analyzer assembly `<Analyzer>.dll`, wherever the file is (Assets
+/// or a package). The Editor's Bee record lists them per assembly as `AdditionalFiles`.
+fn assign_additional_files(assemblies: &mut [ScriptAssembly], mut files: Vec<Source>) {
+    if files.is_empty() {
+        return;
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let target = |file: &Source| -> Option<String> {
+        let name = file.file.file_name()?.to_str()?;
+        let stem = name
+            .strip_suffix(ADDITIONAL_FILE_EXTENSION)?
+            .strip_suffix('.')?;
+        let (_, analyzer) = stem.rsplit_once('.')?;
+        (!analyzer.is_empty()).then(|| analyzer.to_string())
+    };
+    let targeted: Vec<(String, &Source)> =
+        files.iter().filter_map(|f| Some((target(f)?, f))).collect();
+    for assembly in assemblies.iter_mut() {
+        if assembly.analyzers.is_empty() {
+            continue;
+        }
+        let names: HashSet<&str> = assembly
+            .analyzers
+            .iter()
+            .filter_map(|a| a.file_stem()?.to_str())
+            .collect();
+        assembly.additional_files = targeted
+            .iter()
+            .filter(|(analyzer, _)| names.contains(analyzer.as_str()))
+            .map(|(_, f)| (*f).clone())
+            .collect();
+    }
+}
+
 fn predefined_for(path: &str) -> Predefined {
     let relative = path.strip_prefix("Assets/").unwrap_or(path);
     let mut parts = relative.split('/');
@@ -1448,6 +1520,77 @@ fn strip_json_comments(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn assembly_with_analyzers(name: &str, analyzers: &[&str]) -> ScriptAssembly {
+        ScriptAssembly {
+            name: name.into(),
+            asmdef: None,
+            predefined: None,
+            sources: Vec::new(),
+            defines: Vec::new(),
+            references: Vec::new(),
+            plugins: Vec::new(),
+            analyzers: analyzers.iter().map(PathBuf::from).collect(),
+            additional_files: Vec::new(),
+            allow_unsafe: false,
+            no_engine_references: false,
+            editor_only: false,
+            net_standard: false,
+            root_namespace: String::new(),
+            response_file: None,
+        }
+    }
+
+    fn additional(path: &str) -> Source {
+        Source {
+            file: PathBuf::from("/project").join(path),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn additional_files_go_to_the_assemblies_running_their_analyzer() {
+        let mut assemblies = vec![
+            assembly_with_analyzers("Uses", &["Packages/gen/Libraries/MyGenerator.dll"]),
+            assembly_with_analyzers("Other", &["Packages/other/OtherGenerator.dll"]),
+            assembly_with_analyzers("None", &[]),
+        ];
+        assign_additional_files(
+            &mut assemblies,
+            vec![
+                additional("Packages/com.example/Data/Keys.MyGenerator.additionalfile"),
+                additional("Assets/Gen/B.MyGenerator.additionalfile"),
+                additional("Assets/Gen/A.MyGenerator.additionalfile"),
+                // Named for no analyzer of the assembly, or for none at all.
+                additional("Assets/Gen/C.Unknown.additionalfile"),
+                additional("Assets/Gen/MyGenerator.additionalfile"),
+            ],
+        );
+        fn paths(a: &ScriptAssembly) -> Vec<&str> {
+            a.additional_files.iter().map(|f| f.path.as_str()).collect()
+        }
+        assert_eq!(
+            paths(&assemblies[0]),
+            [
+                "Assets/Gen/A.MyGenerator.additionalfile",
+                "Assets/Gen/B.MyGenerator.additionalfile",
+                "Packages/com.example/Data/Keys.MyGenerator.additionalfile",
+            ]
+        );
+        assert!(paths(&assemblies[1]).is_empty());
+        assert!(paths(&assemblies[2]).is_empty());
+    }
+
+    #[test]
+    fn additional_file_kind_by_extension() {
+        assert_eq!(
+            ScannedScriptKind::of("additionalfile"),
+            Some(ScannedScriptKind::AdditionalFile)
+        );
+        assert!(ScannedScriptKind::AdditionalFile.has_virtual_path());
+        assert!(!ScannedScriptKind::Asmdef.has_virtual_path());
+        assert_eq!(ScannedScriptKind::of("txt"), None);
+    }
+
     #[test]
     fn predefined_assignment() {
         assert_eq!(predefined_for("Assets/Scripts/A.cs"), Predefined::Main);
@@ -1561,6 +1704,7 @@ mod tests {
                 references: Vec::new(),
                 plugins: vec![graph_copy.file.clone()],
                 analyzers: Vec::new(),
+                additional_files: Vec::new(),
                 allow_unsafe: false,
                 no_engine_references: false,
                 editor_only: false,

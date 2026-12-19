@@ -17,8 +17,9 @@ namespace Unbound.Compiler;
 
 /// <summary>
 /// The Roslyn source generators the Editor runs on every script assembly (UI Toolkit's
-/// UxmlElement code, Unity.Properties, ...), with the additional file the Editor gives them: a
-/// <c>&lt;assembly&gt;.UnityAdditionalFile.txt</c> holding the project directory.
+/// UxmlElement code, Unity.Properties, ...), with the additional files the Editor gives them: a
+/// <c>&lt;assembly&gt;.UnityAdditionalFile.txt</c> holding the project directory, and the
+/// project's <c>*.&lt;Analyzer&gt;.additionalfile</c> assets meant for the assembly's analyzers.
 /// </summary>
 static class SourceGenerators
 {
@@ -73,11 +74,30 @@ static class SourceGenerators
         new InMemoryAdditionalText(assemblyName + ".UnityAdditionalFile.txt", projectPath);
 
     /// <summary>A driver for one assembly: reused across compiles, it reruns only what changed.</summary>
-    internal static GeneratorDriver Driver(IEnumerable<string> paths, string assemblyName, string projectPath, CSharpParseOptions options) =>
-        CSharpGeneratorDriver.Create(
-            Load(paths),
-            additionalTexts: new[] { AdditionalFile(assemblyName, projectPath) },
-            parseOptions: options);
+    internal static GeneratorDriver Driver(IEnumerable<string> paths, string assemblyName, string projectPath,
+        IReadOnlyList<string> additionalFiles, CSharpParseOptions options)
+    {
+        var texts = new List<AdditionalText>(1 + additionalFiles.Count) { AdditionalFile(assemblyName, projectPath) };
+        foreach (var file in additionalFiles)
+            texts.Add(new FileAdditionalText(file));
+        return CSharpGeneratorDriver.Create(Load(paths), additionalTexts: texts, parseOptions: options);
+    }
+
+    /// <summary>What decides whether a warm driver still sees the current additional files: each
+    /// file's path, size and write time (a change starts a fresh driver).</summary>
+    internal static string AdditionalFilesKey(IReadOnlyList<string> additionalFiles)
+    {
+        if (additionalFiles.Count == 0) return "";
+        var builder = new StringBuilder();
+        foreach (var file in additionalFiles)
+        {
+            var info = new FileInfo(file);
+            builder.Append('\n').Append(file);
+            if (info.Exists) builder.Append('|').Append(info.Length).Append('|').Append(info.LastWriteTimeUtc.Ticks);
+            else builder.Append("|missing");
+        }
+        return builder.ToString();
+    }
 
     /// <summary>The compilation with the generators' sources added.</summary>
     internal static CSharpCompilation Run(ref GeneratorDriver driver, CSharpCompilation compilation, List<Diagnostic> diagnostics)
@@ -100,6 +120,29 @@ static class SourceGenerators
         public override string Path { get; }
 
         public override SourceText GetText(CancellationToken cancellationToken = default) => m_Text;
+    }
+
+    /// <summary>A project file given as an additional file, read as csc reads one
+    /// (<c>/additionalfile</c>): its encoding detected from a byte order mark, UTF-8 otherwise.</summary>
+    sealed class FileAdditionalText : AdditionalText
+    {
+        SourceText? m_Text;
+
+        internal FileAdditionalText(string path) => Path = path;
+
+        public override string Path { get; }
+
+        public override SourceText? GetText(CancellationToken cancellationToken = default)
+        {
+            if (m_Text != null) return m_Text;
+            try
+            {
+                using var stream = File.OpenRead(Path);
+                return m_Text = SourceText.From(stream, Encoding.UTF8);
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
     }
 
     /// <summary>Loads generator assemblies into the default context, where this compiler's own
