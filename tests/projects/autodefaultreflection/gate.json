@@ -1,0 +1,14 @@
+{
+  "commands": ["python3 tests/projects/autodefaultreflection/run.py check"],
+  "summary": "autodefaultreflection: \\d+/\\d+ records, \\d+/\\d+ images",
+  "engine_paths": [
+    "crates/unbound-bundle/src/specular.rs",
+    "crates/unbound-runtime/src/baked_gi.rs",
+    "crates/unbound-mobile-runtime/src/rpc.rs",
+    "managed/UnityEngine/Graphics/BuiltinSpriteData.cs",
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "managed/UnityEngine/Graphics/RealtimeGIBake.cs",
+    "managed/UnityEngine/Graphics/RealtimeGIEnvironment.cs",
+    "managed/UnityEngine/Runtime/Loading.cs"
+  ]
+}

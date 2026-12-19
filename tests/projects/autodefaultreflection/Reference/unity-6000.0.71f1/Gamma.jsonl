@@ -1,0 +1,8 @@
+{"colorSpace":"Gamma","scene":"LegacyAutoV12","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Gamma","scene":"LegacyAutoV12Mismatch","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Gamma","scene":"LegacyAutoV11NoAsset","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Gamma","scene":"BakeOnSceneLoad","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.24319616,0.250571966,0.36700356]}
+{"colorSpace":"Gamma","scene":"ManualNoData","isBlack":true,"size":1,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Gamma","scene":"CustomOverride","isBlack":true,"size":1,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Gamma","scene":"ExplicitData","isBlack":false,"size":128,"decode":[5,1,0,1],"ambient":[0.180283785,0.225714117,0.306922853]}
+{"colorSpace":"Gamma","scene":"ExplicitDataCustomNull","isBlack":true,"size":1}
