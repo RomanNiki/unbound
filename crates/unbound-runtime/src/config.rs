@@ -378,7 +378,7 @@ pub(crate) fn assembly_configs<'a>(
     let mut assemblies = Vec::new();
     let mut plugins: BTreeSet<PathBuf> = BTreeSet::new();
     let mut class_cache = ScriptClassCache::load(&project.unbound_dir().join("Imports"));
-    let file_aliases = project.compat_guid_aliases_by_file();
+    let file_aliases = db.is_none().then(|| project.compat_guid_aliases_by_file());
     // A response file's `-r` may name a plugin no assembly references otherwise (one with Auto
     // Reference off): it loads like the others; class library references do not.
     let mut project_plugins: Option<BTreeSet<PathBuf>> =
@@ -456,10 +456,10 @@ pub(crate) fn assembly_configs<'a>(
                             }));
                         }
                     }
-                } else if let Some(aliases) = file_aliases
-                    .get(&s.file)
-                    .or_else(|| file_aliases.get(&unbound_project::landing(&s.file)))
-                {
+                } else if let Some(aliases) = file_aliases.as_ref().and_then(|m| {
+                    m.get(&s.file)
+                        .or_else(|| m.get(&unbound_project::landing(&s.file)))
+                }) {
                     for alias_str in aliases {
                         if alias_str != &guid {
                             entries.push(json!({

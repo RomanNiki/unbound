@@ -553,6 +553,15 @@ pub fn pack_ios_assets_with_scenes(
         discovered_shaders.iter().cloned().collect();
 
     let guid_map = walk.guid_to_path;
+    let alias_to_primary_guid: std::collections::HashMap<String, String> = asset_db
+        .guid_aliases()
+        .map(|(alias, target)| {
+            (
+                alias.to_string().to_ascii_lowercase(),
+                target.guid.to_string().to_ascii_lowercase(),
+            )
+        })
+        .collect();
     let models_dir_for_synth = models_out.clone();
     let doc_loader = unbound_scene::DocumentLoader::new(|g: unbound_yaml::Guid| {
         guid_map.get(&g.to_string()).cloned()
@@ -566,8 +575,9 @@ pub fn pack_ios_assets_with_scenes(
             ext.as_str(),
             "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
         ) {
-            let umesh_path = models_dir_for_synth
-                .join(format!("{}.umesh", guid.to_string().to_ascii_lowercase()));
+            let req_guid = guid.to_string().to_ascii_lowercase();
+            let umesh_guid = alias_to_primary_guid.get(&req_guid).unwrap_or(&req_guid);
+            let umesh_path = models_dir_for_synth.join(format!("{umesh_guid}.umesh"));
             if umesh_path.is_file() {
                 return Some(
                     unbound_bundle::umesh::read_docs_blob_from_file(&umesh_path)
@@ -1158,10 +1168,11 @@ pub fn pack_ios_assets_with_scenes(
             index.materials.entry(alias_key.clone()).or_insert(mat);
         }
         let sprite_prefix = format!("{orig_key}:");
-        for (k, sp) in &index.sprites {
-            if let Some(rest) = k.strip_prefix(&sprite_prefix) {
-                sprite_alias_additions.push((format!("{alias_key}:{rest}"), sp.clone()));
-            }
+        for (k, sp) in index.sprites.range(sprite_prefix.clone()..) {
+            let Some(rest) = k.strip_prefix(&sprite_prefix) else {
+                break;
+            };
+            sprite_alias_additions.push((format!("{alias_key}:{rest}"), sp.clone()));
         }
         if let Some(asset_entry) = res_index.assets.get(&orig_key).cloned() {
             res_index.assets.entry(alias_key).or_insert(asset_entry);

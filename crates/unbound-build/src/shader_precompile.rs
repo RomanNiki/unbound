@@ -1743,7 +1743,10 @@ fn add_compat_shader_guid_aliases(project: &Project, map: &mut HashMap<String, S
             if !is_shader && !is_shadergraph {
                 continue;
             }
-            let alias_key = guid_str.trim().to_ascii_lowercase();
+            let Some(parsed_guid) = unbound_yaml::Guid::parse(guid_str) else {
+                continue;
+            };
+            let alias_key = parsed_guid.to_string();
             if is_shader {
                 if let Ok(bytes) = fs::read(&path) {
                     let text = String::from_utf8_lossy(&bytes);

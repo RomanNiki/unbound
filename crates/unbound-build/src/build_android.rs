@@ -1103,6 +1103,7 @@ pub(crate) fn build_android_with_runtime(
     //       YAML parsing and recursive PrefabInstance flattening during cold launch.
     bake_android_yaml_documents(
         &project,
+        &asset_db,
         &unbound_assets,
         &mut packed_scenes,
         &mut packed_assets,
@@ -1119,6 +1120,11 @@ pub(crate) fn build_android_with_runtime(
         &mut asset_index,
         tex_mode,
     )?;
+
+    // 4a4. Append `unbound-compat.json` GUID alias rows AFTER all host baking and texture
+    //      compression passes so each physical asset is baked once and alias rows mirror the
+    //      final baked `pack_path`, `kind`, and metadata.
+    append_compat_asset_index_aliases(&asset_db, &mut asset_index);
 
     // 4b. Stage Addressables & BuildPlayerProcessor additional StreamingAssets into
     //     `assets/unbound/assets/Assets/StreamingAssets/...` (extracted to
@@ -2733,6 +2739,7 @@ fn compile_android_scripts_and_facades(
                 .filter(|a| a.editor_only)
                 .map(|a| a.name.to_ascii_lowercase())
                 .collect();
+            let file_aliases = project.compat_guid_aliases_by_file();
             for asm in &response.assemblies {
                 let simple = asm.name.trim_end_matches(".dll");
                 if is_excluded_player_assembly(simple)
@@ -2750,7 +2757,6 @@ fn compile_android_scripts_and_facades(
                     };
                     fs::copy(dll, game_out_dir.join(&file_name))?;
                     let mut scripts = Vec::new();
-                    let file_aliases = project.compat_guid_aliases_by_file();
                     if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
                         for src in &graph_asm.sources {
                             let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
@@ -3135,22 +3141,6 @@ fn pack_reachable_scenes_and_assets(
             } else {
                 None
             };
-            if let Some(aliases) = discovered.path_to_alias_guids.get(asset_path) {
-                for alias_guid in aliases {
-                    if alias_guid != guid {
-                        asset_index.push(PackedAssetEntry {
-                            guid: alias_guid.to_string(),
-                            unity_path: unity_path.clone(),
-                            pack_path: pack_rel.clone(),
-                            kind: kind.to_string(),
-                            main_file_id,
-                            main_name: None,
-                            shader_name: shader_name.clone(),
-                            texture: texture.clone(),
-                        });
-                    }
-                }
-            }
             asset_index.push(PackedAssetEntry {
                 guid: guid.to_string(),
                 unity_path,
@@ -3488,8 +3478,45 @@ fn bake_android_models(
 ///
 /// Assets that may also be parsed as raw YAML on device (`LightingDataAsset`, `LightProbes`) or
 /// that live under `StreamingAssets/` are left as raw YAML.
+fn append_compat_asset_index_aliases(
+    asset_db: &unbound_project::AssetDb,
+    asset_index: &mut Vec<PackedAssetEntry>,
+) {
+    let by_primary_guid: std::collections::HashMap<String, usize> = asset_index
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| (entry.guid.to_ascii_lowercase(), idx))
+        .collect();
+    let mut existing_guids: BTreeSet<String> = by_primary_guid.keys().cloned().collect();
+    let mut additions: Vec<PackedAssetEntry> = Vec::new();
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        let alias_key = alias_guid.to_string().to_ascii_lowercase();
+        let primary_key = target_asset.guid.to_string().to_ascii_lowercase();
+        if existing_guids.contains(&alias_key) {
+            continue;
+        }
+        if let Some(&idx) = by_primary_guid.get(&primary_key) {
+            let src = &asset_index[idx];
+            additions.push(PackedAssetEntry {
+                guid: alias_key.clone(),
+                unity_path: src.unity_path.clone(),
+                pack_path: src.pack_path.clone(),
+                kind: src.kind.clone(),
+                main_file_id: src.main_file_id,
+                main_name: src.main_name.clone(),
+                shader_name: src.shader_name.clone(),
+                texture: src.texture.clone(),
+            });
+            existing_guids.insert(alias_key);
+        }
+    }
+    additions.sort_by(|a, b| a.unity_path.cmp(&b.unity_path).then(a.guid.cmp(&b.guid)));
+    asset_index.extend(additions);
+}
+
 fn bake_android_yaml_documents(
     _project: &Project,
+    asset_db: &unbound_project::AssetDb,
     unbound_assets: &Path,
     packed_scenes: &mut [PackedScene],
     packed_assets: &mut Vec<String>,
@@ -3503,6 +3530,13 @@ fn bake_android_yaml_documents(
     for entry in asset_index.iter() {
         if let Some(guid) = Guid::parse(&entry.guid) {
             by_guid.insert(guid, unbound_assets.join(&entry.pack_path));
+        }
+    }
+    // Seed `unbound-compat.json` alias GUIDs into `by_guid` so PrefabInstance flattening resolves
+    // references to replaced packages via original Unity GUIDs without duplicating `asset_index`.
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        if let Some(path) = by_guid.get(&target_asset.guid).cloned() {
+            by_guid.entry(alias_guid).or_insert(path);
         }
     }
     let by_guid = Arc::new(by_guid);
@@ -6141,8 +6175,10 @@ mod tests {
             },
         ];
 
+        let asset_db = project.asset_db();
         bake_android_yaml_documents(
             &project,
+            &asset_db,
             &unbound_assets,
             &mut packed_scenes,
             &mut packed_assets,

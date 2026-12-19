@@ -779,7 +779,9 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 main_name: entry.main_name.clone(),
                 texture: entry.texture.clone(),
             };
-            if let Some(key) = resources_key_from_unity_path(&entry.unity_path) {
+            let lower_path = indexed.unity_path.to_ascii_lowercase();
+            let first_for_path = !table.by_path.contains_key(&lower_path);
+            if first_for_path && let Some(key) = resources_key_from_unity_path(&entry.unity_path) {
                 table
                     .resources_by_key
                     .entry(key)
@@ -787,9 +789,9 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                     .push(indexed.clone());
             }
             table.by_guid.insert(indexed.guid.clone(), indexed.clone());
-            table
-                .by_path
-                .insert(indexed.unity_path.to_ascii_lowercase(), indexed);
+            if first_for_path {
+                table.by_path.insert(lower_path, indexed);
+            }
         }
         if has_preindexed_shader_names && !has_missing_shader_name {
             table.shaders_by_name = Some(
@@ -5546,6 +5548,65 @@ InputManager:
             unsafe { std::slice::from_raw_parts(f_out.data, f_out.length as usize).to_vec() };
         unsafe { unbound_android_free_buffer(f_out) };
         assert_eq!(fbytes, b"FACADE");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn aliased_resources_asset_resolves_both_guids_without_duplicating_resources_load_all() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_alias_resources_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let asset_file = tmp.join("assets/Packages/com.unbound.sample/Resources/Settings.asset");
+        std::fs::create_dir_all(asset_file.parent().unwrap()).unwrap();
+        std::fs::write(&asset_file, "%YAML 1.1\n").unwrap();
+
+        let primary = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let alias = "11111111111111111111111111111111".to_string();
+        let unity_path = "Packages/com.unbound.sample/Resources/Settings.asset".to_string();
+        let pack_path = "assets/Packages/com.unbound.sample/Resources/Settings.asset".to_string();
+
+        let manifest = AndroidPackManifest {
+            asset_index: vec![
+                crate::asset_pack::PackedAssetEntry {
+                    guid: primary.clone(),
+                    unity_path: unity_path.clone(),
+                    pack_path: pack_path.clone(),
+                    kind: "yaml".into(),
+                    main_file_id: 11400000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: alias.clone(),
+                    unity_path: unity_path.clone(),
+                    pack_path,
+                    kind: "yaml".into(),
+                    main_file_id: 11400000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+            ],
+            ..AndroidPackManifest::default()
+        };
+
+        register_extracted_assets(tmp.clone(), &manifest);
+        let table = extracted_assets().lock().unwrap();
+        assert!(table.by_guid.contains_key(&primary));
+        assert!(table.by_guid.contains_key(&alias));
+        let key = resources_key_from_unity_path(&unity_path).unwrap();
+        let entries = table.resources_by_key.get(&key).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "Resources lookup must deduplicate primary + alias rows sharing one unity_path"
+        );
+        assert_eq!(entries[0].guid, primary);
+        drop(table);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
