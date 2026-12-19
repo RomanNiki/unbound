@@ -236,6 +236,38 @@ impl UtexFormat {
         }
     }
 
+    /// Maps this packed `.utex` format and color space to the `unbound_render::protocol::texture_format`
+    /// wire code shared across desktop and mobile players.
+    pub const fn to_gpu_packet_format(self, srgb: bool) -> i32 {
+        match (self, srgb) {
+            (Self::Rgba8, true) => 0,                   // SRGB_RGBA8
+            (Self::Rgba8, false) => 1,                  // LINEAR_RGBA8
+            (Self::Rgba16F | Self::R11G11B10F, _) => 2, // RGBA_HALF
+            (Self::Rgba32F, _) => 9,                    // RGBA32_FLOAT
+            (Self::Etc2Rgb8, true) => 65,
+            (Self::Etc2Rgb8, false) => 66,
+            (Self::Etc2Rgba8, true) => 67,
+            (Self::Etc2Rgba8, false) => 68,
+            (Self::Astc4x4, true) => 47,
+            (Self::Astc4x4, false) => 53,
+            (Self::Astc6x6, true) => 49,
+            (Self::Astc6x6, false) => 55,
+            (Self::Astc8x8, true) => 50,
+            (Self::Astc8x8, false) => 56,
+            (Self::AstcHdr4x4, _) => 59,
+            (Self::AstcHdr6x6, _) => 61,
+            (Self::AstcHdr8x8, _) => 62,
+            (Self::Bc1, true) => 38,  // BC1_COLOR
+            (Self::Bc1, false) => 39, // BC1_DATA
+            (Self::Bc3, true) => 40,  // BC3_COLOR
+            (Self::Bc3, false) => 41, // BC3_DATA
+            (Self::Bc7, true) => 7,   // BC7_COLOR
+            (Self::Bc7, false) => 8,  // BC7_DATA
+            (Self::Bc4, _) => 42,     // BC4
+            (Self::Bc5, _) => 43,     // BC5
+        }
+    }
+
     /// Computes the exact expected payload length in bytes for a single 2D slice of `(width, height)`,
     /// returning `None` on arithmetic overflow.
     pub fn checked_expected_byte_len(self, width: u32, height: u32) -> Option<usize> {
@@ -1092,5 +1124,39 @@ mod tests {
             let rgba = decode_to_rgba8(fmt, 4, 4, decoded.blocks()).expect("decode BCn to rgba8");
             assert_eq!(rgba.len(), 4 * 4 * 4);
         }
+    }
+
+    #[test]
+    fn gpu_packet_format_round_trips_compressed_and_float_formats() {
+        for (fmt, srgb) in [
+            (UtexFormat::Bc1, true),
+            (UtexFormat::Bc1, false),
+            (UtexFormat::Bc3, true),
+            (UtexFormat::Bc3, false),
+            (UtexFormat::Bc4, false),
+            (UtexFormat::Bc5, false),
+            (UtexFormat::Bc7, true),
+            (UtexFormat::Bc7, false),
+            (UtexFormat::Etc2Rgb8, true),
+            (UtexFormat::Etc2Rgb8, false),
+            (UtexFormat::Etc2Rgba8, true),
+            (UtexFormat::Etc2Rgba8, false),
+            (UtexFormat::Astc4x4, true),
+            (UtexFormat::Astc4x4, false),
+            (UtexFormat::Astc6x6, true),
+            (UtexFormat::Astc6x6, false),
+            (UtexFormat::Astc8x8, true),
+            (UtexFormat::Astc8x8, false),
+            (UtexFormat::AstcHdr4x4, false),
+            (UtexFormat::AstcHdr6x6, false),
+            (UtexFormat::AstcHdr8x8, false),
+            (UtexFormat::Rgba16F, false),
+            (UtexFormat::Rgba32F, false),
+        ] {
+            let code = fmt.to_gpu_packet_format(srgb);
+            assert_eq!(UtexFormat::from_gpu_packet_format(code), Some((fmt, srgb)));
+        }
+        assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(true), 0);
+        assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(false), 1);
     }
 }

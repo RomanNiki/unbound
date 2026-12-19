@@ -452,7 +452,6 @@ pub(crate) fn wgsl_storage_format_keyword(name: &str) -> Option<&'static str> {
         "Rgba8Sint" => "rgba8sint",
         "Rgba16Uint" => "rgba16uint",
         "Rgba16Sint" => "rgba16sint",
-        "Bgra8Unorm" => "bgra8unorm",
         _ => return None,
     })
 }

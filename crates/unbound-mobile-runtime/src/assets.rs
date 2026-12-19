@@ -110,35 +110,7 @@ pub fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) 
 /// Maps a packed `.utex` pixel format and color space to the `unbound_render::protocol::texture_format`
 /// wire code shared by iOS and Android unified renderers.
 pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
-    use unbound_bundle::utex::UtexFormat as U;
-    match (fmt, srgb) {
-        (U::Rgba8, true) => 0,   // texture_format::SRGB_RGBA8
-        (U::Rgba8, false) => 1,  // texture_format::LINEAR_RGBA8
-        (U::Rgba16F, _) => 2,    // texture_format::RGBA_HALF (uploaded as f32x4 -> Rgba16Float)
-        (U::R11G11B10F, _) => 2, // texture_format::RGBA_HALF (expanded to f32x4 -> Rgba16Float)
-        (U::Rgba32F, _) => 9,    // texture_format::RGBA32_FLOAT
-        (U::Etc2Rgb8, true) => 65,
-        (U::Etc2Rgb8, false) => 66,
-        (U::Etc2Rgba8, true) => 67,
-        (U::Etc2Rgba8, false) => 68,
-        (U::Astc4x4, true) => 47,
-        (U::Astc4x4, false) => 53,
-        (U::Astc6x6, true) => 49,
-        (U::Astc6x6, false) => 55,
-        (U::Astc8x8, true) => 50,
-        (U::Astc8x8, false) => 56,
-        (U::AstcHdr4x4, _) => 59, // texture_format::ASTC_HDR_FIRST + 0
-        (U::AstcHdr6x6, _) => 61, // texture_format::ASTC_HDR_FIRST + 2
-        (U::AstcHdr8x8, _) => 62, // texture_format::ASTC_HDR_FIRST + 3
-        (U::Bc1, true) => 38,     // texture_format::BC1_COLOR
-        (U::Bc1, false) => 39,    // texture_format::BC1_DATA
-        (U::Bc3, true) => 40,     // texture_format::BC3_COLOR
-        (U::Bc3, false) => 41,    // texture_format::BC3_DATA
-        (U::Bc7, true) => 7,      // texture_format::BC7_COLOR
-        (U::Bc7, false) => 8,     // texture_format::BC7_DATA
-        (U::Bc4, _) => 42,        // texture_format::BC4
-        (U::Bc5, _) => 43,        // texture_format::BC5
-    }
+    fmt.to_gpu_packet_format(srgb)
 }
 
 /// Flattens a decoded `.utex` v3 image into `(dimension, layers, mip_count, payload_bytes)` in

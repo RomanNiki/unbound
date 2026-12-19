@@ -701,6 +701,11 @@ impl RuntimeState {
         self.db.read_or_recover().clone()
     }
 
+    /// Snapshot of the configured audio importer (sample rate + release flags).
+    pub(crate) fn audio_importer_snapshot(&self) -> AudioImporter {
+        self.audio_importer.read_or_recover().clone()
+    }
+
     /// Changes the asset database and what follows from it (the `Resources` index).
     /// Changes the asset database; the `Resources` index follows when `resources` (a change of an
     /// asset below a `Resources` folder, or a new scan).
@@ -8357,7 +8362,8 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
         return Ok(info);
     }
     if let Some(pack) = &s.standalone_pack {
-        return pack.import_audio(handle, guid, &s.audio);
+        let importer = s.audio_importer_snapshot();
+        return pack.import_audio(handle, guid, &s.audio, &importer);
     }
     let parsed_guid = Guid::parse(guid).context("bad guid")?;
     let db = s.db();

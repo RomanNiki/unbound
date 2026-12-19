@@ -373,10 +373,40 @@ fn has_desktop_display() -> bool {
     }
 }
 
+fn absolutize_cli_path(cwd: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
 fn run() -> Result<i32> {
     let started = Instant::now();
+    let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let raw_args: Vec<String> = std::env::args().collect();
-    let cli = parse_cli(&raw_args)?;
+    let mut cli = parse_cli(&raw_args)?;
+    if let Some(p) = cli.screenshot.take() {
+        cli.screenshot = Some(absolutize_cli_path(&initial_cwd, p));
+    }
+    if let Some(p) = cli.persistent_data_path.take() {
+        cli.persistent_data_path = Some(absolutize_cli_path(&initial_cwd, p));
+    }
+    if let Some(p) = cli.player_prefs.take() {
+        cli.player_prefs = Some(absolutize_cli_path(&initial_cwd, p));
+    }
+    if let Some(p) = cli.data_dir.take() {
+        cli.data_dir = Some(absolutize_cli_path(&initial_cwd, p));
+    }
+    if let Some(ref lf) = cli.log_file
+        && !lf.is_empty()
+        && lf != "-"
+    {
+        let p = Path::new(lf);
+        if !p.is_absolute() {
+            cli.log_file = Some(initial_cwd.join(p).to_string_lossy().into_owned());
+        }
+    }
     init_logging(cli.log_file.as_deref());
 
     let exe = std::env::current_exe().context("locating player executable")?;
@@ -393,8 +423,16 @@ fn run() -> Result<i32> {
         .parse()
         .unwrap_or_else(|_| unbound_compat::DEFAULT_RELEASE.parse().unwrap());
     let family = unity_version.measured_family();
-    let shader_rules = family.map(|_| unbound_compat::ShaderKeywordRules::Unity6000_0);
-    let selection_rules = family.map(|_| SelectionRules::Unity6000_0);
+    let shader_rules = match family {
+        Some(unbound_compat::MeasuredFamily::Unity6000_0) => {
+            Some(unbound_compat::ShaderKeywordRules::Unity6000_0)
+        }
+        None => None,
+    };
+    let selection_rules = match family {
+        Some(unbound_compat::MeasuredFamily::Unity6000_0) => Some(SelectionRules::Unity6000_0),
+        None => None,
+    };
 
     let (gfx_device, threading) = select_graphics_device(&cli);
     unbound_runtime::graphics_device::set(gfx_device);
@@ -404,10 +442,12 @@ fn run() -> Result<i32> {
 
     let width = cli
         .screen_width
-        .unwrap_or_else(|| boot_cfg.default_screen_width.max(1) as u32);
+        .unwrap_or_else(|| boot_cfg.default_screen_width.max(1) as u32)
+        .max(1);
     let height = cli
         .screen_height
-        .unwrap_or_else(|| boot_cfg.default_screen_height.max(1) as u32);
+        .unwrap_or_else(|| boot_cfg.default_screen_height.max(1) as u32)
+        .max(1);
     let fullscreen_mode = if cli.screenshot.is_some() {
         3u8 // Windowed for deterministic screenshot sizing
     } else if let Some(fs) = cli.screen_fullscreen {
@@ -415,6 +455,7 @@ fn run() -> Result<i32> {
     } else {
         boot_cfg.fullscreen_mode.min(3)
     };
+    boot_cfg.fullscreen_mode = fullscreen_mode;
 
     let persistent_dir = cli.persistent_data_path.clone().unwrap_or_else(|| {
         default_persistent_data_path(&boot_cfg.company_name, &boot_cfg.product_name)
@@ -439,7 +480,11 @@ fn run() -> Result<i32> {
         .into_owned();
     boot_cfg.persistent_data_path = persistent_dir.to_string_lossy().into_owned();
     boot_cfg.player_prefs_path = player_prefs_path;
-    boot_cfg.graphics_device = graphics_device_unity_name(gfx_device).to_string();
+    boot_cfg.graphics_device = if cli.nographics {
+        "Null".to_string()
+    } else {
+        graphics_device_unity_name(gfx_device).to_string()
+    };
     boot_cfg.rendering_threading_mode = threading.name().to_string();
     boot_cfg.screen_width = width as i32;
     boot_cfg.screen_height = height as i32;
@@ -466,13 +511,15 @@ fn run() -> Result<i32> {
     if cli.nographics {
         let backend: Arc<dyn RenderBackend> = Arc::new(NullBackend);
         let mut game = StandaloneGame::start(pack, &boot_cfg, backend, cli.fixed_fps)?;
-        let limit = cli.frames.unwrap_or(if cli.batchmode { 1 } else { 5 });
+        let limit = cli.frames.or_else(|| (!cli.batchmode).then_some(5));
         let mut last = Instant::now();
-        for _ in 0..limit {
+        let mut ran = 0u32;
+        while limit.is_none_or(|max| ran < max) {
             let now = Instant::now();
             let dt = now.duration_since(last).as_secs_f64();
             last = now;
             let input = headless_frame_input(dt, width, height);
+            ran = ran.saturating_add(1);
             if !game.frame(&input) {
                 break;
             }
@@ -515,15 +562,23 @@ fn run() -> Result<i32> {
             width,
             height
         );
-        let limit = cli
-            .frames
-            .unwrap_or_else(|| if cli.screenshot.is_some() { 5 } else { 1 });
+        let limit = cli.frames.or_else(|| {
+            if cli.screenshot.is_some() {
+                Some(5)
+            } else if cli.batchmode {
+                None
+            } else {
+                Some(1)
+            }
+        });
         let mut last = Instant::now();
-        for _ in 0..limit {
+        let mut ran = 0u32;
+        while limit.is_none_or(|max| ran < max) {
             let now = Instant::now();
             let dt = now.duration_since(last).as_secs_f64();
             last = now;
             let input = headless_frame_input(dt, width, height);
+            ran = ran.saturating_add(1);
             if !game.frame(&input) {
                 break;
             }
@@ -541,6 +596,7 @@ fn run() -> Result<i32> {
         return Ok(code);
     }
 
+    unbound_app::initialize_display();
     unbound_app::initialize_keyboard();
     unbound_app::initialize_ime();
 

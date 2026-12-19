@@ -302,8 +302,6 @@ public static unsafe class PlayerEntry
 
         if (!string.IsNullOrEmpty(c.PersistentDataPath))
             Directory.CreateDirectory(c.PersistentDataPath);
-        if (!string.IsNullOrEmpty(c.DataDir) && Directory.Exists(c.DataDir))
-            Directory.SetCurrentDirectory(c.DataDir);
 
         Unbound.EditorProcess.s_CommandLine = c.CommandLine.Count > 0 ? c.CommandLine.ToArray() : null;
         Application.s_BatchMode = c.BatchMode;

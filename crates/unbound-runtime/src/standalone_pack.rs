@@ -1224,6 +1224,7 @@ impl StandalonePack {
         handle: u64,
         guid: &str,
         audio: &crate::audio::Engine,
+        importer: &unbound_assets::audio::AudioImporter,
     ) -> Result<crate::audio::protocol::AudioClipInfo> {
         let lower = guid.to_ascii_lowercase();
         let asset = self
@@ -1231,7 +1232,6 @@ impl StandalonePack {
             .with_context(|| format!("standalone pack: no audio asset {guid}"))?;
         let file = self.data_dir.join(&asset.pack_path);
         let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        let importer = unbound_assets::audio::AudioImporter::default();
         let imported = importer
             .import(&file, &bytes, &unbound_yaml::Value::Null)
             .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
@@ -1264,8 +1264,9 @@ impl StandalonePack {
         handle: u64,
         guid: &str,
         audio: &crate::audio::Engine,
+        importer: &unbound_assets::audio::AudioImporter,
     ) -> Result<bool> {
-        self.import_audio(handle, guid, audio)?;
+        self.import_audio(handle, guid, audio, importer)?;
         Ok(true)
     }
 
@@ -1339,12 +1340,17 @@ impl StandalonePack {
             })
             .to_string());
         }
-        // Also resolve build scenes queried by path or GUID.
-        if let Some(p) = path
-            && let Some(&idx) = self
-                .scene_by_path
-                .get(&p.replace('\\', "/").to_ascii_lowercase())
-        {
+        // Also resolve build scenes queried by GUID or path.
+        let scene_idx = guid
+            .and_then(|g| self.scene_by_guid.get(&g.to_ascii_lowercase()).copied())
+            .or_else(|| {
+                path.and_then(|p| {
+                    self.scene_by_path
+                        .get(&p.replace('\\', "/").to_ascii_lowercase())
+                        .copied()
+                })
+            });
+        if let Some(idx) = scene_idx {
             let sc = &self.index.scenes[idx];
             return Ok(json!({
                 "guid": sc.guid,
@@ -1717,7 +1723,8 @@ impl StandalonePack {
         let ok = if guid.is_empty() {
             false
         } else {
-            self.load_audio_clip_data(r.handle, &guid, &state.audio)?
+            let importer = state.audio_importer_snapshot();
+            self.load_audio_clip_data(r.handle, &guid, &state.audio, &importer)?
         };
         Ok(json!({ "ok": ok }).to_string())
     }
@@ -1795,36 +1802,6 @@ fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
     }
 }
 
-fn utex_to_protocol_format(fmt: UtexFormat, srgb: bool) -> i32 {
-    match (fmt, srgb) {
-        (UtexFormat::Rgba8, true) => texture_format::SRGB_RGBA8,
-        (UtexFormat::Rgba8, false) => texture_format::LINEAR_RGBA8,
-        (UtexFormat::Rgba16F | UtexFormat::R11G11B10F, _) => texture_format::RGBA_HALF,
-        (UtexFormat::Rgba32F, _) => texture_format::RGBA32_FLOAT,
-        (UtexFormat::Etc2Rgb8, true) => 65,
-        (UtexFormat::Etc2Rgb8, false) => 66,
-        (UtexFormat::Etc2Rgba8, true) => 67,
-        (UtexFormat::Etc2Rgba8, false) => 68,
-        (UtexFormat::Astc4x4, true) => 47,
-        (UtexFormat::Astc4x4, false) => 53,
-        (UtexFormat::Astc6x6, true) => 49,
-        (UtexFormat::Astc6x6, false) => 55,
-        (UtexFormat::Astc8x8, true) => 50,
-        (UtexFormat::Astc8x8, false) => 56,
-        (UtexFormat::AstcHdr4x4, _) => 59,
-        (UtexFormat::AstcHdr6x6, _) => 61,
-        (UtexFormat::AstcHdr8x8, _) => 62,
-        (UtexFormat::Bc1, true) => texture_format::BC1_COLOR,
-        (UtexFormat::Bc1, false) => texture_format::BC1_DATA,
-        (UtexFormat::Bc3, true) => texture_format::BC3_COLOR,
-        (UtexFormat::Bc3, false) => texture_format::BC3_DATA,
-        (UtexFormat::Bc7, true) => texture_format::BC7_COLOR,
-        (UtexFormat::Bc7, false) => texture_format::BC7_DATA,
-        (UtexFormat::Bc4, _) => 42,
-        (UtexFormat::Bc5, _) => 43,
-    }
-}
-
 fn build_owned_texture_from_utex(
     utex: &UtexImage,
     meta: Option<&DesktopPackedTextureMeta>,
@@ -1834,7 +1811,7 @@ fn build_owned_texture_from_utex(
     let dimension = utex.dimension.unity_dimension();
     let layers = utex.layer_count.max(1) as i32;
     let mip_count = i32::from(utex.mip_count.max(1));
-    let srgb = meta.map_or(utex.srgb, |m| m.srgb);
+    let srgb = utex.srgb;
     let filter = meta.map_or(utex.filter_mode as i32, |m| m.filter_mode);
     let wrap_u = meta.map_or(utex.wrap_mode as i32, |m| m.wrap_u);
     let wrap_v = meta.map_or(utex.wrap_v as i32, |m| m.wrap_v);
@@ -1878,7 +1855,7 @@ fn build_owned_texture_from_utex(
         }
     }
 
-    let proto_format = utex_to_protocol_format(utex.format, srgb);
+    let proto_format = utex.format.to_gpu_packet_format(srgb);
     let owned_tex = owned::Texture {
         width: width as i32,
         height: height as i32,

@@ -642,6 +642,11 @@ pub(crate) fn build_desktop_with_runtime(
         DesktopTarget::Linux => "StandaloneLinux64",
         DesktopTarget::Windows => "StandaloneWindows64",
     };
+    let mut editor_domain_prepared = preloaded_callbacks.is_some()
+        || matches!(
+            managed_runtime,
+            crate::execute_method::RuntimeHandle::Shared(_)
+        );
     let callbacks_state = if let Some(preloaded) = preloaded_callbacks {
         preloaded
     } else if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
@@ -657,7 +662,7 @@ pub(crate) fn build_desktop_with_runtime(
                 }
             }
             crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
-                crate::build_callbacks::prepare_editor_build_callbacks(
+                let prepared = crate::build_callbacks::prepare_editor_build_callbacks(
                     &project,
                     callback_platform,
                     None,
@@ -666,7 +671,14 @@ pub(crate) fn build_desktop_with_runtime(
                     args.no_build_callbacks,
                     args.skip_scripts,
                     owned_slot,
-                )?
+                )?;
+                if prepared.has_preprocess()
+                    || prepared.has_postprocess()
+                    || args.run_build_callbacks
+                {
+                    editor_domain_prepared = true;
+                }
+                prepared
             }
         }
     };
@@ -799,9 +811,9 @@ pub(crate) fn build_desktop_with_runtime(
         )?
     };
 
-    // 3. Stage & index reachable scenes and assets, then run Editor ScriptedImporters
-    //    (`.shadergraph` -> `GeneratedShaders/*.shader`, `.inputactions` -> Unity YAML) and
-    //    populate RenderPipelineGlobalSettings (e.g. URP SSAO shaders & BlueNoise textures)
+    // 3. Stage & index reachable scenes and assets, then populate RenderPipelineGlobalSettings
+    //    (e.g. URP SSAO shaders & BlueNoise textures) and run Editor ScriptedImporters
+    //    (`.shadergraph` -> `GeneratedShaders/*.shader`, `.inputactions` -> Unity YAML)
     //    BEFORE shader precompilation and `.udoc` / `.utex` baking.
     let mut pack_result =
         stage_desktop_scenes_and_assets(&project, &discovered, &resolved_scenes, &paths.data_dir)?;
@@ -819,21 +831,40 @@ pub(crate) fn build_desktop_with_runtime(
         })
         .cloned()
         .collect();
-    if let Some(rt) = managed_runtime.as_ref() {
-        bake_desktop_scripted_importer_assets(
-            rt,
-            &project_root,
-            &paths.data_dir,
-            &mut pack_result.assets,
-        )?;
-        bake_desktop_rp_global_settings(
-            rt,
-            &project,
-            &discovered,
-            &paths.data_dir,
-            &mut pack_result,
-            &mut extra_shader_files,
-        )?;
+    if !args.skip_scripts {
+        let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
+            || has_desktop_scripted_importer_assets(&project_root, &pack_result.assets);
+        if needs_editor_bake && !editor_domain_prepared {
+            if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime {
+                let _ = crate::build_callbacks::prepare_editor_build_callbacks(
+                    &project,
+                    callback_platform,
+                    None,
+                    &[],
+                    true,
+                    false,
+                    false,
+                    owned_slot,
+                )?;
+                editor_domain_prepared = true;
+            }
+        }
+        if editor_domain_prepared && let Some(rt) = managed_runtime.as_ref() {
+            bake_desktop_rp_global_settings(
+                rt,
+                &project,
+                &discovered,
+                &paths.data_dir,
+                &mut pack_result,
+                &mut extra_shader_files,
+            )?;
+            bake_desktop_scripted_importer_assets(
+                rt,
+                &project_root,
+                &paths.data_dir,
+                &mut pack_result.assets,
+            )?;
+        }
     }
 
     // 4. Precompile shaders into `<Data>/shaders.ushader` (v3) targeting the desktop GPU backend
@@ -870,11 +901,20 @@ pub(crate) fn build_desktop_with_runtime(
         &mut pack_result.assets,
     )?;
     bake_desktop_yaml_documents(
+        &asset_db,
         &paths.data_dir,
         &mut pack_result.scenes,
         &mut pack_result.assets,
     )?;
     bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
+
+    // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
+    //      package assets and shaders resolve by their original Unity GUIDs at runtime.
+    append_compat_desktop_asset_aliases(
+        &asset_db,
+        &mut pack_result.assets,
+        &mut pack_result.shader_guids,
+    );
 
     // 4b. Bake `ProjectSettings/*.asset` into `<Data>/ProjectSettings/*.asset.udoc`.
     let project_settings_docs = bake_project_settings_docs(&project_root, &paths.data_dir)?;
@@ -1437,6 +1477,37 @@ struct DesktopBakeScriptedAssetsResponse {
     baked_guids: Vec<String>,
 }
 
+fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPackedAsset) -> bool {
+    let lower_path = entry.unity_path.to_ascii_lowercase();
+    let is_shadergraph =
+        lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
+    if !is_shadergraph && entry.kind != "text" && entry.kind != "unknown" {
+        return false;
+    }
+    let src_path = project_root.join(&entry.unity_path);
+    is_shadergraph
+        || is_scripted_importer_meta(&src_path)
+        || (!src_path.is_file()
+            && entry.unity_path.starts_with("Packages/")
+            && !matches!(
+                Path::new(&entry.unity_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "md")
+            ))
+}
+
+fn has_desktop_scripted_importer_assets(
+    project_root: &Path,
+    assets: &[DesktopPackedAsset],
+) -> bool {
+    assets
+        .iter()
+        .any(|entry| is_desktop_scripted_importer_entry(project_root, entry))
+}
+
 /// Runs Editor `ScriptedImporter`s (`.shadergraph`, `.inputactions`, custom `ScriptedImporter`
 /// assets) so ShaderGraph generates `.shader` files into `Library/Unbound/GeneratedShaders/`
 /// before shader precompilation and custom scripted assets become standard Unity YAML documents
@@ -1454,28 +1525,12 @@ fn bake_desktop_scripted_importer_assets(
     let mut created_scratch = false;
 
     for entry in assets.iter() {
+        if !is_desktop_scripted_importer_entry(project_root, entry) {
+            continue;
+        }
         let lower_path = entry.unity_path.to_ascii_lowercase();
         let is_shadergraph =
             lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-        if !is_shadergraph && entry.kind != "text" && entry.kind != "unknown" {
-            continue;
-        }
-        let src_path = project_root.join(&entry.unity_path);
-        let is_scripted = is_shadergraph
-            || is_scripted_importer_meta(&src_path)
-            || (!src_path.is_file()
-                && entry.unity_path.starts_with("Packages/")
-                && !matches!(
-                    Path::new(&entry.unity_path)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "md")
-                ));
-        if !is_scripted {
-            continue;
-        }
         let output_path = if is_shadergraph {
             shadergraph_guids.insert(entry.guid.to_ascii_lowercase());
             if !created_scratch {
@@ -1496,14 +1551,13 @@ fn bake_desktop_scripted_importer_assets(
     if items.is_empty() {
         return Ok(());
     }
-    let resp: DesktopBakeScriptedAssetsResponse = runtime
+    let resp_res: Result<DesktopBakeScriptedAssetsResponse> = runtime
         .call("bake-scripted-assets", &json!({ "assets": items }))
-        .unwrap_or(DesktopBakeScriptedAssetsResponse {
-            baked_guids: Vec::new(),
-        });
+        .context("baking ScriptedImporter assets for desktop player");
     if created_scratch {
         let _ = fs::remove_dir_all(&scratch_dir);
     }
+    let resp = resp_res?;
     if resp.baked_guids.is_empty() {
         return Ok(());
     }
@@ -1529,21 +1583,10 @@ fn bake_desktop_scripted_importer_assets(
     Ok(())
 }
 
-/// Populates missing `IRenderPipelineGraphicsSettings` containers on every
-/// `RenderPipelineGlobalSettings` asset registered in `ProjectSettings/GraphicsSettings.asset`
-/// (matching the Editor's build pipeline) and stages any newly referenced resources (such as
-/// URP SSAO shaders and BlueNoise textures) before shader precompilation and `.utex`/`.udoc` baking.
-fn bake_desktop_rp_global_settings(
-    runtime: &unbound_host::ManagedRuntime,
-    project: &Project,
-    discovered: &crate::asset_discovery::DiscoveredAssets,
-    data_dir: &Path,
-    pack_result: &mut DesktopPackResult,
-    extra_shader_files: &mut Vec<PathBuf>,
-) -> Result<()> {
+fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
     let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
     let Ok(docs) = unbound_scene::read_documents(&graphics_path) else {
-        return Ok(());
+        return BTreeSet::new();
     };
     let mut global_guids: BTreeSet<String> = BTreeSet::new();
     for doc in &docs {
@@ -1564,6 +1607,22 @@ fn bake_desktop_rp_global_settings(
             }
         }
     }
+    global_guids
+}
+
+/// Populates missing `IRenderPipelineGraphicsSettings` containers on every
+/// `RenderPipelineGlobalSettings` asset registered in `ProjectSettings/GraphicsSettings.asset`
+/// (matching the Editor's build pipeline) and stages any newly referenced resources (such as
+/// URP SSAO shaders and BlueNoise textures) before shader precompilation and `.utex`/`.udoc` baking.
+fn bake_desktop_rp_global_settings(
+    runtime: &unbound_host::ManagedRuntime,
+    project: &Project,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    data_dir: &Path,
+    pack_result: &mut DesktopPackResult,
+    extra_shader_files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let global_guids = collect_rp_global_settings_guids(project);
     if global_guids.is_empty() {
         return Ok(());
     }
@@ -1587,9 +1646,7 @@ fn bake_desktop_rp_global_settings(
 
     let resp: DesktopBakeScriptedAssetsResponse = runtime
         .call("bake-rp-global-settings", &json!({ "assets": items }))
-        .unwrap_or(DesktopBakeScriptedAssetsResponse {
-            baked_guids: Vec::new(),
-        });
+        .context("populating RenderPipelineGlobalSettings assets for desktop player")?;
     if resp.baked_guids.is_empty() {
         return Ok(());
     }
@@ -1900,23 +1957,18 @@ fn bake_desktop_models(
 
     let mut baked = 0usize;
     for res in results {
-        match res {
-            Ok((idx, new_pack, bytes)) => {
-                let new_file = data_dir.join(&new_pack);
-                if let Some(parent) = new_file.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&new_file, &bytes)?;
-                assets[idx].pack_path = new_pack;
-                if let Ok(fid) = unbound_bundle::umesh::read_main_file_id(&bytes) {
-                    assets[idx].main_file_id = fid;
-                }
-                baked += 1;
-            }
-            Err(err) => {
-                tracing::warn!("desktop model bake skipped: {err:#}");
-            }
+        let (idx, new_pack, bytes) =
+            res.context("baking model asset into desktop .umesh v3 blob")?;
+        let new_file = data_dir.join(&new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(&new_file, &bytes)?;
+        assets[idx].pack_path = new_pack;
+        if let Ok(fid) = unbound_bundle::umesh::read_main_file_id(&bytes) {
+            assets[idx].main_file_id = fid;
+        }
+        baked += 1;
     }
     if baked > 0 {
         println!(
@@ -1927,7 +1979,48 @@ fn bake_desktop_models(
     Ok(())
 }
 
+fn append_compat_desktop_asset_aliases(
+    asset_db: &unbound_project::AssetDb,
+    assets: &mut Vec<DesktopPackedAsset>,
+    shader_guids: &mut BTreeMap<String, String>,
+) {
+    let by_primary_guid: HashMap<String, usize> = assets
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| (entry.guid.to_ascii_lowercase(), idx))
+        .collect();
+    let mut existing_guids: BTreeSet<String> = by_primary_guid.keys().cloned().collect();
+    let mut additions: Vec<DesktopPackedAsset> = Vec::new();
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        let alias_key = alias_guid.to_string().to_ascii_lowercase();
+        let primary_key = target_asset.guid.to_string().to_ascii_lowercase();
+        if let Some(shader_name) = shader_guids.get(&primary_key).cloned() {
+            shader_guids.entry(alias_key.clone()).or_insert(shader_name);
+        }
+        if existing_guids.contains(&alias_key) {
+            continue;
+        }
+        if let Some(&idx) = by_primary_guid.get(&primary_key) {
+            let src = &assets[idx];
+            additions.push(DesktopPackedAsset {
+                guid: alias_key.clone(),
+                unity_path: src.unity_path.clone(),
+                pack_path: src.pack_path.clone(),
+                kind: src.kind.clone(),
+                main_file_id: src.main_file_id,
+                main_name: src.main_name.clone(),
+                shader_name: src.shader_name.clone(),
+                texture: src.texture.clone(),
+            });
+            existing_guids.insert(alias_key);
+        }
+    }
+    additions.sort_by(|a, b| a.unity_path.cmp(&b.unity_path).then(a.guid.cmp(&b.guid)));
+    assets.extend(additions);
+}
+
 fn bake_desktop_yaml_documents(
+    asset_db: &unbound_project::AssetDb,
     data_dir: &Path,
     packed_scenes: &mut [DesktopPackedScene],
     assets: &mut [DesktopPackedAsset],
@@ -1938,6 +2031,13 @@ fn bake_desktop_yaml_documents(
             && let Some(guid) = Guid::parse(&entry.guid)
         {
             by_guid.insert(guid, data_dir.join(&entry.pack_path));
+        }
+    }
+    // Seed `unbound-compat.json` alias GUIDs into `by_guid` so PrefabInstance flattening resolves
+    // references to replaced `com.unbound.*` packages via their original Unity GUIDs.
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        if let Some(path) = by_guid.get(&target_asset.guid).cloned() {
+            by_guid.entry(alias_guid).or_insert(path);
         }
     }
     let by_guid = Arc::new(by_guid);
@@ -2189,12 +2289,10 @@ fn bake_desktop_textures(
                     .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
                     .unwrap_or(unbound_yaml::Value::Null);
                 let mut settings = TextureSettings::read(&meta_val, "Standalone");
+                let allow_compression = !settings.uncompressed && settings.compression != 0;
                 settings.uncompressed = true;
                 settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
                 let is_normal_map = settings.texture_type == TextureType::NormalMap;
-                let allow_compression = !TextureSettings::read(&meta_val, "Standalone")
-                    .uncompressed
-                    && settings.compression != 0;
 
                 let mut imported = match unbound_assets::texture::import_texture(
                     &job.source_path,
@@ -2337,6 +2435,7 @@ fn bake_desktop_textures(
         .collect();
 
     let mut baked = 0usize;
+    let mut baked_indices: BTreeSet<usize> = BTreeSet::new();
     for (idx, new_pack, bytes) in results.into_iter().flatten() {
         let new_file = data_dir.join(&new_pack);
         if let Some(parent) = new_file.parent() {
@@ -2344,7 +2443,36 @@ fn bake_desktop_textures(
         }
         fs::write(&new_file, &bytes)?;
         assets[idx].pack_path = new_pack;
+        baked_indices.insert(idx);
         baked += 1;
+    }
+    // Any texture that could not be pre-baked into `.utex` gets its raw source copied to its
+    // `pack_path` so `pack_index.json` never points to a missing file and runtime decode works.
+    for (idx, entry) in assets.iter().enumerate() {
+        if entry.kind != "texture" || baked_indices.contains(&idx) || entry.pack_path.is_empty() {
+            continue;
+        }
+        let dest = data_dir.join(&entry.pack_path);
+        if dest.is_file() {
+            continue;
+        }
+        let src = resolve_unity_source_path(project, &entry.unity_path);
+        if !src.is_file() {
+            bail!(
+                "texture '{}' failed .utex baking and source '{}' is missing",
+                entry.unity_path,
+                src.display()
+            );
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dest).with_context(|| {
+            format!(
+                "staging raw fallback texture '{}' after .utex bake skip",
+                src.display()
+            )
+        })?;
     }
     if baked > 0 {
         let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -2572,6 +2700,7 @@ fn compile_and_stage_desktop_managed(
                 .map(|a| a.name.to_ascii_lowercase())
                 .collect();
 
+            let file_aliases = project.compat_guid_aliases_by_file();
             for asm in &compiled.assemblies {
                 let simple = asm.name.trim_end_matches(".dll");
                 if is_excluded_player_assembly(simple)
@@ -2629,10 +2758,27 @@ fn compile_and_stage_desktop_managed(
                             Some((ns, name)) => (Some(ns), name),
                             None => (None, stem.to_string()),
                         };
+                        let primary_guid = guid.to_string();
+                        if let Some(aliases) = file_aliases
+                            .get(&src.file)
+                            .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
+                        {
+                            for alias in aliases {
+                                if alias != &primary_guid {
+                                    scripts.push(DesktopScriptEntry {
+                                        file_name: stem.to_string(),
+                                        class_name: Some(class_name.clone()),
+                                        guid: alias.clone(),
+                                        namespace: namespace.clone(),
+                                        execution_order,
+                                    });
+                                }
+                            }
+                        }
                         scripts.push(DesktopScriptEntry {
                             file_name: stem.to_string(),
                             class_name: Some(class_name),
-                            guid: guid.to_string(),
+                            guid: primary_guid,
                             namespace,
                             execution_order,
                         });
@@ -2987,24 +3133,42 @@ fn stage_managed_player(paths: &DesktopOutputPaths, development: bool) -> Result
     Ok(())
 }
 
-fn pick_latest_semver_subdir(parent: &Path) -> Result<(String, PathBuf)> {
+fn pick_latest_semver_subdir(
+    parent: &Path,
+    required_major: Option<u32>,
+    min_major: Option<u32>,
+) -> Result<(String, PathBuf)> {
     let mut versions: Vec<(Vec<u32>, String, PathBuf)> = fs::read_dir(parent)
         .with_context(|| format!("reading {}", parent.display()))?
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|e| {
+        .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let nums: Vec<u32> = name
                 .split(['.', '-'])
                 .map_while(|p| p.parse::<u32>().ok())
                 .collect();
-            (nums, name, e.path())
+            let major = *nums.first()?;
+            if let Some(req) = required_major
+                && major != req
+            {
+                return None;
+            }
+            if let Some(min) = min_major
+                && major < min
+            {
+                return None;
+            }
+            Some((nums, name, e.path()))
         })
         .collect();
     versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let (_, name, path) = versions
-        .pop()
-        .with_context(|| format!("no runtime version directory found in {}", parent.display()))?;
+    let (_, name, path) = versions.pop().with_context(|| {
+        format!(
+            "no compatible .NET runtime version directory found in {}",
+            parent.display()
+        )
+    })?;
     Ok((name, path))
 }
 
@@ -3024,14 +3188,21 @@ fn is_skippable_dotnet_runtime_file(name: &str) -> bool {
 }
 
 /// Stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
-/// `shared/Microsoft.NETCore.App/<ver>/`) into `<Data>/dotnet/` so built standalone players boot
-/// cleanly even when `DOTNET_ROOT` is unset or invalid.
+/// `shared/Microsoft.NETCore.App/<ver>/`) matching `unbound_host::DOTNET_MAJOR` into
+/// `<Data>/dotnet/` so built standalone players boot cleanly even when `DOTNET_ROOT` is unset or
+/// invalid.
 fn stage_bundled_dotnet(dotnet_dst: &Path) -> Result<()> {
     let dotnet_src = unbound_host::dotnet_root()
         .context("locating host .NET runtime to bundle into standalone player")?;
-    let (fxr_ver, fxr_src) = pick_latest_semver_subdir(&dotnet_src.join("host/fxr"))?;
-    let (app_ver, app_src) =
-        pick_latest_semver_subdir(&dotnet_src.join("shared/Microsoft.NETCore.App"))?;
+    let major = unbound_host::DOTNET_MAJOR;
+    let fxr_parent = dotnet_src.join("host/fxr");
+    let (fxr_ver, fxr_src) = pick_latest_semver_subdir(&fxr_parent, Some(major), None)
+        .or_else(|_| pick_latest_semver_subdir(&fxr_parent, None, Some(major)))?;
+    let (app_ver, app_src) = pick_latest_semver_subdir(
+        &dotnet_src.join("shared/Microsoft.NETCore.App"),
+        Some(major),
+        None,
+    )?;
 
     let fxr_dst = dotnet_dst.join("host/fxr").join(&fxr_ver);
     let app_dst = dotnet_dst
@@ -3632,7 +3803,8 @@ mod tests {
         let mut packed =
             stage_desktop_scenes_and_assets(&project, &discovered, &scenes, &data_dir).unwrap();
         bake_desktop_models(&project, &asset_db, &data_dir, &mut packed.assets).unwrap();
-        bake_desktop_yaml_documents(&data_dir, &mut packed.scenes, &mut packed.assets).unwrap();
+        bake_desktop_yaml_documents(&asset_db, &data_dir, &mut packed.scenes, &mut packed.assets)
+            .unwrap();
         bake_desktop_textures(&project, &data_dir, &mut packed.assets).unwrap();
 
         assert_eq!(packed.scenes.len(), 1);
@@ -3698,5 +3870,25 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         assert_eq!(guids.len(), 2);
         assert!(guids.contains("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
         assert!(guids.contains("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn pick_latest_semver_subdir_filters_by_major_version() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-desktop-dotnet-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("9.0.12")).unwrap();
+        fs::create_dir_all(dir.join("10.0.1")).unwrap();
+        fs::create_dir_all(dir.join("10.0.5")).unwrap();
+        fs::create_dir_all(dir.join("11.0.0")).unwrap();
+
+        let (exact_ver, _) = pick_latest_semver_subdir(&dir, Some(10), None).unwrap();
+        assert_eq!(exact_ver, "10.0.5");
+
+        let (min_ver, _) = pick_latest_semver_subdir(&dir, None, Some(10)).unwrap();
+        assert_eq!(min_ver, "11.0.0");
+
+        assert!(pick_latest_semver_subdir(&dir, Some(12), None).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
