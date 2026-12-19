@@ -153,5 +153,75 @@ namespace UnityEngine.Tests
             Assert.NotNull(problem);
             Assert.Contains("unknown type", problem);
         }
+
+        [Fact]
+        public void PlayerEntry_ShouldCompactAfterLoad_TriggersOnCommittedSlackFragmentationOrGfxTrim()
+        {
+            const long mb = 1024L * 1024L;
+            // Control: tight heap with low fragmentation and no GfxStream trim does not force GC.
+            Assert.False(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 4 * mb,
+                totalCommittedBytes: 180 * mb,
+                liveBytes: 160 * mb));
+
+            // Multi-scene load spike: large committed slack (e.g. 432 MB committed vs 200 MB live) triggers compaction.
+            Assert.True(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 2 * mb,
+                totalCommittedBytes: 432 * mb,
+                liveBytes: 200 * mb));
+
+            // High LOH/Gen2 fragmentation alone triggers compaction.
+            Assert.True(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 24 * mb,
+                totalCommittedBytes: 100 * mb,
+                liveBytes: 95 * mb));
+
+            // Trimming an oversized GfxStream staging buffer triggers compaction.
+            Assert.True(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: true,
+                fragmentedBytes: 0,
+                totalCommittedBytes: 50 * mb,
+                liveBytes: 48 * mb));
+        }
+
+        [Fact]
+        public void Texture2D_NonReadableApplyReleasesCpuPixels_WhileReadableKeepsGetPixels()
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            ProjectInfo.IsDesktopPlayer = true;
+            var nonReadable = new Texture2D(32, 32, TextureFormat.RGBA32, false);
+            var readable = new Texture2D(32, 32, TextureFormat.RGBA32, false);
+            try
+            {
+                nonReadable.SetPixel(1, 2, new Color(0.25f, 0.5f, 0.75f, 1f));
+                readable.SetPixel(1, 2, new Color(0.25f, 0.5f, 0.75f, 1f));
+
+                nonReadable.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                readable.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+
+                Assert.False(nonReadable.isReadable);
+                Assert.Null(nonReadable.m_Pixels);
+                Assert.Null(nonReadable.m_Hdr);
+                Assert.Null(nonReadable.m_Raw);
+                Assert.Equal(0, nonReadable.RawBytes);
+                Assert.Throws<ArgumentException>(() => nonReadable.GetPixels());
+
+                // Control: readable texture retains CPU pixels and supports GetPixels.
+                Assert.True(readable.isReadable);
+                var px = readable.GetPixels();
+                Assert.Equal(32 * 32, px.Length);
+                Assert.InRange(px[2 * 32 + 1].r, 0.24f, 0.26f);
+                Assert.InRange(px[2 * 32 + 1].g, 0.49f, 0.51f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(nonReadable);
+                Object.DestroyImmediate(readable);
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+            }
+        }
     }
 }

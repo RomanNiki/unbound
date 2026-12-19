@@ -21,6 +21,7 @@
     <ProjectReference Include="../Unbound.Mcp/Unbound.Mcp.csproj" />
     <!-- The host's load-time rewrites of game assemblies (WideFloatsTests). -->
     <ProjectReference Include="../Unbound.Host/Unbound.Host.csproj" />
+    <ProjectReference Include="../Unbound.PlayerHost/Unbound.PlayerHost.csproj" />
   </ItemGroup>
 
   <ItemGroup>

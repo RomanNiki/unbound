@@ -130,13 +130,16 @@ internal sealed class AssetRefDto
 public static unsafe class PlayerEntry
 {
     const uint DesktopBootConfigVersion = 100;
-    const long PostFirstFrameCompactFragmentationThresholdBytes = 32L * 1024 * 1024;
+    const long PostLoadCompactFragmentationThresholdBytes = 16L * 1024 * 1024;
+    const long PostLoadCompactCommittedSlackThresholdBytes = 32L * 1024 * 1024;
 
     static readonly JsonSerializerOptions s_Json = new() { PropertyNameCaseInsensitive = true };
     static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
     static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
     static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
     static bool s_PendingPostFirstFrameCleanup;
+    static bool s_PendingPostSceneLoadCleanup;
+    static bool s_SceneHookInstalled;
 
     [UnmanagedCallersOnly]
     public static int Start(void* api, byte* bootConfig, int bootConfigLength)
@@ -144,6 +147,12 @@ public static unsafe class PlayerEntry
         try
         {
             s_PendingPostFirstFrameCleanup = false;
+            s_PendingPostSceneLoadCleanup = false;
+            if (!s_SceneHookInstalled)
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+                s_SceneHookInstalled = true;
+            }
             Native.Initialize((NativeApi*)api);
             Trace.Install();
             SystemLocale.InstallCulture();
@@ -241,13 +250,16 @@ public static unsafe class PlayerEntry
         try
         {
             PlayerLoopDriver.Tick((FrameInput*)input);
-            if (s_PendingPostFirstFrameCleanup)
+            if (s_PendingPostFirstFrameCleanup || s_PendingPostSceneLoadCleanup)
             {
                 s_PendingPostFirstFrameCleanup = false;
+                s_PendingPostSceneLoadCleanup = false;
                 if (!PlayerLoopDriver.QuitRequested)
                 {
                     bool trimmed = GfxStream.TrimOversizedBuffer();
-                    if (trimmed || GC.GetGCMemoryInfo().FragmentedBytes >= PostFirstFrameCompactFragmentationThresholdBytes)
+                    var gcInfo = GC.GetGCMemoryInfo();
+                    long liveBytes = GC.GetTotalMemory(false);
+                    if (ShouldCompactAfterLoad(trimmed, gcInfo.FragmentedBytes, gcInfo.TotalCommittedBytes, liveBytes))
                         CompactManagedHeap();
                 }
             }
@@ -274,6 +286,27 @@ public static unsafe class PlayerEntry
         {
             Native.Log((int)LogType.Exception, $"Unbound standalone shutdown failed: {e}");
         }
+    }
+
+    static void OnSceneLoaded(
+        UnityEngine.SceneManagement.Scene scene,
+        UnityEngine.SceneManagement.LoadSceneMode mode)
+    {
+        s_PendingPostSceneLoadCleanup = true;
+    }
+
+    internal static bool ShouldCompactAfterLoad(
+        bool gfxStreamTrimmed,
+        long fragmentedBytes,
+        long totalCommittedBytes,
+        long liveBytes)
+    {
+        if (gfxStreamTrimmed)
+            return true;
+        if (fragmentedBytes >= PostLoadCompactFragmentationThresholdBytes)
+            return true;
+        long committedSlack = totalCommittedBytes - liveBytes;
+        return committedSlack >= PostLoadCompactCommittedSlackThresholdBytes;
     }
 
     static void CompactManagedHeap()
