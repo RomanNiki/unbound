@@ -456,11 +456,45 @@ pub fn has_char(handle: u64, codepoint: u32) -> bool {
     }
 }
 
-/// `LegacyRuntime.ttf`: the Editor's own resources do not hold its data, an installed player's do.
-/// The extracted font is cached globally, keyed by the content of the resource file.
+/// Extracts `LegacyRuntime.ttf` bytes from an installed Unity player's resources (used by
+/// standalone builders to bake the built-in font into `<Data>/Resources/LegacyRuntime.ttf` so
+/// standalone players never depend on a host Unity installation).
+pub fn extract_builtin_legacy_runtime_ttf(unity_data: &Path) -> Option<Vec<u8>> {
+    let bundled = unity_data.join("Resources").join("LegacyRuntime.ttf");
+    if bundled.is_file()
+        && let Ok(bytes) = std::fs::read(&bundled)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
+    let cache = AssetCache::new(unbound_project::cache_root().join("builtin"));
+    let importer = BuiltinFontImporter {
+        path_id: LEGACY_RUNTIME_PATH_ID,
+    };
+    for file in default_resource_files(unity_data) {
+        let meta = file.with_file_name("unity default resources.meta");
+        if let Ok(font) = cache.get_or_import(&importer, &file, &meta) {
+            let _ = cache.save();
+            return Some(font.data.clone());
+        }
+    }
+    None
+}
+
+/// `LegacyRuntime.ttf`: checks a bundled `<unity_data>/Resources/LegacyRuntime.ttf` first
+/// (standalone players), then extracts from an installed Unity player's resources, falling back
+/// to a metrically compatible OS font.
 fn builtin_face(unity_data: &Path) -> Result<(u64, PathBuf)> {
     static BUILTIN: OnceLock<Result<(Vec<u8>, PathBuf), String>> = OnceLock::new();
     let found = BUILTIN.get_or_init(|| {
+        let bundled = unity_data.join("Resources").join("LegacyRuntime.ttf");
+        if bundled.is_file() {
+            match std::fs::read(&bundled) {
+                Ok(bytes) if !bytes.is_empty() => return Ok((bytes, bundled)),
+                Ok(_) => {}
+                Err(e) => return Err(format!("{}: {e}", bundled.display())),
+            }
+        }
         let cache = AssetCache::new(unbound_project::cache_root().join("builtin"));
         let importer = BuiltinFontImporter {
             path_id: LEGACY_RUNTIME_PATH_ID,

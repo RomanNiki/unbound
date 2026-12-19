@@ -5817,6 +5817,7 @@ dependencies = [
  "tracing",
  "unbound-assets",
  "unbound-audio",
+ "unbound-bundle",
  "unbound-compat",
  "unbound-gi",
  "unbound-graphics",

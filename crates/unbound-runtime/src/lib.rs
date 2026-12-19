@@ -35,6 +35,7 @@ pub mod scene_prefetch;
 pub mod scripted;
 pub mod shader_declarations;
 pub mod sprite_atlases;
+pub mod standalone_pack;
 pub use unbound_graphics::stage_profile;
 mod asset_watch;
 pub mod state;

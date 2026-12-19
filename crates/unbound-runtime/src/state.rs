@@ -206,6 +206,8 @@ pub struct RuntimeState {
     /// Active `Shader.globalRenderPipeline` tag tracked from submitted render commands so
     /// host-side `shader-passes` queries match the renderer without blocking on the render thread.
     render_pipeline: RwLock<String>,
+    /// Present when running inside a self-contained desktop standalone player (`unbound-player`).
+    standalone_pack: Option<Arc<crate::standalone_pack::StandalonePack>>,
 }
 
 /// Cached `(mtime_ns, len, ino, verified_at_ns, blake3_digest)` of a shader/include source file.
@@ -498,6 +500,15 @@ pub(crate) struct AudioMetaCache {
 }
 
 impl AudioMetaCache {
+    pub(crate) fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+            entries: HashMap::new(),
+            dirty: false,
+            dirty_updates: 0,
+        }
+    }
+
     pub(crate) fn load(imports_dir: &Path) -> Self {
         let path = imports_dir.join(AUDIO_META_CACHE_FILE);
         let entries = std::fs::read(&path)
@@ -1879,6 +1890,93 @@ pub(crate) fn initialize_with_db_and_watcher(
         traced_texels: std::sync::Mutex::new(None),
         shader_declarations: RwLock::new(None),
         render_pipeline: RwLock::new(String::new()),
+        standalone_pack: None,
+    };
+    if STATE.set(state).is_err() {
+        bail!("the runtime state is already initialized");
+    }
+    Ok(self::state())
+}
+
+/// Initializes [`RuntimeState`] for a self-contained desktop standalone player backed by a baked
+/// [`crate::standalone_pack::StandalonePack`] (zero `Project::open`, zero Unity Editor install,
+/// zero `~/.cache/unbound` writes).
+pub fn initialize_standalone(
+    pack: Arc<crate::standalone_pack::StandalonePack>,
+    backend: Arc<dyn RenderBackend>,
+) -> Result<&'static RuntimeState> {
+    let version = pack.unity_version();
+    let db = Arc::new(pack.build_asset_db());
+    let resources = resources_of(&db);
+    let locator: Locator = Box::new(move |guid| state().db().by_guid(guid).map(|a| a.file.clone()));
+    let audio = crate::audio::Engine::new_with_output_rules(
+        pack.audio_settings(),
+        true,
+        unbound_compat::AudioOutputRules::for_version(version),
+    );
+    let state = RuntimeState {
+        project_root: pack.data_dir.clone(),
+        unity_data: pack.data_dir.clone(),
+        asset_roots: Vec::new(),
+        scan_roots: Vec::new(),
+        editable_roots: Vec::new(),
+        read_only: true,
+        new_meta_measured: false,
+        guid_only_cubes: Default::default(),
+        scripted_extensions: RwLock::new(None),
+        release: version.to_string(),
+        startup_new_metas: std::sync::Mutex::new(Vec::new()),
+        font_colr_native_hinting: version.measured_family()
+            == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+        new_meta: unbound_assets::new_meta::MetaContext::for_install(&[]),
+        remembered_guids: Mutex::new(HashMap::new()),
+        db: RwLock::new(db),
+        db_fingerprint: RwLock::new(None),
+        session_nonce: next_session_nonce(),
+        session_yaml_epoch: AtomicU64::new(0),
+        loader: DocumentLoader::new(locator),
+        resources: RwLock::new(resources),
+        texture_mip_biases: Default::default(),
+        backend: RwLock::new(backend),
+        imports: AssetCache::new(pack.data_dir.join(".unused-cache")),
+        texture_importer: RwLock::new(TextureImporter::default()),
+        model_importer: unbound_assets::ModelImporter::for_release(&version),
+        textures: RwLock::new(HashMap::new()),
+        texture_sources: RwLock::new(HashMap::new()),
+        texture_source_by_guid: RwLock::new(HashMap::new()),
+        texture_importer_rev: AtomicU64::new(0),
+        meta_summaries: RwLock::new(HashMap::new()),
+        main_type_cache: RwLock::new(None),
+        yaml_main_ids: RwLock::new(HashMap::new()),
+        generated: RwLock::new(HashMap::new()),
+        shaders: RwLock::new(None),
+        startup_time: std::time::SystemTime::now(),
+        shader_file_cache: RwLock::new(None),
+        asset_watcher: None,
+        has_symlinks: AtomicBool::new(false),
+        builtin_shader_roots: Vec::new(),
+        builtin_shaders: RwLock::new(None),
+        audio_importer: RwLock::new(AudioImporter {
+            guid_only_section: unbound_compat::MeasuredFamily::of(version).is_some(),
+            output_sample_rate: audio.configuration().sample_rate,
+            ..AudioImporter::default()
+        }),
+        audio_meta: Mutex::new(AudioMetaCache::empty()),
+        loaded_audio_guids: Mutex::new(HashSet::new()),
+        scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
+        yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
+        loaded_atlas_blobs: RwLock::new(HashSet::new()),
+        models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+        models_non_empty: AtomicBool::new(false),
+        audio,
+        play_mode_atlases: None,
+        atlas_index: RwLock::new(None),
+        atlas_pack_lock: Mutex::new(()),
+        atlases: RwLock::new(None),
+        traced_texels: std::sync::Mutex::new(None),
+        shader_declarations: RwLock::new(None),
+        render_pipeline: RwLock::new(String::new()),
+        standalone_pack: Some(pack),
     };
     if STATE.set(state).is_err() {
         bail!("the runtime state is already initialized");
@@ -2404,6 +2502,11 @@ pub(crate) fn dispatch_binary(
 
 pub fn dispatch(method: &str, request: &str) -> Result<String> {
     let s = state();
+    if let Some(pack) = &s.standalone_pack
+        && let Some(res) = pack.dispatch(s, method, request)
+    {
+        return res;
+    }
     match method {
         "scene-prefetch" => {
             #[derive(Deserialize)]
@@ -4160,6 +4263,9 @@ fn resolve_document_key(db: &AssetDb, key: &str) -> Option<(PathBuf, Option<Guid
 /// absolute path, encoded for the managed side.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
     let s = state();
+    if let Some(pack) = &s.standalone_pack {
+        return pack.load_documents(key);
+    }
     if let Some((file_id, target)) = unbound_scene::parse_subdoc_key(key) {
         let (file, guid) =
             resolve_document_key(&s.db(), target).with_context(|| format!("no asset {target}"))?;
@@ -8250,6 +8356,9 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
         s.audio.add_clip_pcm(handle, clip, pcm);
         return Ok(info);
     }
+    if let Some(pack) = &s.standalone_pack {
+        return pack.import_audio(handle, guid, &s.audio);
+    }
     let parsed_guid = Guid::parse(guid).context("bad guid")?;
     let db = s.db();
     let asset = db.by_guid(parsed_guid).context("no such asset")?;
@@ -8493,6 +8602,9 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
             .get(&texture_guid(guid)?)
             .map_or(0, |t| t.sprites.len());
         return upload_imported(s, handle, (*texture).clone(), None, sprites);
+    }
+    if let Some(pack) = &s.standalone_pack {
+        return pack.import_texture(handle, guid, backend().as_ref());
     }
     // A (re)import replaces the texels a trace may have kept.
     {
@@ -11164,6 +11276,7 @@ mod tests {
             traced_texels: std::sync::Mutex::new(None),
             shader_declarations: RwLock::new(None),
             render_pipeline: RwLock::new(String::new()),
+            standalone_pack: None,
         }
     }
 
@@ -12725,6 +12838,7 @@ mod tests {
             traced_texels: Mutex::new(None),
             shader_declarations: RwLock::new(None),
             render_pipeline: RwLock::new(String::new()),
+            standalone_pack: None,
         };
 
         // Small prefab variant (<16 KiB) with a base prefab dependency must be cached on disk.
@@ -13794,6 +13908,7 @@ mod tests {
             traced_texels: std::sync::Mutex::new(None),
             shader_declarations: RwLock::new(None),
             render_pipeline: RwLock::new(String::new()),
+            standalone_pack: None,
         };
 
         // 1. Editing an existing `.cs` file in place without touching its `.meta` produces zero
@@ -14192,6 +14307,7 @@ mod tests {
             traced_texels: std::sync::Mutex::new(None),
             shader_declarations: RwLock::new(None),
             render_pipeline: RwLock::new(String::new()),
+            standalone_pack: None,
         };
 
         std::fs::write(real_assets.join("AddedUnderLink.txt"), "hello\n").unwrap();

@@ -159,6 +159,16 @@ impl FrameDriver for unbound_runtime::Game {
     }
 }
 
+impl FrameDriver for unbound_runtime::standalone_pack::StandaloneGame {
+    fn frame(&mut self, input: &FrameInput) -> bool {
+        unbound_runtime::standalone_pack::StandaloneGame::frame(self, input)
+    }
+
+    fn shutdown(&mut self) {
+        unbound_runtime::standalone_pack::StandaloneGame::shutdown(self);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppOptions {
     pub title: String,
