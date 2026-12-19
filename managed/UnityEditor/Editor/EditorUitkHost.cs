@@ -413,7 +413,7 @@ namespace Unbound.Editor
 
                     if (serializedObject != null && GUI.changed)
                         serializedObject.ApplyModifiedProperties();
-                }, out passChanged);
+                }, out passChanged, runLayoutPass: false);
             }
 
             var cmds = RecordOnce(events, out changed);
