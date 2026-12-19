@@ -783,6 +783,32 @@ pub struct DesktopPackedTextureMeta {
     pub sprites: Vec<DesktopPackedSpriteMeta>,
 }
 
+fn default_audio_preload() -> i32 {
+    1
+}
+
+/// Compact `AudioImporter` metadata stored in `<Data>/pack_index.json` so standalone players
+/// register unloaded backed audio clips without eagerly decoding every audio asset into RAM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPackedAudioMeta {
+    pub frames: i32,
+    pub channels: i32,
+    pub frequency: i32,
+    #[serde(default)]
+    pub load_type: i32,
+    #[serde(default = "default_audio_preload")]
+    pub preload: i32,
+    #[serde(default)]
+    pub load_in_background: i32,
+    #[serde(default)]
+    pub ambisonic: i32,
+    #[serde(default)]
+    pub compression_format: i32,
+    #[serde(default)]
+    pub is_tracker: i32,
+}
+
 /// One indexed asset entry inside `<Data>/pack_index.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -799,6 +825,8 @@ pub struct DesktopPackedAsset {
     pub shader_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<DesktopPackedTextureMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<DesktopPackedAudioMeta>,
 }
 
 /// One packed build scene inside `<Data>/pack_index.json`.
@@ -1240,7 +1268,10 @@ impl StandalonePack {
         })
     }
 
-    /// Imports an audio clip's metadata directly from `<Data>/` without touching `~/.cache/unbound`.
+    /// Registers an audio clip's metadata directly from `<Data>/` as an unloaded backed clip
+    /// (matching non-standalone `state::import_audio`) so decoded PCM is hydrated on demand when
+    /// played or read via `LoadAudioData()` / `GetData()`, instead of keeping every clip's full
+    /// decoded PCM resident in RAM on scene load.
     pub fn import_audio(
         &self,
         handle: u64,
@@ -1252,35 +1283,56 @@ impl StandalonePack {
         let asset = self
             .asset_by_guid(&lower)
             .with_context(|| format!("standalone pack: no audio asset {guid}"))?;
-        let file = self.data_dir.join(&asset.pack_path);
-        let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        let imported = importer
-            .import(&file, &bytes, &unbound_yaml::Value::Null)
-            .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
-        let frames = imported.frames();
-        let channels = imported.channels;
-        let rate = imported.sample_rate;
-        let info = crate::audio::protocol::AudioClipInfo {
-            frames: frames as i32,
-            channels: channels as i32,
-            frequency: rate as i32,
-            load_type: 0,
-            preload: 1,
-            load_in_background: 0,
-            ambisonic: 0,
-            is_tracker: i32::from(imported.is_tracker),
-            ..Default::default()
+        let info = if let Some(ref meta) = asset.audio {
+            crate::audio::protocol::AudioClipInfo {
+                frames: meta.frames,
+                channels: meta.channels,
+                frequency: meta.frequency,
+                load_type: meta.load_type,
+                preload: meta.preload,
+                load_in_background: meta.load_in_background,
+                ambisonic: meta.ambisonic,
+                compression_format: meta.compression_format,
+                is_tracker: meta.is_tracker,
+            }
+        } else {
+            // Backward-compatible fallback for packs without prebaked `audio` metadata: probe
+            // metadata once and discard decoded samples immediately so unplayed clips hold 0 PCM.
+            let file = self.data_dir.join(&asset.pack_path);
+            let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let imported = importer
+                .import(&file, &bytes, &unbound_yaml::Value::Null)
+                .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
+            let info = crate::audio::protocol::AudioClipInfo {
+                frames: imported.frames() as i32,
+                channels: imported.channels as i32,
+                frequency: imported.sample_rate as i32,
+                load_type: 0,
+                preload: 1,
+                load_in_background: 0,
+                ambisonic: 0,
+                compression_format: 0,
+                is_tracker: i32::from(imported.is_tracker),
+            };
+            drop(imported);
+            info
         };
-        let pcm = crate::audio::mixer::prepare_clip_pcm(imported.samples);
-        let clip = crate::audio::Clip::unloaded(usize::from(channels), rate, frames);
-        audio.add_clip_pcm(handle, clip, pcm);
+        let mut clip = crate::audio::Clip::unloaded(
+            info.channels.max(1) as usize,
+            info.frequency.max(1) as u32,
+            info.frames.max(0) as usize,
+        );
+        clip.ambisonic = info.ambisonic != 0;
+        clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
+        audio.add_backed_clip(handle, clip, lower.clone());
         if let Ok(mut map) = self.audio_guids_by_handle.lock() {
             map.insert(handle, lower);
         }
         Ok(info)
     }
 
-    /// Re-hydrates an unloaded audio clip directly from `<Data>/`.
+    /// Hydrates an unloaded backed audio clip directly from `<Data>/` on demand, preserving its
+    /// backing GUID so subsequent `UnloadAudioData()` + re-hydration cycles continue to work.
     pub fn load_audio_clip_data(
         &self,
         handle: u64,
@@ -1288,8 +1340,22 @@ impl StandalonePack {
         audio: &crate::audio::Engine,
         importer: &unbound_assets::audio::AudioImporter,
     ) -> Result<bool> {
-        self.import_audio(handle, guid, audio, importer)?;
-        Ok(true)
+        let lower = guid.to_ascii_lowercase();
+        let asset = self
+            .asset_by_guid(&lower)
+            .with_context(|| format!("standalone pack: no audio asset {guid}"))?;
+        let file = self.data_dir.join(&asset.pack_path);
+        let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+        let imported = importer
+            .import(&file, &bytes, &unbound_yaml::Value::Null)
+            .with_context(|| format!("decoding packed audio {}", asset.unity_path))?;
+        let pcm = crate::audio::mixer::prepare_clip_pcm(imported.samples);
+        let (installed, displaced) = audio.set_clip_pcm(handle, pcm);
+        drop(displaced);
+        if let Ok(mut map) = self.audio_guids_by_handle.lock() {
+            map.insert(handle, lower);
+        }
+        Ok(installed)
     }
 
     /// Dispatches standalone-pack-backed `Native.Call` RPCs. Returns `None` to fall through to
@@ -2231,6 +2297,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             }],
             project_settings_docs: BTreeMap::new(),
             audio_settings: DesktopAudioSettings::default(),
@@ -2254,6 +2321,151 @@ mod tests {
             pack.asset_by_path("project://DATABASE/Assets/Missing.ttf")
                 .is_none()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn minimal_pcm16_wav(channels: u16, sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let byte_rate = sample_rate * u32::from(channels) * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn import_audio_registers_unloaded_backed_clip_and_hydrates_on_demand() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-sp-audio-lazy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets/Assets/Audio")).unwrap();
+
+        let pcm_samples: Vec<i16> = (0..512)
+            .map(|i| ((i * 97) % 30000 - 15000) as i16)
+            .collect();
+        let wav = minimal_pcm16_wav(2, 44_100, &pcm_samples);
+        fs::write(dir.join("assets/Assets/Audio/theme.wav"), &wav).unwrap();
+        fs::write(dir.join("assets/Assets/Audio/sfx.wav"), &wav).unwrap();
+
+        let guid_baked = "11111111111111111111111111111111";
+        let guid_fallback = "22222222222222222222222222222222";
+        let idx = DesktopPackIndex {
+            format_version: 1,
+            unity_version: "6000.0.71f1".into(),
+            scenes: Vec::new(),
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: guid_baked.into(),
+                    unity_path: "Assets/Audio/theme.wav".into(),
+                    pack_path: "assets/Assets/Audio/theme.wav".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: Some(DesktopPackedAudioMeta {
+                        frames: 256,
+                        channels: 2,
+                        frequency: 44_100,
+                        load_type: 1,
+                        preload: 0,
+                        load_in_background: 1,
+                        ambisonic: 0,
+                        compression_format: 1,
+                        is_tracker: 0,
+                    }),
+                },
+                // Control: legacy pack entry without prebaked `audio` metadata also stays unloaded.
+                DesktopPackedAsset {
+                    guid: guid_fallback.into(),
+                    unity_path: "Assets/Audio/sfx.wav".into(),
+                    pack_path: "assets/Assets/Audio/sfx.wav".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: DesktopAudioSettings::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let pack = StandalonePack::open(&dir, None).unwrap();
+        let audio = crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false);
+        let importer = unbound_assets::audio::AudioImporter::default();
+
+        // 1. Baked metadata path: 0 bytes of PCM resident on import, metadata preserved verbatim.
+        let info = pack
+            .import_audio(10, guid_baked, &audio, &importer)
+            .unwrap();
+        assert_eq!(info.frames, 256);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.frequency, 44_100);
+        assert_eq!(info.load_type, 1);
+        assert_eq!(info.preload, 0);
+        assert_eq!(info.load_in_background, 1);
+        assert_eq!(audio.clip_memory(), (1, 0));
+        assert_eq!(
+            audio.clip_backing_if_unloaded(10).as_deref(),
+            Some(guid_baked)
+        );
+
+        // 2. Fallback metadata path (no prebaked `audio` field): also 0 bytes of PCM resident.
+        let fb_info = pack
+            .import_audio(20, guid_fallback, &audio, &importer)
+            .unwrap();
+        assert_eq!(fb_info.frames, 256);
+        assert_eq!(fb_info.channels, 2);
+        assert_eq!(fb_info.frequency, 44_100);
+        assert_eq!(audio.clip_memory(), (2, 0));
+
+        // 3. On-demand hydration compacts bit-exact PCM16 into clip_pcm16.
+        assert!(
+            pack.load_audio_clip_data(10, guid_baked, &audio, &importer)
+                .unwrap()
+        );
+        assert_eq!(audio.clip_memory(), (2, pcm_samples.len() * 2));
+        assert!(audio.clip_backing_if_unloaded(10).is_none());
+
+        // 4. UnloadAudioData frees PCM back to 0 bytes while preserving backing for re-hydration.
+        let (unloaded, freed) = audio.unload_clip_samples(10);
+        assert!(unloaded);
+        assert!(freed.is_some());
+        drop(freed);
+        assert_eq!(audio.clip_memory(), (2, 0));
+        assert_eq!(
+            audio.clip_backing_if_unloaded(10).as_deref(),
+            Some(guid_baked)
+        );
+        assert!(
+            pack.load_audio_clip_data(10, guid_baked, &audio, &importer)
+                .unwrap()
+        );
+        assert_eq!(audio.clip_memory(), (2, pcm_samples.len() * 2));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

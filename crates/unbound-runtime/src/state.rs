@@ -8418,6 +8418,10 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let Some(backing) = backing else {
         return Ok(true);
     };
+    if let Some(pack) = &s.standalone_pack {
+        let importer = s.audio_importer_snapshot();
+        return pack.load_audio_clip_data(handle, &backing, &s.audio, &importer);
+    }
     let parsed_guid = Guid::parse(&backing).context("bad guid")?;
     let db = s.db();
     let asset = db.by_guid(parsed_guid).context("no such asset")?;

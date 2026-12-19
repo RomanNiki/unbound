@@ -226,6 +226,7 @@ pub(crate) fn stage_synthesized_rp_globals(
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
         }
         overrides.push((
@@ -1070,6 +1071,7 @@ mod tests {
                 main_name: Some("Universal Render Pipeline/Nature/SpeedTree9_URP".to_string()),
                 shader_name: Some("Universal Render Pipeline/Nature/SpeedTree9_URP".to_string()),
                 texture: None,
+                audio: None,
             }],
             shader_guids: [(
                 "cbd3e1cc4ae141c42a30e33b4d666a61".to_string(),

@@ -52,8 +52,8 @@ use unbound_project::{
 };
 use unbound_runtime::standalone_pack::{
     DesktopAssemblyEntry, DesktopAudioSettings, DesktopBootConfig, DesktopPackIndex,
-    DesktopPackedAsset, DesktopPackedScene, DesktopPackedSpriteMeta, DesktopPackedTextureMeta,
-    DesktopPluginScriptEntry, DesktopScriptEntry,
+    DesktopPackedAsset, DesktopPackedAudioMeta, DesktopPackedScene, DesktopPackedSpriteMeta,
+    DesktopPackedTextureMeta, DesktopPluginScriptEntry, DesktopScriptEntry,
 };
 use unbound_yaml::Guid;
 use walkdir::WalkDir;
@@ -1004,6 +1004,7 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     drop(sico_hierarchy_scratch);
     bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
+    bake_desktop_audio_metadata(&project, &paths.data_dir, &mut pack_result.assets)?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
     //      package assets and shaders resolve by their original Unity GUIDs at runtime.
@@ -1571,6 +1572,7 @@ pub(crate) fn stage_desktop_asset_entry(
                     .map(str::to_string),
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
         } else {
             let shader_name =
@@ -1589,6 +1591,7 @@ pub(crate) fn stage_desktop_asset_entry(
                 main_name: shader_name.clone(),
                 shader_name,
                 texture: None,
+                audio: None,
             });
         }
         return Ok(true);
@@ -1634,6 +1637,7 @@ pub(crate) fn stage_desktop_asset_entry(
         main_name: None,
         shader_name: None,
         texture,
+        audio: None,
     });
     Ok(true)
 }
@@ -2224,6 +2228,7 @@ fn append_compat_desktop_asset_aliases(
                 main_name: src.main_name.clone(),
                 shader_name: src.shader_name.clone(),
                 texture: src.texture.clone(),
+                audio: src.audio.clone(),
             });
             existing_guids.insert(alias_key);
         }
@@ -2701,6 +2706,115 @@ fn bake_desktop_textures(
             "Baked {baked} desktop texture(s) into .utex v3 ({packed_mb:.1} MB packed vs {rgba_mb:.1} MB RGBA, {} cached)",
             cached_hits.load(Ordering::Relaxed)
         );
+    }
+    Ok(())
+}
+
+/// Probes each packed audio asset's dimensions and `.meta` `AudioImporter` settings at build time
+/// into `DesktopPackedAudioMeta` so `unbound-player` registers unloaded backed `AudioClip`s with
+/// zero eager PCM decoding or RAM allocation on scene load.
+fn bake_desktop_audio_metadata(
+    project: &Project,
+    data_dir: &Path,
+    assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    use rayon::prelude::*;
+    use unbound_assets::Importer as _;
+
+    struct AudioMetaJob {
+        index: usize,
+        packed_file: PathBuf,
+        source_meta: Option<PathBuf>,
+        unity_path: String,
+    }
+
+    let mut jobs = Vec::new();
+    for (idx, entry) in assets.iter().enumerate() {
+        if entry.kind != "audio" || entry.pack_path.is_empty() {
+            continue;
+        }
+        let packed_file = data_dir.join(&entry.pack_path);
+        if !packed_file.is_file() {
+            continue;
+        }
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        let source_meta =
+            Some(PathBuf::from(format!("{}.meta", source_path.display()))).filter(|p| p.is_file());
+        jobs.push(AudioMetaJob {
+            index: idx,
+            packed_file,
+            source_meta,
+            unity_path: entry.unity_path.clone(),
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let importer = unbound_assets::audio::AudioImporter::default();
+    let results: Vec<(usize, Option<DesktopPackedAudioMeta>)> = jobs
+        .par_iter()
+        .map(|job| {
+            let Ok(bytes) = fs::read(&job.packed_file) else {
+                return (job.index, None);
+            };
+            // Decode with Value::Null so `frames`/`channels`/`frequency` match runtime on-demand
+            // hydration in `StandalonePack::load_audio_clip_data` identically.
+            let Ok(imported) =
+                importer.import(&job.packed_file, &bytes, &unbound_yaml::Value::Null)
+            else {
+                tracing::warn!(
+                    "desktop audio metadata probe failed for {}; runtime will fall back",
+                    job.unity_path
+                );
+                return (job.index, None);
+            };
+            let settings = job
+                .source_meta
+                .as_deref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|s| unbound_yaml::parse_meta_value(&s).ok())
+                .map(|v| unbound_assets::audio::AudioSettings::read(&v, "Standalone"));
+            let (load_type, preload, load_in_background, ambisonic, compression_format) =
+                if let Some(s) = settings {
+                    (
+                        match s.sample.load_type {
+                            unbound_assets::audio::LoadType::DecompressOnLoad => 0,
+                            unbound_assets::audio::LoadType::CompressedInMemory => 1,
+                            unbound_assets::audio::LoadType::Streaming => 2,
+                        },
+                        i32::from(s.sample.preload_audio_data),
+                        i32::from(s.load_in_background),
+                        i32::from(s.ambisonic),
+                        s.sample.compression_format,
+                    )
+                } else {
+                    (0, 1, 0, 0, 0)
+                };
+            let meta = DesktopPackedAudioMeta {
+                frames: imported.frames() as i32,
+                channels: imported.channels as i32,
+                frequency: imported.sample_rate as i32,
+                load_type,
+                preload,
+                load_in_background,
+                ambisonic,
+                compression_format,
+                is_tracker: i32::from(imported.is_tracker),
+            };
+            (job.index, Some(meta))
+        })
+        .collect();
+
+    let mut probed = 0usize;
+    for (idx, meta) in results {
+        if let Some(m) = meta {
+            assets[idx].audio = Some(m);
+            probed += 1;
+        }
+    }
+    if probed > 0 {
+        println!("Baked metadata for {probed} desktop audio clip(s)");
     }
     Ok(())
 }
