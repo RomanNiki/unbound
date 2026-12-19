@@ -1939,7 +1939,7 @@ impl App {
                 } else {
                     None
                 };
-                presenter.present_secondary_with_overlay(
+                let sec_presented = presenter.present_secondary_with_overlay(
                     host.id,
                     &host.window,
                     &mut host.surface,
@@ -1949,6 +1949,8 @@ impl App {
                     main_thread_ms,
                     cursor_locked,
                 );
+                presented_with_hardware_vsync |=
+                    sec_presented && host.surface.is_hardware_vsync_active();
                 if sec_capture_path.is_some() {
                     host.screenshot_saved = true;
                 }
@@ -1960,11 +1962,22 @@ impl App {
             self.exit_app(event_loop);
             return;
         }
+        let all_secondary_minimized = self
+            .secondary_windows
+            .values()
+            .all(|h| h.state.physical_width == 0 || h.state.physical_height == 0);
+        let all_minimized = minimized && all_secondary_minimized;
         // Pace the frame AFTER presentation so:
         // - `last_main_thread_ms` (`CPU main`) measures only real main-thread CPU work, not sleep.
         // - Swapchain presentation time (including `Fifo` / compositor latency) is accounted for
         //   inside the frame period instead of stacking after a pre-present sleep.
-        if !minimized && !frozen && self.driver.inner.is_wall_clock_paced() {
+        // Gate on `all_minimized` (matching `about_to_wait`) so a visible detached Game View window
+        // stays paced even when the main Editor window is minimized.
+        if should_run_post_present_pacer(
+            all_minimized,
+            frozen,
+            self.driver.inner.is_wall_clock_paced(),
+        ) {
             let effective_vsync = effective_vsync_count(
                 self.last_overlay_vsync,
                 unbound_runtime::presentation::vsync_count(),
@@ -3490,6 +3503,17 @@ fn desired_present_mode(
     }
 }
 
+/// Whether post-present wall-clock pacing runs on this step: disabled only when every OS window
+/// is minimized (so `about_to_wait` sleeps via `ControlFlow::WaitUntil`), the `--frames` limit has
+/// frozen stepping, or `--fixed-fps` disabled wall-clock pacing.
+pub(crate) fn should_run_post_present_pacer(
+    all_windows_minimized: bool,
+    frozen: bool,
+    wall_clock_paced: bool,
+) -> bool {
+    !all_windows_minimized && !frozen && wall_clock_paced
+}
+
 /// Resolves the effective VSync divisor for desktop frame pacing.
 ///
 /// - Editor GUI (`overlay_vsync == Some(vsync)`) follows the Editor Game View VSync override
@@ -3923,6 +3947,18 @@ mod present_mode_tests {
             max_cpu_ms < 10.0,
             "expected CPU main to exclude pacing sleep, got {max_cpu_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn post_present_pacer_gate_respects_secondary_windows_frozen_and_fixed_fps() {
+        use super::should_run_post_present_pacer;
+
+        // Visible main or secondary OS window runs pacer when not frozen and wall-clock paced.
+        assert!(should_run_post_present_pacer(false, false, true));
+        // Control: all OS windows minimized, frozen capture frame, or --fixed-fps disables pacer.
+        assert!(!should_run_post_present_pacer(true, false, true));
+        assert!(!should_run_post_present_pacer(false, true, true));
+        assert!(!should_run_post_present_pacer(false, false, false));
     }
 }
 

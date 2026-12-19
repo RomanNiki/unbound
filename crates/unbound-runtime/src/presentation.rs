@@ -120,8 +120,11 @@ pub fn changed_resolution(seen: &mut u64) -> Option<WindowResolutionRequest> {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_request_sets_the_sync_and_rejects_anything_else() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(set("2").is_err());
         set("0").unwrap();
         assert_eq!(vsync(), Some(false));
@@ -133,6 +136,7 @@ mod tests {
 
     #[test]
     fn set_pacing_updates_vsync_count_and_target_frame_rate_atomically() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_pacing(2, 60);
         assert_eq!(vsync(), Some(true));
         assert_eq!(vsync_count(), Some(2));

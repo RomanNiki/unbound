@@ -93,6 +93,7 @@ namespace UnityEngine.Tests
 
             Span<byte> family = stackalloc byte[6];
             Assert.Equal(0, Native.GamepadsState(family, scratch));
+            Assert.False(Native.SetPresentationPacing(1, 60));
             Assert.False(Native.GamepadsRumble(family, 1, 0.5f, 0.5f));
 
             Span<float> audioOut = stackalloc float[4];

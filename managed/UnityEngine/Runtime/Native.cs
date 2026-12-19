@@ -855,11 +855,14 @@ namespace Unbound.Runtime
             return s_Ready && fn != null ? fn() : 0u;
         }
 
-        /// <summary>Updates the host's cached `(vSyncCount, targetFrameRate)` atomics without allocation.</summary>
-        internal static void SetPresentationPacing(int vSyncCount, int targetFrameRate)
+        /// <summary>Updates the host's cached `(vSyncCount, targetFrameRate)` atomics without allocation.
+        /// Returns <c>true</c> when the native callback was invoked.</summary>
+        internal static bool SetPresentationPacing(int vSyncCount, int targetFrameRate)
         {
             var fn = s_Api.PresentationSetPacing;
-            if (s_Ready && fn != null) fn(vSyncCount, targetFrameRate);
+            if (!s_Ready || fn == null) return false;
+            fn(vSyncCount, targetFrameRate);
+            return true;
         }
 
         /// <summary>Checks and takes a completed asynchronous GPU readback without blocking:

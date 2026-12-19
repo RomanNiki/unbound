@@ -1057,9 +1057,11 @@ namespace Unbound.Runtime
             int target = Application.targetFrameRate;
             if (vSyncCount == s_ReportedVSyncCount && target == s_ReportedTargetFrameRate)
                 return;
-            s_ReportedVSyncCount = vSyncCount;
-            s_ReportedTargetFrameRate = target;
-            Native.SetPresentationPacing(vSyncCount, target);
+            if (Native.SetPresentationPacing(vSyncCount, target))
+            {
+                s_ReportedVSyncCount = vSyncCount;
+                s_ReportedTargetFrameRate = target;
+            }
         }
 
         /// <summary>Resets cached native pacing sync state (for unit tests).</summary>

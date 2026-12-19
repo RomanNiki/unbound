@@ -228,6 +228,12 @@ impl SecondaryWindowSurface {
         self.surface_dirty = true;
     }
 
+    /// Whether this secondary swapchain synchronizes presentation to display VBlank
+    /// (`Fifo` or `FifoRelaxed`).
+    pub fn is_hardware_vsync_active(&self) -> bool {
+        present_mode_uses_hardware_vsync(self.config.present_mode)
+    }
+
     pub fn on_occluded(&mut self, occluded: bool) {
         if !occluded {
             self.last_present_attempt = None;
@@ -505,10 +511,7 @@ impl Presenter {
     /// Whether the active swapchain configuration synchronizes presentation to display VBlank
     /// (`Fifo` or `FifoRelaxed`), so 1x display-refresh pacing is owned by the swapchain.
     pub fn is_hardware_vsync_active(&self) -> bool {
-        matches!(
-            self.config.present_mode,
-            wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
-        )
+        present_mode_uses_hardware_vsync(self.config.present_mode)
     }
 
     /// Notifies the presenter of host window occlusion transitions so an un-occluded window
@@ -1140,6 +1143,7 @@ impl Presenter {
 
     /// Presents a secondary native OS Editor window sharing the same `wgpu::Device`, `Queue`, and
     /// live engine GPU textures (`Scene`, `Game`, asset previews, thumbnails).
+    /// Returns `true` when a secondary swapchain texture was acquired and presented on this step.
     #[allow(clippy::too_many_arguments)]
     pub fn present_secondary_with_overlay(
         &mut self,
@@ -1151,7 +1155,7 @@ impl Presenter {
         capture_png: Option<&std::path::Path>,
         main_thread_ms: f32,
         cursor_locked: bool,
-    ) {
+    ) -> bool {
         let mut reconfigured = false;
         if !minimized && surface.surface_dirty {
             surface.surface.configure(&self.device, &surface.config);
@@ -1192,6 +1196,7 @@ impl Presenter {
             );
         }
 
+        let mut presented = false;
         if !minimized {
             let unpresented = if surface.present_mode == PresentMode::AutoNoVsync {
                 surface.unpresented_drawables()
@@ -1253,10 +1258,12 @@ impl Presenter {
                     self.queue.present(surface_texture);
                     surface.last_present_attempt = Some(Instant::now());
                     surface.needs_initial_present = false;
+                    presented = true;
                 }
             }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
+        presented
     }
 
     /// Processes pending window captures, presents the latest complete frame when the window is
@@ -1738,6 +1745,13 @@ fn select_surface_format(formats: &[wgpu::TextureFormat]) -> anyhow::Result<wgpu
         }
     }
     Ok(first)
+}
+
+fn present_mode_uses_hardware_vsync(mode: wgpu::PresentMode) -> bool {
+    matches!(
+        mode,
+        wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
+    )
 }
 
 fn resolve_present_mode(
