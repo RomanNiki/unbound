@@ -1441,13 +1441,15 @@ pub fn populate_desktop_boot_config(
     cfg.builtins.clear();
     if let Some(map) = builtins(project).as_object() {
         for (table_name, rows) in map {
-            let Some(arr) = rows.as_array() else {
+            let Some(obj) = rows.as_object() else {
                 continue;
             };
-            let mut entries = Vec::with_capacity(arr.len());
-            for item in arr {
-                let file_id = item.get("fileId").and_then(Json::as_i64).unwrap_or(0);
-                let class_id = item.get("classId").and_then(Json::as_i64).unwrap_or(0) as i32;
+            let mut entries = Vec::with_capacity(obj.len());
+            for (id_str, item) in obj {
+                let Ok(file_id) = id_str.parse::<i64>() else {
+                    continue;
+                };
+                let class_id = item.get("class").and_then(Json::as_i64).unwrap_or(0) as i32;
                 let name = item
                     .get("name")
                     .and_then(Json::as_str)
@@ -1465,6 +1467,7 @@ pub fn populate_desktop_boot_config(
                     path,
                 });
             }
+            entries.sort_by_key(|e| e.file_id);
             cfg.builtins.insert(table_name.clone(), entries);
         }
     }

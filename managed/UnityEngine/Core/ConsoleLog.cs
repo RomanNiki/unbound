@@ -44,6 +44,13 @@ namespace Unbound.Runtime
             {
                 path = Choose(EditorProcess.GetCommandLineArgs(), UnityEngine.ProjectInfo.ProjectPath);
                 if (path == null) return;
+                if (UnityEngine.ProjectInfo.IsDesktopPlayer)
+                {
+                    // Standalone desktop players configure `-logFile` natively in `unbound-player`
+                    // before managed boot; preserve the reported path without rotating/reopening it.
+                    s_Path = path;
+                    return;
+                }
                 // Resolve and validate both destinations before even creating the parent directory.
                 var cache = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
                 if (string.IsNullOrEmpty(cache)) cache = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache");

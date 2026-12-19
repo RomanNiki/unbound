@@ -1301,6 +1301,8 @@ impl StandalonePack {
             "texture-source" => Some(self.rpc_texture_source(request)),
             "texture-layers" => Some(self.rpc_texture_layers(request)),
             "audio-load-clip" => Some(self.rpc_audio_load_clip(state, request)),
+            "lighting-data" => Some(self.rpc_lighting_data(request)),
+            "realtime-gi-load" => Some(Ok("null".to_string())),
             "model-messages" => Some(Ok(r#"{"errors":[],"warnings":[]}"#.to_string())),
             "sprite-atlases-index" => Some(Ok(r#"{"atlases":[]}"#.to_string())),
             "asset-refresh" => Some(Ok(r#"{"assets":[]}"#.to_string())),
@@ -1699,11 +1701,72 @@ impl StandalonePack {
         #[derive(Deserialize)]
         struct Req {
             handle: u64,
-            guid: String,
+            #[serde(default)]
+            guid: Option<String>,
         }
         let r: Req = serde_json::from_str(request)?;
-        let ok = self.load_audio_clip_data(r.handle, &r.guid, &state.audio)?;
-        Ok(json!(ok).to_string())
+        let guid = match r.guid {
+            Some(g) if !g.is_empty() => g,
+            _ => self
+                .audio_guids_by_handle
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&r.handle).cloned())
+                .unwrap_or_default(),
+        };
+        let ok = if guid.is_empty() {
+            false
+        } else {
+            self.load_audio_clip_data(r.handle, &guid, &state.audio)?
+        };
+        Ok(json!({ "ok": ok }).to_string())
+    }
+
+    fn rpc_lighting_data(&self, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Req {
+            #[serde(default)]
+            guid: Option<String>,
+            file_id: i64,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let Some(guid) = r.guid.as_deref().filter(|g| !g.is_empty()) else {
+            return Ok("null".to_string());
+        };
+        let Some(asset) = self.asset_by_guid(guid) else {
+            return Ok("null".to_string());
+        };
+        if asset.pack_path.is_empty() {
+            return Ok("null".to_string());
+        }
+        let path = self.data_dir.join(&asset.pack_path);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("reading packed lighting data {}", path.display()))?;
+        let Some(data) = unbound_bundle::lighting::try_read_lighting_data_bytes(&bytes, r.file_id)
+            .with_context(|| {
+                format!("decoding lighting data {} of {}", r.file_id, path.display())
+            })?
+        else {
+            return Ok("null".to_string());
+        };
+        let external_probes =
+            unbound_bundle::lighting::resolve_external_probes(&data, |ext_guid| {
+                let Some(ext_asset) = self.asset_by_guid(ext_guid) else {
+                    return Ok(None);
+                };
+                if ext_asset.pack_path.is_empty() {
+                    return Ok(None);
+                }
+                let ext_path = self.data_dir.join(&ext_asset.pack_path);
+                fs::read(&ext_path).map(Some).with_context(|| {
+                    format!("reading external LightProbes of {}", ext_path.display())
+                })
+            })?;
+        Ok(
+            unbound_bundle::lighting::lighting_data_to_json(&data, guid, external_probes.as_ref())
+                .to_string(),
+        )
     }
 }
 
