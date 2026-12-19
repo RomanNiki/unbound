@@ -411,6 +411,110 @@ pub(crate) fn storage_format_name(format: wgpu::TextureFormat) -> Option<&'stati
     })
 }
 
+pub(crate) fn wgsl_storage_format_keyword(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "R8Unorm" => "r8unorm",
+        "Rg8Unorm" => "rg8unorm",
+        "R16Unorm" => "r16unorm",
+        "R16Float" => "r16float",
+        "R32Float" => "r32float",
+        "R32Uint" => "r32uint",
+        "R32Sint" => "r32sint",
+        "Rg16Unorm" => "rg16unorm",
+        "Rg16Float" => "rg16float",
+        "Rg32Float" => "rg32float",
+        "Rgba8Unorm" => "rgba8unorm",
+        "R8Snorm" => "r8snorm",
+        "Rg8Snorm" => "rg8snorm",
+        "Rgba8Snorm" => "rgba8snorm",
+        "R16Snorm" => "r16snorm",
+        "Rg16Snorm" => "rg16snorm",
+        "Rgba16Snorm" => "rgba16snorm",
+        "Rgb10a2Uint" => "rgb10a2uint",
+        "Rgba16Unorm" => "rgba16unorm",
+        "Rgba16Float" => "rgba16float",
+        "Rgba32Float" => "rgba32float",
+        "Rgb10a2Unorm" => "rgb10a2unorm",
+        "Rg11b10Ufloat" => "rg11b10ufloat",
+        "Rgba32Uint" => "rgba32uint",
+        "Rgba32Sint" => "rgba32sint",
+        "R8Uint" => "r8uint",
+        "R8Sint" => "r8sint",
+        "R16Uint" => "r16uint",
+        "R16Sint" => "r16sint",
+        "Rg8Uint" => "rg8uint",
+        "Rg8Sint" => "rg8sint",
+        "Rg16Uint" => "rg16uint",
+        "Rg16Sint" => "rg16sint",
+        "Rg32Uint" => "rg32uint",
+        "Rg32Sint" => "rg32sint",
+        "Rgba8Uint" => "rgba8uint",
+        "Rgba8Sint" => "rgba8sint",
+        "Rgba16Uint" => "rgba16uint",
+        "Rgba16Sint" => "rgba16sint",
+        "Bgra8Unorm" => "bgra8unorm",
+        _ => return None,
+    })
+}
+
+/// Specializes storage texture formats in a precompiled WGSL compute kernel to match the actual
+/// bound `RenderTexture` formats on this dispatch without requiring a runtime HLSL recompile.
+fn specialize_precompiled_kernel_formats(
+    kernel: Arc<CompiledKernel>,
+    formats: &[(String, String)],
+) -> Arc<CompiledKernel> {
+    if formats.is_empty() {
+        return kernel;
+    }
+    let needs_change = kernel.resources.iter().any(|r| {
+        matches!(&r.kind, ResourceKind::StorageTexture { format, .. }
+            if formats.iter().any(|(n, f)| n == &r.name && f != format))
+    });
+    if !needs_change {
+        return kernel;
+    }
+
+    let mut cloned = (*kernel).clone();
+    for r in &mut cloned.resources {
+        let ResourceKind::StorageTexture { format, .. } = &mut r.kind else {
+            continue;
+        };
+        let Some((_, target_fmt)) = formats.iter().find(|(n, _)| n == &r.name) else {
+            continue;
+        };
+        if target_fmt == format {
+            continue;
+        }
+        let (Some(old_kw), Some(new_kw)) = (
+            wgsl_storage_format_keyword(format),
+            wgsl_storage_format_keyword(target_fmt),
+        ) else {
+            continue;
+        };
+        let binding_tag = format!("@binding({})", r.binding);
+        let Some(tag_pos) = cloned.wgsl.find(&binding_tag) else {
+            continue;
+        };
+        let rest = &cloned.wgsl[tag_pos..];
+        let Some(semi_rel) = rest.find(';') else {
+            continue;
+        };
+        let decl = &rest[..semi_rel];
+        let Some(ts_rel) = decl.find("texture_storage_") else {
+            continue;
+        };
+        let old_token = format!("<{old_kw},");
+        let new_token = format!("<{new_kw},");
+        if let Some(tok_rel) = decl[ts_rel..].find(&old_token) {
+            let abs_start = tag_pos + ts_rel + tok_rel;
+            let abs_end = abs_start + old_token.len();
+            cloned.wgsl.replace_range(abs_start..abs_end, &new_token);
+            *format = target_fmt.clone();
+        }
+    }
+    Arc::new(cloned)
+}
+
 pub(crate) fn wgpu_storage_format(name: &str) -> wgpu::TextureFormat {
     use wgpu::TextureFormat as F;
     match name {
@@ -1161,7 +1265,7 @@ fn main() {
         let compiled = if let Some(bundle) = self.shaders.compiled.precompiled()
             && let Some(hit) = bundle.lookup_compute(file, kernel, keywords)
         {
-            hit
+            specialize_precompiled_kernel_formats(hit, formats)
         } else {
             #[cfg(feature = "runtime-shader-compile")]
             {
@@ -1619,7 +1723,7 @@ fn main() {
                         };
                         bound.push((r.binding, Bound::View(source, view)));
                     }
-                    ResourceKind::StorageTexture { dim, .. } => {
+                    ResourceKind::StorageTexture { dim, format, .. } => {
                         let (handle, mip) = match value {
                             Some(PropertyValue::Image { handle, mip }) => (*handle, *mip),
                             Some(PropertyValue::Texture { handle, .. }) => (*handle, 0),
@@ -1648,6 +1752,25 @@ fn main() {
                                 d.kernel, r.name
                             )
                         });
+                            return None;
+                        }
+                        let actual_fmt = t.texture.format();
+                        let expected_fmt = wgpu_storage_format(format);
+                        if actual_fmt.remove_srgb_suffix() != expected_fmt {
+                            self.warn_once(
+                                super::WarnKey::NamedTwoHandle(
+                                    super::WarnKind::KernelUavDim,
+                                    d.kernel,
+                                    gpu.resource_names[resource_index],
+                                    handle,
+                                ),
+                                || {
+                                    format!(
+                                        "kernel `{}`: RW texture `{}` format {:?} does not match storage binding {:?}: the dispatch is skipped",
+                                        d.kernel, r.name, actual_fmt, expected_fmt,
+                                    )
+                                },
+                            );
                             return None;
                         }
                         let dimension = if t.volume {
@@ -2248,6 +2371,54 @@ mod tests {
         ] {
             let name = storage_format_name(format).unwrap();
             assert_eq!(wgpu_storage_format(name), format, "{name}");
+            assert!(wgsl_storage_format_keyword(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn specialize_precompiled_kernel_rewrites_matching_storage_binding_only() {
+        let base = Arc::new(CompiledKernel {
+            wgsl: "@group(0) @binding(12)\nvar _Other: texture_storage_2d<rgba32float, write>;\n@group(0) @binding(13)\nvar _Out: texture_storage_2d<rgba32float, write>;\n".into(),
+            entry: "main".into(),
+            workgroup_size: [8, 8, 1],
+            blocks: Vec::new(),
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_Other".into(),
+                    binding: 12,
+                    kind: ResourceKind::StorageTexture {
+                        dim: TextureDim::D2,
+                        format: "Rgba32Float".into(),
+                        write_only: true,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_Out".into(),
+                    binding: 13,
+                    kind: ResourceKind::StorageTexture {
+                        dim: TextureDim::D2,
+                        format: "Rgba32Float".into(),
+                        write_only: true,
+                    },
+                },
+            ],
+            keywords: Vec::new(),
+        });
+        let specialized =
+            specialize_precompiled_kernel_formats(base, &[("_Out".into(), "Rgb10a2Unorm".into())]);
+        assert!(
+            specialized
+                .wgsl
+                .contains("var _Other: texture_storage_2d<rgba32float, write>;")
+        );
+        assert!(
+            specialized
+                .wgsl
+                .contains("var _Out: texture_storage_2d<rgb10a2unorm, write>;")
+        );
+        match &specialized.resources[1].kind {
+            ResourceKind::StorageTexture { format, .. } => assert_eq!(format, "Rgb10a2Unorm"),
+            other => panic!("unexpected resource kind: {other:?}"),
         }
     }
 }

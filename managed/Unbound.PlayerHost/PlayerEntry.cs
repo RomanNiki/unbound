@@ -290,7 +290,9 @@ public static unsafe class PlayerEntry
 
         ProjectInfo.ProjectPath = c.DataDir;
         ProjectInfo.ProjectRootPath = c.DataDir;
-        ProjectInfo.UnboundDirectoryPath = c.DataDir;
+        ProjectInfo.UnboundDirectoryPath = !string.IsNullOrEmpty(c.PersistentDataPath)
+            ? c.PersistentDataPath
+            : c.DataDir;
         ProjectInfo.AssetsPath = c.DataDir;
         ProjectInfo.StreamingAssetsPathOverride = !string.IsNullOrEmpty(c.StreamingAssetsDir)
             ? c.StreamingAssetsDir
@@ -478,6 +480,20 @@ public static unsafe class PlayerEntry
             !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
         AssetImporters.EnsureRegistered();
         AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+        AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
+    }
+
+    static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
+    {
+        string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
+        string name = Path.GetFileNameWithoutExtension(path);
+        string stub = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
+            ? h
+            : "";
+        var shader = UnityEngine.ComputeShader.FromFile(path, name, stub);
+        var file = new LoadedFile { MainObject = shader };
+        file.Objects[ComputeShaderImporter.FileId] = shader;
+        return file;
     }
 
     static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)

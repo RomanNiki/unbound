@@ -213,6 +213,10 @@ public static unsafe class Entry
                 var bakeReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty bake-scripted-assets request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.BakeScriptedAssets(bakeReq), Json);
+            case "bake-rp-global-settings":
+                var bakeRpReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
+                    ?? throw new ArgumentException("empty bake-rp-global-settings request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.BakeRenderPipelineGlobalSettings(bakeRpReq), Json);
             case "rewrite-mobile-assemblies":
             case "rewrite-android-assemblies":
                 var rewriteReq = JsonSerializer.Deserialize<RewriteMobileAssembliesRequest>(body, Json)

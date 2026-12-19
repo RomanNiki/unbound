@@ -641,6 +641,56 @@ public static class BuildCallbacksHost
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
     }
 
+    /// <summary>Populates missing <see cref="UnityEngine.Rendering.IRenderPipelineGraphicsSettings"/>
+    /// containers (including <see cref="UnityEngine.Rendering.IRenderPipelineResources"/> such as
+    /// SSAO shaders and BlueNoise textures) on each project <see cref="UnityEngine.Rendering.RenderPipelineGlobalSettings"/>
+    /// asset and writes the populated Unity YAML into the standalone player staging area.</summary>
+    internal static BakeScriptedAssetsResponse BakeRenderPipelineGlobalSettings(BakeScriptedAssetsRequest request)
+    {
+        var baked = new List<string>();
+        if (request?.Assets == null || request.Assets.Count == 0)
+            return new BakeScriptedAssetsResponse { BakedGuids = baked };
+
+        string prevCwd = Directory.GetCurrentDirectory();
+        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+            ? s_WorkingDirectory
+            : ProjectInfo.ProjectPath;
+        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+        if (changedCwd) Directory.SetCurrentDirectory(workDir);
+        try
+        {
+            foreach (var item in request.Assets)
+            {
+                if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
+                try
+                {
+                    var file = AssetDatabaseRuntime.LoadFile(item.Guid);
+                    if (file == null || file.MainObject is not UnityEngine.Rendering.RenderPipelineGlobalSettings settings)
+                        continue;
+
+                    UnityEditor.Rendering.EditorGraphicsSettings.PopulateRenderPipelineGraphicsSettings(settings);
+                    if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
+                        continue;
+
+                    string? parent = Path.GetDirectoryName(item.OutputPath);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    File.WriteAllText(item.OutputPath, yaml, System.Text.Encoding.UTF8);
+                    baked.Add(item.Guid.ToLowerInvariant());
+                }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogWarning($"Unbound: baking RenderPipelineGlobalSettings {item.Guid} failed: {e.Message}");
+                }
+            }
+        }
+        finally
+        {
+            if (changedCwd && Directory.Exists(prevCwd))
+                Directory.SetCurrentDirectory(prevCwd);
+        }
+        return new BakeScriptedAssetsResponse { BakedGuids = baked };
+    }
+
     /// <summary>Applies all 11 desktop/mobile Cecil IL compatibility passes (<see cref="ModuleNestedTypes.Repair"/>,
     /// <see cref="GenericConstraints.Relax"/>,
     /// <see cref="AccessChecks.Relax"/>, <see cref="NativeCallbacks.KeepAlive"/>,
