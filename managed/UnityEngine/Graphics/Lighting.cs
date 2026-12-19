@@ -997,8 +997,10 @@ namespace UnityEngine
         {
             get
             {
-                if (s_DefaultReflectionMode == DefaultReflectionMode.Custom && s_CustomReflection != null && !s_CustomReflection.m_Destroyed)
-                    return s_CustomReflection;
+                if (s_DefaultReflectionMode == DefaultReflectionMode.Custom)
+                    return s_CustomReflection != null && !s_CustomReflection.m_Destroyed
+                        ? s_CustomReflection
+                        : (Texture)ReflectionProbe.Black;
                 if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
                     ResolvePendingAutoSkyboxReflection();
                 var baked = s_BakedReflection != null && !s_BakedReflection.m_Destroyed ? s_BakedReflection : null;

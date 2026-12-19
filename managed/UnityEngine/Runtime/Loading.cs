@@ -1447,6 +1447,24 @@ namespace Unbound.Runtime
         internal static bool AsksForBake(YNode lightmapSettings, ObjectRef data) =>
             data.IsNull && lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
 
+        /// <summary>Whether a scene without a LightingDataAsset asks for automatic environment
+        /// baking (matches Unity 6000.0.71f1, tests/projects/autodefaultreflection):
+        /// <c>serializedVersion &gt;= 13</c> reads <c>m_BakeOnSceneLoad != 0</c>;
+        /// <c>serializedVersion == 12</c> migrates from <see cref="LightingSettings.LegacyAutoGenerate"/>;
+        /// <c>serializedVersion &lt;= 11</c> migrates directly from <c>m_GIWorkflowMode == 0</c>.</summary>
+        internal static bool AsksAutoEnvironment(YNode lightmapSettings, ObjectRef data, LightingSettings lightingSettings)
+        {
+            if (!data.IsNull) return false;
+            if (lightmapSettings.Int("m_BakeOnSceneLoad") != 0) return true;
+            int version = lightmapSettings.Int("serializedVersion", 13);
+            if (version <= 11)
+                return lightmapSettings.Get("m_GIWorkflowMode") != null
+                    && lightmapSettings.Int("m_GIWorkflowMode", 1) == 0;
+            if (version == 12)
+                return lightingSettings != null && lightingSettings.LegacyAutoGenerate;
+            return false;
+        }
+
         internal static void Apply(YDocument doc, IReferenceResolver resolver, SceneData scene = null, bool? firstOverride = null)
         {
             if (!IsSettingsClass(doc.ClassId)) return;
@@ -1482,15 +1500,11 @@ namespace Unbound.Runtime
                 bool bake = scene != null && ((scriptBaked && !loadedWritten) || (AsksForBake(doc.Body, references.Data)
                     && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
                 // Scenes with auto-bake requested (m_BakeOnSceneLoad != 0) or legacy pre-Unity 6
-                // auto-generate scenes carrying a LightingSettings asset (m_GIWorkflowMode == 0 on
-                // both LightmapSettings <= v12 and LightingSettings) auto-bake their skybox ambient
-                // probe on Editor scene open and in standalone players (measured in Unity 6000.0.71f1).
-                bool asksAutoEnvironment = references.Data.IsNull
-                    && (AsksForBake(doc.Body, references.Data)
-                        || (doc.Body.Int("serializedVersion", 13) <= 12
-                            && doc.Body.Int("m_GIWorkflowMode", 1) == 0
-                            && lightingSettings != null
-                            && lightingSettings.LegacyAutoGenerate));
+                // auto-generate settings (v11 m_GIWorkflowMode == 0, or v12 with a LightingSettings
+                // asset whose m_GIWorkflowMode == 0) auto-bake their skybox ambient probe and
+                // default reflection on Editor scene open and in standalone players (matches Unity
+                // 6000.0.71f1, tests/projects/autodefaultreflection).
+                bool asksAutoEnvironment = AsksAutoEnvironment(doc.Body, references.Data, lightingSettings);
                 if (asksAutoEnvironment && (!Application.isEditor || (scene != null && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path)))))
                     RenderSettings.ScheduleAutoSkyboxProbe(resolver as LoadedFile);
                 // With the environment lighting that bake made of it (when not loaded from the written asset).

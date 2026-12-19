@@ -253,6 +253,11 @@ namespace Unbound.Runtime
                     mat.SetColor("_SkyTint", new Color(0.5f, 0.5f, 0.5f, 1f));
                     mat.SetColor("_GroundColor", new Color(0.369f, 0.349f, 0.341f, 1f));
                     mat.SetFloat("_Exposure", 1.3f);
+                    // Clear any default KeywordEnum option from the shader (e.g. _SUNDISK_HIGH_QUALITY
+                    // for _SunDisk default 2) before enabling _SUNDISK_SIMPLE so the material matches
+                    // unity_builtin_extra's single-keyword variant.
+                    mat.DisableKeyword("_SUNDISK_NONE");
+                    mat.DisableKeyword("_SUNDISK_HIGH_QUALITY");
                     mat.EnableKeyword("_SUNDISK_SIMPLE");
                 }
                 else

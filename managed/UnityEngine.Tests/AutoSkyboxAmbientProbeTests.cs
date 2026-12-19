@@ -21,6 +21,7 @@ namespace Unbound.Tests
         readonly AmbientMode m_PrevAmbientMode;
         readonly DefaultReflectionMode m_PrevReflectionMode;
         readonly int m_PrevReflectionResolution;
+        readonly Texture m_PrevCustomReflection;
         readonly bool m_PrevAndroidPlayer;
         readonly bool m_PrevAmbientBaking;
         readonly bool m_PrevReflectionBaking;
@@ -35,6 +36,7 @@ namespace Unbound.Tests
             m_PrevAmbientMode = RenderSettings.ambientMode;
             m_PrevReflectionMode = RenderSettings.defaultReflectionMode;
             m_PrevReflectionResolution = RenderSettings.defaultReflectionResolution;
+            m_PrevCustomReflection = RenderSettings.customReflectionTexture;
             m_PrevAndroidPlayer = ProjectInfo.IsAndroidPlayer;
             m_PrevAmbientBaking = SupportedRenderingFeatures.active.ambientProbeBaking;
             m_PrevReflectionBaking = SupportedRenderingFeatures.active.defaultReflectionProbeBaking;
@@ -58,6 +60,7 @@ namespace Unbound.Tests
             RenderSettings.ambientMode = m_PrevAmbientMode;
             RenderSettings.defaultReflectionMode = m_PrevReflectionMode;
             RenderSettings.defaultReflectionResolution = m_PrevReflectionResolution;
+            RenderSettings.customReflectionTexture = m_PrevCustomReflection;
             RenderSettings.ClearDomainState();
             if (m_SkyMaterial != null) Object.DestroyImmediate(m_SkyMaterial);
         }
@@ -202,6 +205,8 @@ namespace Unbound.Tests
                 Assert.NotNull(sky.shader);
                 Assert.Equal("Skybox/Procedural", sky.shader.name);
                 Assert.True(sky.IsKeywordEnabled("_SUNDISK_SIMPLE"));
+                Assert.False(sky.IsKeywordEnabled("_SUNDISK_HIGH_QUALITY"));
+                Assert.False(sky.IsKeywordEnabled("_SUNDISK_NONE"));
                 Assert.Equal(1f, sky.GetFloat("_SunDisk"));
                 Assert.Equal(0.04f, sky.GetFloat("_SunSize"));
                 Assert.Equal(5f, sky.GetFloat("_SunSizeConvergence"));
@@ -215,6 +220,29 @@ namespace Unbound.Tests
                 Assert.NotNull(std);
                 Assert.NotNull(std.shader);
                 Assert.Equal("Standard", std.shader.name);
+
+                // Control: when Skybox/Procedural declares [KeywordEnum(None, Simple, High Quality)] _SunDisk = 2
+                // (enabling _SUNDISK_HIGH_QUALITY by default on new Material(shader)), Default-Skybox clears the
+                // default enum keyword so only _SUNDISK_SIMPLE remains enabled.
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                var procedural = Shader.Create("Skybox/Procedural", 106);
+                procedural.m_Properties.Add(new ShaderPropertyInfo
+                {
+                    Name = "_SunDisk",
+                    Type = ShaderPropertyType.Float,
+                    DefaultValue = new Vector4(2f, 0f, 0f, 0f),
+                    Attributes = new[] { "KeywordEnum(None, Simple, High Quality)" },
+                });
+                publicShaders["Skybox/Procedural"] = procedural;
+                var rawMat = new Material(procedural);
+                Assert.True(rawMat.IsKeywordEnabled("_SUNDISK_HIGH_QUALITY"));
+                Object.DestroyImmediate(rawMat);
+
+                var skyWithProp = BuiltinSpriteData.LoadMaterial(BuiltinShaders.ExtraGuid, 10304L, "Default-Skybox");
+                Assert.True(skyWithProp.IsKeywordEnabled("_SUNDISK_SIMPLE"));
+                Assert.False(skyWithProp.IsKeywordEnabled("_SUNDISK_HIGH_QUALITY"));
+                Assert.False(skyWithProp.IsKeywordEnabled("_SUNDISK_NONE"));
+                Assert.Equal(new[] { "_SUNDISK_SIMPLE" }, skyWithProp.shaderKeywords);
             }
             finally
             {
@@ -319,6 +347,62 @@ namespace Unbound.Tests
                     lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
                     lightingSettingsGiWorkflowMode: 1, reflectionMode: DefaultReflectionMode.Skybox);
                 Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Control: legacy v12 scene with LightmapSettings m_GIWorkflowMode: 1 but LightingSettings
+                // m_GIWorkflowMode: 0 migrates from LightingSettings and schedules auto-bake.
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Control: legacy v11 scene with LightmapSettings m_GIWorkflowMode: 0 and NO LightingSettings
+                // asset migrates directly and schedules auto-bake; v11 m_GIWorkflowMode: 1 does not.
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 11, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: null, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 11, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: null, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Control: explicit LightingDataAsset suppresses auto-environment scheduling.
+                var lmWithData = UnityYaml.Parse(
+                    "%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: 13\n  m_BakeOnSceneLoad: 1\n  m_LightingDataAsset: {fileID: 20201, guid: 0000000000000000f000000000000000, type: 0}\n")[0];
+                Assert.False(SceneSettings.AsksAutoEnvironment(
+                    lmWithData.Body, lmWithData.Body.Ref("m_LightingDataAsset"), null));
+
+                // Control: Custom reflection mode with null customReflectionTexture returns Black even
+                // when s_BakedReflection is populated; assigning customReflectionTexture returns it.
+                var customCube = new Cubemap(4, TextureFormat.RGBA32, false) { name = "CustomOverrideCube" };
+                created.Add(customCube);
+                RenderSettings.s_BakedReflection = created[0];
+                RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+                RenderSettings.customReflectionTexture = null;
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+                RenderSettings.customReflectionTexture = customCube;
+                Assert.Same(customCube, ReflectionProbe.defaultTexture);
+                RenderSettings.customReflectionTexture = null;
+                RenderSettings.defaultReflectionMode = DefaultReflectionMode.Skybox;
+
+                // Control: broken/failing skybox reflection bake falls back cleanly to ReflectionProbe.Black
+                // without throwing or looping infinitely.
+                int failCalls = 0;
+                RenderSettings.s_BakeAutoSkyboxReflectionForTests = (_, _) =>
+                {
+                    failCalls++;
+                    throw new InvalidOperationException("simulated broken skybox");
+                };
+                ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: 1, reflectionMode: DefaultReflectionMode.Skybox);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Equal(1, failCalls);
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+                Assert.Equal(1, failCalls);
 
                 // m_BakeOnSceneLoad: 1 schedules reflection even for v13 scenes.
                 ApplySceneLighting(data, AmbientMode.Flat, hasSkybox: true,
