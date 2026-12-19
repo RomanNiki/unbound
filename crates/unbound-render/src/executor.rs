@@ -428,8 +428,6 @@ struct State {
     instanced_floats: Vec<f32>,
     /// Explicit index range `(first_index, index_count, base_vertex)` for the next draw (`DrawIndexRange`).
     draw_index_range: Option<(u32, u32, i32)>,
-    /// Mirrors `GraphicsSettings.useScriptableRenderPipelineBatching`.
-    srp_batching: bool,
 }
 
 /// A draw's place in a mesh-instancing call replayed as one draw per instance.

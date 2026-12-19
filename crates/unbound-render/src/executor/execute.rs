@@ -57,7 +57,15 @@ impl UnityRenderer {
         let mut cursor = 0usize;
         let command_len = batch.len();
         let mut run_burst = |deadline: Option<std::time::Instant>| -> bool {
-            self.drain_pending_gles_uploads_in_pin();
+            if !self.batch.pending_gles_uploads.is_empty() {
+                let drain_t0 = perf_enabled.then(Instant::now);
+                self.drain_pending_gles_uploads_in_pin();
+                if let Some(t0) = drain_t0 {
+                    let us = t0.elapsed().as_micros() as u64;
+                    self.frame.perf.upload_us += us;
+                    self.frame.perf.gles_drain_us += us;
+                }
+            }
             loop {
                 if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
                     return false;
@@ -625,8 +633,10 @@ impl UnityRenderer {
                     } => {
                         self.state.draw_index_range = Some((first_index, index_count, base_vertex));
                     }
-                    &Command::SrpBatching(enabled) => {
-                        self.state.srp_batching = enabled;
+                    &Command::SrpBatching(_) => {
+                        // The per-material draw plan cache (`SrpMaterialCache`) validates all
+                        // Built-in RP and SRP invariants per draw, so it stays active regardless
+                        // of `GraphicsSettings.useScriptableRenderPipelineBatching`.
                     }
                     &Command::ViewportTag(is_scene_view) => {
                         self.frame.frame_is_scene_view = is_scene_view;

@@ -586,7 +586,6 @@ impl UnityRenderer {
                 instanced_batch: None,
                 instanced_floats: Vec::new(),
                 draw_index_range: None,
-                srp_batching: false,
             },
         }
     }
@@ -1039,11 +1038,12 @@ impl UnityRenderer {
     }
 
     /// Drains all buffered GLES uploads inside the caller's already-pinned EGL context.
+    /// Callers outside `apply()` are responsible for attributing elapsed time to `upload_us`
+    /// (and `gles_drain_us` when running inside `execute()`).
     pub(super) fn drain_pending_gles_uploads_in_pin(&mut self) {
         if self.batch.pending_gles_uploads.is_empty() {
             return;
         }
-        let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
         let mut queued = std::mem::take(&mut self.batch.pending_gles_uploads);
         self.batch.pending_gles_upload_bytes = 0;
         for upload in queued.drain(..) {
@@ -1055,15 +1055,11 @@ impl UnityRenderer {
             }
             self.batch.pending_gles_uploads = queued;
         }
-        if let Some(t0) = perf_t0 {
-            let us = t0.elapsed().as_micros() as u64;
-            self.frame.perf.upload_us += us;
-            self.frame.perf.gles_drain_us += us;
-        }
     }
 
-    /// Drains all buffered GLES uploads under a single `with_gles_context_pinned` scope.
-    pub(super) fn drain_pending_gles_uploads(&mut self) {
+    /// Drains all buffered GLES uploads under a single `with_gles_context_pinned` scope without
+    /// modifying `upload_us` (used by `apply()`, which already times the whole call).
+    fn drain_pending_gles_uploads_unaccounted(&mut self) {
         if self.batch.pending_gles_uploads.is_empty() {
             return;
         }
@@ -1074,6 +1070,20 @@ impl UnityRenderer {
             });
         } else {
             self.drain_pending_gles_uploads_in_pin();
+        }
+    }
+
+    /// Drains all buffered GLES uploads under a single `with_gles_context_pinned` scope and
+    /// attributes elapsed time to `upload_us` (never `gles_drain_us`, which is only for drains
+    /// inside `execute()`).
+    pub(super) fn drain_pending_gles_uploads(&mut self) {
+        if self.batch.pending_gles_uploads.is_empty() {
+            return;
+        }
+        let perf_t0 = crate::stage_profile::is_enabled().then(Instant::now);
+        self.drain_pending_gles_uploads_unaccounted();
+        if let Some(t0) = perf_t0 {
+            self.frame.perf.upload_us += t0.elapsed().as_micros() as u64;
         }
     }
 
@@ -1141,7 +1151,7 @@ impl UnityRenderer {
             if self.batch.pending_gles_uploads.len() >= Self::MAX_PENDING_GLES_UPLOADS
                 || self.batch.pending_gles_upload_bytes >= Self::MAX_PENDING_GLES_UPLOAD_BYTES
             {
-                self.drain_pending_gles_uploads();
+                self.drain_pending_gles_uploads_unaccounted();
             }
         } else {
             self.apply_inner(upload);
@@ -1203,6 +1213,11 @@ impl UnityRenderer {
                 !(c.destination == *buffer
                     && c.destination_offset >= dst_offset
                     && c.destination_offset + c.size <= end_dst)
+            });
+        }
+        if !self.batch.pre_stage_mesh_copies.is_empty() {
+            self.batch.pre_stage_mesh_copies.retain(|c| {
+                !(c.destination == *buffer && c.offset < end_dst && c.offset + c.size > dst_offset)
             });
         }
         let need_new_chunk = self
@@ -1348,6 +1363,11 @@ impl UnityRenderer {
                 && c.dst_offset < end
                 && c.dst_offset + c.size > offset
                 && (c.dst_offset < offset || c.dst_offset + c.size > end)
+        }) || self.batch.pre_stage_mesh_copies.iter().any(|c| {
+            c.destination == *buf
+                && c.offset < end
+                && c.offset + c.size > offset
+                && (c.offset < offset || c.offset + c.size > end)
         });
         if has_partial_overlap {
             // An earlier staged copy extends outside `[offset, end)` (for example a full
@@ -1362,6 +1382,11 @@ impl UnityRenderer {
             self.batch.pre_stage_direct_copies.retain(|c| {
                 !(c.destination == *buf && c.dst_offset >= offset && c.dst_offset + c.size <= end)
             });
+            if !self.batch.pre_stage_mesh_copies.is_empty() {
+                self.batch.pre_stage_mesh_copies.retain(|c| {
+                    !(c.destination == *buf && c.offset >= offset && c.offset + c.size <= end)
+                });
+            }
         }
         self.gpu.queue.write_buffer(buf, offset, data);
     }
@@ -1408,6 +1433,13 @@ impl UnityRenderer {
                     }
                 })
         {
+            // A full prepacked upload replaces the entire vertex layout (including `v_len == 0`),
+            // so drop any queued `pre_stage_mesh_copies` targeting `vertex_buf` before staging.
+            if !self.batch.pre_stage_mesh_copies.is_empty() {
+                self.batch
+                    .pre_stage_mesh_copies
+                    .retain(|c| c.destination != vertex_buf);
+            }
             let v_ok = v_len == 0 || self.stage_direct_write(&vertex_buf, 0, &mesh.vertex_bytes);
             if v_ok {
                 let i_ok = i_len == 0 || self.stage_direct_write(&index_buf, 0, idx_bytes);
@@ -1427,7 +1459,7 @@ impl UnityRenderer {
                         &self.gpu.queue,
                         Some(index_buf),
                         idx_bytes,
-                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                        MESH_INDEX_USAGE,
                         "unbound indices",
                     );
                 }
@@ -1602,10 +1634,6 @@ impl UnityRenderer {
         tangents: &[[f32; 4]],
     ) {
         let _mesh_scope = crate::stage_profile::scope_mesh();
-        let detached = self.batch.pending_mesh_handles.remove(&handle);
-        if detached && self.batch.last_pending_mesh == handle {
-            self.batch.last_pending_mesh = 0;
-        }
         let n = positions.len();
         let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
             if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes {
@@ -1619,6 +1647,12 @@ impl UnityRenderer {
         });
         if let Some((mut vertex_buf, sections)) = target {
             if n > 0 {
+                // Only remove from `pending_mesh_handles` when actually detaching and writing the
+                // deformed slices; skipped/empty deforms leave the existing in-flight buffer bound.
+                let detached = self.batch.pending_mesh_handles.remove(&handle);
+                if detached && self.batch.last_pending_mesh == handle {
+                    self.batch.last_pending_mesh = 0;
+                }
                 if detached {
                     let need_size = sections.total_bytes.max(16).next_multiple_of(4);
                     let new_buf = self

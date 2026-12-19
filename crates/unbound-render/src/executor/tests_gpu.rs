@@ -3215,3 +3215,454 @@ SubShader {
         "deformed draw must preserve static green vertex colors"
     );
 }
+
+#[test]
+fn detached_mesh_controls_chained_deform_prepacked_skipped_pool_and_builtin_overrides() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir =
+        std::env::temp_dir().join(format!("unbound-detached-ctrl-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_dir.clone());
+    // Shader multiplies vertex color by `_Color` so we verify both static vertex-color
+    // preservation across detached/chained/prepacked uploads AND per-draw Built-in RP
+    // `MaterialPropertyBlock` `_Color` overrides on `srp_cache` hits.
+    std::fs::write(
+        tmp_dir.join("DetachedMeshControls.shader"),
+        r#"
+Shader "Tests/DetachedMeshControls" {
+Properties {
+    _Color ("Color", Color) = (1, 1, 1, 1)
+}
+SubShader {
+    Pass {
+        Cull Off
+        ZWrite Off
+        ZTest Always
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4 _Color;
+        struct a2v { float4 vertex : POSITION; float4 color : COLOR; };
+        struct v2f { float4 pos : SV_POSITION; float4 col : COLOR; };
+        v2f vert(a2v v) {
+            v2f o;
+            o.pos = float4(v.vertex.xy, 0.5, 1.0);
+            o.col = v.color * _Color;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target { return i.col; }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    let rt_h = 9201u64;
+    let mat_h = 9202u64;
+    let mesh_chain = 9203u64;
+    let mesh_prepacked = 9204u64;
+    let mesh_skipped = 9205u64;
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 16,
+            height: 16,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/DetachedMeshControls".into(),
+            properties: vec![(
+                PropName::from("_Color"),
+                owned::PropertyValue::Vector([1.0, 1.0, 1.0, 1.0]),
+            )],
+            ..Default::default()
+        },
+    ));
+
+    let make_rect = |x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]| {
+        use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+        let c = Vector4 {
+            x: color[0],
+            y: color[1],
+            z: color[2],
+            w: color[3],
+        };
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: x0,
+                    y: y0,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x1,
+                    y: y0,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x1,
+                    y: y1,
+                    z: 0.5,
+                },
+                Vector3 {
+                    x: x0,
+                    y: y1,
+                    z: 0.5,
+                },
+            ],
+            normals: vec![],
+            tangents: vec![],
+            uv: Default::default(),
+            colors: vec![c, c, c, c],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        }
+    };
+    let make_prepacked = |mesh: &owned::Mesh| {
+        let sections = resources::VertexSections::of(mesh.positions.len() as u32);
+        let mut vertex_bytes = vec![0u8; sections.total_bytes as usize];
+        resources::write_mesh_soa_into(mesh, sections, &mut vertex_bytes);
+        owned::PrepackedMesh {
+            vertex_bytes,
+            sections,
+            extra_vertices: None,
+            indices: mesh.indices.clone(),
+            index_count: mesh.indices.len() as u32,
+            all_positions_zero: false,
+        }
+    };
+    let rect_pos = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        use crate::protocol::Vector3;
+        vec![
+            Vector3 {
+                x: x0,
+                y: y0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x1,
+                y: y0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x1,
+                y: y1,
+                z: 0.5,
+            },
+            Vector3 {
+                x: x0,
+                y: y1,
+                z: 0.5,
+            },
+        ]
+    };
+    let draw_mesh = |mesh: u64, properties: commands::ArenaRange| {
+        Command::Draw(commands::Draw {
+            mesh,
+            submesh: 0,
+            material: mat_h,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties,
+            flip_winding: false,
+            raw_winding: false,
+            tint: commands::DrawTint::None,
+        })
+    };
+
+    // Initial mesh uploads before Frame 1.
+    renderer.apply(Upload::UploadMesh(
+        mesh_chain,
+        make_rect(-1.0, -1.0, -0.5, 0.0, [1.0, 0.0, 0.0, 1.0]),
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_prepacked,
+        make_rect(-1.0, 0.0, -0.5, 1.0, [1.0, 0.0, 0.0, 1.0]),
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_skipped,
+        make_rect(0.0, 0.0, 0.5, 1.0, [1.0, 0.0, 0.0, 1.0]),
+    ));
+    renderer.flush_deferred();
+
+    // --- Frame 1: Control 1 (chained deforms B0->B1->B2), Control 2 (Draw->Deform->Prepacked),
+    //     Control 3 (Draw->mismatched/empty Deform->UploadMesh) ---
+    let submits_before = renderer.submit_count();
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SrpBatching(false),
+            Command::SetTarget {
+                color: rt_h,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            draw_mesh(mesh_chain, commands::ArenaRange::EMPTY),
+            draw_mesh(mesh_prepacked, commands::ArenaRange::EMPTY),
+            draw_mesh(mesh_skipped, commands::ArenaRange::EMPTY),
+        ]
+        .into(),
+    );
+
+    // Control 1: Chained mid-frame deforms B0 -> B1 -> B2 must preserve static red vertex colors.
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_chain,
+        positions: rect_pos(-0.5, -1.0, 0.0, 0.0),
+        normals: vec![],
+        tangents: vec![],
+    });
+    renderer.execute(vec![draw_mesh(mesh_chain, commands::ArenaRange::EMPTY)].into());
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_chain,
+        positions: rect_pos(0.0, -1.0, 0.5, 0.0),
+        normals: vec![],
+        tangents: vec![],
+    });
+    renderer.execute(vec![draw_mesh(mesh_chain, commands::ArenaRange::EMPTY)].into());
+
+    // Control 2 (P1 #1 regression): Draw(B0 red) -> Deform(B0->B1, queues pre_stage_mesh_copies)
+    // -> UploadMeshPrepacked(blue into B1 fast-path) -> Draw(B1 blue). Stale B0 red must NOT
+    // overwrite B1 blue.
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_prepacked,
+        positions: rect_pos(-0.5, 0.0, 0.0, 1.0),
+        normals: vec![],
+        tangents: vec![],
+    });
+    let blue_mesh = make_rect(-0.5, 0.0, 0.0, 1.0, [0.0, 0.0, 1.0, 1.0]);
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_prepacked,
+        make_prepacked(&blue_mesh),
+    ));
+    assert!(
+        renderer
+            .batch
+            .pre_stage_mesh_copies
+            .iter()
+            .all(|c| c.destination != renderer.resources.meshes[&mesh_prepacked].vertex),
+        "UploadMeshPrepacked fast path must prune queued pre_stage_mesh_copies for its vertex buffer"
+    );
+    renderer.execute(vec![draw_mesh(mesh_prepacked, commands::ArenaRange::EMPTY)].into());
+
+    // Control 3 (P1 #2 regression): Draw(B0 red) -> mismatched & empty UploadMeshDeformed (must
+    // NOT drop pending_mesh_handles) -> UploadMesh(green at right half) -> Draw(green).
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_skipped,
+        positions: vec![],
+        normals: vec![],
+        tangents: vec![],
+    });
+    renderer.apply(Upload::UploadMeshDeformed {
+        handle: mesh_skipped,
+        positions: vec![
+            crate::protocol::Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.5
+            };
+            3
+        ],
+        normals: vec![],
+        tangents: vec![],
+    });
+    assert!(
+        renderer.batch.pending_mesh_handles.contains(&mesh_skipped),
+        "skipped/empty deform must keep mesh handle in pending_mesh_handles"
+    );
+    renderer.apply(Upload::UploadMesh(
+        mesh_skipped,
+        make_rect(0.5, 0.0, 1.0, 1.0, [0.0, 1.0, 0.0, 1.0]),
+    ));
+    renderer.execute(
+        vec![
+            draw_mesh(mesh_skipped, commands::ArenaRange::EMPTY),
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    assert_eq!(
+        renderer.submit_count(),
+        submits_before + 1,
+        "all Frame 1 draws across chained deforms, prepacked upload, and skipped deform must coalesce into 1 submit"
+    );
+
+    // Bottom half in NDC (y = -1..0 -> top-down pixel y = 12): chained deforms B0, B1, B2 all red.
+    assert_eq!(
+        renderer.read_pixels(rt_h, [2, 12, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "chained deform draw 1 (B0) must render red"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [6, 12, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "chained deform draw 2 (B1) must preserve static red vertex colors"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [10, 12, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "chained deform draw 3 (B2) must preserve static red vertex colors via ordered B0->B1->B2 copies"
+    );
+    // Top half in NDC (y = 0..1 -> top-down pixel y = 3): prepacked control (B0 red, B1 blue)
+    // and skipped-deform control (B0 red, detached UploadMesh green).
+    assert_eq!(
+        renderer.read_pixels(rt_h, [2, 3, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "prepacked control draw 1 (B0) must keep original red"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [6, 3, 1, 1], false).unwrap(),
+        vec![0, 0, 255, 255],
+        "prepacked control draw 2 (B1) must render blue and not be clobbered by stale pre_stage_mesh_copies"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [10, 3, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "skipped-deform control draw 1 (B0) must keep original red"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [14, 3, 1, 1], false).unwrap(),
+        vec![0, 255, 0, 255],
+        "skipped-deform control draw 2 must render detached green"
+    );
+
+    // --- Frame 2: Control 4 (cross-frame mesh_buffer_pool reuse + Built-in RP `srp_cache` hit
+    //     with distinct per-draw MaterialPropertyBlock `_Color` overrides) ---
+    let pool_before = renderer.resources.mesh_buffer_pool.len();
+    assert!(
+        pool_before >= 2,
+        "Frame 1 must have recycled detached buffers into mesh_buffer_pool"
+    );
+    renderer.apply(Upload::UploadMesh(
+        mesh_chain,
+        make_rect(-1.0, -1.0, 0.0, 1.0, [1.0, 1.0, 1.0, 1.0]),
+    ));
+    let mut frame2 = CommandBatch::new();
+    frame2.push(Command::BeginFrame {
+        screen_width: 16,
+        screen_height: 16,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    frame2.push(Command::SrpBatching(false));
+    frame2.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    frame2.push(Command::Clear {
+        flags: 1,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    let yellow_props = frame2.push_properties([(
+        PropName::from("_Color"),
+        owned::PropertyValue::Vector([1.0, 1.0, 0.0, 1.0]),
+    )]);
+    frame2.push(draw_mesh(mesh_chain, yellow_props));
+    renderer.execute(frame2);
+
+    // Mid-frame detach on Frame 2 must pull a recycled buffer from `mesh_buffer_pool`.
+    renderer.apply(Upload::UploadMesh(
+        mesh_chain,
+        make_rect(0.0, -1.0, 1.0, 1.0, [1.0, 1.0, 1.0, 1.0]),
+    ));
+    assert!(
+        renderer.resources.mesh_buffer_pool.len() < pool_before,
+        "Frame 2 mid-frame detach must reuse a recycled buffer from mesh_buffer_pool"
+    );
+
+    let mut frame2_b = CommandBatch::new();
+    let cyan_props = frame2_b.push_properties([(
+        PropName::from("_Color"),
+        owned::PropertyValue::Vector([0.0, 1.0, 1.0, 1.0]),
+    )]);
+    frame2_b.push(draw_mesh(mesh_chain, cyan_props));
+    frame2_b.push(Command::EndFrame);
+    renderer.execute(frame2_b);
+
+    assert_eq!(
+        renderer.read_pixels(rt_h, [3, 8, 1, 1], false).unwrap(),
+        vec![255, 255, 0, 255],
+        "Built-in RP srp_cache hit with yellow MaterialPropertyBlock override must render yellow"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [12, 8, 1, 1], false).unwrap(),
+        vec![0, 255, 255, 255],
+        "Built-in RP srp_cache hit with cyan MaterialPropertyBlock override + pooled mesh must render cyan"
+    );
+}
