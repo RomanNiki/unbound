@@ -1424,12 +1424,26 @@ namespace UnityEngine.Tests
                 activeOnly.SetKeys(holder.gradient.colorKeys, holder.gradient.alphaKeys);
                 Assert.True(holder.gradient.Equals(activeOnly));
 
-                // Clone / ParticleCopies preserve tail slots too.
+                // Clone / ParticleCopies / Object.Instantiate preserve tail slots and colorSpace too.
                 var cloned = ParticleCopies.Gradient(holder.gradient);
                 Assert.Equal(holder.gradient.RawKeyAt(2), cloned.RawKeyAt(2));
                 Assert.Equal(49151, cloned.RawColorTimeAt(2));
                 Assert.Equal(55898, cloned.RawColorTimeAt(3));
                 Assert.Equal(65535, cloned.RawAlphaTimeAt(2));
+
+                holder.gradient.colorSpace = ColorSpace.Linear;
+                var instantiated = Object.Instantiate(holder);
+                try
+                {
+                    Assert.Equal(ColorSpace.Linear, instantiated.gradient.colorSpace);
+                    Assert.Equal(holder.gradient.RawKeyAt(2), instantiated.gradient.RawKeyAt(2));
+                    Assert.Equal(holder.gradient.RawKeyAt(3), instantiated.gradient.RawKeyAt(3));
+                    Assert.Equal(49151, instantiated.gradient.RawColorTimeAt(2));
+                    Assert.Equal(55898, instantiated.gradient.RawColorTimeAt(3));
+                    Assert.Equal(65535, instantiated.gradient.RawAlphaTimeAt(2));
+                }
+                finally { Object.DestroyImmediate(instantiated); }
+                holder.gradient.colorSpace = ColorSpace.Uninitialized;
 
                 // JSON round-trip preserves tail slots verbatim.
                 string json = JsonUtility.ToJson(holder);

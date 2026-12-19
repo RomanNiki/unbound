@@ -653,15 +653,6 @@ pub struct Imported {
     pub unsupported: Vec<String>,
 }
 
-/// Whether a direct child folder of `Assets/` forces its descendants to `DefaultImporter`.
-fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        name.eq_ignore_ascii_case("StreamingAssets")
-            || name.eq_ignore_ascii_case("WebGLTemplates")
-            || name.eq_ignore_ascii_case("WebPlayerTemplates")
-    })
-}
-
 /// A file or folder discovered without a sibling `.meta` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingMeta {
@@ -719,7 +710,9 @@ fn collect_missing_metas_in_dir(
 
         if is_dir && !is_folder_plugin(&path) {
             let child_special = special_default
-                || (in_assets_root && depth == 0 && is_special_default_root_name(&name));
+                || (in_assets_root
+                    && depth == 0
+                    && unbound_project::assetdb::is_special_default_root_name(&name));
             subdirs.push((path.clone(), child_special));
         }
         candidates.push((name, path, is_dir));

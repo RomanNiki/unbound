@@ -86,7 +86,7 @@ pub struct AssetDb {
 
 /// Files whose mtime is within this window of the database snapshot are always re-read during
 /// [`changes`] so same-tick, same-length edits can never be missed.
-const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
+pub const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
 /// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
@@ -996,7 +996,8 @@ fn is_meta_filename(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
 }
 
-fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
+/// Whether a direct child folder of `Assets/` forces its descendants to `DefaultImporter`.
+pub fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         name.eq_ignore_ascii_case("StreamingAssets")
             || name.eq_ignore_ascii_case("WebGLTemplates")
@@ -1132,7 +1133,10 @@ pub fn scan_subtree_entries(
     let dir_virtual = if depth == 0 {
         virtual_path.to_string()
     } else {
-        format!("{virtual_path}/{}/", crate::unity_path(rel))
+        // Append a placeholder child segment so a newly created `Assets/StreamingAssets` (or
+        // `WebGLTemplates` / `WebPlayerTemplates`) itself evaluates to `special_default = true`
+        // for all children scanned beneath it.
+        format!("{virtual_path}/{}/_", crate::unity_path(rel))
     };
     let special_default = is_special_default_imported_folder(&dir_virtual);
     let batch = scan_dir_for_delta(

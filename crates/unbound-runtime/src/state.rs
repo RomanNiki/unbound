@@ -216,9 +216,6 @@ struct CachedShaderDigest {
     digest: [u8; 32],
 }
 
-/// Racy filesystem-tick window matching `unbound_project::assetdb::RACY_MTIME_MARGIN_NS`.
-const SHADER_RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
-
 /// The key prefix of a texture a script generated: `generated:` and a GUID's 32 hex digits.
 pub const GENERATED_KEY_PREFIX: &str = "generated:";
 
@@ -7817,7 +7814,7 @@ impl RuntimeState {
                 && entry.len == len
                 && entry.ino == ino
                 && entry.verified_at_ns.saturating_sub(entry.mtime_ns)
-                    >= SHADER_RACY_MTIME_MARGIN_NS
+                    >= unbound_project::assetdb::RACY_MTIME_MARGIN_NS
             {
                 continue;
             }

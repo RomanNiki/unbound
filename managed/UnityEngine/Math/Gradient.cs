@@ -129,14 +129,16 @@ namespace UnityEngine
         internal Gradient Clone()
         {
             var copy = new Gradient();
-            Array.Copy(m_Slots, copy.m_Slots, kMaxKeys);
-            Array.Copy(m_ColorTimes, copy.m_ColorTimes, kMaxKeys);
-            Array.Copy(m_AlphaTimes, copy.m_AlphaTimes, kMaxKeys);
-            copy.m_ColorKeyCount = m_ColorKeyCount;
-            copy.m_AlphaKeyCount = m_AlphaKeyCount;
-            copy.m_Mode = m_Mode;
-            copy.m_ColorSpace = m_ColorSpace;
+            copy.CopyFrom(this);
             return copy;
+        }
+
+        internal void CopyFrom(Gradient other)
+        {
+            if (other == null) throw new ArgumentNullException(nameof(other));
+            if (ReferenceEquals(this, other)) return;
+            CopyKeysAndModeFrom(other);
+            m_ColorSpace = other.m_ColorSpace;
         }
 
         internal void CopyKeysAndModeFrom(Gradient other)

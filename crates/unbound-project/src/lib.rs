@@ -923,7 +923,7 @@ impl Project {
     }
 
     /// Scans `Assets/` and every resolved package in a single parallel walk, reusing the
-    /// stamp-validated `.meta` header cache in `<unbound_dir>/asset-meta-cache-v1.bin` to build
+    /// stamp-validated `.meta` header cache in `<unbound_dir>/asset-meta-cache-v3.bin` to build
     /// the [`AssetDb`], managed plugins, authored GUID collision map, and pre-walked script-graph
     /// entries (`.asmdef`, `.asmref`, `.cs`).
     pub fn scan_project(&self, is_folder_plugin: fn(&Path) -> bool) -> ProjectScan {

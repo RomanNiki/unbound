@@ -79,9 +79,7 @@ namespace UnityEngine.VFX
         internal void Internal_GetGradientFromScript(int nameID, Gradient gradient)
         {
             if (Values.GetObject(Expression(nameID)) is not Gradient source) return;
-            gradient.mode = source.mode;
-            gradient.colorSpace = source.colorSpace;
-            gradient.SetKeys(source.colorKeys, source.alphaKeys);
+            gradient.CopyFrom(source);
         }
 
         public bool GetBool(string name) => GetBool(Shader.PropertyToID(name));

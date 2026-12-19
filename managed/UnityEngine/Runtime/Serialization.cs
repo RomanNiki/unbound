@@ -1851,13 +1851,8 @@ namespace Unbound.Runtime
                 ? new AnimationCurve()
                 : new AnimationCurve(value.keys) { preWrapMode = value.preWrapMode, postWrapMode = value.postWrapMode };
 
-        static Gradient CopyGradient(Gradient value)
-        {
-            if (value == null) return new Gradient();
-            var copy = new Gradient { mode = value.mode };
-            copy.SetKeys(value.colorKeys, value.alphaKeys);
-            return copy;
-        }
+        static Gradient CopyGradient(Gradient value) =>
+            value == null ? new Gradient() : value.Clone();
 
         static RectOffset CopyRectOffset(RectOffset value) =>
             value == null ? new RectOffset() : new RectOffset(value.left, value.right, value.top, value.bottom);
