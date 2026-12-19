@@ -191,6 +191,10 @@ const PRECOMPILE_CACHE_VERSION: u32 = 19;
 
 /// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
 /// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
+///
+/// `"ios"` is intentionally left unmapped until `build_ios_assets.rs` encodes iOS baked lightmaps
+/// via `encode_lighting`; until then iOS packed lightmaps stay linear `Rgba16F` and must pair with
+/// `UNITY_LIGHTMAP_FULL_HDR`.
 fn shader_define_group(target_name: &str) -> &str {
     if target_name.eq_ignore_ascii_case("android") {
         "Android"
@@ -2894,6 +2898,13 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         let panoramic = build_candidate_keyword_sets("Skybox/Panoramic", None, &[], true);
         assert!(panoramic.contains(&vec!["_MAPPING_LATITUDE_LONGITUDE_LAYOUT".to_string()]));
         assert!(panoramic.contains(&vec!["_MAPPING_6_FRAMES_LAYOUT".to_string()]));
+
+        let core_blit = build_candidate_keyword_sets("Hidden/Universal/CoreBlit", None, &[], true);
+        assert!(core_blit.contains(&vec!["BLIT_DECODE_HDR".to_string()]));
+        assert!(core_blit.contains(&vec![
+            "BLIT_DECODE_HDR".to_string(),
+            "_LINEAR_TO_SRGB_CONVERSION".to_string(),
+        ]));
     }
 
     #[test]

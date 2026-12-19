@@ -3845,7 +3845,7 @@ fn compress_android_textures(
                         settings.mipmaps = false;
                     }
                     settings.normal_maps_xyz = true;
-                    settings.hdr_encoding = resolve_android_hdr_encoding(&settings, lighting);
+                    settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
                     if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
                         settings.max_size = 16384;
                         settings.npot_scale = unbound_assets::texture::NpotScale::None;
@@ -4360,23 +4360,6 @@ fn bake_scripted_importer_assets(
 
 /// Reads compact `TextureImporter` settings and sprite slices from `<asset>.meta` so Android can
 /// import textures and sprites without unpacking `.meta` files on device.
-/// Resolves the build target's HDR radiance encoding for an Android texture import, matching
-/// `TextureImporter::settings` (`crates/unbound-assets/src/texture.rs`) and the shader defines
-/// passed to precompilation (`project.settings.shader_defines("Android", ...)`).
-fn resolve_android_hdr_encoding(
-    settings: &unbound_assets::texture::TextureSettings,
-    lighting: unbound_compat::LightingEncodings,
-) -> unbound_compat::HdrEncoding {
-    use unbound_assets::texture::{TextureShape, TextureType};
-    match settings.texture_type {
-        _ if settings.explicit_format.is_some() => unbound_compat::HdrEncoding::Native,
-        TextureType::Lightmap => lighting.lightmap,
-        TextureType::NormalMap => unbound_compat::HdrEncoding::Native,
-        _ if settings.shape == TextureShape::Cube => lighting.cubemap,
-        _ => unbound_compat::HdrEncoding::Native,
-    }
-}
-
 fn parse_packed_texture_meta(
     asset_path: &Path,
     lighting: unbound_compat::LightingEncodings,
@@ -4417,7 +4400,7 @@ fn parse_packed_texture_meta(
         }
     }
     let is_cubemap = settings.shape == unbound_assets::texture::TextureShape::Cube;
-    let hdr_encoding = resolve_android_hdr_encoding(&settings, lighting);
+    let hdr_encoding = settings.resolve_hdr_encoding(lighting);
     let is_hdr_source = asset_path
         .extension()
         .and_then(|e| e.to_str())
@@ -6454,6 +6437,59 @@ mod tests {
             unbound_bundle::utex::UtexFormat::Rgba16F
         );
         assert!(!decoded_hdr.srgb);
+
+        // 3) Control: Normal quality (m_EncodingQuality: 1) selects RGBM -> UtexFormat::Rgba8,
+        //    usage_mode == LIGHTMAP_RGBM, srgb == true.
+        fs::write(
+            settings_dir.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Test\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - serializedVersion: 2\n    m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        let project_rgbm = Project::open(&dir).unwrap();
+        let lighting_rgbm = project_rgbm.settings.lighting_encodings("Android");
+        assert_eq!(lighting_rgbm.lightmap, unbound_compat::HdrEncoding::Rgbm);
+        let meta_rgbm = parse_packed_texture_meta(&lm_path, lighting_rgbm).unwrap();
+        assert_eq!(
+            meta_rgbm.usage_mode,
+            unbound_assets::texture::usage_mode::LIGHTMAP_RGBM
+        );
+        assert!(meta_rgbm.srgb);
+
+        let stage_rgbm = dir.join("stage_rgbm");
+        let dst_rgbm = stage_rgbm.join("assets/Assets/Lightmap-0_comp_light.exr");
+        fs::create_dir_all(dst_rgbm.parent().unwrap()).unwrap();
+        fs::copy(&lm_path, &dst_rgbm).unwrap();
+        let mut packed_rgbm = vec!["assets/Assets/Lightmap-0_comp_light.exr".to_string()];
+        let mut index_rgbm = vec![PackedAssetEntry {
+            guid: "00000000000000000000000000000021".to_string(),
+            unity_path: "Assets/Lightmap-0_comp_light.exr".to_string(),
+            pack_path: "assets/Assets/Lightmap-0_comp_light.exr".to_string(),
+            kind: "texture".to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: Some(meta_rgbm),
+        }];
+        compress_android_textures(
+            &project_rgbm,
+            &stage_rgbm,
+            &mut packed_rgbm,
+            &mut index_rgbm,
+            AndroidTextureCompression::None,
+        )
+        .unwrap();
+        let decoded_rgbm = unbound_bundle::utex::decode(
+            &fs::read(stage_rgbm.join("assets/Assets/Lightmap-0_comp_light.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_rgbm.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert!(decoded_rgbm.srgb);
+        // RGBM encodes non-zero multiplier in alpha (< 255 for linear max 1.0).
+        let rgbm_px = &decoded_rgbm.blocks()[0..4];
+        assert!(
+            rgbm_px[0] > 0 && rgbm_px[3] > 0 && rgbm_px[3] < 255,
+            "expected RGBM encoded texel, got {rgbm_px:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

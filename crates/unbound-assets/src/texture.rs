@@ -392,6 +392,22 @@ impl Default for TextureSettings {
 }
 
 impl TextureSettings {
+    /// Resolves the target's HDR radiance encoding for this texture: lightmaps follow
+    /// `lighting.lightmap`, non-normal cubemaps follow `lighting.cubemap`, and explicit formats
+    /// or other texture types remain `HdrEncoding::Native`.
+    pub fn resolve_hdr_encoding(
+        &self,
+        lighting: unbound_compat::LightingEncodings,
+    ) -> unbound_compat::HdrEncoding {
+        match self.texture_type {
+            _ if self.explicit_format.is_some() => unbound_compat::HdrEncoding::Native,
+            TextureType::Lightmap => lighting.lightmap,
+            TextureType::NormalMap => unbound_compat::HdrEncoding::Native,
+            _ if self.shape == TextureShape::Cube => lighting.cubemap,
+            _ => unbound_compat::HdrEncoding::Native,
+        }
+    }
+
     /// Reads the settings of a `.meta` (any layout from Unity 5.x on), with Unity's defaults for
     /// missing fields. `build_target` selects the platform override (`Standalone`, `Android`,
     /// `iPhone`, ...) applied when that platform is `overridden`.
@@ -2205,13 +2221,7 @@ impl TextureImporter {
         // A lightmap follows the target's lightmap encoding, any other HDR cubemap but a normal
         // map its HDR cubemap encoding (applied to float sources alone, import_texture). An
         // explicit format keeps half floats (unmeasured).
-        settings.hdr_encoding = match settings.texture_type {
-            _ if settings.explicit_format.is_some() => unbound_compat::HdrEncoding::Native,
-            TextureType::Lightmap => self.lighting.lightmap,
-            TextureType::NormalMap => unbound_compat::HdrEncoding::Native,
-            _ if settings.shape == TextureShape::Cube => self.lighting.cubemap,
-            _ => unbound_compat::HdrEncoding::Native,
-        };
+        settings.hdr_encoding = settings.resolve_hdr_encoding(self.lighting);
         settings
     }
 

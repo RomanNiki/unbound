@@ -1364,6 +1364,8 @@ impl AndroidDisplayManifestConfig {
     /// Legacy Wide Screen aspect ratio cap (`androidSupportedAspectRatio == 0`).
     pub const LEGACY_MAX_ASPECT_RATIO: f32 = 1.86;
 
+    /// Derives manifest display/aspect-ratio settings from `Settings` loaded via `Settings::read`
+    /// (which populates Unity 6000.0 defaults; `Settings::default()` is zero-initialized).
     pub fn from_settings(settings: &unbound_project::Settings) -> Self {
         let (max_aspect_ratio, min_aspect_ratio) = match settings.android_supported_aspect_ratio {
             0 => (Some(Self::LEGACY_MAX_ASPECT_RATIO), None),
@@ -1775,33 +1777,36 @@ fn ensure_lib_name_meta(
     // launcher activity does not override them.
     if let Some(tag_end) = out.find('>') {
         let header = out[..tag_end].to_string();
+        let is_activity_alias = header.trim_start().starts_with("<activity-alias");
         let mut extra_attrs = String::new();
-        if !header.contains("android:exported=") {
+        if extract_xml_attr(&header, "android:exported").is_none() {
             extra_attrs.push_str(" android:exported=\"true\"");
         }
-        if !header.contains("android:resizeableActivity=") {
-            extra_attrs.push_str(if display.resizeable_activity {
-                " android:resizeableActivity=\"true\""
-            } else {
-                " android:resizeableActivity=\"false\""
-            });
-        }
-        if let Some(max_ratio) = display.max_aspect_ratio
-            && !header.contains("android:maxAspectRatio=")
-        {
-            extra_attrs.push_str(&format!(
-                " android:maxAspectRatio=\"{}\"",
-                format_aspect_ratio(max_ratio)
-            ));
-        }
-        if target_sdk >= 29
-            && let Some(min_ratio) = display.min_aspect_ratio
-            && !header.contains("android:minAspectRatio=")
-        {
-            extra_attrs.push_str(&format!(
-                " android:minAspectRatio=\"{}\"",
-                format_aspect_ratio(min_ratio)
-            ));
+        if !is_activity_alias {
+            if extract_xml_attr(&header, "android:resizeableActivity").is_none() {
+                extra_attrs.push_str(if display.resizeable_activity {
+                    " android:resizeableActivity=\"true\""
+                } else {
+                    " android:resizeableActivity=\"false\""
+                });
+            }
+            if let Some(max_ratio) = display.max_aspect_ratio
+                && extract_xml_attr(&header, "android:maxAspectRatio").is_none()
+            {
+                extra_attrs.push_str(&format!(
+                    " android:maxAspectRatio=\"{}\"",
+                    format_aspect_ratio(max_ratio)
+                ));
+            }
+            if target_sdk >= 29
+                && let Some(min_ratio) = display.min_aspect_ratio
+                && extract_xml_attr(&header, "android:minAspectRatio").is_none()
+            {
+                extra_attrs.push_str(&format!(
+                    " android:minAspectRatio=\"{}\"",
+                    format_aspect_ratio(min_ratio)
+                ));
+            }
         }
         if !screen_orientation.is_empty() {
             let attr_match = header
@@ -5852,6 +5857,113 @@ android {
                 r#"<meta-data android:name="unity.render-outside-safearea" android:value="false" />"#
             ),
             "{merged_override}"
+        );
+
+        // 5) Control: target_sdk < 29 omits android:minAspectRatio while keeping maxAspectRatio.
+        let merged_api28 = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 28,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_custom,
+                has_app_icon: false,
+                for_gradle_agp8: false,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_api28.contains(r#"android:maxAspectRatio="2.1""#),
+            "{merged_api28}"
+        );
+        assert!(
+            !merged_api28.contains("android:minAspectRatio="),
+            "{merged_api28}"
+        );
+
+        // 6) Control: XML whitespace around '=' does not produce duplicate attributes, and
+        //    <activity-alias> launchers do not receive <activity>-only display attributes.
+        let spaced_override = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity android:name="com.example.SpacedActivity" android:resizeableActivity = "true" android:maxAspectRatio = "2.2">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"#;
+        let merged_spaced = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_custom,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[spaced_override.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            merged_spaced.matches("android:resizeableActivity").count(),
+            1,
+            "{merged_spaced}"
+        );
+        assert_eq!(
+            merged_spaced.matches("android:maxAspectRatio").count(),
+            1,
+            "{merged_spaced}"
+        );
+
+        let alias_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity-alias android:name="com.example.LauncherAlias" android:targetActivity="com.example.Main">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+  </application>
+</manifest>"#;
+        let merged_alias = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_custom,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[alias_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            !merged_alias.contains("android:resizeableActivity"),
+            "{merged_alias}"
+        );
+        assert!(
+            !merged_alias.contains("android:maxAspectRatio"),
+            "{merged_alias}"
+        );
+        assert!(
+            !merged_alias.contains("android:minAspectRatio"),
+            "{merged_alias}"
         );
     }
 }
