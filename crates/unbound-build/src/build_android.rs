@@ -1128,7 +1128,7 @@ pub(crate) fn build_android_with_runtime(
     let shader_summary = crate::shader_precompile::precompile_project_shaders(
         &project,
         &crate::shader_precompile::PrecompileTarget {
-            target_name: "android",
+            target_name: "Android",
             device: unbound_graphics::GraphicsDevice::Vulkan,
             extra_shader_files: Vec::new(),
         },
@@ -3025,6 +3025,7 @@ fn pack_reachable_scenes_and_assets(
     let mut asset_index = Vec::new();
     let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
 
+    let android_lighting = project.settings.lighting_encodings("Android");
     for asset_path in &discovered.all_reachable_files {
         if scene_file_set.contains(asset_path) || !asset_path.is_file() {
             continue;
@@ -3054,7 +3055,7 @@ fn pack_reachable_scenes_and_assets(
                 kind = "text";
             }
             let texture = if kind == "texture" {
-                parse_packed_texture_meta(asset_path)
+                parse_packed_texture_meta(asset_path, android_lighting)
             } else {
                 None
             };
@@ -3662,7 +3663,15 @@ fn compress_android_textures(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 13;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 14;
+    let lighting = project.settings.lighting_encodings("Android");
+    let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
+        match enc {
+            unbound_compat::HdrEncoding::Native => 0,
+            unbound_compat::HdrEncoding::DoubleLdr => 1,
+            unbound_compat::HdrEncoding::Rgbm => 2,
+        }
+    };
 
     fn has_psd_magic(path: &Path) -> bool {
         let Ok(mut f) = fs::File::open(path) else {
@@ -3672,7 +3681,7 @@ fn compress_android_textures(
         std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"8BPS"
     }
 
-    fn meta_requires_layered_import(source_path: &Path) -> bool {
+    fn meta_requires_host_import(source_path: &Path) -> bool {
         let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
         let Ok(text) = fs::read_to_string(&meta_path) else {
             return false;
@@ -3680,13 +3689,17 @@ fn compress_android_textures(
         let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
             return false;
         };
-        let shape = val
-            .get("TextureImporter")
-            .and_then(|imp| imp.get("textureShape"))
+        let Some(imp) = val.get("TextureImporter") else {
+            return false;
+        };
+        let shape = imp
+            .get("textureShape")
             .and_then(|v| v.as_i64())
             .unwrap_or(1);
-        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D
-        matches!(shape, 2 | 4 | 8)
+        let tex_type = imp.get("textureType").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D; textureType 6 = Lightmap (requires host
+        // radiance encoding into DoubleLDR / RGBM / Rgba16F matching the build target's shaders).
+        matches!(shape, 2 | 4 | 8) || tex_type == 6
     }
 
     fn read_meta_sampler(meta_bytes: &[u8]) -> (u32, u32, u32, u32) {
@@ -3743,10 +3756,10 @@ fn compress_android_textures(
             continue;
         }
         let (uncompressed, dilate, max_size) = texture_meta_compression_flags(&source_path);
-        let is_layered = entry.texture.as_ref().is_some_and(|t| t.is_cubemap)
-            || meta_requires_layered_import(&source_path);
+        let is_layered_or_lightmap = entry.texture.as_ref().is_some_and(|t| t.is_cubemap)
+            || meta_requires_host_import(&source_path);
         let requires_host_decode =
-            requires_host_decode || is_layered || has_psd_magic(&source_path);
+            requires_host_decode || is_layered_or_lightmap || has_psd_magic(&source_path);
         if !requires_host_decode && (mode == AndroidTextureCompression::None || uncompressed) {
             continue;
         }
@@ -3789,6 +3802,8 @@ fn compress_android_textures(
                 u8::from(job.dilate),
                 u8::from(job.uncompressed),
                 u8::from(use_importer),
+                hdr_encoding_tag(lighting.lightmap),
+                hdr_encoding_tag(lighting.cubemap),
             ]);
             hasher.update(&job.max_size.unwrap_or(0).to_le_bytes());
             hasher.update(&source_bytes);
@@ -3824,11 +3839,12 @@ fn compress_android_textures(
                         settings.mipmaps = false;
                     }
                     settings.normal_maps_xyz = true;
+                    settings.hdr_encoding = resolve_android_hdr_encoding(&settings, lighting);
                     if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
                         settings.max_size = 16384;
                         settings.npot_scale = unbound_assets::texture::NpotScale::None;
                     }
-                    let imported = match unbound_assets::texture::import_texture(
+                    let mut imported = match unbound_assets::texture::import_texture(
                         &job.source_path,
                         &source_bytes,
                         &meta_val,
@@ -3843,6 +3859,7 @@ fn compress_android_textures(
                             return None;
                         }
                     };
+                    unbound_assets::texture::encode_lighting(&mut imported);
                     let top = imported.mips.first()?;
                     let tw = top.width.max(1);
                     let th = top.height.max(1);
@@ -3962,7 +3979,7 @@ fn compress_android_textures(
                         total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
                         match unbound_bundle::utex::encode_layered(
                             fmt,
-                            job.srgb,
+                            imported.srgb,
                             dim,
                             tw,
                             th,
@@ -4337,7 +4354,27 @@ fn bake_scripted_importer_assets(
 
 /// Reads compact `TextureImporter` settings and sprite slices from `<asset>.meta` so Android can
 /// import textures and sprites without unpacking `.meta` files on device.
-fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
+/// Resolves the build target's HDR radiance encoding for an Android texture import, matching
+/// `TextureImporter::settings` (`crates/unbound-assets/src/texture.rs`) and the shader defines
+/// passed to precompilation (`project.settings.shader_defines("Android", ...)`).
+fn resolve_android_hdr_encoding(
+    settings: &unbound_assets::texture::TextureSettings,
+    lighting: unbound_compat::LightingEncodings,
+) -> unbound_compat::HdrEncoding {
+    use unbound_assets::texture::{TextureShape, TextureType};
+    match settings.texture_type {
+        _ if settings.explicit_format.is_some() => unbound_compat::HdrEncoding::Native,
+        TextureType::Lightmap => lighting.lightmap,
+        TextureType::NormalMap => unbound_compat::HdrEncoding::Native,
+        _ if settings.shape == TextureShape::Cube => lighting.cubemap,
+        _ => unbound_compat::HdrEncoding::Native,
+    }
+}
+
+fn parse_packed_texture_meta(
+    asset_path: &Path,
+    lighting: unbound_compat::LightingEncodings,
+) -> Option<PackedTextureMeta> {
     let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
     let meta_text = fs::read_to_string(&meta_path).ok()?;
     let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
@@ -4373,14 +4410,30 @@ fn parse_packed_texture_meta(asset_path: &Path) -> Option<PackedTextureMeta> {
             }
         }
     }
-    let is_cubemap = meta
-        .get("TextureImporter")
-        .and_then(|imp| imp.get("textureShape"))
-        .and_then(|v| v.as_i64())
-        == Some(2);
+    let is_cubemap = settings.shape == unbound_assets::texture::TextureShape::Cube;
+    let hdr_encoding = resolve_android_hdr_encoding(&settings, lighting);
+    let is_hdr_source = asset_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr") || e.eq_ignore_ascii_case("hdr"));
     let usage_mode = match settings.texture_type {
-        unbound_assets::texture::TextureType::NormalMap => 4, // XYZ normal map (UNITY_NO_DXT5nm)
-        unbound_assets::texture::TextureType::Lightmap => 1,
+        unbound_assets::texture::TextureType::NormalMap => {
+            unbound_assets::texture::usage_mode::NORMALMAP_PLAIN
+        }
+        unbound_assets::texture::TextureType::Lightmap => match hdr_encoding {
+            unbound_compat::HdrEncoding::DoubleLdr => {
+                unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
+            }
+            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::LIGHTMAP_RGBM,
+            unbound_compat::HdrEncoding::Native => 0,
+        },
+        _ if is_cubemap && is_hdr_source => match hdr_encoding {
+            unbound_compat::HdrEncoding::DoubleLdr => {
+                unbound_assets::texture::usage_mode::DOUBLE_LDR
+            }
+            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::RGBM,
+            unbound_compat::HdrEncoding::Native => 0,
+        },
         _ => 0,
     };
     Some(PackedTextureMeta {
@@ -6260,5 +6313,142 @@ mod tests {
             packed_asset_kind(Path::new("Assets/Lighting/Default.giparams")),
             "yaml"
         );
+    }
+
+    #[test]
+    fn compress_android_textures_encodes_exr_lightmaps_matching_target_lighting_encoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_lightmap_enc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings_dir = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings_dir).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(
+            settings_dir.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        // Linear radiance (1.0, 0.25, 0.0, 1.0) in a 16x16 Lightmap EXR (textureType: 6).
+        let exr_pixels: Vec<f32> = [1.0f32, 0.25, 0.0, 1.0].repeat(16 * 16);
+        let exr_bytes =
+            unbound_assets::image_io::encode_rgba_f32(16, 16, &exr_pixels, false).unwrap();
+        let lm_path = assets.join("Lightmap-0_comp_light.exr");
+        fs::write(&lm_path, &exr_bytes).unwrap();
+        fs::write(
+            format!("{}.meta", lm_path.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000021\nTextureImporter:\n  serializedVersion: 12\n  textureType: 6\n  mipmaps:\n    sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        // 1) Default Unity 6000.0 Android lightmap encoding quality is Low -> DoubleLDR
+        //    (matching UNITY_LIGHTMAP_DLDR_ENCODING shader define).
+        fs::write(
+            settings_dir.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Test\n",
+        )
+        .unwrap();
+        let project_dldr = Project::open(&dir).unwrap();
+        let lighting_dldr = project_dldr.settings.lighting_encodings("Android");
+        assert_eq!(
+            lighting_dldr.lightmap,
+            unbound_compat::HdrEncoding::DoubleLdr
+        );
+        let meta_dldr = parse_packed_texture_meta(&lm_path, lighting_dldr).unwrap();
+        assert_eq!(
+            meta_dldr.usage_mode,
+            unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
+        );
+        assert!(meta_dldr.srgb);
+
+        let stage_dldr = dir.join("stage_dldr");
+        let dst_dldr = stage_dldr.join("assets/Assets/Lightmap-0_comp_light.exr");
+        fs::create_dir_all(dst_dldr.parent().unwrap()).unwrap();
+        fs::copy(&lm_path, &dst_dldr).unwrap();
+        let mut packed_dldr = vec!["assets/Assets/Lightmap-0_comp_light.exr".to_string()];
+        let mut index_dldr = vec![PackedAssetEntry {
+            guid: "00000000000000000000000000000021".to_string(),
+            unity_path: "Assets/Lightmap-0_comp_light.exr".to_string(),
+            pack_path: "assets/Assets/Lightmap-0_comp_light.exr".to_string(),
+            kind: "texture".to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: Some(meta_dldr),
+        }];
+        compress_android_textures(
+            &project_dldr,
+            &stage_dldr,
+            &mut packed_dldr,
+            &mut index_dldr,
+            AndroidTextureCompression::None,
+        )
+        .unwrap();
+        let decoded_dldr = unbound_bundle::utex::decode(
+            &fs::read(stage_dldr.join("assets/Assets/Lightmap-0_comp_light.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_dldr.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert!(decoded_dldr.srgb);
+        // DoubleLDR encodes linear 1.0 -> sRGB 1.0 -> *0.5 -> ~128, 0.25 -> sRGB ~0.535 -> *0.5 -> ~68.
+        let px = &decoded_dldr.blocks()[0..4];
+        assert!(
+            (120..=135).contains(&px[0]) && (60..=76).contains(&px[1]) && px[2] <= 2,
+            "expected DoubleLDR encoded texel, got {px:?}"
+        );
+
+        // 2) Control: High quality (m_EncodingQuality: 2) selects Native HDR -> UtexFormat::Rgba16F,
+        //    usage_mode == 0, srgb == false, and invalidates the previous DoubleLDR cache entry.
+        fs::write(
+            settings_dir.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Test\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - serializedVersion: 2\n    m_BuildTarget: Android\n    m_EncodingQuality: 2\n",
+        )
+        .unwrap();
+        let project_hdr = Project::open(&dir).unwrap();
+        let lighting_hdr = project_hdr.settings.lighting_encodings("Android");
+        assert_eq!(lighting_hdr.lightmap, unbound_compat::HdrEncoding::Native);
+        let meta_hdr = parse_packed_texture_meta(&lm_path, lighting_hdr).unwrap();
+        assert_eq!(meta_hdr.usage_mode, 0);
+
+        let stage_hdr = dir.join("stage_hdr");
+        let dst_hdr = stage_hdr.join("assets/Assets/Lightmap-0_comp_light.exr");
+        fs::create_dir_all(dst_hdr.parent().unwrap()).unwrap();
+        fs::copy(&lm_path, &dst_hdr).unwrap();
+        let mut packed_hdr = vec!["assets/Assets/Lightmap-0_comp_light.exr".to_string()];
+        let mut index_hdr = vec![PackedAssetEntry {
+            guid: "00000000000000000000000000000021".to_string(),
+            unity_path: "Assets/Lightmap-0_comp_light.exr".to_string(),
+            pack_path: "assets/Assets/Lightmap-0_comp_light.exr".to_string(),
+            kind: "texture".to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: Some(meta_hdr),
+        }];
+        compress_android_textures(
+            &project_hdr,
+            &stage_hdr,
+            &mut packed_hdr,
+            &mut index_hdr,
+            AndroidTextureCompression::Etc2,
+        )
+        .unwrap();
+        let decoded_hdr = unbound_bundle::utex::decode(
+            &fs::read(stage_hdr.join("assets/Assets/Lightmap-0_comp_light.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_hdr.format,
+            unbound_bundle::utex::UtexFormat::Rgba16F
+        );
+        assert!(!decoded_hdr.srgb);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

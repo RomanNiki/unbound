@@ -2673,7 +2673,7 @@ pub fn compress_bc7(texture: &ImportedTexture) -> Option<Vec<serde_bytes::ByteBu
 /// that tells shaders how to decode them (an 8-bit lightmap was read as floats, import_texture).
 /// Matches the Unity 6000.0.71f1 Editor, tests/projects/lightmapencoding. The target's
 /// compression then applies to the bytes.
-fn encode_lighting(texture: &mut ImportedTexture) {
+pub fn encode_lighting(texture: &mut ImportedTexture) {
     use unbound_compat::HdrEncoding;
     let encoding = texture.settings.hdr_encoding;
     if encoding == HdrEncoding::Native || texture.format != TextureFormat::Rgba32F {

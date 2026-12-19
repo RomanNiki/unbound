@@ -187,7 +187,19 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 18;
+const PRECOMPILE_CACHE_VERSION: u32 = 19;
+
+/// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
+/// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
+fn shader_define_group(target_name: &str) -> &str {
+    if target_name.eq_ignore_ascii_case("android") {
+        "Android"
+    } else if target_name.eq_ignore_ascii_case("webgl") {
+        "WebGL"
+    } else {
+        target_name
+    }
+}
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -324,9 +336,8 @@ pub fn precompile_project_shaders(
     ]);
     cache_hasher.update(active_pipeline.as_bytes());
     cache_hasher.update(project.version.to_string().as_bytes());
-    let platform_defines = project
-        .settings
-        .shader_defines(target.target_name, target.device);
+    let define_group = shader_define_group(target.target_name);
+    let platform_defines = project.settings.shader_defines(define_group, target.device);
     for def in &platform_defines {
         cache_hasher.update(def.as_bytes());
         cache_hasher.update(b"\0");
@@ -500,7 +511,7 @@ fn build_mobile_shader_settings(
         cache_dir: Some(unbound_project::cache_root().join("shaders")),
         platform_defines: project
             .settings
-            .shader_defines(target.target_name, target.device)
+            .shader_defines(shader_define_group(target.target_name), target.device)
             .into_iter()
             .map(String::from)
             .collect(),
@@ -708,8 +719,29 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["DIRECTIONAL"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "FOG_LINEAR"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "FOG_EXP2"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "FOG_EXP2",
+        ]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "SHADOWS_SCREEN", "FOG_LINEAR"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
         dynamic_extras.push(&[
             "DIRECTIONAL",
             "LIGHTMAP_ON",
@@ -719,6 +751,14 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&[
             "DIRECTIONAL",
             "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
             "LIGHTMAP_SHADOW_MIXING",
             "SHADOWS_SCREEN",
             "FOG_LINEAR",
@@ -826,11 +866,17 @@ fn build_candidate_keyword_sets(
         dynamic_extras.push(&["_SUNDISK_SIMPLE"]);
         dynamic_extras.push(&["_SUNDISK_HIGH_QUALITY"]);
     }
+    if shader_name == "Skybox/Panoramic" {
+        dynamic_extras.push(&["_MAPPING_6_FRAMES_LAYOUT"]);
+        dynamic_extras.push(&["_MAPPING_LATITUDE_LONGITUDE_LAYOUT"]);
+    }
     if has_urp {
         if shader_name.contains("Blit")
             || shader_name == "Hidden/Universal Render Pipeline/FinalPost"
         {
             dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION"]);
+            dynamic_extras.push(&["BLIT_DECODE_HDR"]);
+            dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION", "BLIT_DECODE_HDR"]);
         }
         if shader_name == "Hidden/Universal Render Pipeline/StencilDeferred" {
             for render_pass in [false, true] {
@@ -1002,6 +1048,20 @@ fn build_candidate_keyword_sets(
                 "_REFLECTION_PROBE_BLENDING",
                 "_RENDER_PASS_ENABLED",
             ]);
+            dynamic_extras.push(&["LIGHTMAP_ON"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "_RENDER_PASS_ENABLED"]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_RENDER_PASS_ENABLED",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "SHADOWS_SHADOWMASK",
+                "_RENDER_PASS_ENABLED",
+            ]);
         }
         if mode_lower == "universalforward"
             || mode_lower == "universalforwardonly"
@@ -1025,11 +1085,21 @@ fn build_candidate_keyword_sets(
                 "_REFLECTION_PROBE_BLENDING",
             ]);
             dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&["_FORWARD_PLUS"]);
+            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
+            dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_FORWARD_PLUS",
+            ]);
             // URP forward fog variants (scenes using RenderSettings.fog enable FOG_LINEAR /
-            // FOG_EXP2 globally alongside main/additional light keywords).
+            // FOG_EXP / FOG_EXP2 globally alongside main/additional light & Forward+ keywords).
             dynamic_extras.push(&["FOG_LINEAR"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_FORWARD_PLUS"]);
             dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_FORWARD_PLUS"]);
             dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
+            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
             dynamic_extras.push(&["FOG_LINEAR", "_ADDITIONAL_LIGHTS"]);
             dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
             dynamic_extras.push(&[
@@ -1043,12 +1113,92 @@ fn build_candidate_keyword_sets(
                 "_ADDITIONAL_LIGHTS",
                 "_SHADOWS_SOFT",
             ]);
+            dynamic_extras.push(&[
+                "FOG_LINEAR",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_FORWARD_PLUS",
+            ]);
+            dynamic_extras.push(&["FOG_EXP"]);
+            dynamic_extras.push(&["FOG_EXP", "_FORWARD_PLUS"]);
             dynamic_extras.push(&["FOG_EXP2"]);
+            dynamic_extras.push(&["FOG_EXP2", "_FORWARD_PLUS"]);
             dynamic_extras.push(&["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
+            dynamic_extras.push(&["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
             dynamic_extras.push(&[
                 "FOG_EXP2",
                 "_MAIN_LIGHT_SHADOWS_CASCADE",
                 "_ADDITIONAL_LIGHTS",
+            ]);
+            // URP baked & directional lightmap variants (scenes with baked LightingData enable
+            // LIGHTMAP_ON and optionally DIRLIGHTMAP_COMBINED / SHADOWS_SHADOWMASK /
+            // LIGHTMAP_SHADOW_MIXING / DYNAMICLIGHTMAP_ON alongside fog, shadows, and Forward+).
+            dynamic_extras.push(&["LIGHTMAP_ON"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "_FORWARD_PLUS"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "_FORWARD_PLUS"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_LINEAR"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_LINEAR"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_LINEAR", "_FORWARD_PLUS"]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "FOG_LINEAR",
+                "_FORWARD_PLUS",
+            ]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_EXP"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_EXP2"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP2"]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "FOG_EXP2",
+                "_FORWARD_PLUS",
+            ]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "SHADOWS_SHADOWMASK"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK"]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "LIGHTMAP_SHADOW_MIXING",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "LIGHTMAP_SHADOW_MIXING",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "FOG_LINEAR",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "SHADOWS_SHADOWMASK",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "FOG_LINEAR",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+                "FOG_LINEAR",
+            ]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_FORWARD_PLUS",
+                "FOG_LINEAR",
+            ]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"]);
+            dynamic_extras.push(&[
+                "LIGHTMAP_ON",
+                "DIRLIGHTMAP_COMBINED",
+                "DYNAMICLIGHTMAP_ON",
+                "FOG_LINEAR",
             ]);
             dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
             dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
@@ -2685,5 +2835,116 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert_eq!(seven_cands.len(), 2);
         assert!(seven_cands.contains(&vec![]));
         assert!(seven_cands.contains(&seven));
+    }
+
+    #[test]
+    fn urp_forward_and_gbuffer_passes_include_lightmap_forward_plus_and_skybox_variants() {
+        let normal_base = vec![vec!["_NORMALMAP".to_string()]];
+        let urp_fwd = build_candidate_keyword_sets(
+            "Custom/BakedLit",
+            Some("UniversalForwardOnly"),
+            &normal_base,
+            true,
+        );
+        assert!(urp_fwd.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "FOG_LINEAR".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_FORWARD_PLUS".to_string(),
+            "_NORMALMAP".to_string(),
+        ]));
+        assert!(urp_fwd.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "FOG_LINEAR".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_FORWARD_PLUS".to_string(),
+        ]));
+        assert!(urp_fwd.contains(&vec!["LIGHTMAP_ON".to_string()]));
+        assert!(urp_fwd.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "SHADOWS_SHADOWMASK".to_string(),
+        ]));
+
+        let urp_gbuf = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalGBuffer"),
+            &[],
+            true,
+        );
+        assert!(urp_gbuf.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_RENDER_PASS_ENABLED".to_string(),
+        ]));
+
+        // Control: non-URP projects do not receive URP UniversalForwardOnly extras.
+        let non_urp = build_candidate_keyword_sets(
+            "Custom/BakedLit",
+            Some("UniversalForwardOnly"),
+            &[],
+            false,
+        );
+        assert!(!non_urp.contains(&vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_FORWARD_PLUS".to_string(),
+        ]));
+
+        let panoramic = build_candidate_keyword_sets("Skybox/Panoramic", None, &[], true);
+        assert!(panoramic.contains(&vec!["_MAPPING_LATITUDE_LONGITUDE_LAYOUT".to_string()]));
+        assert!(panoramic.contains(&vec!["_MAPPING_6_FRAMES_LAYOUT".to_string()]));
+    }
+
+    #[test]
+    fn android_precompile_target_resolves_mobile_and_lightmap_shader_defines() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_precompile_android_defines_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n",
+        )
+        .unwrap();
+        let settings = unbound_project::Settings::read(&dir).unwrap();
+
+        // Both lowercase "android" and canonical "Android" must resolve Android mobile defines
+        // (SHADER_API_MOBILE, UNITY_NO_DXT5nm, UNITY_LIGHTMAP_DLDR_ENCODING) rather than falling
+        // back to desktop Standalone defines.
+        for tag in ["android", "Android"] {
+            let defines = settings.shader_defines(shader_define_group(tag), GraphicsDevice::Vulkan);
+            assert!(defines.contains(&"SHADER_API_MOBILE"), "{tag}: {defines:?}");
+            assert!(defines.contains(&"UNITY_NO_DXT5nm"), "{tag}: {defines:?}");
+            assert!(
+                defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"),
+                "{tag}: {defines:?}"
+            );
+            assert!(
+                !defines.contains(&"SHADER_API_DESKTOP"),
+                "{tag}: {defines:?}"
+            );
+        }
+
+        // Control: High lightmap encoding quality on Android selects UNITY_LIGHTMAP_FULL_HDR.
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - serializedVersion: 2\n    m_BuildTarget: Android\n    m_EncodingQuality: 2\n",
+        )
+        .unwrap();
+        let high_settings = unbound_project::Settings::read(&dir).unwrap();
+        let high_defines =
+            high_settings.shader_defines(shader_define_group("android"), GraphicsDevice::Vulkan);
+        assert!(high_defines.contains(&"UNITY_LIGHTMAP_FULL_HDR"));
+        assert!(!high_defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
