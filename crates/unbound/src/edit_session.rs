@@ -3060,6 +3060,10 @@ impl unbound_app::FrameDriver for EditSession {
     fn shutdown(&mut self) {
         self.finish_shutdown();
     }
+
+    fn is_wall_clock_paced(&self) -> bool {
+        unbound_app::FrameDriver::is_wall_clock_paced(&self.game)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

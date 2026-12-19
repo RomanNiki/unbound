@@ -6,6 +6,7 @@ namespace UnityEngine.Tests
     /// <summary>The window waits for the vertical sync while QualitySettings.vSyncCount is above
     /// 0 and presents unsynchronized at 0 (Unity 6000.0 QualitySettings.vSyncCount); the window
     /// is told on the first frame and whenever that changes, not every frame.</summary>
+    [Collection("Frames")]
     public sealed class VSyncPresentationTests
     {
         [Fact]
@@ -83,6 +84,143 @@ namespace UnityEngine.Tests
             {
                 Application.TargetFrameRateChanged = previousHook;
                 Application.targetFrameRate = previousTarget;
+            }
+        }
+
+        static int s_MockPacingCalls;
+        static int s_MockVSyncCount;
+        static int s_MockTargetFrameRate;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly]
+        static void MockSetPresentationPacing(int vSyncCount, int targetFrameRate)
+        {
+            s_MockPacingCalls++;
+            s_MockVSyncCount = vSyncCount;
+            s_MockTargetFrameRate = targetFrameRate;
+        }
+
+        [Fact]
+        public unsafe void SyncPacingToNativePushesOnlyOnChange()
+        {
+            var apiField = typeof(Native).GetField("s_Api", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var readyField = typeof(Native).GetField("s_Ready", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var prevApi = apiField.GetValue(null);
+            var prevReady = readyField.GetValue(null);
+            int prevVSync = QualitySettings.vSyncCount;
+            int prevTarget = Application.targetFrameRate;
+            try
+            {
+                var api = new NativeApi
+                {
+                    Version = NativeApi.CurrentVersion,
+                    PresentationSetPacing = &MockSetPresentationPacing,
+                };
+                Native.Initialize(&api);
+                s_MockPacingCalls = 0;
+                s_MockVSyncCount = -1;
+                s_MockTargetFrameRate = -99;
+                PlayerLoopDriver.ResetPacingSyncCache();
+
+                QualitySettings.vSyncCount = 1;
+                Application.targetFrameRate = 60;
+                PlayerLoopDriver.SyncPacingToNative();
+                Assert.Equal(1, s_MockPacingCalls);
+                Assert.Equal(1, s_MockVSyncCount);
+                Assert.Equal(60, s_MockTargetFrameRate);
+
+                // Unchanged steady-state frames must make zero FFI calls.
+                PlayerLoopDriver.SyncPacingToNative();
+                PlayerLoopDriver.SyncPacingToNative();
+                Assert.Equal(1, s_MockPacingCalls);
+
+                // Changing targetFrameRate or vSyncCount immediately pushes the new tuple.
+                Application.targetFrameRate = -1;
+                PlayerLoopDriver.SyncPacingToNative();
+                Assert.Equal(2, s_MockPacingCalls);
+                Assert.Equal(1, s_MockVSyncCount);
+                Assert.Equal(-1, s_MockTargetFrameRate);
+
+                QualitySettings.vSyncCount = 0;
+                Application.targetFrameRate = 30;
+                PlayerLoopDriver.SyncPacingToNative();
+                Assert.Equal(3, s_MockPacingCalls);
+                Assert.Equal(0, s_MockVSyncCount);
+                Assert.Equal(30, s_MockTargetFrameRate);
+            }
+            finally
+            {
+                QualitySettings.vSyncCount = prevVSync;
+                Application.targetFrameRate = prevTarget;
+                PlayerLoopDriver.ResetPacingSyncCache();
+                readyField.SetValue(null, prevReady);
+                apiField.SetValue(null, prevApi);
+            }
+        }
+
+        [Fact]
+        public unsafe void TickWithHostOwnedPacingDoesNotSleepInsideCpuMain()
+        {
+            var apiField = typeof(Native).GetField("s_Api", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var readyField = typeof(Native).GetField("s_Ready", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var prevApi = apiField.GetValue(null);
+            var prevReady = readyField.GetValue(null);
+            var prevBooted = bootedField.GetValue(null);
+            bool prevPlaying = EditorSession.IsPlaying;
+            int prevVSync = QualitySettings.vSyncCount;
+            int prevTarget = Application.targetFrameRate;
+            try
+            {
+                var api = new NativeApi
+                {
+                    Version = NativeApi.CurrentVersion,
+                    PresentationSetPacing = &MockSetPresentationPacing,
+                };
+                Native.Initialize(&api);
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+                s_MockPacingCalls = 0;
+                PlayerLoopDriver.ResetPacingSyncCache();
+
+                // Control: targetFrameRate = 10 has a 100 ms frame period (300 ms for 3 frames if
+                // managed Tick slept). When desktop host owns post-present pacing (`Paced = 0`),
+                // Tick must NOT sleep inside CPU main, while still pushing (0, 10) to native so
+                // the host paces after presentation.
+                QualitySettings.vSyncCount = 0;
+                Application.targetFrameRate = 10;
+                var input = new FrameInput
+                {
+                    RealDeltaTime = 1.0 / 60.0,
+                    FixedStep = 1.0 / 60.0,
+                    ScreenWidth = 320,
+                    ScreenHeight = 180,
+                    Paced = 0,
+                    EditorFlags = FrameInput.EditorFlagVSyncOverride,
+                };
+                // Warm up one frame so JIT/default PlayerLoop init is excluded from the measurement.
+                PlayerLoopDriver.Tick(&input);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                PlayerLoopDriver.Tick(&input);
+                PlayerLoopDriver.Tick(&input);
+                PlayerLoopDriver.Tick(&input);
+                sw.Stop();
+
+                Assert.True(
+                    sw.Elapsed.TotalMilliseconds < 80.0,
+                    $"Expected 3 host-paced Ticks (Paced=0) not to sleep 100 ms/frame inside CPU main, elapsed {sw.Elapsed.TotalMilliseconds:F2} ms");
+                Assert.Equal(1, s_MockPacingCalls);
+                Assert.Equal(0, s_MockVSyncCount);
+                Assert.Equal(10, s_MockTargetFrameRate);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                QualitySettings.vSyncCount = prevVSync;
+                Application.targetFrameRate = prevTarget;
+                PlayerLoopDriver.ResetPacingSyncCache();
+                readyField.SetValue(null, prevReady);
+                apiField.SetValue(null, prevApi);
             }
         }
     }

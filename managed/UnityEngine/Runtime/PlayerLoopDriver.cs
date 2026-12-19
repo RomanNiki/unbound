@@ -252,6 +252,8 @@ namespace Unbound.Runtime
             s_HasDestroyDeliveryPointsSubSystems = null;
             s_CompiledPhases = null;
             s_PlanSubSystems = null;
+            s_ReportedVSyncCount = int.MinValue;
+            s_ReportedTargetFrameRate = int.MinValue;
             MainThreadContext.Instance.RemoveDomainItems(oldContext);
         }
 
@@ -519,6 +521,7 @@ namespace Unbound.Runtime
             GuiDispatch.EnsureRegistered();
             _ = CurrentLoop;
             s_Booted = true;
+            SyncPacingToNative();
         }
 
         /// <summary>Executes one standalone player-loop frame (including custom script-inserted
@@ -935,6 +938,7 @@ namespace Unbound.Runtime
             Trace.Memory();
             s_Input = null;
             FrameTimings.Present();
+            SyncPacingToNative();
             if (s_QuitRequested) Quit();
             else if (paced) Pace(editorFlags);
         }
@@ -968,6 +972,7 @@ namespace Unbound.Runtime
             uint editorFlags = input->EditorFlags;
             s_Input = null;
             FrameTimings.Present();
+            SyncPacingToNative();
             if (s_QuitRequested) Quit();
             else if (paced) Pace(editorFlags);
         }
@@ -1029,6 +1034,7 @@ namespace Unbound.Runtime
             Profiling.ProfilerCore.EndFrame();
             s_Input = null;
             FrameTimings.Present();
+            SyncPacingToNative();
             if (s_QuitRequested) Quit();
         }
 
@@ -1037,6 +1043,31 @@ namespace Unbound.Runtime
 
         /// <summary>The vertical sync last asked of the window: 0 off, 1 on, -1 not yet.</summary>
         static int s_PresentedVSync = -1;
+        /// <summary>Last pacing tuple pushed via lock-free native FFI (unset sentinel = <see cref="int.MinValue"/>).</summary>
+        static int s_ReportedVSyncCount = int.MinValue;
+        static int s_ReportedTargetFrameRate = int.MinValue;
+
+        /// <summary>Pushes <see cref="QualitySettings.vSyncCount"/> and
+        /// <see cref="Application.targetFrameRate"/> to the native host when either changes so the
+        /// desktop host can pace frames after swapchain presentation without sleeping inside
+        /// <see cref="Tick"/>. Steady-state frames perform zero FFI calls and zero allocations.</summary>
+        internal static void SyncPacingToNative()
+        {
+            int vSyncCount = QualitySettings.vSyncCount;
+            int target = Application.targetFrameRate;
+            if (vSyncCount == s_ReportedVSyncCount && target == s_ReportedTargetFrameRate)
+                return;
+            s_ReportedVSyncCount = vSyncCount;
+            s_ReportedTargetFrameRate = target;
+            Native.SetPresentationPacing(vSyncCount, target);
+        }
+
+        /// <summary>Resets cached native pacing sync state (for unit tests).</summary>
+        internal static void ResetPacingSyncCache()
+        {
+            s_ReportedVSyncCount = int.MinValue;
+            s_ReportedTargetFrameRate = int.MinValue;
+        }
 
         /// <summary>The window's vertical sync for <paramref name="vSyncCount"/>, when it differs
         /// from the one last asked (<paramref name="presented"/>, updated): frames wait for the

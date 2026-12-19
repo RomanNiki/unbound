@@ -387,6 +387,7 @@ public static unsafe class PlayerEntry
         QualitySettings.s_ColorSpace = c.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
         GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
         QualitySettings.vSyncCount = c.VSyncCount;
+        PlayerLoopDriver.SyncPacingToNative();
         GraphicsSettings.transparencySortMode = (TransparencySortMode)c.TransparencySortMode;
         if (c.TransparencySortAxis.Length == 3)
             GraphicsSettings.transparencySortAxis = new Vector3(c.TransparencySortAxis[0], c.TransparencySortAxis[1], c.TransparencySortAxis[2]);

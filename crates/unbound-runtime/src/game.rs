@@ -1313,6 +1313,12 @@ impl Game {
         self.fixed_delta = Some(1.0 / fps);
     }
 
+    /// Whether this session uses a scripted fixed frame step (`--fixed-fps`) instead of wall-clock
+    /// pacing.
+    pub fn has_fixed_delta(&self) -> bool {
+        self.fixed_delta.is_some()
+    }
+
     pub fn shutdown(&mut self) {
         if !self.stopped {
             self.stopped = true;

@@ -1617,6 +1617,10 @@ impl unbound_app::FrameDriver for Session {
     fn shutdown(&mut self) {
         unbound_app::FrameDriver::shutdown(&mut self.game);
     }
+
+    fn is_wall_clock_paced(&self) -> bool {
+        unbound_app::FrameDriver::is_wall_clock_paced(&self.game)
+    }
 }
 
 /// `unbound test`: the Editor starts in Edit mode with the command line `-runTests` gives it, so

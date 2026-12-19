@@ -608,6 +608,7 @@ public static unsafe class Game
         QualitySettings.s_ColorSpace = c.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
         GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
         QualitySettings.vSyncCount = c.VSyncCount;
+        PlayerLoopDriver.SyncPacingToNative();
         if (c.ShaderDefines.Count > 0) UnityEngine.Rendering.GraphicsSettings.SetPlatformShaderDefines(c.ShaderDefines);
         UnityEditor.Rendering.EditorGraphicsSettings.SetTierTable(c.TierSettings.Select(t => (t.Group, t.Tier, t.ToTierSettings())));
         if (c.TierSettings.Count > 0)

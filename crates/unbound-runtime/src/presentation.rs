@@ -4,7 +4,7 @@
 use anyhow::{Result, bail};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering},
 };
 
 const UNSET: u8 = 0;
@@ -12,6 +12,12 @@ const SYNCED: u8 = 1;
 const UNSYNCED: u8 = 2;
 
 static VSYNC: AtomicU8 = AtomicU8::new(UNSET);
+/// Unset sentinel for `QualitySettings.vSyncCount`.
+const VSYNC_COUNT_UNSET: i32 = -1;
+/// Cached `QualitySettings.vSyncCount` reported by managed C# (`-1` until set).
+static VSYNC_COUNT: AtomicI32 = AtomicI32::new(VSYNC_COUNT_UNSET);
+/// Cached `Application.targetFrameRate` reported by managed C# (`-1` = platform default/uncapped).
+static TARGET_FRAME_RATE: AtomicI32 = AtomicI32::new(-1);
 
 /// Pending window resolution and fullscreen mode request from `Screen.SetResolution` /
 /// `Screen.fullScreenMode`.
@@ -29,13 +35,27 @@ static RESOLUTION: Mutex<Option<WindowResolutionRequest>> = Mutex::new(None);
 
 /// The `vsync` control call: `"1"` to wait for the vertical sync, `"0"` not to.
 pub fn set(request: &str) -> Result<String> {
-    let value = match request.trim() {
-        "1" => SYNCED,
-        "0" => UNSYNCED,
+    let (value, count) = match request.trim() {
+        "1" => (SYNCED, 1),
+        "0" => (UNSYNCED, 0),
         other => bail!("vsync: expected 0 or 1, got `{other}`"),
     };
     VSYNC.store(value, Ordering::Relaxed);
+    VSYNC_COUNT.store(count, Ordering::Relaxed);
     Ok("{}".into())
+}
+
+/// Lock-free update of managed `QualitySettings.vSyncCount` and `Application.targetFrameRate`
+/// so desktop hosts can pace frames after swapchain presentation without sleeping inside
+/// `FrameDriver::frame`.
+pub fn set_pacing(vsync_count: i32, target_frame_rate: i32) {
+    let count = vsync_count.max(0);
+    VSYNC_COUNT.store(count, Ordering::Relaxed);
+    VSYNC.store(
+        if count != 0 { SYNCED } else { UNSYNCED },
+        Ordering::Relaxed,
+    );
+    TARGET_FRAME_RATE.store(target_frame_rate, Ordering::Relaxed);
 }
 
 /// Whether frames should wait for the vertical sync; None until the game said.
@@ -45,6 +65,17 @@ pub fn vsync() -> Option<bool> {
         UNSYNCED => Some(false),
         _ => None,
     }
+}
+
+/// Cached `QualitySettings.vSyncCount` (`0..=4`), or `None` until the game reports it.
+pub fn vsync_count() -> Option<i32> {
+    let count = VSYNC_COUNT.load(Ordering::Relaxed);
+    (count != VSYNC_COUNT_UNSET).then_some(count)
+}
+
+/// Cached `Application.targetFrameRate` (`-1` default / uncapped on desktop).
+pub fn target_frame_rate() -> i32 {
+    TARGET_FRAME_RATE.load(Ordering::Relaxed)
 }
 
 /// The `screen-resolution` control call from `Screen.SetResolution` / `Screen.fullScreenMode`.
@@ -94,8 +125,29 @@ mod tests {
         assert!(set("2").is_err());
         set("0").unwrap();
         assert_eq!(vsync(), Some(false));
+        assert_eq!(vsync_count(), Some(0));
         set("1").unwrap();
         assert_eq!(vsync(), Some(true));
+        assert_eq!(vsync_count(), Some(1));
+    }
+
+    #[test]
+    fn set_pacing_updates_vsync_count_and_target_frame_rate_atomically() {
+        set_pacing(2, 60);
+        assert_eq!(vsync(), Some(true));
+        assert_eq!(vsync_count(), Some(2));
+        assert_eq!(target_frame_rate(), 60);
+
+        set_pacing(0, 30);
+        assert_eq!(vsync(), Some(false));
+        assert_eq!(vsync_count(), Some(0));
+        assert_eq!(target_frame_rate(), 30);
+
+        // Negative vSyncCount clamps to 0; targetFrameRate preserves -1 (uncapped).
+        set_pacing(-3, -1);
+        assert_eq!(vsync(), Some(false));
+        assert_eq!(vsync_count(), Some(0));
+        assert_eq!(target_frame_rate(), -1);
     }
 
     #[test]

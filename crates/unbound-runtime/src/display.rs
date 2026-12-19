@@ -6,7 +6,10 @@
 //! viewers' displays are unknown: the managed side then keeps its constants and says so.
 use anyhow::Result;
 use serde_json::{Value as Json, json};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// A mode the monitor supports, as the window system reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,13 +62,56 @@ pub const UNPUBLISHED: &str =
 
 /// The display last published, with a version that counts its changes (0: never published).
 static STATE: Mutex<(u64, Option<Display>)> = Mutex::new((0, None));
+/// Lock-free cached physical host refresh rate in Hz (f64 bits), updated on [`publish`].
+static HOST_REFRESH_HZ_BITS: AtomicU64 = AtomicU64::new(60.0_f64.to_bits());
+
+/// Extracts the physical host refresh rate in Hz from a [`DisplaySnapshot`], matching managed
+/// `Screen.HostRefreshRate` (`info_refresh` -> `refresh_ratio` -> `refresh_rate_millihertz` -> 60).
+pub fn snapshot_refresh_hz(d: &DisplaySnapshot) -> f64 {
+    if d.info_refresh_denominator > 0 {
+        let hz = f64::from(d.info_refresh_numerator) / f64::from(d.info_refresh_denominator);
+        if hz >= 1.0 {
+            return hz;
+        }
+    }
+    if let Some((num, den)) = d.refresh_ratio
+        && den > 0
+    {
+        let hz = f64::from(num) / f64::from(den);
+        if hz >= 1.0 {
+            return hz;
+        }
+    }
+    if let Some(mhz) = d.refresh_rate_millihertz {
+        let hz = f64::from(mhz) / 1000.0;
+        if hz >= 1.0 {
+            return hz;
+        }
+    }
+    60.0
+}
 
 /// Publishes the window's display; a change bumps the version the managed side compares.
 pub fn publish(display: Display) {
+    let hz = match &display {
+        Display::Known(d) => snapshot_refresh_hz(d),
+        Display::Unavailable(_) => 60.0,
+    };
+    HOST_REFRESH_HZ_BITS.store(hz.to_bits(), Ordering::Relaxed);
     let mut guard = STATE.lock().unwrap();
     if guard.1.as_ref() != Some(&display) {
         guard.0 += 1;
         guard.1 = Some(display);
+    }
+}
+
+/// Lock-free, zero-alloc physical host refresh rate in Hz for frame pacing (defaults to 60 Hz).
+pub fn host_refresh_hz() -> f64 {
+    let hz = f64::from_bits(HOST_REFRESH_HZ_BITS.load(Ordering::Relaxed));
+    if hz.is_finite() && hz >= 1.0 {
+        hz
+    } else {
+        60.0
     }
 }
 
@@ -307,5 +353,30 @@ mod tests {
         let gone: Json = serde_json::from_str(&query("{}").unwrap()).unwrap();
         assert_eq!(gone["version"].as_u64(), Some(start + 2));
         assert_eq!(gone["available"], false);
+        assert_eq!(host_refresh_hz(), 60.0);
+    }
+
+    #[test]
+    fn snapshot_refresh_hz_prefers_info_ratio_then_ratio_then_millihertz_else_60() {
+        let mut d = monitor();
+        // Exact 120 Hz ProMotion infoRefreshRate takes priority.
+        d.info_refresh_numerator = 120;
+        d.info_refresh_denominator = 1;
+        assert!((snapshot_refresh_hz(&d) - 120.0).abs() < 1e-9);
+
+        // Falls back to refresh_ratio when info_refresh is 0/1.
+        d.info_refresh_numerator = 0;
+        d.info_refresh_denominator = 1;
+        d.refresh_ratio = Some((144, 1));
+        assert!((snapshot_refresh_hz(&d) - 144.0).abs() < 1e-9);
+
+        // Falls back to millihertz when refresh_ratio is None.
+        d.refresh_ratio = None;
+        d.refresh_rate_millihertz = Some(59_951);
+        assert!((snapshot_refresh_hz(&d) - 59.951).abs() < 1e-9);
+
+        // Unknown / zero refresh falls back to 60 Hz.
+        d.refresh_rate_millihertz = None;
+        assert_eq!(snapshot_refresh_hz(&d), 60.0);
     }
 }

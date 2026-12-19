@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 124;
+        internal const uint CurrentVersion = 125;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -375,5 +375,10 @@ namespace Unbound.Runtime
         /// buffers (pass `release_all != 0` on domain reload / renderer reset).
         /// </summary>
         internal delegate* unmanaged<int, void> SpriteBatchEndFrame;
+        /// <summary>
+        /// Updates the host's cached `(vSyncCount, targetFrameRate)` atomics so desktop hosts pace
+        /// frames after swapchain presentation without polluting main-thread CPU timing with sleep.
+        /// </summary>
+        internal delegate* unmanaged<int, int, void> PresentationSetPacing;
     }
 }

@@ -502,6 +502,15 @@ impl Presenter {
         self.last_presented_frame = None;
     }
 
+    /// Whether the active swapchain configuration synchronizes presentation to display VBlank
+    /// (`Fifo` or `FifoRelaxed`), so 1x display-refresh pacing is owned by the swapchain.
+    pub fn is_hardware_vsync_active(&self) -> bool {
+        matches!(
+            self.config.present_mode,
+            wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
+        )
+    }
+
     /// Notifies the presenter of host window occlusion transitions so an un-occluded window
     /// repaints immediately even if the game is paused on an unchanged frame or a prior
     /// pre-occlusion present attempt refreshed the watchdog timer.
@@ -1004,6 +1013,7 @@ impl Presenter {
 
     /// Presents a composed Editor GUI + live engine viewport frame through `overlay`, and
     /// optionally captures a lossless PNG of the composed Editor window to `capture_png`.
+    /// Returns `true` when a swapchain texture was acquired and presented on this step.
     pub fn present_with_overlay(
         &mut self,
         window: &winit::window::Window,
@@ -1012,7 +1022,7 @@ impl Presenter {
         capture_png: Option<&std::path::Path>,
         main_thread_ms: f32,
         cursor_locked: bool,
-    ) {
+    ) -> bool {
         let mut reconfigured = false;
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
@@ -1055,6 +1065,7 @@ impl Presenter {
             );
         }
 
+        let mut presented = false;
         if !minimized {
             let unpresented = if self.present_mode == PresentMode::AutoNoVsync {
                 self.unpresented_drawables()
@@ -1119,10 +1130,12 @@ impl Presenter {
                     self.last_present_attempt = Some(Instant::now());
                     self.last_presented_frame = frame.map(|f| f.frame);
                     self.needs_initial_present = false;
+                    presented = true;
                 }
             }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
+        presented
     }
 
     /// Presents a secondary native OS Editor window sharing the same `wgpu::Device`, `Queue`, and
@@ -1248,7 +1261,8 @@ impl Presenter {
 
     /// Processes pending window captures, presents the latest complete frame when the window is
     /// not minimized, and polls the GPU device so async readback callbacks fire.
-    pub fn present(&mut self, window: &winit::window::Window, minimized: bool) {
+    /// Returns `true` when a swapchain texture was acquired and presented on this step.
+    pub fn present(&mut self, window: &winit::window::Window, minimized: bool) -> bool {
         let mut reconfigured = false;
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
@@ -1257,6 +1271,7 @@ impl Presenter {
             reconfigured = true;
         }
         self.capture_window();
+        let mut presented = false;
         if !minimized {
             let frame = self.captures.latest.lock().unwrap().clone();
             let unpresented = if self.present_mode == PresentMode::AutoNoVsync {
@@ -1274,10 +1289,11 @@ impl Presenter {
                 unpresented,
                 since_last_present,
             ) {
-                self.present_surface(window, frame.as_ref());
+                presented = self.present_surface(window, frame.as_ref());
             }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
+        presented
     }
 
     /// Processes any queued captures and polls the GPU device without presenting a new frame.
@@ -1316,13 +1332,17 @@ impl Presenter {
         }
     }
 
-    fn present_surface(&mut self, window: &winit::window::Window, frame: Option<&Presented>) {
+    fn present_surface(
+        &mut self,
+        window: &winit::window::Window,
+        frame: Option<&Presented>,
+    ) -> bool {
         let surface_texture = self.acquire_surface_texture();
         // Stamp completion time after acquire returns so a blocking `SurfaceError::Timeout`
         // still gets the full `UNPRESENTED_WATCHDOG` backoff before retrying.
         self.last_present_attempt = Some(Instant::now());
         let Some(surface_texture) = surface_texture else {
-            return;
+            return false;
         };
         let view_format = self.view_format;
         let view = surface_texture
@@ -1399,6 +1419,7 @@ impl Presenter {
         self.queue.present(surface_texture);
         self.last_presented_frame = frame.map(|f| f.frame);
         self.needs_initial_present = false;
+        true
     }
 
     /// Draws the window captures asked for since the last render ([`WindowCaptures`]): each one's

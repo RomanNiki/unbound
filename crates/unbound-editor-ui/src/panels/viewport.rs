@@ -1067,7 +1067,7 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         &theme,
                         state.game_vsync,
                         "VSync",
-                        "Synchronize Game View frame rate with display refresh rate (Game View only; does not change QualitySettings.vSyncCount)",
+                        "Synchronize Game View to display refresh rate (Game View only; overrides Application.targetFrameRate while ON; when OFF, Application.targetFrameRate applies; does not change QualitySettings.vSyncCount)",
                     )
                     .clicked()
                     {

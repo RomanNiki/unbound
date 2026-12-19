@@ -2025,6 +2025,12 @@ impl StandaloneGame {
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
+
+    /// Whether this session uses a scripted fixed frame step (`--fixed-fps`) instead of wall-clock
+    /// pacing.
+    pub fn has_fixed_delta(&self) -> bool {
+        self.fixed_delta.is_some()
+    }
 }
 
 impl Drop for StandaloneGame {

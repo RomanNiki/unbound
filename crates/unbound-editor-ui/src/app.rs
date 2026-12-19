@@ -194,6 +194,7 @@ pub struct EditorApp {
     main_window_focused: bool,
     step_counter: u64,
     last_gpu_blit_step: u64,
+    frame_timing_recorded_this_step: bool,
 }
 
 /// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
@@ -375,6 +376,7 @@ impl EditorApp {
             main_window_focused: true,
             step_counter: 0,
             last_gpu_blit_step: u64::MAX,
+            frame_timing_recorded_this_step: false,
         }
     }
 
@@ -530,8 +532,25 @@ impl EditorApp {
         Some((&target.view, target.size, target.format, target.egui_id))
     }
 
+    /// Records one engine-step wall-clock frame interval into the Game View Statistics
+    /// `fps_smoothed` / `frame_ms_smoothed` EMA. Called once per engine step (even when a
+    /// non-blocking `AutoNoVsync` swapchain present is skipped) so Stats FPS always reflects the
+    /// real engine frame rate rather than a throttled swapchain blit cadence.
+    pub(crate) fn record_engine_frame_timing(&mut self, now: Instant) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let dt_ms = now
+            .saturating_duration_since(self.state.last_frame_instant)
+            .as_secs_f32()
+            * 1000.0;
+        self.state.last_frame_instant = now;
+        if dt_ms > 0.05 && dt_ms < 500.0 {
+            self.state.frame_ms_smoothed = self.state.frame_ms_smoothed * 0.9 + dt_ms * 0.1;
+            self.state.fps_smoothed = (1000.0 / self.state.frame_ms_smoothed.max(0.1)).min(999.0);
+        }
+    }
+
     fn sync_from_shared_and_bridge(&mut self, record_frame_timing: bool) {
-        self.sync_shared_and_responses(record_frame_timing);
+        self.sync_shared_and_responses_inner(record_frame_timing, true);
         self.dispatch_bridge_requests();
         self.pre_frame_dispatched = true;
     }
@@ -540,6 +559,14 @@ impl EditorApp {
     /// re-dispatching periodic polling requests (used post-frame in `render()` so a single frame
     /// never dispatches duplicate bridge reads).
     fn sync_shared_and_responses(&mut self, record_frame_timing: bool) {
+        self.sync_shared_and_responses_inner(record_frame_timing, !record_frame_timing);
+    }
+
+    fn sync_shared_and_responses_inner(
+        &mut self,
+        record_frame_timing: bool,
+        scan_idle_console: bool,
+    ) {
         if let Some(job) = &mut self.state.build_job
             && job.update()
         {
@@ -552,17 +579,7 @@ impl EditorApp {
         }
         let now = Instant::now();
         if record_frame_timing {
-            self.frame_counter = self.frame_counter.wrapping_add(1);
-            let dt_ms = now
-                .saturating_duration_since(self.state.last_frame_instant)
-                .as_secs_f32()
-                * 1000.0;
-            self.state.last_frame_instant = now;
-            if dt_ms > 0.05 && dt_ms < 500.0 {
-                self.state.frame_ms_smoothed = self.state.frame_ms_smoothed * 0.9 + dt_ms * 0.1;
-                self.state.fps_smoothed =
-                    (1000.0 / self.state.frame_ms_smoothed.max(0.1)).min(999.0);
-            }
+            self.record_engine_frame_timing(now);
         }
 
         // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
@@ -796,7 +813,7 @@ impl EditorApp {
         let prev_seq = self.state.console_last_seq;
         // Refresh console counts when sequence advances, or once pre-frame if non-empty (to
         // observe an external `console_clear` without scanning twice per frame when idle).
-        if latest_seq != prev_seq || (!record_frame_timing && self.state.console_counts.total > 0) {
+        if latest_seq != prev_seq || (scan_idle_console && self.state.console_counts.total > 0) {
             self.state.console_counts = self.bridge.shared().console_counts();
         }
         if latest_seq != prev_seq
@@ -3735,6 +3752,10 @@ impl EditorOverlay for EditorApp {
         // Advance the per-step counter unconditionally so secondary OS windows keep blitting live
         // GPU viewport targets even when the main Editor window is minimized or occluded.
         self.step_counter = self.step_counter.wrapping_add(1);
+        // Record true engine-step frame timing once per step so Stats FPS is unaffected if
+        // `present_with_overlay` skips a redundant AutoNoVsync swapchain blit on macOS Metal.
+        self.record_engine_frame_timing(Instant::now());
+        self.frame_timing_recorded_this_step = true;
         // Pump shared status & bridge requests BEFORE EditSession::frame() runs so Frame 1 and
         // occluded macOS Metal spaces populate Hierarchy/Project/Inspector without waiting for a
         // visible swapchain present.
@@ -3750,9 +3771,11 @@ impl EditorOverlay for EditorApp {
         self.state.native_render_stats = ctx.render_stats;
         self.state.native_game_stats = ctx.game_render_stats;
         self.state.cursor_locked = ctx.cursor_locked;
-        // Post-frame sync: record frame timing and drain responses from the frame that just ran
-        // without re-dispatching periodic bridge requests if `viewport_routing` already ran.
-        self.sync_shared_and_responses(true);
+        // Post-frame sync: record frame timing only if `viewport_routing` did not already record
+        // this step, and drain responses from the frame that just ran without re-dispatching
+        // periodic bridge requests if `viewport_routing` already ran.
+        let record_timing = !std::mem::take(&mut self.frame_timing_recorded_this_step);
+        self.sync_shared_and_responses_inner(record_timing, false);
         if !self.pre_frame_dispatched {
             self.dispatch_bridge_requests();
         }
@@ -5065,6 +5088,58 @@ mod game_vsync_tests {
             Some(true)
         );
         assert!(!app.state.game_vsync);
+    }
+
+    #[test]
+    fn engine_frame_timing_tracks_true_60fps_even_when_metal_skips_overlay_presents() {
+        let mut app = make_test_app();
+        let t0 = Instant::now();
+        app.state.last_frame_instant = t0;
+        let step_dt = Duration::from_secs_f64(1.0 / 60.0); // 16.667 ms (60 FPS)
+
+        // Simulate 60 engine steps where `viewport_routing` records every engine step while
+        // `present_with_overlay` skips `render()` on 1 out of every 3 steps (as macOS Metal
+        // `metal_drawable_busy` can do under AutoNoVsync).
+        for i in 1..=60u32 {
+            let step_time = t0 + step_dt.mul_f64(f64::from(i));
+            app.record_engine_frame_timing(step_time);
+            app.frame_timing_recorded_this_step = true;
+            if i % 3 != 0 {
+                let record_timing = !std::mem::take(&mut app.frame_timing_recorded_this_step);
+                assert!(
+                    !record_timing,
+                    "render() must not double-record frame timing already recorded by viewport_routing()"
+                );
+            }
+        }
+
+        // Stats FPS must report the true ~60.0 FPS (16.67 ms) engine cadence, NOT ~40-41.6 FPS
+        // from skipped swapchain presents.
+        assert_eq!(app.frame_counter, 60);
+        assert!(
+            (app.state.frame_ms_smoothed - 16.667).abs() < 0.25,
+            "expected ~16.67 ms frame time, got {:.2} ms",
+            app.state.frame_ms_smoothed
+        );
+        assert!(
+            (app.state.fps_smoothed - 60.0).abs() < 1.0,
+            "expected ~60.0 FPS, got {:.2} FPS",
+            app.state.fps_smoothed
+        );
+
+        // Control: uncapped 250 FPS engine loop (4.0 ms/step) converges to ~250 FPS even when
+        // overlay presents are skipped.
+        let t1 = t0 + Duration::from_secs(2);
+        app.state.last_frame_instant = t1;
+        let fast_dt = Duration::from_millis(4);
+        for i in 1..=80u32 {
+            app.record_engine_frame_timing(t1 + fast_dt * i);
+        }
+        assert!(
+            app.state.fps_smoothed > 240.0,
+            "expected uncapped FPS > 240, got {:.2}",
+            app.state.fps_smoothed
+        );
     }
 
     #[test]

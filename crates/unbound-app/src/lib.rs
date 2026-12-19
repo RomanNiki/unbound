@@ -145,6 +145,10 @@ pub trait FrameDriver: 'static {
     fn exit_code(&self) -> Option<i32> {
         None
     }
+    /// Whether wall-clock frame pacing applies (false under scripted `--fixed-fps`).
+    fn is_wall_clock_paced(&self) -> bool {
+        true
+    }
 }
 
 impl FrameDriver for unbound_runtime::Game {
@@ -165,6 +169,10 @@ impl FrameDriver for unbound_runtime::Game {
     fn exit_code(&self) -> Option<i32> {
         unbound_runtime::Game::exit_code(self)
     }
+
+    fn is_wall_clock_paced(&self) -> bool {
+        !self.has_fixed_delta()
+    }
 }
 
 impl FrameDriver for unbound_runtime::standalone_pack::StandaloneGame {
@@ -178,6 +186,10 @@ impl FrameDriver for unbound_runtime::standalone_pack::StandaloneGame {
 
     fn exit_code(&self) -> Option<i32> {
         unbound_runtime::standalone_pack::StandaloneGame::exit_code(self)
+    }
+
+    fn is_wall_clock_paced(&self) -> bool {
+        !self.has_fixed_delta()
     }
 }
 
@@ -830,6 +842,8 @@ fn run_internal(
         display_dirty: true,
         display_poll_tick: 0,
         published_monitor: None,
+        last_overlay_vsync: None,
+        frame_pacer: FramePacer::default(),
         caches_flushed: false,
         exiting: false,
         error: None,
@@ -895,6 +909,10 @@ struct App {
     display_dirty: bool,
     display_poll_tick: u32,
     published_monitor: Option<PublishedMonitor>,
+    /// Most recent Editor overlay VSync override observed during `drive()`.
+    last_overlay_vsync: Option<bool>,
+    /// Post-present frame pacer so sleep runs after swapchain presentation and outside `CPU main`.
+    frame_pacer: FramePacer,
     caches_flushed: bool,
     exiting: bool,
     error: Option<anyhow::Error>,
@@ -1809,6 +1827,7 @@ impl App {
     }
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
+        let step_start = Instant::now();
         self.reconcile_pending_modifiers();
         if self.display_dirty {
             self.sync_overlay_monitors(event_loop);
@@ -1822,6 +1841,7 @@ impl App {
             .settings
             .frames
             .is_some_and(|limit| self.driver.frames >= limit);
+        let mut presented_with_hardware_vsync = false;
         if let (Some(presenter), Some(window)) = (self.presenter.as_mut(), self.window.as_ref()) {
             if let Some(overlay) = self.overlay.as_mut() {
                 let capture_path = if frozen
@@ -1841,7 +1861,7 @@ impl App {
                     && !self.driver.cursor_released;
                 let pres_start =
                     unbound_runtime::stage_profile::is_first_frame_pending().then(Instant::now);
-                presenter.present_with_overlay(
+                let presented = presenter.present_with_overlay(
                     window,
                     minimized,
                     overlay.as_mut(),
@@ -1849,6 +1869,7 @@ impl App {
                     self.settings.last_main_thread_ms,
                     cursor_locked,
                 );
+                presented_with_hardware_vsync = presented && presenter.is_hardware_vsync_active();
                 if let Some(start) = pres_start {
                     unbound_runtime::stage_profile::emit_first_frame_present(
                         start.elapsed().as_secs_f64() * 1000.0,
@@ -1868,7 +1889,8 @@ impl App {
             } else {
                 let pres_start =
                     unbound_runtime::stage_profile::is_first_frame_pending().then(Instant::now);
-                presenter.present(window, minimized);
+                let presented = presenter.present(window, minimized);
+                presented_with_hardware_vsync = presented && presenter.is_hardware_vsync_active();
                 if let Some(start) = pres_start {
                     unbound_runtime::stage_profile::emit_first_frame_present(
                         start.elapsed().as_secs_f64() * 1000.0,
@@ -1936,6 +1958,28 @@ impl App {
         }
         if should_exit || self.is_run_finished() {
             self.exit_app(event_loop);
+            return;
+        }
+        // Pace the frame AFTER presentation so:
+        // - `last_main_thread_ms` (`CPU main`) measures only real main-thread CPU work, not sleep.
+        // - Swapchain presentation time (including `Fifo` / compositor latency) is accounted for
+        //   inside the frame period instead of stacking after a pre-present sleep.
+        if !minimized && !frozen && self.driver.inner.is_wall_clock_paced() {
+            let effective_vsync = effective_vsync_count(
+                self.last_overlay_vsync,
+                unbound_runtime::presentation::vsync_count(),
+            );
+            let target_fps = unbound_runtime::presentation::target_frame_rate();
+            let host_refresh_hz = unbound_runtime::display::host_refresh_hz();
+            let period = post_present_frame_period(
+                effective_vsync,
+                target_fps,
+                host_refresh_hz,
+                presented_with_hardware_vsync,
+            );
+            self.frame_pacer.pace(step_start, period);
+        } else {
+            self.frame_pacer.reset();
         }
     }
 
@@ -2518,7 +2562,10 @@ impl App {
             quit_requested: i32::from(self.driver.quit_requested),
             key_events: eff_key_events_ptr,
             key_event_count: eff_key_event_count,
-            paced: 1,
+            // Desktop windowed host paces frames after swapchain presentation in `App::step`
+            // so `last_main_thread_ms` excludes sleep and present latency does not stack on top
+            // of a pre-present sleep.
+            paced: 0,
             raw_motion_x: raw_motion.x,
             raw_motion_y: raw_motion.y,
             raw_motion: if linux_x11_locked_active {
@@ -2537,6 +2584,7 @@ impl App {
             editor_flags: editor_flags_for_frame(scene_view_input_for_overlay, overlay_vsync),
             fixed_step: 0.0,
         };
+        self.last_overlay_vsync = overlay_vsync;
         let frame_start = Instant::now();
         let keep_going = self.driver.inner.frame(&input);
         self.settings.last_main_thread_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -3442,6 +3490,128 @@ fn desired_present_mode(
     }
 }
 
+/// Resolves the effective VSync divisor for desktop frame pacing.
+///
+/// - Editor GUI (`overlay_vsync == Some(vsync)`) follows the Editor Game View VSync override
+///   (`true` -> `1`, `false` -> `0`), matching Unity 6000.0.71f1 Editor where Game View VSync is
+///   independent of `QualitySettings.vSyncCount`.
+/// - Standalone players (`overlay_vsync == None`) honor `QualitySettings.vSyncCount` (defaulting
+///   to `1` before the game reports a value).
+pub(crate) fn effective_vsync_count(
+    overlay_vsync: Option<bool>,
+    runtime_vsync_count: Option<i32>,
+) -> i32 {
+    match overlay_vsync {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => runtime_vsync_count.unwrap_or(1).max(0),
+    }
+}
+
+/// Computes the post-present software pacing period for desktop windowed hosts.
+///
+/// Matches Unity 6000.0.71f1:
+/// - `effective_vsync_count == 0` (Game View VSync OFF in Editor Play Mode, or
+///   `QualitySettings.vSyncCount == 0` in Standalone): `Application.targetFrameRate > 0` paces to
+///   `1 / targetFrameRate`; `<= 0` runs uncapped (`None`).
+/// - `effective_vsync_count == 1`: ignores `Application.targetFrameRate` and relies on hardware
+///   swapchain VSync (`Fifo` / `FifoRelaxed`) when a synchronized present occurred (`None`), so
+///   software sleep never fights VBlank or misses refresh deadlines. Falls back to
+///   `1 / host_refresh_hz` only when presentation did not synchronize (e.g. occluded window).
+/// - `effective_vsync_count >= 2` (Standalone `vSyncCount = 2..=4`): wakes 5% before the Nth
+///   display refresh (`effective_vsync_count / host_refresh_hz * 0.95`) so the subsequent `Fifo`
+///   present locks cleanly onto every Nth VBlank.
+pub(crate) fn post_present_frame_period(
+    effective_vsync_count: i32,
+    target_frame_rate: i32,
+    host_refresh_hz: f64,
+    presented_with_hardware_vsync: bool,
+) -> Option<Duration> {
+    let refresh = if host_refresh_hz.is_finite() && host_refresh_hz >= 1.0 {
+        host_refresh_hz
+    } else {
+        60.0
+    };
+    if effective_vsync_count <= 0 {
+        return (target_frame_rate > 0)
+            .then(|| Duration::from_secs_f64(1.0 / f64::from(target_frame_rate)));
+    }
+    if effective_vsync_count == 1 {
+        if presented_with_hardware_vsync {
+            return None;
+        }
+        return Some(Duration::from_secs_f64(1.0 / refresh));
+    }
+    Some(Duration::from_secs_f64(
+        f64::from(effective_vsync_count) / refresh * 0.95,
+    ))
+}
+
+/// Post-present wall-clock frame pacer for desktop windowed hosts.
+#[derive(Debug, Default)]
+pub(crate) struct FramePacer {
+    next_frame_at: Option<Instant>,
+    last_period: Option<Duration>,
+}
+
+impl FramePacer {
+    pub(crate) fn reset(&mut self) {
+        self.next_frame_at = None;
+        self.last_period = None;
+    }
+
+    /// Computes the next frame deadline (if any) for a step that began at `step_start` and
+    /// finished presentation at `now` under `period`.
+    pub(crate) fn compute_deadline(
+        &mut self,
+        step_start: Instant,
+        now: Instant,
+        period: Option<Duration>,
+    ) -> Option<Instant> {
+        let Some(period) = period.filter(|p| !p.is_zero()) else {
+            self.reset();
+            return None;
+        };
+        let scheduled = if self.last_period == Some(period) {
+            match self.next_frame_at {
+                Some(prev) => prev + period,
+                None => step_start + period,
+            }
+        } else {
+            // Mode or target frame rate changed: anchor cleanly to this step's start.
+            step_start + period
+        };
+        self.last_period = Some(period);
+        if now >= scheduled {
+            // A late frame (or a hardware-synced present whose period matched/exceeded `period`)
+            // re-anchors to `now` rather than racing to catch up or stacking another full sleep.
+            self.next_frame_at = Some(now);
+            None
+        } else {
+            self.next_frame_at = Some(scheduled);
+            Some(scheduled)
+        }
+    }
+
+    /// Sleeps until the scheduled next-frame deadline using a coarse OS sleep plus a short
+    /// spin-yield tail for sub-millisecond pacing precision.
+    pub(crate) fn pace(&mut self, step_start: Instant, period: Option<Duration>) {
+        const SLEEP_MARGIN: Duration = Duration::from_micros(1500);
+        const MIN_SLEEP: Duration = Duration::from_micros(2000);
+        let now = Instant::now();
+        let Some(deadline) = self.compute_deadline(step_start, now, period) else {
+            return;
+        };
+        let wait = deadline.saturating_duration_since(now);
+        if wait > MIN_SLEEP {
+            std::thread::sleep(wait - SLEEP_MARGIN);
+        }
+        while Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// Unity's `CursorLockMode` as a grab mode. On measured macOS (`mac_warp_measured`) and Linux X11
 /// (`linux_warp_measured`) Editor Play mode families, cursor confinement is unsupported (Unity
 /// 6000.0 `Cursor.lockState`: standalone Windows/Linux players only), so `Confined` maps to
@@ -3582,6 +3752,176 @@ mod present_mode_tests {
         assert_eq!(
             desired_present_mode(Some(true), None, PresentMode::AutoNoVsync),
             PresentMode::AutoVsync
+        );
+    }
+
+    #[test]
+    fn effective_vsync_count_separates_editor_override_from_standalone_quality_settings() {
+        use super::effective_vsync_count;
+
+        // Editor Game View VSync OFF overrides any QualitySettings.vSyncCount -> 0.
+        assert_eq!(effective_vsync_count(Some(false), Some(1)), 0);
+        assert_eq!(effective_vsync_count(Some(false), Some(2)), 0);
+        assert_eq!(effective_vsync_count(Some(false), None), 0);
+
+        // Editor Game View VSync ON overrides any QualitySettings.vSyncCount -> 1.
+        assert_eq!(effective_vsync_count(Some(true), Some(0)), 1);
+        assert_eq!(effective_vsync_count(Some(true), Some(2)), 1);
+        assert_eq!(effective_vsync_count(Some(true), None), 1);
+
+        // Control: standalone player (`None`) honors QualitySettings.vSyncCount directly.
+        assert_eq!(effective_vsync_count(None, Some(0)), 0);
+        assert_eq!(effective_vsync_count(None, Some(1)), 1);
+        assert_eq!(effective_vsync_count(None, Some(2)), 2);
+        assert_eq!(effective_vsync_count(None, Some(4)), 4);
+        assert_eq!(effective_vsync_count(None, None), 1);
+        assert_eq!(effective_vsync_count(None, Some(-2)), 0);
+    }
+
+    #[test]
+    fn post_present_frame_period_matches_unity_editor_and_standalone_contracts() {
+        use super::post_present_frame_period;
+        use std::time::Duration;
+
+        // VSync OFF (effective_vsync_count == 0): Application.targetFrameRate governs pacing.
+        let p60 = post_present_frame_period(0, 60, 120.0, false).expect("60 FPS period");
+        assert!((p60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+        // Even on a Fifo fallback surface, targetFrameRate=60 still requests 1/60s post-present.
+        let p60_fifo = post_present_frame_period(0, 60, 120.0, true).expect("60 FPS Fifo period");
+        assert!((p60_fifo.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+
+        let p30 = post_present_frame_period(0, 30, 60.0, false).expect("30 FPS period");
+        assert!((p30.as_secs_f64() - 1.0 / 30.0).abs() < 1e-6);
+
+        // Uncapped when VSync OFF and targetFrameRate <= 0.
+        assert_eq!(post_present_frame_period(0, -1, 120.0, false), None);
+        assert_eq!(post_present_frame_period(0, 0, 60.0, false), None);
+
+        // VSync ON (effective_vsync_count == 1): hardware VSync owns 1x refresh (ignores
+        // targetFrameRate = 60, matching Unity 6000.0.71f1 Editor Game View VSync ON on 120 Hz).
+        assert_eq!(post_present_frame_period(1, 60, 120.0, true), None);
+        assert_eq!(post_present_frame_period(1, -1, 60.0, true), None);
+
+        // Control: when VSync ON could not present with hardware VSync (e.g. occluded window),
+        // software fallback paces to display refresh so the loop does not spin uncapped.
+        let occluded_120 = post_present_frame_period(1, 60, 120.0, false).expect("120 Hz fallback");
+        assert!((occluded_120.as_secs_f64() - 1.0 / 120.0).abs() < 1e-6);
+        let occluded_60 = post_present_frame_period(1, -1, 60.0, false).expect("60 Hz fallback");
+        assert!((occluded_60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+        let occluded_invalid =
+            post_present_frame_period(1, -1, f64::NAN, false).expect("invalid Hz fallback");
+        assert_eq!(occluded_invalid, Duration::from_secs_f64(1.0 / 60.0));
+
+        // Standalone vSyncCount = 2 divides host refresh (2 / 120 * 0.95) and ignores targetFrameRate.
+        let div2 = post_present_frame_period(2, 30, 120.0, true).expect("vSyncCount=2 period");
+        assert!((div2.as_secs_f64() - 2.0 / 120.0 * 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_pacer_accounts_for_swapchain_present_latency_without_drifting_to_41fps() {
+        use super::FramePacer;
+        use std::time::{Duration, Instant};
+
+        let mut pacer = FramePacer::default();
+        let period = Duration::from_secs_f64(1.0 / 60.0); // 16.667 ms
+        let cpu_work = Duration::from_micros(1_400); // 1.4 ms
+        let present_wait = Duration::from_micros(8_333); // 8.33 ms (120 Hz Fifo / compositor)
+
+        let base = Instant::now();
+        let mut cursor = base;
+        for frame in 0..10 {
+            let step_start = cursor;
+            let after_present = step_start + cpu_work + present_wait;
+            let deadline = pacer
+                .compute_deadline(step_start, after_present, Some(period))
+                .expect("post-present sleep required to reach 16.667 ms");
+            let sleep_dur = deadline.saturating_duration_since(after_present);
+            let total_frame = deadline.saturating_duration_since(step_start);
+
+            // Total frame interval stays locked at 16.667 ms (60.0 FPS), NOT 24.0 ms (41.6 FPS),
+            // and sleep is only the remaining ~6.93 ms after subtracting both CPU work and present!
+            assert!(
+                (total_frame.as_secs_f64() - period.as_secs_f64()).abs() < 1e-5,
+                "frame {frame}: total_frame={total_frame:?} expected {period:?}"
+            );
+            assert!(
+                (sleep_dur.as_secs_f64() - (period - cpu_work - present_wait).as_secs_f64()).abs()
+                    < 1e-5,
+                "frame {frame}: sleep_dur={sleep_dur:?}"
+            );
+            cursor = deadline;
+        }
+
+        // Control: 60 Hz Fifo surface where present already takes 16.70 ms >= 16.667 ms must sleep
+        // 0 ms instead of double-waiting down to 30 FPS.
+        let mut fifo60 = FramePacer::default();
+        let mut t = base;
+        let present_60hz = Duration::from_micros(16_700);
+        for _ in 0..5 {
+            let after = t + present_60hz;
+            assert_eq!(fifo60.compute_deadline(t, after, Some(period)), None);
+            t = after;
+        }
+
+        // Late-frame spike (28 ms) re-anchors without a catch-up burst on the following frame.
+        let spike_start = cursor;
+        let spike_end = spike_start + Duration::from_millis(28);
+        assert_eq!(
+            pacer.compute_deadline(spike_start, spike_end, Some(period)),
+            None
+        );
+        let recovered = pacer
+            .compute_deadline(spike_end, spike_end + cpu_work, Some(period))
+            .expect("recovered frame sleeps to one period after spike_end");
+        assert!(
+            (recovered.saturating_duration_since(spike_end).as_secs_f64() - period.as_secs_f64())
+                .abs()
+                < 1e-5
+        );
+
+        // Switching to uncapped (`None`) resets schedule; switching to 30 FPS re-anchors cleanly.
+        assert_eq!(pacer.compute_deadline(recovered, recovered, None), None);
+        let p30 = Duration::from_secs_f64(1.0 / 30.0);
+        let next30 = pacer
+            .compute_deadline(recovered, recovered + cpu_work, Some(p30))
+            .expect("30 FPS re-anchor");
+        assert!(
+            (next30.saturating_duration_since(recovered).as_secs_f64() - p30.as_secs_f64()).abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn frame_pacer_wall_clock_hits_60fps_with_present_latency_and_excludes_sleep_from_cpu_main() {
+        use super::FramePacer;
+        use std::time::{Duration, Instant};
+
+        let mut pacer = FramePacer::default();
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let mut max_cpu_ms = 0.0_f64;
+        let start_all = Instant::now();
+        let frames = 6;
+        for _ in 0..frames {
+            let step_start = Instant::now();
+            // Simulate lightweight main-thread CPU work (~1 ms, no pacing sleep inside).
+            let cpu_t0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(1));
+            let cpu_ms = cpu_t0.elapsed().as_secs_f64() * 1000.0;
+            max_cpu_ms = max_cpu_ms.max(cpu_ms);
+            // Simulate swapchain present latency (~5 ms) AFTER CPU work and BEFORE pacer.
+            std::thread::sleep(Duration::from_millis(5));
+            pacer.pace(step_start, Some(period));
+        }
+        let avg_ms = start_all.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        // Average frame time must stay near 16.67 ms (~60 FPS), not stack sleep + present (~22+ ms).
+        assert!(
+            (14.5..=21.0).contains(&avg_ms),
+            "expected ~16.67 ms average frame period, got {avg_ms:.2} ms"
+        );
+        // CPU main excludes pacing sleep (~1 ms, well below the 16.67 ms frame period).
+        assert!(
+            max_cpu_ms < 10.0,
+            "expected CPU main to exclude pacing sleep, got {max_cpu_ms:.2} ms"
         );
     }
 }

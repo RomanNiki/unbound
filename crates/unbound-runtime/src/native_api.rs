@@ -150,7 +150,9 @@ use std::ffi::c_void;
 /// geometry build, worker-thread SoA prepacking, and single-submission render-queue upload.
 /// 124: `build_and_upload_sprite_batch` and `sprite_batch_end_frame` for native Rust dynamic
 /// 2D sprite geometry batching into pooled SoA vertex/index buffers.
-pub const NATIVE_API_VERSION: u32 = 124;
+/// 125: `presentation_set_pacing` for lock-free `QualitySettings.vSyncCount` and
+/// `Application.targetFrameRate` sync so desktop hosts pace after swapchain presentation.
+pub const NATIVE_API_VERSION: u32 = 125;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -596,6 +598,10 @@ pub struct NativeApi {
     /// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU
     /// buffers (pass `release_all != 0` on domain reload / renderer reset).
     pub sprite_batch_end_frame: extern "C" fn(i32),
+    // Version 125: lock-free frame pacing state sync (QualitySettings.vSyncCount & Application.targetFrameRate).
+    /// Updates the host's cached `(vSyncCount, targetFrameRate)` atomics so desktop hosts pace
+    /// frames after swapchain presentation without polluting main-thread CPU timing with sleep.
+    pub presentation_set_pacing: extern "C" fn(i32, i32),
 }
 
 pub fn api() -> NativeApi {
@@ -700,6 +706,7 @@ pub fn api() -> NativeApi {
         build_and_upload_particle_meshes_batch,
         build_and_upload_sprite_batch,
         sprite_batch_end_frame,
+        presentation_set_pacing,
     }
 }
 
@@ -2147,6 +2154,10 @@ extern "C" fn sprite_batch_end_frame(release_all: i32) {
             }
         }
     })
+}
+
+extern "C" fn presentation_set_pacing(vsync_count: i32, target_frame_rate: i32) {
+    crate::presentation::set_pacing(vsync_count, target_frame_rate);
 }
 
 extern "C" fn release_mesh(handle: u64) {
