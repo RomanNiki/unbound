@@ -62,6 +62,7 @@ public class StubGeneratorTests
                 public T Get() => null;
                 public void Release(T item) {}
                 public event Action Changed;
+                public event Action Emptied { add {} remove {} }
                 public ref T Peek() => throw null;
             }
             public static class Extensions { public static int Twice(this int x) => x * 2; }
@@ -181,6 +182,9 @@ public class StubGeneratorTests
             Assert.Equal(4, report.ExtendedTypes);
             var files = Directory.GetFiles(output, "*.g.cs").OrderBy(f => f, StringComparer.Ordinal).ToList();
 
+            var events = string.Concat(files.Select(File.ReadAllText)).Split('\n').Where(l => l.Contains(" Changed") || l.Contains(" Emptied")).ToList();
+            Assert.True(events.Count == 2 && events[0].Contains("[method: global::Unbound.Stub] public event global::System.Action Changed;"), string.Join("\n", events));
+
             // The stubs and the hand-written sources compile together.
             var (image, errors) = Compile("UnityEngine.CoreModule",
                 files.Select(File.ReadAllText).Append(HandWritten).Append(StubSupport));
@@ -242,6 +246,18 @@ public class StubGeneratorTests
                 var before = (int)calls.GetValue(null)!;
                 Assert.Null(pool.GetMethod("Get")!.Invoke(instance, null));
                 Assert.Equal(before + 1, calls.GetValue(null));
+                // A field-like Unity event keeps its private field (Editor plugins set it through
+                // reflection) and subscribes silently; one with accessors records the subscription.
+                var changed = pool.GetField("Changed", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                Assert.Equal(typeof(Action), changed.FieldType);
+                Assert.Contains(pool.GetEvent("Changed")!.AddMethod!.GetCustomAttributesData(), a => a.AttributeType.Name == "StubAttribute");
+                Action handler = () => { };
+                pool.GetEvent("Changed")!.AddEventHandler(instance, handler);
+                Assert.Same(handler, changed.GetValue(instance));
+                Assert.Equal(before + 1, calls.GetValue(null));
+                Assert.Null(pool.GetField("Emptied", BindingFlags.Instance | BindingFlags.NonPublic));
+                pool.GetEvent("Emptied")!.AddEventHandler(instance, handler);
+                Assert.Equal(before + 2, calls.GetValue(null));
                 var shape = assembly.GetType("UnityEngine.Square")!;
                 Assert.True(shape.GetProperty("Area")!.GetMethod!.IsVirtual);
             }

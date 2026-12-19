@@ -36,7 +36,7 @@ public enum StubScope
 public static class StubGenerator
 {
     /// <summary>Bump when the output for the same inputs would differ.</summary>
-    public const string FormatVersion = "unbound-stubs-16";
+    public const string FormatVersion = "unbound-stubs-17";
 
     public static StubScope ParseScope(string? scope) =>
         string.IsNullOrWhiteSpace(scope) || scope.Equals("all", StringComparison.OrdinalIgnoreCase) ? StubScope.All

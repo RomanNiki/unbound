@@ -879,9 +879,37 @@ sealed partial class StubBuilder
             w.Line($"{obsolete}{accessText}{modifiers}event {Render(@event.Type)} {name};");
             return;
         }
+        // A field-like event in Unity (a private field of the event's name and type holds its
+        // delegate): Editor plugins read and write that field through reflection
+        // (ObjectListArea.postAssetIconDrawCallback for project window decorators), so the stub keeps
+        // it, and subscribing stays silent.
+        if (!isExplicit && IsFieldLike(@event))
+        {
+            w.Line($"{obsolete}{Stub.Replace("[", "[method: ")} {accessText}{modifiers}event {Render(@event.Type)} {name};");
+            return;
+        }
         // Subscribing warns: the event is never raised.
         var id = $"{ctx.Id}.{@event.Name}";
         w.Line($"{obsolete}{accessText}{modifiers}event {Render(@event.Type)} {name} {{ {Stub} add {{ {NotImplemented}({Quote(id)}); }} {Stub} remove {{ }} }}");
+    }
+
+    /// <summary>Whether Unity declares the event field-like: its type holds a private field of the
+    /// event's name (C# allows no other member of that name). Read from metadata: Roslyn hides
+    /// that field behind the event.</summary>
+    bool IsFieldLike(IEventSymbol @event)
+    {
+        if (Reader(@event.ContainingType) is not { } md || @event.ContainingType.MetadataToken == 0)
+            return false;
+        var type = md.GetTypeDefinition((TypeDefinitionHandle)MetadataTokens.EntityHandle(@event.ContainingType.MetadataToken));
+        foreach (var handle in type.GetFields())
+        {
+            var field = md.GetFieldDefinition(handle);
+            if (md.StringComparer.Equals(field.Name, @event.Name)
+                && (field.Attributes & FieldAttributes.FieldAccessMask) == FieldAttributes.Private
+                && (field.Attributes & FieldAttributes.Static) != 0 == @event.IsStatic)
+                return true;
+        }
+        return false;
     }
 
     void EmitMethod(CodeWriter w, TypeContext ctx, IMethodSymbol method, bool isExplicit)
