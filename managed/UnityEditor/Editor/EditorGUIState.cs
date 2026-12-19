@@ -498,6 +498,13 @@ namespace UnityEditor
         public static void PrefixLabel(GUIContent label, GUIStyle followingStyle) =>
             PrefixLabel(label, followingStyle, EditorGUI.DefaultPrefixLabelStyle);
 
+        internal static Rect ReservePrefixLabelRect(GUIContent label, GUIStyle followingStyle)
+        {
+            bool hasLabel = EditorGUIControls.HasLabelContent(label);
+            float prefixWidth = (hasLabel ? EditorGUIUtility.labelWidth : EditorGUI.indent) - followingStyle.margin.left;
+            return GUILayoutUtility.GetRect(prefixWidth, EditorGUIUtility.singleLineHeight, followingStyle, s_PrefixLayoutOptions);
+        }
+
         public static void PrefixLabel(GUIContent label, GUIStyle followingStyle, GUIStyle labelStyle)
         {
             if (!Compat.InspectorGuiStylesMeasured)
@@ -506,10 +513,8 @@ namespace UnityEditor
                 return;
             }
             EditorGUI.RequireGUI();
-            bool hasLabel = EditorGUIControls.HasLabelContent(label);
-            float prefixWidth = (hasLabel ? EditorGUIUtility.labelWidth : EditorGUI.indent) - followingStyle.margin.left;
-            var labelPosition = GUILayoutUtility.GetRect(prefixWidth, EditorGUIUtility.singleLineHeight, followingStyle, s_PrefixLayoutOptions);
-            if (!hasLabel) return;
+            var labelPosition = ReservePrefixLabelRect(label, followingStyle);
+            if (!EditorGUIControls.HasLabelContent(label)) return;
             labelPosition.xMin += EditorGUI.indent;
             EditorGUIControls.HandlePrefixLabel(labelPosition, label, 0, labelStyle);
         }

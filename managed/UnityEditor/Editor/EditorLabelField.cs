@@ -149,7 +149,7 @@ namespace UnityEditor
                     int savedIndent = EditorGUI.indentLevel;
                     try
                     {
-                        PrefixLabel(label, style);
+                        ReservePrefixLabelRect(label, style);
                         _ = GUILayoutUtility.GetRect(label2, style, options);
                     }
                     finally
@@ -160,6 +160,23 @@ namespace UnityEditor
                 }
                 Unbound.Runtime.EditorGuiStream.PendingLayoutRect = rowRect;
                 EditorGuiStream.RecordLabel(label, label2, style);
+                return;
+            }
+
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass)
+            {
+                BeginHorizontal();
+                int savedIndent = EditorGUI.indentLevel;
+                try
+                {
+                    ReservePrefixLabelRect(label, style);
+                    _ = GUILayoutUtility.GetRect(label2, style, options);
+                }
+                finally
+                {
+                    EditorGUI.indentLevel = savedIndent;
+                    EndHorizontal();
+                }
                 return;
             }
 

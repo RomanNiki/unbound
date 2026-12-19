@@ -927,6 +927,147 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void GuiMaterialRenderTexturePoolRegistersAsAssetAndUnregistersOnResizeAndEviction()
+        {
+            Graphics.ClearGuiMaterialRtPoolsForTest();
+            try
+            {
+                Graphics.ResetGuiMaterialRtPool(90001);
+                var rt1 = Graphics.AcquireGuiMaterialRtForTest(90001, 32, 32);
+                Assert.NotNull(rt1);
+                int id1 = rt1.GetInstanceID();
+                Assert.True(id1 > 0);
+                Assert.Equal(HideFlags.HideAndDontSave, rt1.hideFlags);
+                Assert.Same(rt1, ObjectRegistry.FindById(id1));
+
+                // Reusing same scope & dimensions returns the exact pooled RT without allocating.
+                Graphics.ResetGuiMaterialRtPool(90001);
+                var rt1Reused = Graphics.AcquireGuiMaterialRtForTest(90001, 32, 32);
+                Assert.Same(rt1, rt1Reused);
+
+                // Resizing destroys and unregisters the replaced RT cleanly.
+                Graphics.ResetGuiMaterialRtPool(90001);
+                var rt1Resized = Graphics.AcquireGuiMaterialRtForTest(90001, 64, 64);
+                Assert.NotSame(rt1, rt1Resized);
+                Assert.True(rt1.m_Destroyed);
+                Assert.Null(ObjectRegistry.FindById(id1));
+                Assert.DoesNotContain(rt1, Object.FindObjectsByType<RenderTexture>(FindObjectsSortMode.None));
+                Assert.DoesNotContain(rt1, Resources.FindObjectsOfTypeAll<RenderTexture>());
+                int id1Resized = rt1Resized.GetInstanceID();
+                Assert.Same(rt1Resized, ObjectRegistry.FindById(id1Resized));
+
+                // Filling past the 16-scope cap evicts the oldest scope (90001) and unregisters its RT.
+                for (int i = 0; i < 16; i++)
+                {
+                    int scopeId = 90010 + i;
+                    Graphics.ResetGuiMaterialRtPool(scopeId);
+                    var scopedRt = Graphics.AcquireGuiMaterialRtForTest(scopeId, 16, 16);
+                    Assert.NotNull(scopedRt);
+                }
+                Assert.True(rt1Resized.m_Destroyed);
+                Assert.Null(ObjectRegistry.FindById(id1Resized));
+                Assert.DoesNotContain(rt1Resized, Object.FindObjectsByType<RenderTexture>(FindObjectsSortMode.None));
+                Assert.DoesNotContain(rt1Resized, Resources.FindObjectsOfTypeAll<RenderTexture>());
+            }
+            finally
+            {
+                Graphics.ClearGuiMaterialRtPoolsForTest();
+            }
+        }
+
+        [Fact]
+        public void RecordingWordWrappedLabelFieldAndNonWideHelpBoxLeavesNoPendingPrefix()
+        {
+            EditorGuiStream.SetCurrentWindowSize(360f, 600f);
+            var wrappedStyle = new GUIStyle { wordWrap = true };
+            var exceptions = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) =>
+            {
+                if (type == LogType.Exception || type == LogType.Error)
+                    exceptions.Add(msg);
+            };
+            Color savedColor = GUI.color;
+            Application.logMessageReceived += onLog;
+            try
+            {
+                GUI.color = new Color(0.25f, 0.5f, 0.75f, 1f);
+                var cmds = EditorGuiStream.Record(12355, null, () =>
+                {
+                    EditorGUILayout.LabelField("WrappedPrefix", "Wrapped body text", wrappedStyle);
+                    EditorGUILayout.HelpBox("Non-wide help message", MessageType.Warning, wide: false);
+                }, out _);
+
+                Assert.Contains(cmds, c => c.Kind == "label" && c.Label == "WrappedPrefix");
+                Assert.Contains(cmds, c => c.Kind == "help_box" && c.Text == "Non-wide help message");
+
+                // Outside OnGUI (Event.current == null), taking a control ID must not trip a stale pending prefix.
+                Assert.Null(Event.current);
+                GUI.color = new Color(0.1f, 0.2f, 0.3f, 1f);
+                _ = GUIUtility.GetControlID(FocusType.Passive);
+                Assert.Empty(exceptions);
+                Assert.Equal(new Color(0.1f, 0.2f, 0.3f, 1f), GUI.color);
+
+                // Control: an actual dangling EditorGUILayout.PrefixLabel DOES trip the exception outside OnGUI.
+                try
+                {
+                    EditorGuiStream.Record(12357, null, () =>
+                    {
+                        EditorGUILayout.PrefixLabel(new GUIContent("Dangling"));
+                    }, out _);
+                    Assert.Null(Event.current);
+                    _ = GUIUtility.GetControlID(FocusType.Passive);
+                    Assert.NotEmpty(exceptions);
+                }
+                finally
+                {
+                    // Drain the control's intentionally dangling pending prefix inside a valid Layout event.
+                    var prevEvent = Event.current;
+                    Event.current = new Event { type = EventType.Layout };
+                    _ = GUIUtility.GetControlID(FocusType.Passive);
+                    Event.current = prevEvent;
+                }
+            }
+            finally
+            {
+                GUI.color = savedColor;
+                Application.logMessageReceived -= onLog;
+            }
+        }
+
+        [Fact]
+        public void GraphicsDrawTextureSkipsImmediateDrawDuringMeasuringLayoutPass()
+        {
+            EditorGuiStream.SetCurrentWindowSize(320f, 400f);
+            var tex = new Texture2D(8, 8, TextureFormat.RGBA32, false);
+            var quadField = typeof(Graphics).GetField("s_TextureQuad", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevQuad = (Mesh)quadField.GetValue(null);
+            quadField.SetValue(null, null);
+            try
+            {
+                int callsSeen = 0;
+                var cmds = EditorGuiStream.Record(12356, null, () =>
+                {
+                    callsSeen++;
+                    // Unguarded DrawTexture (called in both Layout and Repaint passes).
+                    var r = GUILayoutUtility.GetRect(24f, 24f, GUILayout.Width(24f), GUILayout.Height(24f));
+                    Graphics.DrawTexture(r, tex);
+                }, out _);
+
+                Assert.Equal(2, callsSeen);
+                // Measuring Layout pass returned early without touching immediate s_TextureQuad;
+                // Repaint pass recorded the texture into the stream.
+                Assert.Null(quadField.GetValue(null));
+                Assert.Contains(cmds, c => c.Kind == "texture" && c.Texture != null && c.Texture.Handle == TextureHandles.Of(tex));
+            }
+            finally
+            {
+                if (quadField.GetValue(null) == null)
+                    quadField.SetValue(null, prevQuad);
+                Object.DestroyImmediate(tex);
+            }
+        }
+
         sealed class CyclicTestDropdown : UnityEditor.IMGUI.Controls.AdvancedDropdown
         {
             public CyclicTestDropdown() : base(new UnityEditor.IMGUI.Controls.AdvancedDropdownState()) { }

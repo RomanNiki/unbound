@@ -611,8 +611,9 @@ namespace UnityEngine
                     {
                         for (int i = 0; i < evicted.Rts.Count; i++)
                         {
-                            if (evicted.Rts[i] != null && !evicted.Rts[i].m_Destroyed)
-                                evicted.Rts[i].Release();
+                            var oldRt = evicted.Rts[i];
+                            if ((object)oldRt != null && !oldRt.m_Destroyed)
+                                Object.DestroyImmediate(oldRt);
                         }
                     }
                 }
@@ -621,6 +622,53 @@ namespace UnityEngine
             }
             pool.LastUseStamp = ++s_GuiMaterialRtStamp;
             return pool;
+        }
+
+        internal static RenderTexture AcquireGuiMaterialRtForTest(int scopeId, int rtW, int rtH)
+            => AcquireGuiMaterialRt(scopeId, rtW, rtH);
+
+        internal static void ClearGuiMaterialRtPoolsForTest()
+        {
+            foreach (var pool in s_GuiMaterialRtPools.Values)
+            {
+                for (int i = 0; i < pool.Rts.Count; i++)
+                {
+                    var oldRt = pool.Rts[i];
+                    if ((object)oldRt != null && !oldRt.m_Destroyed)
+                        Object.DestroyImmediate(oldRt);
+                }
+            }
+            s_GuiMaterialRtPools.Clear();
+            s_GuiMaterialRtStamp = 0;
+        }
+
+        static RenderTexture AcquireGuiMaterialRt(int scopeId, int rtW, int rtH)
+        {
+            var pool = GetOrCreateGuiMaterialRtPool(scopeId);
+            if (pool.NextSlot >= MaxGuiMaterialRtPerScope)
+                return null;
+
+            int slot = pool.NextSlot++;
+            RenderTexture rt = slot < pool.Rts.Count ? pool.Rts[slot] : null;
+            if ((object)rt == null || rt.m_Destroyed || rt.width != rtW || rt.height != rtH)
+            {
+                if ((object)rt != null && !rt.m_Destroyed)
+                    Object.DestroyImmediate(rt);
+                using (ObjectRegistry.AsAssets())
+                {
+                    rt = new RenderTexture(rtW, rtH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default)
+                    {
+                        name = $"UnboundGuiMaterialRt_{scopeId}_{slot}",
+                        hideFlags = HideFlags.HideAndDontSave,
+                        filterMode = FilterMode.Bilinear,
+                        wrapMode = TextureWrapMode.Clamp,
+                    };
+                }
+                rt.Create();
+                if (slot < pool.Rts.Count) pool.Rts[slot] = rt;
+                else pool.Rts.Add(rt);
+            }
+            return rt;
         }
 
         /// <summary>Renders a custom-material <see cref="DrawTexture"/> call into a pooled
@@ -637,31 +685,13 @@ namespace UnityEngine
                 || screenRect.width <= 0.5f || screenRect.height <= 0.5f)
                 return false;
             int scopeId = EditorGuiStream.ActiveScopeId;
-            var pool = GetOrCreateGuiMaterialRtPool(scopeId);
-            if (pool.NextSlot >= MaxGuiMaterialRtPerScope)
-                return false;
-
             float scale = (screenRect.width <= 64f && screenRect.height <= 64f) ? 2f : 1f;
             int rtW = Math.Clamp((int)MathF.Ceiling(screenRect.width * scale), 4, 512);
             int rtH = Math.Clamp((int)MathF.Ceiling(screenRect.height * scale), 4, 512);
 
-            int slot = pool.NextSlot++;
-            RenderTexture rt = slot < pool.Rts.Count ? pool.Rts[slot] : null;
-            if (rt == null || rt.m_Destroyed || rt.width != rtW || rt.height != rtH)
-            {
-                if (rt != null && !rt.m_Destroyed)
-                    rt.Release();
-                rt = new RenderTexture(rtW, rtH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default)
-                {
-                    name = $"UnboundGuiMaterialRt_{scopeId}_{slot}",
-                    hideFlags = HideFlags.HideAndDontSave,
-                    filterMode = FilterMode.Bilinear,
-                    wrapMode = TextureWrapMode.Clamp,
-                };
-                rt.Create();
-                if (slot < pool.Rts.Count) pool.Rts[slot] = rt;
-                else pool.Rts.Add(rt);
-            }
+            RenderTexture rt = AcquireGuiMaterialRt(scopeId, rtW, rtH);
+            if ((object)rt == null)
+                return false;
 
             var prevRt = RenderTexture.active;
             RenderTexture.active = rt;
@@ -689,6 +719,8 @@ namespace UnityEngine
             Color color, Material mat, int pass)
         {
             if (texture == null) throw new ArgumentNullException(nameof(texture));
+            if (EditorGuiStream.IsMeasuringLayoutPass && RenderTexture.active == null)
+                return;
             if (EditorGuiStream.IsRecording && RenderTexture.active == null)
             {
                 if (mat != null && Native.IsReady

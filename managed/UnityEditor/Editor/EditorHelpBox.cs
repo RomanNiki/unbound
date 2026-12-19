@@ -61,7 +61,7 @@ namespace UnityEditor
             int savedIndent = EditorGUI.indentLevel;
             try
             {
-                PrefixLabel(wide ? GUIContent.none : EditorGUIUtility.blankContent, style);
+                ReservePrefixLabelRect(wide ? GUIContent.none : EditorGUIUtility.blankContent, style);
                 _ = GUILayoutUtility.GetRect(content, style);
             }
             finally
