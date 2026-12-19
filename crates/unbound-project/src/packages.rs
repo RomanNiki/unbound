@@ -349,6 +349,11 @@ impl Package {
                 .as_ref()
                 .is_some_and(|compat| compat.virtual_path_alias)
     }
+
+    /// Whether this package is `name` directly or transparently replaces `name`.
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.name == name || self.replaces.as_deref() == Some(name)
+    }
 }
 
 /// A non-module `com.unity.*` package that required `PackageProvider::Unbound` (globally or via
@@ -718,13 +723,13 @@ pub(crate) struct IndexedUnboundPackage {
 }
 
 /// Index over `com.unbound.*` package directories (`--unbound-packages`, cache, bundled).
-pub(crate) struct UnboundPackageIndex {
+pub struct UnboundPackageIndex {
     by_replaces: HashMap<String, Vec<IndexedUnboundPackage>>,
     by_name: HashMap<String, Vec<IndexedUnboundPackage>>,
 }
 
 impl UnboundPackageIndex {
-    pub(crate) fn scan(dirs: &[PathBuf]) -> Self {
+    pub fn scan(dirs: &[PathBuf]) -> Self {
         let mut by_replaces: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         for (dir_idx, dir) in dirs.iter().enumerate() {
@@ -883,6 +888,21 @@ impl UnboundPackageIndex {
         ))
     }
 
+    /// Public preview lookup reusing this scanned index without re-reading disk directories.
+    pub fn find_replacement(
+        &self,
+        unity_name: &str,
+        requested_version: &str,
+    ) -> std::result::Result<UnboundReplacementPreview, String> {
+        self.select_replacement(unity_name, requested_version)
+            .map(|cand| UnboundReplacementPreview {
+                name: cand.name.clone(),
+                version: cand.version.clone(),
+                compat_version: cand.compat_version.clone(),
+                root: cand.root.clone(),
+            })
+    }
+
     /// Resolves a direct `com.unbound.*` dependency by package name and requested version.
     fn select_direct(
         &self,
@@ -914,15 +934,7 @@ pub fn find_unbound_replacement(
     unity_name: &str,
     requested_version: &str,
 ) -> std::result::Result<UnboundReplacementPreview, String> {
-    let index = UnboundPackageIndex::scan(dirs);
-    index
-        .select_replacement(unity_name, requested_version)
-        .map(|cand| UnboundReplacementPreview {
-            name: cand.name.clone(),
-            version: cand.version.clone(),
-            compat_version: cand.compat_version.clone(),
-            root: cand.root.clone(),
-        })
+    UnboundPackageIndex::scan(dirs).find_replacement(unity_name, requested_version)
 }
 
 pub fn resolve(
@@ -1113,8 +1125,19 @@ pub fn resolve_with_policy(
                     effective,
                     PackageProvider::Hybrid | PackageProvider::Unbound
                 ) {
+                    // For `local` dependencies (`file:../...`), read the package's `package.json`
+                    // version so semver matching sees the actual version instead of the `file:` URL.
+                    let match_version = if source == "local" {
+                        let root = local_path(&packages_dir, &version);
+                        read_package_json(&root)
+                            .map(|json| json.version)
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| version.clone())
+                    } else {
+                        version.clone()
+                    };
                     let replacement = match unbound_index.as_ref() {
-                        Some(index) => index.select_replacement(&name, &version),
+                        Some(index) => index.select_replacement(&name, &match_version),
                         None => Err(format!("no com.unbound.* replacement found for {name}")),
                     };
                     match replacement {
@@ -1137,7 +1160,7 @@ pub fn resolve_with_policy(
                                 source: PackageSource::Unbound,
                                 root: resolved_root,
                                 replaces: Some(name),
-                                replaced_requested_version: Some(version),
+                                replaced_requested_version: Some(match_version),
                                 compat_version: Some(compat_version),
                                 compat,
                             });
@@ -1164,10 +1187,19 @@ pub fn resolve_with_policy(
                                     .find_in_caches(&name, Some(&version))
                                     .map(|(root, _)| root),
                             };
+                            // Without a lock, a built-in feature bundle (`"type": "feature"`) only
+                            // declares member dependencies; keep expanding them so member
+                            // `com.unity.*` packages are still resolved, replaced, and audited.
+                            if expand
+                                && let Some(root) = inspected_unity_root.as_deref()
+                                && is_feature_package(root)
+                            {
+                                queue.extend(dependency_requests(root, &builtin));
+                            }
                             resolution.unreplaced_unity.push(UnreplacedUnityPackage {
-                                requested_major_minor: major_minor_of(&version),
+                                requested_major_minor: major_minor_of(&match_version),
                                 name: name.clone(),
-                                requested_version: version,
+                                requested_version: match_version,
                                 reason,
                                 explicit_override: policy.overrides.contains_key(&name),
                                 inspected_unity_root,
@@ -1544,6 +1576,19 @@ fn editor_package_versions(bundled: &Path) -> BTreeMap<String, EditorPackageVers
             BTreeMap::new()
         }
     }
+}
+
+/// Whether `root`'s `package.json` declares `"type": "feature"`.
+fn is_feature_package(root: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct ManifestKind {
+        #[serde(default, rename = "type")]
+        kind: serde_json::Value,
+    }
+    std::fs::read(root.join("package.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ManifestKind>(&bytes).ok())
+        .is_some_and(|package| package.kind == "feature")
 }
 
 /// Feature detection must stay separate from the reader for ordinary package manifests.
@@ -3688,6 +3733,110 @@ provider = "hybrid"
         )
         .unwrap();
         assert_eq!(default_pol.provider, PackageProvider::Unity);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_unity_package_and_builtin_feature_expand_under_unbound_policy() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-local-feature-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let local_unity = root.join("local-unity-sample");
+        let unbound_store = root.join("unbound-store");
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let builtin = install.builtin_packages_dir();
+
+        // 1. Local `com.unity.sample` referenced via `file:../local-unity-sample` (version 2.4.0 in package.json).
+        package(&local_unity, "com.unity.sample", "2.4.0", "");
+        // 2. Built-in feature bundle (`"type": "feature"`) depending on `com.unity.member`.
+        write(
+            &builtin.join("com.unity.feature.sample/package.json"),
+            r#"{"name":"com.unity.feature.sample","type":"feature","version":"1.0.0","dependencies":{"com.unity.member":"2.1.0"}}"#,
+        );
+        // 3. Clean-room replacements for both `com.unity.sample` and `com.unity.member`.
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.sample@2.4",
+            "com.unbound.sample",
+            "2.4.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.sample",
+                    "compatVersion": "2.4.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.member@2.1",
+            "com.unbound.member",
+            "2.1.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.member",
+                    "compatVersion": "2.1.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write(
+            &project.join("Packages/manifest.json"),
+            r#"{
+                "dependencies": {
+                    "com.unity.sample": "file:../../local-unity-sample",
+                    "com.unity.feature.sample": "1.0.0"
+                }
+            }"#,
+        );
+
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store],
+        };
+        let res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &policy,
+        )
+        .unwrap();
+
+        // Both the `file:` local dependency and the feature bundle's member must resolve to com.unbound.*.
+        assert!(
+            res.packages
+                .iter()
+                .any(|p| p.name == "com.unbound.sample" && p.source == PackageSource::Unbound),
+            "local file: com.unity.sample must match via its package.json semver: {:?}",
+            res.packages.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        assert!(
+            res.packages
+                .iter()
+                .any(|p| p.name == "com.unbound.member" && p.source == PackageSource::Unbound),
+            "built-in feature bundle must expand member dependencies in strict unbound mode"
+        );
+        // The feature bundle itself is recorded in unreplaced_unity with its inspected_unity_root.
+        assert!(
+            res.unreplaced_unity
+                .iter()
+                .any(|u| u.name == "com.unity.feature.sample" && u.inspected_unity_root.is_some())
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

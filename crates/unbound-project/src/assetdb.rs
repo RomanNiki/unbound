@@ -83,6 +83,8 @@ pub struct AssetDb {
     /// Read-only GUID aliases populated from `com.unbound.*` `unbound-compat.json` descriptors
     /// (`guidMap` / `asmdefGuidMap` and replaced package root GUIDs).
     guid_aliases: HashMap<Guid, usize>,
+    /// Reverse index (`asset_index -> sorted alias GUIDs`) for O(1) alias lookup per asset.
+    aliases_by_index: HashMap<usize, Vec<Guid>>,
     /// Read-only virtual package path prefix aliases (`packages/<orig>` -> `packages/<unbound>`,
     /// ASCII lowercase) when `virtualPathAlias == true`.
     path_prefix_aliases: Vec<(String, String)>,
@@ -940,11 +942,29 @@ impl AssetDb {
         None
     }
 
+    /// Iterates every `(alias_guid, target_asset)` pair populated from `unbound-compat.json`.
+    pub fn guid_aliases(&self) -> impl Iterator<Item = (Guid, &Asset)> {
+        self.guid_aliases
+            .iter()
+            .filter_map(|(&guid, &idx)| self.assets.get(idx).map(|asset| (guid, asset)))
+    }
+
+    /// Returns all alias GUIDs pointing to the asset at `path` (sorted, O(1) lookup).
+    pub fn alias_guids_for_path(&self, path: &str) -> &[Guid] {
+        let key = normalize_path_key(path);
+        self.by_path
+            .get(&key)
+            .and_then(|idx| self.aliases_by_index.get(idx))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// Populates read-only GUID and virtual-path aliases from replaced `com.unbound.*` packages'
     /// `unbound-compat.json` descriptors. Collisions with real project assets or conflicting
     /// aliases are recorded in [`Self::problems`] without overwriting existing mappings.
     pub fn apply_package_aliases(&mut self, packages: &[crate::packages::Package]) {
         self.guid_aliases.clear();
+        self.aliases_by_index.clear();
         self.path_prefix_aliases.clear();
         for package in packages {
             let Some(compat) = &package.compat else {
@@ -1011,6 +1031,15 @@ impl AssetDb {
                 }
                 self.guid_aliases.insert(alias_guid, target_idx);
             }
+        }
+        for (&alias_guid, &idx) in &self.guid_aliases {
+            self.aliases_by_index
+                .entry(idx)
+                .or_default()
+                .push(alias_guid);
+        }
+        for list in self.aliases_by_index.values_mut() {
+            list.sort_by_key(|g| g.0);
         }
     }
 
@@ -1086,6 +1115,7 @@ impl AssetDb {
         }
         self.by_guid.remove(&removed.guid);
         self.guid_aliases.retain(|_, v| *v != index);
+        self.aliases_by_index.remove(&index);
         if let Some(moved) = self.assets.get(index) {
             self.by_guid.insert(moved.guid, index);
             self.by_path.insert(normalize_path_key(&moved.path), index);
@@ -1093,6 +1123,9 @@ impl AssetDb {
                 if *slot == last_index {
                     *slot = index;
                 }
+            }
+            if let Some(moved_aliases) = self.aliases_by_index.remove(&last_index) {
+                self.aliases_by_index.insert(index, moved_aliases);
             }
         }
     }

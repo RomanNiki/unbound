@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 
 /// A package or Unity version reduced to comparable parts. Pre-release tags sort before the
 /// release, as in semver; Unity's `6000.0.71f1` compares by its numbers and stage letter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Version {
     numbers: Vec<u64>,
     pre: Option<String>,
@@ -51,6 +51,12 @@ impl Version {
 
     fn core_tuple(&self) -> (u64, u64, u64) {
         (self.major(), self.minor(), self.patch())
+    }
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -214,14 +220,21 @@ fn matches_comparator(op: &str, ver_str: &str, version: &Version) -> bool {
         if version.major() != major {
             return false;
         }
-        if let Some(&minor_part) = parts.get(1)
-            && !matches!(minor_part, "*" | "x" | "X")
-        {
-            let Ok(minor) = minor_part.parse::<u64>() else {
-                return false;
-            };
-            if version.minor() != minor {
-                return false;
+        if let Some(&minor_part) = parts.get(1) {
+            let minor_wild = matches!(minor_part, "*" | "x" | "X");
+            if minor_wild {
+                if let Some(&patch_part) = parts.get(2)
+                    && !matches!(patch_part, "*" | "x" | "X")
+                {
+                    return false;
+                }
+            } else {
+                let Ok(minor) = minor_part.parse::<u64>() else {
+                    return false;
+                };
+                if version.minor() != minor {
+                    return false;
+                }
             }
         }
         return true;
@@ -325,7 +338,11 @@ mod tests {
         assert!(matches_range("~2.1.0", "2.1.9"));
         assert!(!matches_range("~2.1.0", "2.2.0"));
         assert!(matches_range("2.x", "2.7.6"));
+        assert!(matches_range("2.x.x", "2.7.6"));
+        assert!(!matches_range("2.x.5", "2.7.0"));
         assert!(!matches_range("2.x", "1.24.0"));
+        assert!(matches_range("=2.0", "2.0.0"));
+        assert!(matches_range("2.0", "2.0.0"));
         assert!(matches_range("[2.0.0,3.0.0)", "2.7.6"));
         assert!(!matches_range("", "2.0.0"));
         assert!(!matches_range(">=", "2.0.0"));

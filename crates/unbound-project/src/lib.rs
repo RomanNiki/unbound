@@ -905,6 +905,43 @@ impl Project {
         out
     }
 
+    /// Builds a map from absolute file path (normalized via `landing`) to sorted lowercase alias
+    /// GUID strings declared in `unbound-compat.json` `guidMap` across all resolved packages.
+    /// Used by runtime config and mobile builders so `m_Script` and asset indices register original
+    /// Unity GUIDs alongside each `com.unbound.*` file's own `.meta` GUID.
+    pub fn compat_guid_aliases_by_file(&self) -> HashMap<PathBuf, Vec<String>> {
+        let mut by_file: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for pkg in &self.packages {
+            let Some(compat) = &pkg.compat else {
+                continue;
+            };
+            for (guid_str, rel_path) in &compat.guid_map {
+                let Some(parsed) = unbound_yaml::Guid::parse(guid_str) else {
+                    continue;
+                };
+                let rel_norm = rel_path.replace('\\', "/");
+                let rel_norm = rel_norm.trim_start_matches('/');
+                let file = pkg.root.join(rel_norm);
+                let normalized = landing(&file);
+                let guid_hex = parsed.to_string();
+                let entry = by_file.entry(normalized.clone()).or_default();
+                if !entry.contains(&guid_hex) {
+                    entry.push(guid_hex.clone());
+                }
+                if file != normalized {
+                    let raw_entry = by_file.entry(file).or_default();
+                    if !raw_entry.contains(&guid_hex) {
+                        raw_entry.push(guid_hex);
+                    }
+                }
+            }
+        }
+        for list in by_file.values_mut() {
+            list.sort();
+        }
+        by_file
+    }
+
     pub fn asset_db(&self) -> AssetDb {
         let mut db = AssetDb::scan_with_cache(&self.asset_roots(), Some(&self.unbound_dir()));
         db.apply_package_aliases(&self.packages);
