@@ -5714,6 +5714,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-player"
+version = "6.0.5"
+dependencies = [
+ "anyhow",
+ "image",
+ "tikv-jemallocator",
+ "tracing",
+ "tracing-subscriber",
+ "unbound-app",
+ "unbound-compat",
+ "unbound-graphics",
+ "unbound-render",
+ "unbound-runtime",
+ "unbound-shaders",
+]
+
+[[package]]
 name = "unbound-plugin-api"
 version = "6.0.5"
 dependencies = [

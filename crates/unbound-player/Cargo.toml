@@ -1,0 +1,24 @@
+[package]
+name = "unbound-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unbound-player"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+unbound-compat.workspace = true
+unbound-graphics.workspace = true
+unbound-shaders.workspace = true
+unbound-render.workspace = true
+unbound-runtime.workspace = true
+unbound-app = { path = "../unbound-app", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+tikv-jemallocator.workspace = true
