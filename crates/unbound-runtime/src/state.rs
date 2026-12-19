@@ -3719,10 +3719,10 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
         {
             use unbound_scene::PrefabSource;
             let docs = s.loader.prefab(guid, &mut Vec::new())?;
+            let guid_str = guid.to_string();
             if let Some(doc) = docs.iter().find(|d| {
-                !d.stripped
-                    && d.file_id == file_id
-                    && unbound_scene::is_standalone_model_subasset_class(d.class_id)
+                d.file_id == file_id
+                    && unbound_scene::is_standalone_model_subasset_doc(d, Some(&guid_str))
             }) {
                 return Ok(unbound_scene::encode_documents(std::slice::from_ref(doc)));
             }

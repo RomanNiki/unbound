@@ -335,13 +335,56 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
     Ok(docs)
 }
 
-/// Unity class IDs for self-contained model sub-assets that carry no local GameObject/Component
-/// references inside the model file (`Material`, `Mesh`, `AnimationClip`, `Avatar`).
-pub const STANDALONE_MODEL_SUBASSET_CLASSES: [i32; 4] = [21, 43, 74, 90];
+/// Unity class IDs for model sub-assets that may be materialized selectively without loading the
+/// model's `GameObject`/`Transform` hierarchy (`Material`, `Mesh`, `AnimationClip`).
+///
+/// `Avatar` (class 90) is excluded because it always references local `m_UnboundRoot` and
+/// `m_UnboundSkeletonOrder` hierarchy documents. `AnimationClip` (class 74) is standalone only
+/// when it carries no local avatar/hierarchy references (see [`is_standalone_model_subasset_doc`]).
+pub const STANDALONE_MODEL_SUBASSET_CLASSES: [i32; 3] = [21, 43, 74];
 
 #[inline]
 pub const fn is_standalone_model_subasset_class(class_id: i32) -> bool {
-    matches!(class_id, 21 | 43 | 74 | 90)
+    matches!(class_id, 21 | 43 | 74)
+}
+
+fn is_non_null_local_ref(val: &Value, file_guid: Option<&str>) -> bool {
+    let file_id = val.get("fileID").and_then(Value::as_i64).unwrap_or(0);
+    if file_id == 0 {
+        return false;
+    }
+    match val.get("guid").and_then(Value::as_str) {
+        None | Some("") => true,
+        Some(g) => file_guid.is_some_and(|fg| g.eq_ignore_ascii_case(fg)),
+    }
+}
+
+/// Returns true when `doc` can be materialized selectively without loading the model's
+/// `GameObject`/`Transform` hierarchy.
+pub fn is_standalone_model_subasset_doc(doc: &Document, file_guid: Option<&str>) -> bool {
+    if doc.stripped || !is_standalone_model_subasset_class(doc.class_id) {
+        return false;
+    }
+    if doc.class_id == 74 {
+        if doc.body.get("m_UnboundClipAvatar").is_some() {
+            return false;
+        }
+        if let Some(avatar_ref) = doc.body.get("m_UnboundHumanAvatar")
+            && is_non_null_local_ref(avatar_ref, file_guid)
+        {
+            return false;
+        }
+        if let Some(add_ref) = doc
+            .body
+            .get("m_AnimationClipSettings")
+            .and_then(|s| s.get("m_AdditiveReferencePoseClip"))
+            && is_non_null_local_ref(add_ref, file_guid)
+            && add_ref.get("fileID").and_then(Value::as_i64) != Some(doc.file_id)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Parses a selective single-document request key of the form `subdoc:<fileId>:<targetKey>`.
@@ -850,6 +893,22 @@ mod tests {
                     Value::Scalar("Stripped".into()),
                 )])),
             },
+            Document {
+                class_id: 90,
+                file_id: 9000000,
+                stripped: false,
+                type_name: "Avatar".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("RigAvatar".into())),
+                    (
+                        "m_UnboundRoot".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("100000".into()),
+                        )])),
+                    ),
+                ])),
+            },
         ];
         let encoded = encode_documents(&docs);
         let index = Uyb2DocIndex::build(encoded).unwrap();
@@ -858,6 +917,13 @@ mod tests {
         assert!(
             index
                 .extract_single_document(100000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                .unwrap()
+                .is_none()
+        );
+        // Avatar (class 90) references local hierarchy nodes and is rejected by standalone filter.
+        assert!(
+            index
+                .extract_single_document(9000000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
                 .unwrap()
                 .is_none()
         );
@@ -882,6 +948,141 @@ mod tests {
             .expect("mesh document should extract");
         let decoded = decode_documents(&extracted).unwrap();
         assert_eq!(decoded, vec![docs[1].clone()]);
+    }
+
+    #[test]
+    fn standalone_model_subasset_doc_rejects_avatar_and_local_humanoid_clips() {
+        let model_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let mesh = Document {
+            class_id: 43,
+            file_id: 4300000,
+            stripped: false,
+            type_name: "Mesh".into(),
+            body: Value::Map(Map::from(vec![(
+                "m_Name".into(),
+                Value::Scalar("M".into()),
+            )])),
+        };
+        assert!(is_standalone_model_subasset_doc(&mesh, Some(model_guid)));
+
+        let avatar = Document {
+            class_id: 90,
+            file_id: 9000000,
+            stripped: false,
+            type_name: "Avatar".into(),
+            body: Value::Map(Map::from(vec![(
+                "m_Name".into(),
+                Value::Scalar("A".into()),
+            )])),
+        };
+        assert!(!is_standalone_model_subasset_doc(&avatar, Some(model_guid)));
+
+        let generic_clip = Document {
+            class_id: 74,
+            file_id: 7400000,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![(
+                "m_Name".into(),
+                Value::Scalar("Generic".into()),
+            )])),
+        };
+        assert!(is_standalone_model_subasset_doc(
+            &generic_clip,
+            Some(model_guid)
+        ));
+
+        let external_human_clip = Document {
+            class_id: 74,
+            file_id: 7400001,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("ExtHuman".into())),
+                (
+                    "m_UnboundHumanAvatar".into(),
+                    Value::Map(Map::from(vec![
+                        ("fileID".into(), Value::Scalar("9000000".into())),
+                        ("guid".into(), Value::Scalar(other_guid.into())),
+                    ])),
+                ),
+            ])),
+        };
+        assert!(is_standalone_model_subasset_doc(
+            &external_human_clip,
+            Some(model_guid)
+        ));
+
+        let local_human_clip = Document {
+            class_id: 74,
+            file_id: 7400002,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("LocalHuman".into())),
+                (
+                    "m_UnboundHumanAvatar".into(),
+                    Value::Map(Map::from(vec![(
+                        "fileID".into(),
+                        Value::Scalar("9000000".into()),
+                    )])),
+                ),
+            ])),
+        };
+        assert!(!is_standalone_model_subasset_doc(
+            &local_human_clip,
+            Some(model_guid)
+        ));
+
+        let inline_avatar_clip = Document {
+            class_id: 74,
+            file_id: 7400003,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("InlineHuman".into())),
+                (
+                    "m_UnboundClipAvatar".into(),
+                    Value::Map(Map::from(vec![(
+                        "m_UnboundRoot".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("100000".into()),
+                        )])),
+                    )])),
+                ),
+            ])),
+        };
+        assert!(!is_standalone_model_subasset_doc(
+            &inline_avatar_clip,
+            Some(model_guid)
+        ));
+
+        let local_additive_clip = Document {
+            class_id: 74,
+            file_id: 7400004,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Additive".into())),
+                (
+                    "m_AnimationClipSettings".into(),
+                    Value::Map(Map::from(vec![(
+                        "m_AdditiveReferencePoseClip".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("7400000".into()),
+                        )])),
+                    )])),
+                ),
+            ])),
+        };
+        assert!(!is_standalone_model_subasset_doc(
+            &local_additive_clip,
+            Some(model_guid)
+        ));
     }
 
     #[test]

@@ -47,10 +47,11 @@ namespace Unbound.Runtime
         /// <summary>A ScriptedImporter's objects: their file ids are derived (ScriptedImports.Import),
         /// no document of the file holds them; a reference no object answers to is empty.</summary>
         internal bool UnknownFileIds;
-        /// <summary>True when only standalone sub-assets (<c>Mesh</c>, <c>AnimationClip</c>,
-        /// <c>Avatar</c>, <c>Material</c>) of an imported model were loaded selectively; accessing
-        /// the model's hierarchy (<c>GameObject</c>/components, <c>LoadMain</c>, <c>LoadAll</c>)
-        /// upgrades this file in place while preserving existing sub-asset identities.</summary>
+        /// <summary>True when only standalone sub-assets (<c>Mesh</c>, <c>Material</c>, or
+        /// self-contained <c>AnimationClip</c>) of an imported model were loaded selectively;
+        /// accessing the model's hierarchy (<c>GameObject</c>/components, <c>Avatar</c>,
+        /// <c>LoadMain</c>, <c>LoadAll</c>) upgrades this file in place while preserving existing
+        /// sub-asset identities.</summary>
         internal bool HasDeferredModelHierarchy;
         /// <summary>Lightweight root <c>GameObject</c> stub for a standalone-player <c>.prefab</c>
         /// whose full hierarchy is deferred until first instantiation or component/hierarchy
@@ -2428,7 +2429,7 @@ namespace Unbound.Runtime
         }
 
         static bool IsStandaloneModelClass(int classId) =>
-            classId == 21 || classId == 43 || classId == 74 || classId == 90;
+            classId == 21 || classId == 43 || classId == 74;
 
         static bool IsStandaloneModelSubAssetRequest(Type expected, long fileId, long mainFileId)
         {
@@ -2437,8 +2438,32 @@ namespace Unbound.Runtime
             return expected == typeof(Mesh)
                 || expected == typeof(AnimationClip)
                 || expected == typeof(Motion)
-                || expected == typeof(Avatar)
                 || expected == typeof(Material);
+        }
+
+        static bool IsLocalNonNullRef(ObjectRef reference, string fileGuid) =>
+            !reference.IsNull && (reference.IsLocal || string.Equals(reference.Guid, fileGuid, StringComparison.OrdinalIgnoreCase));
+
+        static bool IsStandaloneModelDoc(YDocument doc, string fileGuid)
+        {
+            if (doc == null || doc.Stripped || !IsStandaloneModelClass(doc.ClassId))
+                return false;
+            if (doc.ClassId == 74)
+            {
+                // Humanoid clips with an inline clip avatar or a local avatar reference require
+                // the model's GameObject/Transform hierarchy to build their AvatarConstant.
+                if (doc.Body.Get("m_UnboundClipAvatar") != null)
+                    return false;
+                if (IsLocalNonNullRef(doc.Body.Ref("m_UnboundHumanAvatar"), fileGuid))
+                    return false;
+                if (doc.Body.Get("m_AnimationClipSettings") is YNode settings)
+                {
+                    var additiveRef = settings.Ref("m_AdditiveReferencePoseClip");
+                    if (IsLocalNonNullRef(additiveRef, fileGuid) && additiveRef.FileId != doc.FileId)
+                        return false;
+                }
+            }
+            return true;
         }
 
         static bool TryLoadSelectiveModelSubAsset(string guid, long fileId, Type expected, out Object asset)
@@ -2458,13 +2483,14 @@ namespace Unbound.Runtime
                 EditorHooks.Current.RecordObservedScriptedAsset(guid);
 
             if (!s_Loading.Add(guid)) return false;
+            bool holdingLoading = true;
             try
             {
                 using (ImportMessages(guid))
                 {
                     EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "model", guid);
                     var doc = Native.TryLoadSingleDocument(guid, fileId);
-                    if (doc == null || doc.Stripped || !IsStandaloneModelClass(doc.ClassId))
+                    if (!IsStandaloneModelDoc(doc, guid))
                         return false;
                     LogModelImportErrors(guid);
                     var file = new LoadedFile
@@ -2474,25 +2500,36 @@ namespace Unbound.Runtime
                         MainFileId = info.MainFileId,
                         HasDeferredModelHierarchy = true,
                     };
-                    s_Files[guid] = file;
-                    asset = MaterializeStandaloneModelDoc(file, guid, doc);
-                    if (asset == null)
-                    {
-                        s_Files.Remove(guid);
+                    asset = CreateStandaloneModelAsset(file, guid, doc);
+                    if ((object)asset == null)
                         return false;
+                    s_Files[guid] = file;
+                    // Release s_Loading before ReadAsset so any local reference that requires
+                    // UpgradePartialModel can hydrate the model hierarchy instead of bailing out.
+                    s_Loading.Remove(guid);
+                    holdingLoading = false;
+                    ReadStandaloneModelAsset(file, asset, doc);
+                    if (file.HasDeferredModelHierarchy)
+                    {
+                        EditorHooks.Current.EndAssetPostprocessSession(info.Path);
+                        if (s_WhenLoaded.Remove(guid, out var pending))
+                            foreach (var action in pending)
+                            {
+                                try { action(); }
+                                catch (Exception e) { Debug.LogException(e); }
+                            }
                     }
-                    EditorHooks.Current.EndAssetPostprocessSession(info.Path);
                     NotifyFileRead(file);
                     return true;
                 }
             }
             finally
             {
-                s_Loading.Remove(guid);
+                if (holdingLoading) s_Loading.Remove(guid);
             }
         }
 
-        static Object MaterializeStandaloneModelDoc(LoadedFile file, string guid, YDocument doc)
+        static Object CreateStandaloneModelAsset(LoadedFile file, string guid, YDocument doc)
         {
             Object asset;
             using (ObjectRegistry.AsAssets())
@@ -2501,6 +2538,11 @@ namespace Unbound.Runtime
             asset.IsPersistentAsset = true;
             file.Objects[doc.FileId] = asset;
             RegisterObject(guid, doc.FileId, asset);
+            return asset;
+        }
+
+        static void ReadStandaloneModelAsset(LoadedFile file, Object asset, YDocument doc)
+        {
             try
             {
                 ObjectGraphBuilder.ReadAsset(asset, doc, file);
@@ -2512,7 +2554,6 @@ namespace Unbound.Runtime
             if (asset is Material)
                 EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
             RecordFileRoles(file);
-            return asset;
         }
 
         internal static Object ResolveDeferredModelObject(LoadedFile file, long fileId, Type expected)
@@ -2524,12 +2565,16 @@ namespace Unbound.Runtime
             if (IsStandaloneModelSubAssetRequest(expected, fileId, file.MainFileId))
             {
                 var doc = Native.TryLoadSingleDocument(file.Guid, fileId);
-                if (doc != null && !doc.Stripped && IsStandaloneModelClass(doc.ClassId))
+                if (IsStandaloneModelDoc(doc, file.Guid))
                 {
                     Object created;
                     using (ImportMessages(file.Guid))
-                        created = MaterializeStandaloneModelDoc(file, file.Guid, doc);
-                    if (created != null)
+                    {
+                        created = CreateStandaloneModelAsset(file, file.Guid, doc);
+                        if ((object)created != null)
+                            ReadStandaloneModelAsset(file, created, doc);
+                    }
+                    if ((object)created != null)
                     {
                         NotifyFileRead(file);
                         return created;
