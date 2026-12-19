@@ -60,6 +60,9 @@ const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 /// Hard upper bound on total extracted bytes across an archive (4 GiB, guards against decompression bombs).
 const MAX_EXTRACTED_BYTES: u64 = 4 << 30;
 
+/// Hard upper bound on total entries in a PlaybackEngine archive (guards against inode-exhaustion bombs).
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+
 /// Hard upper bound on a `.sha256` sidecar file (64 KiB).
 const MAX_SHA256_FILE_BYTES: u64 = 64 << 10;
 
@@ -535,60 +538,8 @@ fn sanitize_archive_entry_path(raw: &str, platform: PlaybackPlatform) -> Result<
     Ok(Some(rel))
 }
 
-/// Validates that a symlink at `entry_rel` with target `link_target` is strictly relative and
-/// resolves within the extraction root (no absolute target, no `..` escaping above root).
-fn validate_relative_symlink(entry_rel: &Path, link_target: &Path) -> Result<()> {
-    let target_str = link_target.to_string_lossy();
-    if target_str.contains('\0') {
-        bail!(
-            "archive symlink '{}' contains NUL byte",
-            entry_rel.display()
-        );
-    }
-    let normalized = target_str.replace('\\', "/");
-    if normalized.starts_with('/')
-        || link_target.is_absolute()
-        || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
-    {
-        bail!(
-            "archive symlink '{}' points to absolute target '{}'",
-            entry_rel.display(),
-            target_str
-        );
-    }
-
-    // Compute lexical depth starting from the symlink's parent directory.
-    let mut stack: Vec<String> = entry_rel
-        .parent()
-        .into_iter()
-        .flat_map(|p| p.components())
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-
-    for segment in normalized.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            if stack.pop().is_none() {
-                bail!(
-                    "archive symlink '{}' target '{}' escapes extraction root",
-                    entry_rel.display(),
-                    target_str
-                );
-            }
-        } else {
-            stack.push(segment.to_string());
-        }
-    }
-    Ok(())
-}
-
 /// Ensures no existing ancestor of `dest_root.join(rel)` is a symlink, preventing write-through
-/// symlink escapes where an earlier symlink directory redirects later file writes outside `dest_root`.
+/// symlink escapes where a pre-existing symlink redirects file writes outside `dest_root`.
 fn ensure_no_symlink_ancestors(dest_root: &Path, rel: &Path) -> Result<()> {
     let mut cur = dest_root.to_path_buf();
     for comp in rel.components() {
@@ -613,27 +564,49 @@ fn copy_limited(
     reader: &mut impl Read,
     writer: &mut impl Write,
     remaining: &mut u64,
+    max_total: u64,
 ) -> Result<()> {
     let budget = *remaining;
     let copied = io::copy(&mut reader.take(budget.saturating_add(1)), writer)?;
     if copied > budget {
-        bail!("archive extracted size exceeded safety limit of {MAX_EXTRACTED_BYTES} bytes");
+        bail!("archive extracted size exceeded safety limit of {max_total} bytes");
     }
     *remaining = budget - copied;
     Ok(())
 }
 
 /// Safely extracts a `.tar.gz` PlaybackEngine archive into `dest_dir`.
+///
+/// PlaybackEngine archives are portable across all host OSes and must contain only regular files
+/// and directories; symlinks, hard links, path traversal, absolute paths, and decompression or
+/// entry-count bombs are rejected.
 pub fn extract_tar_gz_safe(
     archive_bytes: &[u8],
     dest_dir: &Path,
     platform: PlaybackPlatform,
 ) -> Result<usize> {
+    extract_tar_gz_with_limits(
+        archive_bytes,
+        dest_dir,
+        platform,
+        MAX_EXTRACTED_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+fn extract_tar_gz_with_limits(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    platform: PlaybackPlatform,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<usize> {
     fs::create_dir_all(dest_dir)?;
     let gz = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
     let mut tar = tar::Archive::new(gz);
     let mut file_count = 0usize;
-    let mut remaining_bytes = MAX_EXTRACTED_BYTES;
+    let mut entry_count = 0usize;
+    let mut remaining_bytes = max_bytes;
 
     for entry in tar.entries().context("reading tar.gz entries")? {
         let mut entry = entry.context("reading tar.gz entry header")?;
@@ -641,16 +614,24 @@ pub fn extract_tar_gz_safe(
         if entry_type.is_pax_global_extensions() || entry_type.is_pax_local_extensions() {
             continue;
         }
+        entry_count += 1;
+        if entry_count > max_entries {
+            bail!("archive entry count exceeded safety limit of {max_entries} entries");
+        }
         let raw_path = entry
             .path()
             .context("reading tar.gz entry path")?
             .to_string_lossy()
             .into_owned();
 
+        if entry_type.is_symlink() {
+            bail!("archive entry '{raw_path}': symlinks are forbidden in playback archives");
+        }
+        if entry_type.is_hard_link() {
+            bail!("archive entry '{raw_path}': hard links are forbidden in playback archives");
+        }
+
         let Some(rel) = sanitize_archive_entry_path(&raw_path, platform)? else {
-            if entry_type.is_symlink() || entry_type.is_hard_link() {
-                bail!("archive entry '{raw_path}' cannot be a link at root");
-            }
             continue;
         };
 
@@ -665,7 +646,7 @@ pub fn extract_tar_gz_safe(
             }
             let mut out = File::create(&out_path)
                 .with_context(|| format!("creating {}", out_path.display()))?;
-            copy_limited(&mut entry, &mut out, &mut remaining_bytes)
+            copy_limited(&mut entry, &mut out, &mut remaining_bytes, max_bytes)
                 .with_context(|| format!("extracting {}", out_path.display()))?;
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
@@ -677,28 +658,6 @@ pub fn extract_tar_gz_safe(
                 }
             }
             file_count += 1;
-        } else if entry_type.is_symlink() {
-            let target = entry
-                .link_name()
-                .context("reading symlink target")?
-                .ok_or_else(|| anyhow!("symlink entry '{raw_path}' has no link target"))?;
-            validate_relative_symlink(&rel, &target)?;
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &out_path)
-                .with_context(|| format!("creating symlink {}", out_path.display()))?;
-            #[cfg(not(unix))]
-            {
-                let _ = &target;
-                bail!(
-                    "archive symlink '{}' is not supported on this host OS",
-                    raw_path
-                );
-            }
-        } else if entry_type.is_hard_link() {
-            bail!("archive entry '{raw_path}': hard links are forbidden in playback archives");
         } else {
             bail!(
                 "archive entry '{raw_path}': unsupported tar entry type {:?}",
@@ -715,11 +674,33 @@ pub fn extract_zip_safe(
     dest_dir: &Path,
     platform: PlaybackPlatform,
 ) -> Result<usize> {
+    extract_zip_with_limits(
+        archive_bytes,
+        dest_dir,
+        platform,
+        MAX_EXTRACTED_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+fn extract_zip_with_limits(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    platform: PlaybackPlatform,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<usize> {
     fs::create_dir_all(dest_dir)?;
     let mut zip =
         zip::ZipArchive::new(Cursor::new(archive_bytes)).context("opening zip archive")?;
+    if zip.len() > max_entries {
+        bail!(
+            "zip archive contains {} entries, exceeding safety limit of {max_entries}",
+            zip.len()
+        );
+    }
     let mut file_count = 0usize;
-    let mut remaining_bytes = MAX_EXTRACTED_BYTES;
+    let mut remaining_bytes = max_bytes;
 
     for idx in 0..zip.len() {
         let mut entry = zip
@@ -756,7 +737,7 @@ pub fn extract_zip_safe(
         }
         let mut out =
             File::create(&out_path).with_context(|| format!("creating {}", out_path.display()))?;
-        copy_limited(&mut entry, &mut out, &mut remaining_bytes)
+        copy_limited(&mut entry, &mut out, &mut remaining_bytes, max_bytes)
             .with_context(|| format!("extracting {}", out_path.display()))?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
@@ -1090,8 +1071,11 @@ pub fn resolve_playback_engine_with(
         // Incomplete leftover from an interrupted previous run.
         fs::remove_dir_all(&cached_root)?;
     }
-    fs::rename(&temp, &cached_root)
-        .with_context(|| format!("publishing playback engine to {}", cached_root.display()))?;
+    if let Err(e) = fs::rename(&temp, &cached_root) {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(e)
+            .with_context(|| format!("publishing playback engine to {}", cached_root.display()));
+    }
 
     validate_template_dir(
         &cached_root,
@@ -1521,6 +1505,22 @@ mod tests {
         opts.override_dir = Some(root.join("nonexistent-override"));
         assert!(resolve_playback_engine_with(&opts, &mut env).is_err());
 
+        // 1d. CLI `--playback-engine` takes precedence over `UNBOUND_PLAYBACK_ENGINES` env,
+        // and `UNBOUND_PLAYBACK_ENGINES` takes precedence over adjacent/dev/cache when CLI is unset.
+        let env_override_dir = root.join("env-override");
+        write_valid_template(&env_override_dir.join("linux-x86_64"), platform, version);
+        env.env_override_dir = Some(env_override_dir.clone());
+        opts.override_dir = Some(override_multi.clone());
+        let resolved = resolve_playback_engine_with(&opts, &mut env).unwrap();
+        assert_eq!(resolved.source, TemplateSource::ExplicitOverride);
+        assert_eq!(resolved.root, override_multi.join("linux-x86_64"));
+
+        opts.override_dir = None;
+        let resolved = resolve_playback_engine_with(&opts, &mut env).unwrap();
+        assert_eq!(resolved.source, TemplateSource::ExplicitOverride);
+        assert_eq!(resolved.root, env_override_dir.join("linux-x86_64"));
+        env.env_override_dir = None;
+
         // 2a. Without override, adjacent installed template wins over dev target and cache.
         opts.override_dir = None;
         let resolved = resolve_playback_engine_with(&opts, &mut env).unwrap();
@@ -1821,7 +1821,7 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("absolute path"));
 
-        // 7. Tar with escaping relative symlink is rejected.
+        // 7. Tar with escaping or chained symlinks is rejected.
         let bad_tar_sym = craft_raw_tar_gz_entry("bin/badlink", b"", b'2', "../../outside");
         let err = extract_tar_gz_safe(
             &bad_tar_sym,
@@ -1829,7 +1829,25 @@ mod tests {
             PlaybackPlatform::LinuxX86_64,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("escapes extraction root"));
+        assert!(format!("{err:#}").contains("symlinks are forbidden"));
+
+        // Chained-symlink root escape attempt (`a/up -> ..`, `escape -> a/up/..`).
+        let bad_tar_chained_sym = {
+            let mut raw = Vec::new();
+            append_raw_tar_block(&mut raw, "a/up", b"", b'2', "..");
+            append_raw_tar_block(&mut raw, "escape", b"", b'2', "a/up/..");
+            raw.extend_from_slice(&[0u8; 1024]);
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&raw).unwrap();
+            gz.finish().unwrap()
+        };
+        let err = extract_tar_gz_safe(
+            &bad_tar_chained_sym,
+            &root.join("t3b"),
+            PlaybackPlatform::LinuxX86_64,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("symlinks are forbidden"));
 
         // 8. Tar with absolute symlink target is rejected.
         let bad_tar_abs_sym = craft_raw_tar_gz_entry("bin/abslink", b"", b'2', "/etc/passwd");
@@ -1839,22 +1857,81 @@ mod tests {
             PlaybackPlatform::LinuxX86_64,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("absolute target"));
+        assert!(format!("{err:#}").contains("symlinks are forbidden"));
 
-        // 9. Tar with write-through symlink directory (even intra-tree symlink!) is blocked.
-        #[cfg(unix)]
-        {
-            let mut raw = Vec::new();
-            append_raw_tar_block(&mut raw, "dirlink", b"", b'2', "sub");
-            append_raw_tar_block(&mut raw, "dirlink/file.txt", b"x", b'0', "");
-            raw.extend_from_slice(&[0u8; 1024]);
-            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            gz.write_all(&raw).unwrap();
-            let tar_gz = gz.finish().unwrap();
-            let err = extract_tar_gz_safe(&tar_gz, &root.join("t5"), PlaybackPlatform::LinuxX86_64)
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("traverses a symlink"));
-        }
+        // 9. Tar with hard link (`typeflag = '1'`) is rejected.
+        let bad_tar_hardlink = craft_raw_tar_gz_entry("bin/hlink", b"", b'1', "bin/unbound-player");
+        let err = extract_tar_gz_safe(
+            &bad_tar_hardlink,
+            &root.join("t5"),
+            PlaybackPlatform::LinuxX86_64,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("hard links are forbidden"));
+
+        // 10. Windows drive prefix (`C:foo`) is rejected.
+        let bad_tar_drive = craft_raw_tar_gz_entry("C:evil.exe", b"x", b'0', "");
+        let err = extract_tar_gz_safe(
+            &bad_tar_drive,
+            &root.join("t6"),
+            PlaybackPlatform::WindowsX86_64,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("drive prefix"));
+
+        // 11. Decompression bomb byte budget and entry-count limits are enforced.
+        let big_payload = vec![b'A'; 4096];
+        let tar_bomb = craft_raw_tar_gz_entry("bin/big", &big_payload, b'0', "");
+        let err = extract_tar_gz_with_limits(
+            &tar_bomb,
+            &root.join("t7"),
+            PlaybackPlatform::LinuxX86_64,
+            1024,
+            100,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeded safety limit"));
+
+        let err = extract_tar_gz_with_limits(
+            &valid_tar,
+            &root.join("t8"),
+            PlaybackPlatform::MacosArm64,
+            MAX_EXTRACTED_BYTES,
+            2,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("entry count exceeded"));
+
+        let zip_bomb = {
+            let mut c = Cursor::new(Vec::new());
+            {
+                let mut w = zip::ZipWriter::new(&mut c);
+                let opts = zip::write::SimpleFileOptions::default();
+                w.start_file("bin/big", opts).unwrap();
+                w.write_all(&big_payload).unwrap();
+                w.finish().unwrap();
+            }
+            c.into_inner()
+        };
+        let err = extract_zip_with_limits(
+            &zip_bomb,
+            &root.join("z4"),
+            PlaybackPlatform::WindowsX86_64,
+            1024,
+            100,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeded safety limit"));
+
+        let err = extract_zip_with_limits(
+            &zip_bomb,
+            &root.join("z5"),
+            PlaybackPlatform::WindowsX86_64,
+            MAX_EXTRACTED_BYTES,
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeding safety limit"));
 
         let _ = fs::remove_dir_all(&root);
     }

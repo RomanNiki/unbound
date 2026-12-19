@@ -4,11 +4,11 @@
 //! macOS without requiring macOS `iconutil` so cross-OS `.app` bundle builds emit valid
 //! `AppIcon.icns` resources.
 
+use crate::desktop_pe::encode_rgba8_png;
 use anyhow::{Context, Result, anyhow, bail};
-use image::{DynamicImage, ImageEncoder, imageops::FilterType};
+use image::{DynamicImage, imageops::FilterType};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
 
 const ICNS_MAGIC: [u8; 4] = *b"icns";
@@ -78,29 +78,17 @@ pub struct IcnsChunk {
     pub data: Vec<u8>,
 }
 
-fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| anyhow!("icon dimensions {width}x{height} overflow"))?;
-    if rgba.len() != expected {
-        bail!(
-            "RGBA8 buffer length {} does not match {width}x{height} ({expected} bytes)",
-            rgba.len()
-        );
-    }
-    let mut out = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(Cursor::new(&mut out));
-    encoder
-        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-        .context("encoding PNG chunk for .icns")?;
-    Ok(out)
-}
-
 /// Builds an `.icns` binary container from a [`DynamicImage`] using the given [`IcnsIconSpec`]
 /// entries (encoding each distinct pixel dimension once and reusing PNG payloads across matching
 /// `@1x` / `@2x` Retina slots).
 pub fn build_icns_from_image(image: &DynamicImage, specs: &[IcnsIconSpec]) -> Result<Vec<u8>> {
+    if image.width() == 0 || image.height() == 0 {
+        bail!(
+            "source icon image has empty dimensions {}x{}",
+            image.width(),
+            image.height()
+        );
+    }
     if specs.is_empty() {
         bail!("cannot build .icns with zero icon specs");
     }
@@ -310,6 +298,7 @@ mod tests {
         let bytes = build_icns_from_rgba(64, 32, &rgba).unwrap();
         let chunks = parse_icns(&bytes).unwrap();
         assert_eq!(chunks.len(), STANDARD_ICNS_SPECS.len());
+        assert!(build_icns_from_rgba(0, 0, &[]).is_err());
     }
 
     #[test]

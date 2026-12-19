@@ -157,7 +157,7 @@ def latest_dotnet_version_dir(parent_dir, major=DOTNET_MAJOR):
     ]
     if not matches:
         return None
-    matches.sort(key=lambda p: (_parse_version_tuple(p.name), p.name))
+    matches.sort(key=lambda p: (_parse_version_tuple(p.name), '-' not in p.name, p.name))
     best = matches[-1]
     return best.name, best
 
@@ -222,7 +222,6 @@ def find_dotnet_runtime_root(platform_name, explicit_root=None, major=DOTNET_MAJ
 
 def stage_dotnet_runtime(dotnet_root, dest_dir, platform_name, major=DOTNET_MAJOR):
     """Copy a minimal self-contained .NET `<major>` runtime into `dest_dir` and return its version."""
-    windows = is_windows_platform(platform_name)
     fxr_info = latest_dotnet_version_dir(dotnet_root / 'host' / 'fxr', major=major)
     app_info = latest_dotnet_version_dir(
         dotnet_root / 'shared' / 'Microsoft.NETCore.App', major=major
@@ -247,15 +246,16 @@ def stage_dotnet_runtime(dotnet_root, dest_dir, platform_name, major=DOTNET_MAJO
         if src_notice.is_file():
             shutil.copy2(src_notice, dest_dir / notice)
 
+    # Dereference symlinks so PlaybackEngine archives remain portable when unpacked on Windows.
     shutil.copytree(
         fxr_src,
         dest_dir / 'host' / 'fxr' / fxr_ver,
-        symlinks=not windows,
+        symlinks=False,
     )
     shutil.copytree(
         app_src,
         dest_dir / 'shared' / 'Microsoft.NETCore.App' / app_ver,
-        symlinks=not windows,
+        symlinks=False,
     )
     return app_ver
 
@@ -319,13 +319,13 @@ def workspace_version():
     return re.search(r'^version\s*=\s*"([^"]+)"', table, re.M).group(1)
 
 
-def _strip_binary_for_host(packed_binary, windows):
-    if windows:
+def _strip_binary_for_host(packed_binary, platform_name):
+    if is_windows_platform(platform_name):
         return
-    if host.system() == 'Darwin':
+    if host.system() == 'Darwin' and platform_name.startswith('macos-'):
         subprocess.run(['strip', '-S', packed_binary], check=True)
         subprocess.run(['codesign', '--force', '--sign', '-', packed_binary], check=True)
-    else:
+    elif host.system() == 'Linux' and platform_name.startswith('linux-'):
         subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
 
 
@@ -392,8 +392,9 @@ def package_playback_engine(
     (package / 'bin').mkdir(parents=True)
     packed_binary = package / 'bin' / bin_name
     shutil.copy2(binary, packed_binary)
-    _strip_binary_for_host(packed_binary, windows)
-    shutil.copytree(managed, package / 'managed', symlinks=not windows)
+    _strip_binary_for_host(packed_binary, platform_name)
+    # Dereference symlinks so PlaybackEngine templates unpack cleanly on every host OS.
+    shutil.copytree(managed, package / 'managed', symlinks=False)
     if host.system() == 'Darwin' and platform_name.startswith('macos-'):
         dylib_errors = verify_macos_dylib_install_names(package / 'managed')
         if dylib_errors:
@@ -492,7 +493,7 @@ def main():
     (package / 'bin').mkdir(parents=True)
     packed_binary = package / 'bin' / bin_name
     shutil.copy2(binary, packed_binary)
-    _strip_binary_for_host(packed_binary, windows)
+    _strip_binary_for_host(packed_binary, args.platform)
     shutil.copytree(managed, package / 'managed', symlinks=not windows)
     if host.system() == 'Darwin':
         dylib_errors = verify_macos_dylib_install_names(package / 'managed')

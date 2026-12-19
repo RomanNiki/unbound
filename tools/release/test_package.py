@@ -172,8 +172,9 @@ class PackageHelperTests(unittest.TestCase):
             root = Path(tmp)
             with mock.patch.object(package.host, 'system', return_value='Linux'):
                 dotnet = _make_fake_dotnet(root, 'linux-x86_64', '10.0.12')
-                # Older 10.0.2 should not be picked over 10.0.12.
+                # Older 10.0.2 and prerelease 10.0.12-rc.1 should not beat stable 10.0.12.
                 (dotnet / 'shared' / 'Microsoft.NETCore.App' / '10.0.2').mkdir(parents=True)
+                (dotnet / 'shared' / 'Microsoft.NETCore.App' / '10.0.12-rc.1').mkdir(parents=True)
                 dest = root / 'staged-dotnet'
                 ver = package.stage_dotnet_runtime(dotnet, dest, 'linux-x86_64')
                 self.assertEqual(ver, '10.0.12')
@@ -183,6 +184,7 @@ class PackageHelperTests(unittest.TestCase):
                 )
                 self.assertFalse((dest / 'sdk').exists(), 'SDK must not be bundled into runtime')
                 self.assertFalse((dest / 'shared/Microsoft.NETCore.App/10.0.2').exists())
+                self.assertFalse((dest / 'shared/Microsoft.NETCore.App/10.0.12-rc.1').exists())
 
                 # Control: using a Linux dotnet root for a Windows target must fail loudly.
                 with self.assertRaises(FileNotFoundError):

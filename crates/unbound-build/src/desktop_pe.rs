@@ -167,7 +167,10 @@ pub struct PePatchOptions {
 // ---------------------------------------------------------------------------
 
 /// Encodes an RGBA8 image into a PNG byte buffer.
-fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("icon image dimensions must be non-zero (got {width}x{height})");
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -188,6 +191,13 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 
 /// Builds a multi-resolution Vista+ PNG-compressed `.ico` file from a [`DynamicImage`].
 pub fn build_ico_from_image(image: &DynamicImage, sizes: &[u32]) -> Result<Vec<u8>> {
+    if image.width() == 0 || image.height() == 0 {
+        bail!(
+            "source icon image has empty dimensions {}x{}",
+            image.width(),
+            image.height()
+        );
+    }
     if sizes.is_empty() {
         bail!("at least one icon size is required");
     }
@@ -771,11 +781,16 @@ pub fn inspect_pe(bytes: &[u8]) -> Result<PeInfo> {
     })
 }
 
-/// Updates `OptionalHeader.Subsystem` in-place and recomputes the PE checksum.
+/// Updates `OptionalHeader.Subsystem` in-place, clears any invalidated Authenticode security
+/// directory entry, and recomputes the PE checksum.
 pub fn set_pe_subsystem(bytes: &mut [u8], subsystem: PeSubsystem) -> Result<()> {
     let parsed = ParsedPe::parse(bytes)?;
     bytes[parsed.subsystem_offset..parsed.subsystem_offset + 2]
         .copy_from_slice(&subsystem.to_u16().to_le_bytes());
+    if (parsed.num_data_dirs as usize) > IMAGE_DIRECTORY_ENTRY_SECURITY {
+        let sec_dir_off = parsed.data_dirs_offset + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+        bytes[sec_dir_off..sec_dir_off + 8].fill(0);
+    }
     let checksum = compute_pe_checksum(bytes, parsed.checksum_offset);
     bytes[parsed.checksum_offset..parsed.checksum_offset + 4]
         .copy_from_slice(&checksum.to_le_bytes());
@@ -931,16 +946,24 @@ fn read_resource_dir_entries(
         let offset_to_data = read_u32_le(rsrc, entry_off + 4)?;
         let key = if (name_or_id & 0x8000_0000) != 0 {
             let str_off = (name_or_id & 0x7FFF_FFFF) as usize;
-            if str_off + 2 > rsrc.len() {
+            let len_end = str_off
+                .checked_add(2)
+                .ok_or_else(|| anyhow!("resource string offset overflow"))?;
+            if len_end > rsrc.len() {
                 bail!("resource string at 0x{str_off:x} out of bounds");
             }
             let char_len = read_u16_le(rsrc, str_off)? as usize;
-            let str_end = str_off + 2 + char_len * 2;
+            let byte_len = char_len
+                .checked_mul(2)
+                .ok_or_else(|| anyhow!("resource string length overflow"))?;
+            let str_end = len_end
+                .checked_add(byte_len)
+                .ok_or_else(|| anyhow!("resource string end overflow"))?;
             if str_end > rsrc.len() {
                 bail!("resource string data at 0x{str_off:x} out of bounds");
             }
             let units: Vec<u16> = (0..char_len)
-                .map(|j| u16::from_le_bytes([rsrc[str_off + 2 + j * 2], rsrc[str_off + 3 + j * 2]]))
+                .map(|j| u16::from_le_bytes([rsrc[len_end + j * 2], rsrc[len_end + j * 2 + 1]]))
                 .collect();
             ResourceKey::Name(String::from_utf16_lossy(&units))
         } else {
@@ -1147,6 +1170,13 @@ pub fn patch_pe_resources(pe_bytes: &[u8], options: &PePatchOptions) -> Result<V
     }
 
     let modifying_resources = options.ico_bytes.is_some() || options.version_info.is_some();
+    let modified = modifying_resources || options.subsystem.is_some();
+
+    // Clear any existing Authenticode security directory whenever the PE image is modified.
+    if modified {
+        clear_authenticode_directory(&mut out, &parsed)?;
+    }
+
     if modifying_resources {
         if (parsed.num_data_dirs as usize) <= IMAGE_DIRECTORY_ENTRY_RESOURCE {
             bail!(
@@ -1205,20 +1235,6 @@ pub fn patch_pe_resources(pe_bytes: &[u8], options: &PePatchOptions) -> Result<V
             tree.insert(ResourceKey::Id(RT_VERSION), ver_map);
         }
 
-        // Clear any existing Authenticode security directory entry since the binary is modified.
-        if (parsed.num_data_dirs as usize) > IMAGE_DIRECTORY_ENTRY_SECURITY {
-            let sec_dir_off = parsed.data_dirs_offset + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
-            let cert_off = read_u32_le(&out, sec_dir_off)? as usize;
-            let cert_size = read_u32_le(&out, sec_dir_off + 4)? as usize;
-            if cert_off != 0 && cert_size != 0 {
-                out[sec_dir_off..sec_dir_off + 8].fill(0);
-                // If the certificate blob sat strictly at EOF, trim it before appending.
-                if cert_off.checked_add(cert_size) == Some(out.len()) {
-                    out.truncate(cert_off);
-                }
-            }
-        }
-
         write_resource_section(&mut out, &parsed, &tree)?;
     }
 
@@ -1229,6 +1245,53 @@ pub fn patch_pe_resources(pe_bytes: &[u8], options: &PePatchOptions) -> Result<V
 
     validate_pe_invariants(&out)?;
     Ok(out)
+}
+
+/// Clears `DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY]` and safely trims the trailing
+/// Authenticode certificate blob if it lies strictly past all section raw data at EOF.
+fn clear_authenticode_directory(out: &mut Vec<u8>, parsed: &ParsedPe) -> Result<()> {
+    if (parsed.num_data_dirs as usize) <= IMAGE_DIRECTORY_ENTRY_SECURITY {
+        return Ok(());
+    }
+    let sec_dir_off = parsed.data_dirs_offset + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+    let cert_off = read_u32_le(out, sec_dir_off)? as usize;
+    let cert_size = read_u32_le(out, sec_dir_off + 4)? as usize;
+    if cert_off != 0 && cert_size != 0 {
+        out[sec_dir_off..sec_dir_off + 8].fill(0);
+        let max_section_raw_end = parsed
+            .sections
+            .iter()
+            .filter_map(|s| {
+                (s.pointer_to_raw_data as usize).checked_add(s.size_of_raw_data as usize)
+            })
+            .max()
+            .unwrap_or(parsed.size_of_headers as usize);
+        if cert_off >= max_section_raw_end && cert_off.checked_add(cert_size) == Some(out.len()) {
+            out.truncate(cert_off);
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if any PE data directory other than `RESOURCE` (and file-offset `SECURITY`)
+/// points into `sec`, meaning `sec` is shared and must not be overwritten in place.
+fn section_has_other_data_directories(bytes: &[u8], parsed: &ParsedPe, sec: &PeSection) -> bool {
+    for idx in 0..(parsed.num_data_dirs as usize) {
+        if idx == IMAGE_DIRECTORY_ENTRY_RESOURCE || idx == IMAGE_DIRECTORY_ENTRY_SECURITY {
+            continue;
+        }
+        let off = parsed.data_dirs_offset + idx * 8;
+        let Ok(rva) = read_u32_le(bytes, off) else {
+            continue;
+        };
+        let Ok(size) = read_u32_le(bytes, off + 4) else {
+            continue;
+        };
+        if rva != 0 && size != 0 && sec.rva_to_file_offset(rva).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_resource_section(out: &mut Vec<u8>, parsed: &ParsedPe, tree: &ResourceTree) -> Result<()> {
@@ -1244,22 +1307,24 @@ fn write_resource_section(out: &mut Vec<u8>, parsed: &ParsedPe, tree: &ResourceT
         None
     };
 
-    // Case 1: Existing resource section is the last section in virtual & file order (and starts
-    // at `resource_rva`), with no trailing overlay beyond its raw data: resize it cleanly in place.
+    // Case 1: Dedicated `.rsrc` section starting at `resource_rva` with no unrelated data
+    // directories sharing it.
     if let Some(idx) = existing_rsrc_idx {
         let sec = &parsed.sections[idx];
         let is_last_section = idx + 1 == parsed.sections.len();
         let raw_end = (sec.pointer_to_raw_data as usize)
             .checked_add(sec.size_of_raw_data as usize)
             .ok_or_else(|| anyhow!("section raw range overflow"))?;
-        let starts_at_sec = sec.virtual_address == parsed.resource_rva;
+        let is_dedicated_rsrc = &sec.name == b".rsrc\0\0\0"
+            && sec.virtual_address == parsed.resource_rva
+            && !section_has_other_data_directories(out, parsed, sec);
         let is_highest_va = parsed
             .sections
             .iter()
             .enumerate()
             .all(|(i, s)| i == idx || s.virtual_address < sec.virtual_address);
 
-        if starts_at_sec {
+        if is_dedicated_rsrc {
             let new_rsrc = serialize_resource_tree(tree, sec.virtual_address)?;
             let new_virtual_size =
                 u32::try_from(new_rsrc.len()).context("resource section exceeds u32")?;
@@ -1326,6 +1391,15 @@ fn write_resource_section(out: &mut Vec<u8>, parsed: &ParsedPe, tree: &ResourceT
         bail!(
             "PE header has insufficient space to append a .rsrc section header \
              (need end=0x{new_sec_header_end:x}, limit=0x{header_limit:x})"
+        );
+    }
+    if !out[new_sec_header_off..new_sec_header_end]
+        .iter()
+        .all(|&b| b == 0)
+    {
+        bail!(
+            "PE header slack at 0x{new_sec_header_off:x}..0x{new_sec_header_end:x} is non-zero; \
+             refusing to overwrite header-resident data with a new .rsrc section header"
         );
     }
 
@@ -1912,6 +1986,29 @@ mod tests {
         );
         assert!(tree_after.contains_key(&ResourceKey::Id(RT_MANIFEST)));
         assert_eq!(tree_after[&ResourceKey::Id(RT_ICON)].len(), 2);
+
+        // Control: subsystem-only edit on a signed PE also clears Authenticode directory.
+        let sub_only = patch_pe_resources(
+            &pe,
+            &PePatchOptions {
+                ico_bytes: None,
+                version_info: None,
+                subsystem: Some(PeSubsystem::WindowsCui),
+            },
+        )
+        .unwrap();
+        validate_pe_invariants(&sub_only).unwrap();
+        let p_sub = ParsedPe::parse(&sub_only).unwrap();
+        let sec_dir_sub = p_sub.data_dirs_offset + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+        assert_eq!(read_u32_le(&sub_only, sec_dir_sub).unwrap(), 0);
+        assert_eq!(read_u32_le(&sub_only, sec_dir_sub + 4).unwrap(), 0);
+        assert_eq!(
+            inspect_pe(&sub_only).unwrap().subsystem,
+            PeSubsystem::WindowsCui
+        );
+
+        // Control: empty 0x0 image is explicitly rejected by build_ico_from_rgba.
+        assert!(build_ico_from_rgba(0, 0, &[]).is_err());
     }
 
     #[test]
