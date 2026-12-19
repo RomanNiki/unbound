@@ -89,6 +89,18 @@ fn parse_cli(raw_args: &[String]) -> Result<PlayerCli> {
                 let v = next_val(&mut i, arg)?;
                 cli.screen_height = Some(v.parse::<u32>().context("invalid -screen-height")?);
             }
+            "--size" | "-size" => {
+                let v = next_val(&mut i, arg)?;
+                let (w_str, h_str) = v
+                    .split_once('x')
+                    .or_else(|| v.split_once('X'))
+                    .with_context(|| format!("invalid {arg} value '{v}' (expected WxH)"))?;
+                cli.screen_width = Some(w_str.parse::<u32>().context("invalid --size width")?);
+                cli.screen_height = Some(h_str.parse::<u32>().context("invalid --size height")?);
+                if cli.screen_fullscreen.is_none() {
+                    cli.screen_fullscreen = Some(false);
+                }
+            }
             "-screen-fullscreen" | "--screen-fullscreen" => {
                 let v = next_val(&mut i, arg)?;
                 cli.screen_fullscreen = Some(match v.trim().to_ascii_lowercase().as_str() {
@@ -562,8 +574,8 @@ fn run() -> Result<i32> {
         ime_supported: measured_6000,
         metal_packed_measured: measured_6000,
     };
-    unbound_app::run(Box::new(game), gpu_backend, options)?;
-    Ok(0)
+    let code = unbound_app::run_returning_exit_code(Box::new(game), gpu_backend, options)?;
+    Ok(code)
 }
 
 fn main() {
@@ -620,6 +632,19 @@ mod tests {
             !cli.command_line.iter().any(|a| a.starts_with("-psn_")),
             "macOS LaunchServices -psn_* must be stripped"
         );
+    }
+
+    #[test]
+    fn cli_parses_size_flag_as_windowed_dimensions() {
+        let args: Vec<String> = ["./MyGame", "--size", "1280x720", "--force-vulkan"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cli = parse_cli(&args).unwrap();
+        assert_eq!(cli.screen_width, Some(1280));
+        assert_eq!(cli.screen_height, Some(720));
+        assert_eq!(cli.screen_fullscreen, Some(false));
+        assert!(cli.force_vulkan);
     }
 
     #[test]

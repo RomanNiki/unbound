@@ -4468,6 +4468,33 @@ pub fn compress_ldr_block_level(
     None
 }
 
+/// Compresses one RGBA8 2D mip level into a desktop LDR BCn block format (`Bc1`, `Bc3`, `Bc4`,
+/// `Bc5`, or `Bc7`). Returns `None` for non-LDR-BC formats or if `rgba` is too short.
+pub fn compress_bcn_level(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: BlockFormat,
+) -> Option<Vec<u8>> {
+    let expected = (width.max(1) as usize)
+        .checked_mul(height.max(1) as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if rgba.len() < expected {
+        return None;
+    }
+    if matches!(
+        format,
+        BlockFormat::Bc1
+            | BlockFormat::Bc3
+            | BlockFormat::Bc4
+            | BlockFormat::Bc5
+            | BlockFormat::Bc7
+    ) {
+        return Some(bcn::compress_level(format, rgba, width, height));
+    }
+    None
+}
+
 /// sRGB-encoded byte to linear float.
 fn srgb_to_linear_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();

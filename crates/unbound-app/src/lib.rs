@@ -141,6 +141,10 @@ pub trait FrameDriver: 'static {
     /// Runs one frame; false when the game asked to quit.
     fn frame(&mut self, input: &FrameInput) -> bool;
     fn shutdown(&mut self);
+    /// Process exit code requested via `Application.Quit(exitCode)`, if any.
+    fn exit_code(&self) -> Option<i32> {
+        None
+    }
 }
 
 impl FrameDriver for unbound_runtime::Game {
@@ -157,6 +161,10 @@ impl FrameDriver for unbound_runtime::Game {
     fn shutdown(&mut self) {
         unbound_runtime::Game::shutdown(self);
     }
+
+    fn exit_code(&self) -> Option<i32> {
+        unbound_runtime::Game::exit_code(self)
+    }
 }
 
 impl FrameDriver for unbound_runtime::standalone_pack::StandaloneGame {
@@ -166,6 +174,10 @@ impl FrameDriver for unbound_runtime::standalone_pack::StandaloneGame {
 
     fn shutdown(&mut self) {
         unbound_runtime::standalone_pack::StandaloneGame::shutdown(self);
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        unbound_runtime::standalone_pack::StandaloneGame::exit_code(self)
     }
 }
 
@@ -675,6 +687,16 @@ pub fn run(
     backend: Arc<GpuBackend>,
     options: AppOptions,
 ) -> Result<()> {
+    run_internal(driver, backend, options, None).map(|_| ())
+}
+
+/// Runs the windowed app and returns the exit code requested by `Application.Quit(exitCode)`
+/// (or `0` when the window closes normally).
+pub fn run_returning_exit_code(
+    driver: Box<dyn FrameDriver>,
+    backend: Arc<GpuBackend>,
+    options: AppOptions,
+) -> Result<i32> {
     run_internal(driver, backend, options, None)
 }
 
@@ -686,7 +708,7 @@ pub fn run_with_overlay(
     options: AppOptions,
     overlay: Box<dyn overlay::EditorOverlay>,
 ) -> Result<()> {
-    run_internal(driver, backend, options, Some(overlay))
+    run_internal(driver, backend, options, Some(overlay)).map(|_| ())
 }
 
 fn run_internal(
@@ -694,7 +716,7 @@ fn run_internal(
     backend: Arc<GpuBackend>,
     options: AppOptions,
     overlay: Option<Box<dyn overlay::EditorOverlay>>,
-) -> Result<()> {
+) -> Result<i32> {
     #[cfg(target_os = "macos")]
     let _activity = macos_activity::AppNapGuard::begin();
     let resources = render::device::take_started(unbound_runtime::graphics_device::get());
@@ -814,11 +836,12 @@ fn run_internal(
     };
     let run_result = event_loop.run_app(&mut app);
     app.release_window_resources();
+    let exit_code = app.driver.inner.exit_code().unwrap_or(0);
     run_result.context("running window event loop")?;
     if let Some(error) = app.error.take() {
         return Err(error);
     }
-    Ok(())
+    Ok(exit_code)
 }
 
 /// The window's mouse buttons in `FrameInput::mouse_buttons` bit order (Unity's `Mouse0` on).

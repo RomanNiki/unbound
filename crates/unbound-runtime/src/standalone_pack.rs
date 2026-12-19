@@ -1796,7 +1796,9 @@ fn build_owned_texture_from_utex(
         _ => utex.mips.iter().map(|m| m.data.len()).sum(),
     };
     let mut data = Vec::with_capacity(total_bytes);
+    let flip_uncompressed_cube = dimension == 4 && !utex.format.is_block_compressed();
     for mip in &utex.mips {
+        let start = data.len();
         match utex.format {
             UtexFormat::Rgba16F => {
                 unbound_bundle::utex::extend_rgba16f_as_rgba32f(&mip.data, &mut data)
@@ -1805,6 +1807,11 @@ fn build_owned_texture_from_utex(
                 unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(&mip.data, &mut data)
             }
             _ => data.extend_from_slice(&mip.data),
+        }
+        if flip_uncompressed_cube && mip.height > 1 {
+            let slice = &mut data[start..];
+            let row = slice.len() / mip.height as usize;
+            unbound_assets::texture::flip_rows(slice, row);
         }
     }
 

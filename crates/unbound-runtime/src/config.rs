@@ -1287,6 +1287,214 @@ pub fn read_settings_inputs(project: &Project) {
     let _ = crate::audio::ProjectAudioSettings::read(&project.root);
 }
 
+/// Populates all `ProjectSettings`-backed fields of a [`crate::standalone_pack::DesktopBootConfig`]
+/// using the exact same readers as normal engine startup so desktop standalone builds stay in
+/// parity with Editor/Play mode without duplicating YAML parsing logic.
+pub fn populate_desktop_boot_config(
+    project: &Project,
+    target_group: &str,
+    device: unbound_graphics::GraphicsDevice,
+    cfg: &mut crate::standalone_pack::DesktopBootConfig,
+) {
+    let settings = &project.settings;
+    cfg.unity_version = project.version.to_string();
+    cfg.unity_revision = project.revision().unwrap_or_default();
+    cfg.graphics_device = device.name().to_string();
+    cfg.features = unbound_compat::Feature::ALL
+        .iter()
+        .filter(|f| project.profile.has(**f))
+        .map(|f| f.name().to_string())
+        .collect();
+
+    cfg.company_name = if settings.company_name.is_empty() {
+        "DefaultCompany".to_string()
+    } else {
+        settings.company_name.clone()
+    };
+    cfg.product_guid = settings.product_guid.clone();
+    cfg.default_screen_width = settings.default_screen_width.max(1);
+    cfg.default_screen_height = settings.default_screen_height.max(1);
+    cfg.fullscreen_mode = settings.fullscreen_mode;
+    cfg.resizable_window = settings.resizable_window;
+    cfg.default_is_native_resolution = settings.default_is_native_resolution;
+    cfg.run_in_background = read_settings(project, "ProjectSettings.asset")
+        .and_then(|p| p.get("runInBackground").and_then(Value::as_i64))
+        .is_none_or(|v| v != 0);
+
+    cfg.tags = project_tags(project);
+    cfg.layers = settings.layers.clone();
+    cfg.rendering_layers = rendering_layers(project);
+    cfg.sorting_layers = sorting_layers(project)
+        .into_iter()
+        .map(|v| {
+            let name = v
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("Default")
+                .to_string();
+            let id = v.get("id").and_then(Json::as_i64).unwrap_or(0) as i32;
+            let locked = v.get("locked").and_then(Json::as_bool).unwrap_or(false);
+            (name, id, locked)
+        })
+        .collect();
+
+    let tc = time_and_color(project);
+    cfg.fixed_delta_time = tc
+        .get("fixedDeltaTime")
+        .and_then(Json::as_f64)
+        .unwrap_or(0.02);
+    cfg.fixed_delta_time_ticks = tc
+        .get("fixedDeltaTimeTicks")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    cfg.maximum_particle_delta_time = tc
+        .get("maximumParticleDeltaTime")
+        .and_then(Json::as_f64)
+        .unwrap_or(0.03) as f32;
+    cfg.maximum_delta_time = tc
+        .get("maximumDeltaTime")
+        .and_then(Json::as_f64)
+        .unwrap_or(1.0 / 3.0) as f32;
+    cfg.time_scale = tc.get("timeScale").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+    cfg.color_space = tc.get("colorSpace").and_then(Json::as_i64).unwrap_or(0) as i32;
+    cfg.vsync_count = vsync_count(project, target_group) as i32;
+
+    cfg.active_input_handler = match settings.input_handling {
+        unbound_compat::InputHandling::InputManager => 0,
+        unbound_compat::InputHandling::InputSystem => 1,
+        unbound_compat::InputHandling::Both => 2,
+    };
+    cfg.input_axes = input_axes(project)
+        .into_iter()
+        .map(|v| crate::standalone_pack::DesktopInputAxis {
+            name: v
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            negative: v
+                .get("negative")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            positive: v
+                .get("positive")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            alt_negative: v
+                .get("altNegative")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            alt_positive: v
+                .get("altPositive")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            gravity: v.get("gravity").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            dead: v.get("dead").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            sensitivity: v.get("sensitivity").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            snap: v.get("snap").and_then(Json::as_bool).unwrap_or(false),
+            invert: v.get("invert").and_then(Json::as_bool).unwrap_or(false),
+            axis_type: v.get("type").and_then(Json::as_i64).unwrap_or(0) as i32,
+            axis: v.get("axis").and_then(Json::as_i64).unwrap_or(0) as i32,
+            joy_num: v.get("joyNum").and_then(Json::as_i64).unwrap_or(0) as i32,
+        })
+        .collect();
+
+    let rp = render_pipeline(project, target_group);
+    cfg.transparency_sort_mode = rp
+        .get("transparencySortMode")
+        .and_then(Json::as_i64)
+        .unwrap_or(0) as i32;
+    if let Some(axis) = rp.get("transparencySortAxis").and_then(Json::as_array)
+        && axis.len() >= 3
+    {
+        cfg.transparency_sort_axis = [
+            axis[0].as_f64().unwrap_or(0.0) as f32,
+            axis[1].as_f64().unwrap_or(0.0) as f32,
+            axis[2].as_f64().unwrap_or(1.0) as f32,
+        ];
+    }
+    cfg.render_pipeline_json = serde_json::to_string(&rp).unwrap_or_default();
+
+    // Standalone group id = 1 in Unity BuildTargetGroup.
+    cfg.tier_use_hdr = [
+        settings.tier_settings(1, 0).hdr,
+        settings.tier_settings(1, 1).hdr,
+        settings.tier_settings(1, 2).hdr,
+    ];
+    cfg.shader_defines = settings
+        .shader_defines(target_group, device)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    cfg.scripting_defines = settings
+        .defines_for(target_group)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    cfg.preloaded_assets = settings
+        .preloaded_assets
+        .iter()
+        .map(|(guid, file_id)| (guid.to_string(), *file_id))
+        .collect();
+
+    cfg.builtins.clear();
+    if let Some(map) = builtins(project).as_object() {
+        for (table_name, rows) in map {
+            let Some(arr) = rows.as_array() else {
+                continue;
+            };
+            let mut entries = Vec::with_capacity(arr.len());
+            for item in arr {
+                let file_id = item.get("fileId").and_then(Json::as_i64).unwrap_or(0);
+                let class_id = item.get("classId").and_then(Json::as_i64).unwrap_or(0) as i32;
+                let name = item
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let path = item
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                entries.push(crate::standalone_pack::DesktopBuiltinEntry {
+                    file_id,
+                    class_id,
+                    name,
+                    path,
+                });
+            }
+            cfg.builtins.insert(table_name.clone(), entries);
+        }
+    }
+
+    cfg.builtin_removed_paths.clear();
+    if let Some(map) = builtin_removed_paths(project).as_object() {
+        for (path, info) in map {
+            let replacement = info
+                .get("replacement")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
+            let message = info
+                .get("message")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
+            cfg.builtin_removed_paths
+                .push(crate::standalone_pack::DesktopRemovedBuiltinPath {
+                    path: path.clone(),
+                    replacement,
+                    message,
+                });
+        }
+    }
+}
+
 /// Script execution order, shared by startup and importer diagnostics.
 pub fn execution_order(meta: &Value) -> Option<i64> {
     meta.get("MonoImporter")?.get("executionOrder")?.as_i64()
