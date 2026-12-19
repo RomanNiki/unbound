@@ -295,6 +295,16 @@ pub struct PrecompiledShaderIndex {
     warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
 }
 
+impl std::fmt::Debug for PrecompiledShaderIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrecompiledShaderIndex")
+            .field("shaders", &self.shader_sources_by_name.len())
+            .field("variants", &self.exact.len())
+            .field("compute_kernels", &self.compute_exact.len())
+            .finish()
+    }
+}
+
 impl PrecompiledShaderIndex {
     /// Indexes all precompiled variants and compute kernels in `bundle` for O(1) exact lookups.
     pub fn from_bundle(bundle: PrecompiledShaderBundle) -> Self {

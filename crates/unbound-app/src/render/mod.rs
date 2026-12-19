@@ -114,6 +114,26 @@ pub fn install_renderer(
     shader_compiler: Option<unbound_shaders::Settings>,
     metal_packed_measured: bool,
 ) -> WindowCaptures {
+    install_renderer_with_precompiled(
+        resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        None,
+        metal_packed_measured,
+    )
+}
+
+/// Like [`install_renderer`], attaching an optional host-precompiled `shaders.ushader` index for
+/// standalone players with zero runtime shader compilation.
+pub fn install_renderer_with_precompiled(
+    resources: &device::RenderResources,
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    metal_packed_measured: bool,
+) -> WindowCaptures {
     let captures = WindowCaptures::new(backend.clone());
     #[cfg(target_os = "macos")]
     executor::set_render_buffer_texture_resolver(|handle, which| {
@@ -124,7 +144,7 @@ pub fn install_renderer(
         backend,
         shader_roots,
         shader_compiler,
-        None,
+        precompiled,
         captures.latest.clone(),
         Some((captures.latest_scene.clone(), captures.latest_game.clone())),
         Some(captures.latest_preview.clone()),

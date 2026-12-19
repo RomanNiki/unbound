@@ -95,6 +95,13 @@ pub struct Settings {
     pub autorotate: [bool; 4],
     /// The standalone player's default resolution.
     pub default_screen: (i32, i32),
+    /// `PlayerSettings.fullScreenMode`: `0` ExclusiveFullScreen, `1` FullScreenWindow,
+    /// `2` MaximizedWindow, `3` Windowed.
+    pub fullscreen_mode: u8,
+    /// `PlayerSettings.resizableWindow`: whether the desktop standalone window may be resized.
+    pub resizable_window: bool,
+    /// `PlayerSettings.defaultIsNativeResolution`: whether fullscreen starts at native resolution.
+    pub default_is_native_resolution: bool,
     /// The web player's default resolution.
     pub default_screen_web: (i32, i32),
     /// `PlayerSettings.activeInputHandler`: which input handling the player runs.
@@ -550,6 +557,10 @@ impl Settings {
         settings.android_max_aspect_ratio = 2.4;
         settings.android_min_aspect_ratio = 1.0;
         settings.android_render_outside_safe_area = true;
+        settings.default_screen = (1024, 768);
+        settings.fullscreen_mode = 1;
+        settings.resizable_window = false;
+        settings.default_is_native_resolution = true;
         if let Some(player) = first_document(&dir.join("ProjectSettings.asset"))? {
             let body = &player.body;
             settings.product_name = body
@@ -656,6 +667,12 @@ impl Settings {
                 int("defaultScreenWidth", 1024) as i32,
                 int("defaultScreenHeight", 768) as i32,
             );
+            settings.fullscreen_mode = int("fullscreenMode", 1).clamp(0, 3) as u8;
+            settings.resizable_window = body
+                .get("resizableWindow")
+                .and_then(|v| v.as_i64().map(|n| n != 0).or_else(|| v.as_bool()))
+                .unwrap_or(false);
+            settings.default_is_native_resolution = flag("defaultIsNativeResolution");
             settings.default_screen_web = (
                 int("defaultScreenWidthWeb", 960) as i32,
                 int("defaultScreenHeightWeb", 600) as i32,

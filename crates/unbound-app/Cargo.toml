@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["remote"]
+remote = ["dep:unbound-remote"]
+
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "equivalent"] }
 rustc-hash = "2"
@@ -14,7 +18,7 @@ unbound-runtime.workspace = true
 unbound-render.workspace = true
 unbound-compat.workspace = true
 unbound-shaders.workspace = true
-unbound-remote.workspace = true
+unbound-remote = { workspace = true, optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

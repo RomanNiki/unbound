@@ -22,11 +22,41 @@ pub const DOTNET_EXE: &str = if cfg!(windows) {
     "dotnet"
 };
 
-/// The candidates that do not come from `PATH`: `DOTNET_ROOT`, `~/.dotnet` and the system
-/// locations.
-fn fixed_candidates() -> Vec<std::path::PathBuf> {
+/// Bundled sibling `dotnet/` runtime directories next to the current executable (checked first
+/// for [`DotnetNeed::Runtime`] so self-contained standalone players never depend on host `DOTNET_ROOT`).
+pub fn bundled_runtime_candidates_for_exe(exe: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Some(dir) = exe.parent() else {
+        return out;
+    };
+    if let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        out.push(dir.join(format!("{stem}_Data")).join("dotnet"));
+    }
+    out.push(dir.join("../Resources/Data/dotnet"));
+    out.push(dir.join("Data/dotnet"));
+    out.push(dir.join("dotnet"));
+    out
+}
+
+/// The candidates that do not come from `PATH`: bundled sibling `dotnet/` (runtime only),
+/// `DOTNET_ROOT`, `~/.dotnet` and the system locations.
+fn fixed_candidates(need: DotnetNeed) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut candidates = Vec::new();
+    if need == DotnetNeed::Runtime
+        && let Ok(exe) = std::env::current_exe()
+    {
+        // Check both the invoked exe path (preserves product executable stem even through symlinks)
+        // and the canonical exe path.
+        candidates.extend(bundled_runtime_candidates_for_exe(&exe));
+        if let Ok(canon) = exe.canonicalize()
+            && canon != exe
+        {
+            candidates.extend(bundled_runtime_candidates_for_exe(&canon));
+        }
+    }
     if let Some(root) = std::env::var_os("DOTNET_ROOT").filter(|r| !r.is_empty()) {
         candidates.push(PathBuf::from(root));
     }
@@ -59,14 +89,15 @@ fn fixed_candidates() -> Vec<std::path::PathBuf> {
 
 /// Whether an installation was found only through `PATH`.
 pub fn found_on_path(root: &std::path::Path) -> bool {
-    !fixed_candidates().iter().any(|c| c == root)
+    !fixed_candidates(DotnetNeed::Sdk).iter().any(|c| c == root)
 }
 
-/// Where .NET installations are looked for, in order: `DOTNET_ROOT`, `~/.dotnet`, the system
-/// locations, then the directory of a `dotnet` on `PATH` (through its symlinks).
-pub fn dotnet_candidates() -> Vec<std::path::PathBuf> {
+/// Where .NET installations are looked for, in order: bundled sibling `dotnet/` (runtime only),
+/// `DOTNET_ROOT`, `~/.dotnet`, the system locations, then the directory of a `dotnet` on `PATH`
+/// (through its symlinks).
+pub fn dotnet_candidates(need: DotnetNeed) -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
-    let mut candidates = fixed_candidates();
+    let mut candidates = fixed_candidates(need);
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             let exe = dir.join(DOTNET_EXE);
@@ -125,7 +156,7 @@ pub fn dotnet_has(root: &std::path::Path, need: DotnetNeed) -> bool {
 /// The first installation that has what is needed, or an error that lists what each candidate
 /// had (an installation with only other SDKs is skipped, not used).
 pub fn find_dotnet(need: DotnetNeed) -> Result<std::path::PathBuf, String> {
-    let candidates = dotnet_candidates();
+    let candidates = dotnet_candidates(need);
     if let Some(found) = candidates.iter().find(|root| dotnet_has(root, need)) {
         return Ok(found.clone());
     }
@@ -176,6 +207,25 @@ pub fn find_dotnet(need: DotnetNeed) -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_runtime_candidates_prioritize_exe_stem_data_and_macos_resources() {
+        let exe = std::path::Path::new("/opt/MyGame/MyGame");
+        let cands = bundled_runtime_candidates_for_exe(exe);
+        assert_eq!(
+            cands[0],
+            std::path::PathBuf::from("/opt/MyGame/MyGame_Data/dotnet")
+        );
+        assert_eq!(
+            cands[1],
+            std::path::PathBuf::from("/opt/MyGame/../Resources/Data/dotnet")
+        );
+        assert_eq!(
+            cands[2],
+            std::path::PathBuf::from("/opt/MyGame/Data/dotnet")
+        );
+        assert_eq!(cands[3], std::path::PathBuf::from("/opt/MyGame/dotnet"));
+    }
 
     #[test]
     fn an_installation_counts_only_with_the_engines_major_version() {

@@ -11,6 +11,7 @@
 pub use unbound_render::backend;
 pub mod input;
 pub mod overlay;
+#[cfg(feature = "remote")]
 pub mod remote;
 pub mod render;
 pub use unbound_shaders::{materials, shaderlab};
@@ -174,8 +175,18 @@ pub struct AppOptions {
     pub shader_roots: Vec<PathBuf>,
     /// How shader programs compile.
     pub shader_compiler: Option<unbound_shaders::Settings>,
+    /// Optional host-precompiled `shaders.ushader` index for standalone desktop players.
+    pub precompiled_shaders: Option<Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    /// Initial Unity `FullScreenMode` (`0` ExclusiveFullScreen, `1` FullScreenWindow,
+    /// `2` MaximizedWindow, `3` Windowed). `None` opens a standard resizable window.
+    pub fullscreen_mode: Option<u8>,
+    /// Whether the window may be resized by the user (defaults to `true`).
+    pub resizable: bool,
+    /// Optional RGBA8 window icon `(width, height, rgba_bytes)` applied to the OS window.
+    pub window_icon: Option<(u32, u32, Vec<u8>)>,
     /// Remote play: the session the window's frames go to and whose viewers' input joins the
     /// window's.
+    #[cfg(feature = "remote")]
     pub remote: Option<Arc<unbound_remote::Session>>,
     /// True when the project's Unity release family has measured macOS cursor-warp behaviour
     /// (`MeasuredFamily::Unity6000_0`). Unmeasured families retain the prior in-window window path.
@@ -205,6 +216,11 @@ impl Default for AppOptions {
             snapshots: Vec::new(),
             shader_roots: Vec::new(),
             shader_compiler: None,
+            precompiled_shaders: None,
+            fullscreen_mode: None,
+            resizable: true,
+            window_icon: None,
+            #[cfg(feature = "remote")]
             remote: None,
             mac_warp_measured: false,
             mac_pen_measured: false,
@@ -311,6 +327,7 @@ struct Driver {
     pen_events: Vec<PenEvent>,
     mouse: Vec2,
     quit_requested: bool,
+    #[cfg(feature = "remote")]
     remote: remote::RemoteInput,
     /// The game's cursor request last applied (`unbound_runtime::cursor`).
     cursor_seen: u64,
@@ -397,8 +414,13 @@ struct RunSettings {
     snapshots: Vec<(u32, PathBuf)>,
     /// Snapshots requested but not yet written; the run waits for them before exiting.
     pending: Arc<AtomicUsize>,
+    fullscreen_mode: Option<u8>,
+    resizable: bool,
+    window_icon: Option<(u32, u32, Vec<u8>)>,
+    #[cfg(feature = "remote")]
     remote: Option<Arc<unbound_remote::Session>>,
     /// A frame for the remote session being captured.
+    #[cfg(feature = "remote")]
     remote_capture: remote::CaptureState,
     ime_supported: bool,
     last_main_thread_ms: f32,
@@ -592,6 +614,23 @@ pub fn init_headless_renderer(
     shader_compiler: Option<unbound_shaders::Settings>,
     metal_packed_measured: bool,
 ) -> Result<HeadlessRenderer> {
+    init_headless_renderer_with_precompiled(
+        backend,
+        shader_roots,
+        shader_compiler,
+        None,
+        metal_packed_measured,
+    )
+}
+
+/// Like [`init_headless_renderer`], attaching an optional host-precompiled `shaders.ushader` index.
+pub fn init_headless_renderer_with_precompiled(
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    metal_packed_measured: bool,
+) -> Result<HeadlessRenderer> {
     let resources = render::device::try_take_started(unbound_runtime::graphics_device::get())
         .context("no graphics device available for headless rendering")?;
     publish_gpu_mobile_texture_bypass(resources.device.features());
@@ -602,11 +641,12 @@ pub fn init_headless_renderer(
     );
     backend.set_deterministic_readback_poll(true);
     unbound_render::async_shader_config::set_session_allows_async(false);
-    let captures = render::install_renderer(
+    let captures = render::install_renderer_with_precompiled(
         &resources,
         backend,
         shader_roots,
         shader_compiler,
+        precompiled,
         metal_packed_measured,
     );
     Ok(HeadlessRenderer {
@@ -659,11 +699,12 @@ fn run_internal(
     backend.set_deterministic_readback_poll(deterministic_capture);
     let interactive_editor = overlay.is_some() && !deterministic_capture;
     unbound_render::async_shader_config::set_session_allows_async(interactive_editor);
-    let captures = render::install_renderer(
+    let captures = render::install_renderer_with_precompiled(
         &resources,
         &backend,
         &options.shader_roots,
         options.shader_compiler.clone(),
+        options.precompiled_shaders.clone(),
         options.metal_packed_measured,
     );
     let event_loop = EventLoop::new().context("creating window event loop")?;
@@ -699,6 +740,7 @@ fn run_internal(
             pen_events: Vec::new(),
             mouse: Vec2::ZERO,
             quit_requested: false,
+            #[cfg(feature = "remote")]
             remote: remote::RemoteInput::default(),
             cursor_seen: 0,
             resolution_seen: 0,
@@ -735,7 +777,12 @@ fn run_internal(
             saved: Arc::new(AtomicBool::new(false)),
             snapshots: options.snapshots,
             pending: Arc::new(AtomicUsize::new(0)),
+            fullscreen_mode: options.fullscreen_mode,
+            resizable: options.resizable,
+            window_icon: options.window_icon,
+            #[cfg(feature = "remote")]
             remote: options.remote,
+            #[cfg(feature = "remote")]
             remote_capture: Default::default(),
             ime_supported: options.ime_supported,
             last_main_thread_ms: 0.0,
@@ -877,8 +924,25 @@ impl ApplicationHandler for App {
             .with_title(self.settings.title.as_str())
             .with_inner_size(PhysicalSize::new(requested_width, requested_height))
             .with_min_inner_size(LogicalSize::new(1.0, 1.0))
-            .with_resizable(true)
+            .with_resizable(self.settings.resizable)
             .with_transparent(transparent);
+        if let Some((iw, ih, rgba)) = self.settings.window_icon.as_ref()
+            && let Ok(icon) = winit::window::Icon::from_rgba(rgba.clone(), *iw, *ih)
+        {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        if let Some(fs_mode) = self.settings.fullscreen_mode {
+            match fs_mode {
+                0 | 1 => {
+                    attrs =
+                        attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                }
+                2 => {
+                    attrs = attrs.with_maximized(true);
+                }
+                _ => {}
+            }
+        }
         #[cfg(target_os = "linux")]
         if self.overlay.is_none()
             && host_ime::is_x11_session()
@@ -1903,6 +1967,7 @@ impl App {
         for key in self.pressed_keys.keys() {
             set.set(input::unity_key(*key));
         }
+        #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
         let mut mouse_buttons = self.pressed_mouse_buttons;
         for bit in 0..MOUSE_BUTTONS.len() {
             if mouse_buttons & (1 << bit) != 0 {
@@ -1910,6 +1975,7 @@ impl App {
             }
         }
         self.driver.keys = set;
+        #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
         let mut scroll = scroll_events;
 
         self.driver.text.clear();
@@ -1929,12 +1995,15 @@ impl App {
         // without warnings while compositionString stays empty and imeIsSelected stays false, and
         // committed XIM/compose text flows through normal text events. Wayland, other OSes, and
         // unmeasured release families keep legacy composition explicitly unsupported with a warning.
-        let mac_ime_active = cfg!(target_os = "macos")
-            && self.settings.ime_supported
-            && self.settings.remote.is_none();
+        #[cfg(feature = "remote")]
+        let has_remote = self.settings.remote.is_some();
+        #[cfg(not(feature = "remote"))]
+        let has_remote = false;
+        let mac_ime_active =
+            cfg!(target_os = "macos") && self.settings.ime_supported && !has_remote;
         let linux_x11_ime_active = cfg!(target_os = "linux")
             && self.settings.ime_supported
-            && self.settings.remote.is_none()
+            && !has_remote
             && pointer_window.is_x11();
         if mac_ime_active {
             host_ime::initialize();
@@ -1945,10 +2014,7 @@ impl App {
         } else {
             unbound_runtime::ime::attach(false);
         }
-        if cfg!(target_os = "macos")
-            && self.driver.mac_pen_measured
-            && self.settings.remote.is_none()
-        {
+        if cfg!(target_os = "macos") && self.driver.mac_pen_measured && !has_remote {
             host_pen::ensure_monitor();
             host_pen::drain_into(pointer_window, &mut self.driver.pen_events);
         } else {
@@ -2174,7 +2240,9 @@ impl App {
         }
 
         // The remote viewers' input joins the window's.
+        #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
         let mut watched = false;
+        #[cfg(feature = "remote")]
         if let Some(session) = &self.settings.remote {
             watched = session.watching();
             let events = session.take_input();
@@ -2678,7 +2746,7 @@ impl App {
         // window pixels from the top left; winit places the input method's windows in the system's
         // logical pixels).
         if let Some(request) = unbound_runtime::ime::take_request()
-            && self.settings.remote.is_none()
+            && !has_remote
         {
             let position =
                 Vec2::from(request.position) / self.window_state.base_scale_factor as f32;
@@ -2713,6 +2781,7 @@ impl App {
         }
 
         self.driver.frames += 1;
+        #[cfg(feature = "remote")]
         if let Some(session) = &self.settings.remote {
             remote::capture(&self.captures, session, &self.settings.remote_capture);
         }
