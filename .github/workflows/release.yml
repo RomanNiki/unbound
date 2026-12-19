@@ -152,7 +152,11 @@ jobs:
         env:
           UNBOUND_REQUIRE_API_REFERENCE: '1'
           UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
-        run: cargo build --release --locked -p unbound
+        run: |
+          cargo build --release --locked -p unbound
+          if [ -f crates/unbound-player/Cargo.toml ]; then
+            cargo build --release --locked -p unbound-player
+          fi
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -160,7 +164,13 @@ jobs:
           UNBOUND_REQUIRE_API_REFERENCE: '1'
           UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           PYTHON: python
-        run: cargo build --release --locked -p unbound
+        run: |
+          cargo build --release --locked -p unbound
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path crates/unbound-player/Cargo.toml) {
+            cargo build --release --locked -p unbound-player
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Pack
         if: runner.os != 'Windows'
@@ -169,6 +179,11 @@ jobs:
           tag=()
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=(--tag "$GITHUB_REF_NAME"); fi
           python3 tools/release/package.py --platform ${{ matrix.platform }} --out dist "${tag[@]}"
+          if [ -f target/release/unbound-player ]; then
+            python3 tools/release/package.py --playback-engine --platform ${{ matrix.platform }} --out dist "${tag[@]}"
+          else
+            echo "Skipping PlaybackEngine archive: target/release/unbound-player not present"
+          fi
       - name: Pack (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -178,6 +193,13 @@ jobs:
           $tag = @()
           if ($env:GITHUB_REF -like 'refs/tags/v*') { $tag = @('--tag', $env:GITHUB_REF_NAME) }
           python tools/release/package.py --platform ${{ matrix.platform }} --out dist @tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path target/release/unbound-player.exe) {
+            python tools/release/package.py --playback-engine --platform ${{ matrix.platform }} --out dist @tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Skipping PlaybackEngine archive: target/release/unbound-player.exe not present"
+          }
 
       - name: Check the unpacked archive runs outside the checkout
         if: runner.os != 'Windows'
@@ -225,7 +247,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: unbound-${{ matrix.platform }}
-          path: dist/unbound-${{ matrix.platform }}.*
+          path: |
+            dist/unbound-${{ matrix.platform }}.*
+            dist/unbound-player-${{ matrix.platform }}.*
           if-no-files-found: error
 
   release:

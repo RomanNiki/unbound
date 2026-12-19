@@ -1,14 +1,51 @@
 #!/usr/bin/env python3
-"""Tests for tools/release/package.py Windows and Unix packaging helpers."""
+"""Tests for tools/release/package.py Windows, Unix, and PlaybackEngine packaging helpers."""
+import hashlib
+import io
+import json
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package  # noqa: E402
+
+
+def _make_fake_dotnet(root: Path, platform_name: str, version: str = '10.0.12') -> Path:
+    dotnet = root / f'dotnet-{platform_name}'
+    fxr = dotnet / 'host' / 'fxr' / version
+    app = dotnet / 'shared' / 'Microsoft.NETCore.App' / version
+    sdk = dotnet / 'sdk' / '10.0.100'
+    fxr.mkdir(parents=True)
+    app.mkdir(parents=True)
+    sdk.mkdir(parents=True)
+    (fxr / package.hostfxr_filename(platform_name)).write_bytes(b'FXR')
+    (app / 'System.Private.CoreLib.dll').write_bytes(b'CORELIB')
+    (sdk / 'should-not-be-copied.dll').write_bytes(b'SDK')
+    (dotnet / package.dotnet_exe_filename(platform_name)).write_bytes(b'DOTNET')
+    (dotnet / 'LICENSE.txt').write_text('MIT\n', encoding='utf-8')
+    return dotnet
+
+
+def _make_fake_target(root: Path, platform_name: str) -> Path:
+    target = root / f'target-{platform_name}'
+    (target / 'release').mkdir(parents=True)
+    (target / 'managed').mkdir(parents=True)
+    (target / 'release' / package.player_binary_filename(platform_name)).write_bytes(b'PLAYER')
+    for name in package.REQUIRED_PLAYBACK_MANAGED_FILES:
+        (target / 'managed' / name).write_bytes(b'MANAGED')
+    native_name = (
+        'unbound_physx.dll'
+        if platform_name.startswith('windows-')
+        else ('libunbound_physx.dylib' if platform_name.startswith('macos-') else 'libunbound_physx.so')
+    )
+    (target / 'managed' / native_name).write_bytes(b'NATIVE')
+    return target
 
 
 class PackageHelperTests(unittest.TestCase):
@@ -109,6 +146,135 @@ class PackageHelperTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn('libunbound_physx.dylib', errors[0])
             self.assertIn('@rpath/libunbound_physx.dylib', errors[0])
+
+    def test_playback_engine_metadata_and_dotnet_rids(self):
+        with mock.patch.object(package.host, 'system', return_value='Linux'):
+            self.assertEqual(package.dotnet_rid_for_platform('linux-x86_64'), 'linux-x64')
+            self.assertEqual(package.dotnet_rid_for_platform('windows-x86_64'), 'win-x64')
+            self.assertEqual(package.dotnet_rid_for_platform('macos-arm64'), 'osx-arm64')
+            self.assertEqual(
+                package.playback_archive_filename('linux-x86_64'),
+                'unbound-player-linux-x86_64.tar.gz',
+            )
+            self.assertEqual(
+                package.playback_archive_filename('windows-x86_64'),
+                'unbound-player-windows-x86_64.zip',
+            )
+            self.assertEqual(
+                package.playback_archive_filename('macos-arm64'),
+                'unbound-player-macos-arm64.tar.gz',
+            )
+            with self.assertRaises(ValueError):
+                package.dotnet_rid_for_platform('freebsd-x86_64')
+
+    def test_stage_dotnet_runtime_copies_only_runtime_and_checks_platform_hostfxr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(package.host, 'system', return_value='Linux'):
+                dotnet = _make_fake_dotnet(root, 'linux-x86_64', '10.0.12')
+                # Older 10.0.2 should not be picked over 10.0.12.
+                (dotnet / 'shared' / 'Microsoft.NETCore.App' / '10.0.2').mkdir(parents=True)
+                dest = root / 'staged-dotnet'
+                ver = package.stage_dotnet_runtime(dotnet, dest, 'linux-x86_64')
+                self.assertEqual(ver, '10.0.12')
+                self.assertTrue((dest / 'host/fxr/10.0.12/libhostfxr.so').is_file())
+                self.assertTrue(
+                    (dest / 'shared/Microsoft.NETCore.App/10.0.12/System.Private.CoreLib.dll').is_file()
+                )
+                self.assertFalse((dest / 'sdk').exists(), 'SDK must not be bundled into runtime')
+                self.assertFalse((dest / 'shared/Microsoft.NETCore.App/10.0.2').exists())
+
+                # Control: using a Linux dotnet root for a Windows target must fail loudly.
+                with self.assertRaises(FileNotFoundError):
+                    package.find_dotnet_runtime_root('windows-x86_64', explicit_root=dotnet)
+
+    def test_playback_engine_dry_run_and_archive_layout_linux_and_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'dist'
+
+            with mock.patch.object(package.host, 'system', return_value='Linux'):
+                # 1. Dry run produces valid JSON without writing archive.
+                target_lin = _make_fake_target(root, 'linux-x86_64')
+                dotnet_lin = _make_fake_dotnet(root, 'linux-x86_64', '10.0.12')
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    package.package_playback_engine(
+                        platform_name='linux-x86_64',
+                        out=out,
+                        target=target_lin,
+                        version='6.0.5',
+                        dotnet_root_override=dotnet_lin,
+                        dry_run=True,
+                    )
+                plan = json.loads(buf.getvalue())
+                self.assertEqual(plan['rootName'], 'unbound-player-linux-x86_64')
+                self.assertEqual(plan['manifest']['format'], 'unbound-playback-engine-v1')
+                self.assertEqual(plan['manifest']['platform'], 'linux-x86_64')
+                self.assertEqual(plan['manifest']['dotnetRid'], 'linux-x64')
+                self.assertFalse((out / 'unbound-player-linux-x86_64.tar.gz').exists())
+
+                # 2. Full Linux tar.gz packaging (mocking strip + notices.py).
+                def fake_run(cmd, **_kwargs):
+                    if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                        Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                    return mock.Mock(returncode=0, stdout='')
+
+                with mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                    archive = package.package_playback_engine(
+                        platform_name='linux-x86_64',
+                        out=out,
+                        target=target_lin,
+                        version='6.0.5',
+                        dotnet_root_override=dotnet_lin,
+                    )
+                self.assertTrue(archive.is_file())
+                sha_file = out / f'{archive.name}.sha256'
+                self.assertTrue(sha_file.is_file())
+                expected_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+                self.assertEqual(
+                    sha_file.read_text(encoding='utf-8').strip(),
+                    f'{expected_sha}  {archive.name}',
+                )
+                with tarfile.open(archive, 'r:gz') as tf:
+                    names = set(tf.getnames())
+                    self.assertIn('unbound-player-linux-x86_64/bin/unbound-player', names)
+                    self.assertIn('unbound-player-linux-x86_64/managed/Unbound.Host.dll', names)
+                    self.assertIn(
+                        'unbound-player-linux-x86_64/dotnet/host/fxr/10.0.12/libhostfxr.so',
+                        names,
+                    )
+                    self.assertIn('unbound-player-linux-x86_64/VERSION', names)
+                    self.assertIn('unbound-player-linux-x86_64/manifest.json', names)
+                    manifest = json.loads(
+                        tf.extractfile('unbound-player-linux-x86_64/manifest.json').read().decode('utf-8')
+                    )
+                    self.assertEqual(manifest['format'], 'unbound-playback-engine-v1')
+                    self.assertEqual(manifest['version'], '6.0.5')
+
+                # 3. Full Windows zip packaging.
+                target_win = _make_fake_target(root, 'windows-x86_64')
+                dotnet_win = _make_fake_dotnet(root, 'windows-x86_64', '10.0.12')
+                with mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                    win_archive = package.package_playback_engine(
+                        platform_name='windows-x86_64',
+                        out=out,
+                        target=target_win,
+                        version='6.0.5',
+                        dotnet_root_override=dotnet_win,
+                    )
+                self.assertEqual(win_archive.name, 'unbound-player-windows-x86_64.zip')
+                with zipfile.ZipFile(win_archive, 'r') as zf:
+                    names = set(zf.namelist())
+                    self.assertIn('unbound-player-windows-x86_64/bin/unbound-player.exe', names)
+                    self.assertIn(
+                        'unbound-player-windows-x86_64/dotnet/host/fxr/10.0.12/hostfxr.dll',
+                        names,
+                    )
+                    self.assertIn('unbound-player-windows-x86_64/VERSION', names)
+                    self.assertIn('unbound-player-windows-x86_64/manifest.json', names)
+                    for name in names:
+                        self.assertNotIn('\\', name)
 
 
 if __name__ == '__main__':
