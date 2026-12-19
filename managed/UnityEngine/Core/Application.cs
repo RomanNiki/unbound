@@ -171,8 +171,8 @@ namespace UnityEngine
         internal static bool s_BatchMode;
         [Unbound.EditorFaithful("Unbound plays as the interactive Editor unless running in headless batch/build mode")]
         public static bool isBatchMode => s_BatchMode;
-        [Unbound.EditorFaithful("the desktop Editor; measured: tests/projects/platform")]
-        public static bool isMobilePlatform => ProjectInfo.IsStandalonePlayer;
+        [Unbound.EditorFaithful("the desktop Editor and desktop standalone players are not mobile; measured: tests/projects/platform")]
+        public static bool isMobilePlatform => ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS();
         [Unbound.EditorFaithful("the desktop Editor is no console")]
         public static bool isConsolePlatform => false;
         static bool s_IsFocused = true;
@@ -197,8 +197,9 @@ namespace UnityEngine
         {
             get
             {
-                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured &&
-                    (!s_RunInBackgroundLoaded || !string.Equals(s_RunInBackgroundProject, ProjectInfo.ProjectPath, System.StringComparison.Ordinal)))
+                if (!ProjectInfo.IsStandalonePlayer
+                    && Unbound.Runtime.Compat.SettingsPersistenceMeasured
+                    && (!s_RunInBackgroundLoaded || !string.Equals(s_RunInBackgroundProject, ProjectInfo.ProjectPath, System.StringComparison.Ordinal)))
                 {
                     s_RunInBackgroundProject = ProjectInfo.ProjectPath;
                     s_RunInBackgroundLoaded = true;
@@ -209,13 +210,14 @@ namespace UnityEngine
             }
             set
             {
-                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured
+                if (!ProjectInfo.IsStandalonePlayer
+                    && Unbound.Runtime.Compat.SettingsPersistenceMeasured
                     && s_RunInBackgroundLoaded
                     && s_RunInBackground == value
                     && string.Equals(s_RunInBackgroundProject, ProjectInfo.ProjectPath, System.StringComparison.Ordinal))
                     return;
                 s_RunInBackground = value;
-                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured)
+                if (!ProjectInfo.IsStandalonePlayer && Unbound.Runtime.Compat.SettingsPersistenceMeasured)
                 {
                     s_RunInBackgroundLoaded = true;
                     s_RunInBackgroundProject = ProjectInfo.ProjectPath;
@@ -237,12 +239,15 @@ namespace UnityEngine
         public static bool genuine => true;
         [Unbound.EditorFaithful("the genuine check exists in player builds only")]
         public static bool genuineCheckAvailable => false;
-        /// <summary>IPhonePlayer on iOS standalone builds; otherwise the Editor of the machine's OS.</summary>
+        /// <summary>Player platform when running standalone; otherwise the Editor of the machine's OS.</summary>
         public static RuntimePlatform platform =>
             ProjectInfo.IsAndroidPlayer ? RuntimePlatform.Android :
             (ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS()) ? RuntimePlatform.IPhonePlayer :
-            OperatingSystem.IsMacOS() ? RuntimePlatform.OSXEditor :
-            OperatingSystem.IsWindows() ? RuntimePlatform.WindowsEditor : RuntimePlatform.LinuxEditor;
+            ProjectInfo.IsDesktopPlayer
+                ? (OperatingSystem.IsMacOS() ? RuntimePlatform.OSXPlayer :
+                   OperatingSystem.IsWindows() ? RuntimePlatform.WindowsPlayer : RuntimePlatform.LinuxPlayer)
+                : (OperatingSystem.IsMacOS() ? RuntimePlatform.OSXEditor :
+                   OperatingSystem.IsWindows() ? RuntimePlatform.WindowsEditor : RuntimePlatform.LinuxEditor);
         public static string unityVersion => ProjectInfo.UnityVersion;
         public static string version { get { MainThreadCheck.Check("get_version"); return ProjectInfo.BundleVersion; } }
         public static string productName { get { MainThreadCheck.Check("get_productName"); return ProjectInfo.ProductName; } }
@@ -253,7 +258,9 @@ namespace UnityEngine
         public static ApplicationInstallMode installMode =>
             (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS())
                 ? ApplicationInstallMode.DeveloperBuild
-                : ApplicationInstallMode.Editor;
+                : ProjectInfo.IsDesktopPlayer
+                    ? (Debug.isDebugBuild ? ApplicationInstallMode.DeveloperBuild : ApplicationInstallMode.Unknown)
+                    : ApplicationInstallMode.Editor;
         public static ApplicationSandboxType sandboxType =>
             (ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS())
                 ? ApplicationSandboxType.Sandboxed
@@ -433,7 +440,9 @@ namespace UnityEngine
         /// <summary>True when running inside the standalone Android player (`libunbound.so`).</summary>
         internal static bool IsAndroidPlayer;
         internal static bool IsIosPlayer;
-        internal static bool IsStandalonePlayer => IsAndroidPlayer || IsIosPlayer || OperatingSystem.IsIOS();
+        /// <summary>True when running inside the standalone desktop player (`unbound-player`).</summary>
+        internal static bool IsDesktopPlayer;
+        internal static bool IsStandalonePlayer => IsAndroidPlayer || IsIosPlayer || IsDesktopPlayer || OperatingSystem.IsIOS();
 
         /// <summary>Opened with <c>-readonly</c> (e.g. a Multiplayer Play Mode virtual project
         /// clone): never write back into <c>Assets/</c>, <c>Packages/</c>, or

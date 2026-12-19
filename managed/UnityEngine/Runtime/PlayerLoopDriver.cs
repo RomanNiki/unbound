@@ -713,11 +713,10 @@ namespace Unbound.Runtime
             GuiDispatch.EnsureRegistered();
             PrepareEditorPipelineTag();
             long tReg = swBoot?.ElapsedMilliseconds ?? 0;
-            if (!ProjectInfo.IsAndroidPlayer)
+            if (!ProjectInfo.IsStandalonePlayer)
             {
                 // Play mode runs inside the Editor: its editor code prepares Play mode first.
-                if (!ProjectInfo.IsStandalonePlayer)
-                    EditorHooks.Current.OnBeforePlayModeBoot(initialScene);
+                EditorHooks.Current.OnBeforePlayModeBoot(initialScene);
                 if (s_QuitRequested) return;
                 if (!Application.IsPlayingRuntime)
                 {
@@ -733,7 +732,7 @@ namespace Unbound.Runtime
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
-            if (ProjectInfo.IsAndroidPlayer)
+            if (ProjectInfo.IsStandalonePlayer)
                 PreloadPlayerAssets();
             long tPreload = swBoot?.ElapsedMilliseconds ?? 0;
             RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
@@ -788,7 +787,7 @@ namespace Unbound.Runtime
             {
                 Native.Log(0, $"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
             }
-            if (!ProjectInfo.IsAndroidPlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
+            if (!ProjectInfo.IsStandalonePlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;
         }
 

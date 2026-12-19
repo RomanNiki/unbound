@@ -31,6 +31,7 @@ fn main() {
         started,
         if reused { "hit" } else { "built" },
     );
+    copy_physx_to_player(&target);
     println!("cargo:rerun-if-env-changed=UNBOUND_SKIP_MANAGED_BUILD");
     println!("cargo:rerun-if-env-changed=UNBOUND_UNITY");
     println!("cargo:rerun-if-env-changed=UNBOUND_CACHE");
@@ -42,10 +43,61 @@ fn main() {
         return;
     }
     let dotnet = dotnet_executable();
-    if build(&dotnet, &target, &managed) {
+    if build(&dotnet, &target, &managed) && build_player_host(&dotnet, &target, &managed) {
         return;
     }
     panic!("building the managed engine failed");
+}
+
+fn copy_physx_to_player(target: &Path) {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let name = match target_os.as_str() {
+        "windows" => "unbound_physx.dll",
+        "macos" | "ios" => "libunbound_physx.dylib",
+        _ => "libunbound_physx.so",
+    };
+    let src = target.join("managed").join(name);
+    if !src.is_file() {
+        return;
+    }
+    let player_dir = target.join("managed-player");
+    let _ = std::fs::create_dir_all(&player_dir);
+    let dst = player_dir.join(name);
+    let needs_copy = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
+        (Ok(sm), Ok(dm)) => sm.len() != dm.len() || sm.modified().ok() != dm.modified().ok(),
+        _ => true,
+    };
+    if needs_copy {
+        let _ = std::fs::copy(&src, &dst);
+    }
+}
+
+fn build_player_host(dotnet: &PathBuf, target: &Path, managed: &Path) -> bool {
+    let started = Instant::now();
+    let mut command = Command::new(dotnet);
+    command.env_remove("Platform");
+    command.args([
+        "build",
+        "-c",
+        "Release",
+        "-v",
+        "q",
+        "-nologo",
+        "-clp:ErrorsOnly",
+        "-o",
+    ]);
+    command.arg(target.join("managed-player"));
+    let success = command
+        .arg(managed.join("Unbound.PlayerHost/Unbound.PlayerHost.csproj"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {}: {e}", dotnet.display()))
+        .success();
+    phase(
+        "managed-player",
+        started,
+        if success { "ok" } else { "failed" },
+    );
+    success
 }
 
 fn build(dotnet: &PathBuf, target: &Path, managed: &Path) -> bool {
