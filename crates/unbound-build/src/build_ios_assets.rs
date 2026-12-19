@@ -542,8 +542,9 @@ pub fn pack_ios_assets_with_scenes(
             .map(|(_, p)| p.clone())
             .chain(discovered_shaders.iter().cloned())
             .collect();
-        if let Some(files) = &walk.reachable {
-            asset_sources.extend(files.iter().cloned());
+        match &walk.reachable {
+            Some(files) => asset_sources.extend(files.iter().cloned()),
+            None => asset_sources.extend(walk.path_to_unity_rel.keys().cloned()),
         }
         crate::package_gate::verify_player_outputs(project, &asset_sources)?;
     }
@@ -1141,6 +1142,35 @@ pub fn pack_ios_assets_with_scenes(
             .then(a.asset_path.cmp(&b.asset_path))
     });
 
+    // Register `unbound-compat.json` GUID aliases in the packed iOS texture, material, sprite,
+    // and resource indices so original Unity GUIDs resolve identically to the clean-room GUIDs.
+    let mut sprite_alias_additions: Vec<(String, PackedIosSpriteMeta)> = Vec::new();
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        let orig_key = target_asset.guid.to_string().to_ascii_lowercase();
+        let alias_key = alias_guid.to_string().to_ascii_lowercase();
+        if orig_key == alias_key {
+            continue;
+        }
+        if let Some(tex) = index.textures.get(&orig_key).cloned() {
+            index.textures.entry(alias_key.clone()).or_insert(tex);
+        }
+        if let Some(mat) = index.materials.get(&orig_key).cloned() {
+            index.materials.entry(alias_key.clone()).or_insert(mat);
+        }
+        let sprite_prefix = format!("{orig_key}:");
+        for (k, sp) in &index.sprites {
+            if let Some(rest) = k.strip_prefix(&sprite_prefix) {
+                sprite_alias_additions.push((format!("{alias_key}:{rest}"), sp.clone()));
+            }
+        }
+        if let Some(asset_entry) = res_index.assets.get(&orig_key).cloned() {
+            res_index.assets.entry(alias_key).or_insert(asset_entry);
+        }
+    }
+    for (k, sp) in sprite_alias_additions {
+        index.sprites.entry(k).or_insert(sp);
+    }
+
     // Write asset index JSON and offline Resources/AssetDatabase index JSON.
     fs::write(
         assets_out.join("index.json"),
@@ -1196,6 +1226,13 @@ pub fn pack_ios_assets_with_scenes(
                     shader_guids.insert(guid, name.to_string());
                 }
             }
+        }
+    }
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        let orig_key = target_asset.guid.to_string().to_ascii_lowercase();
+        let alias_key = alias_guid.to_string().to_ascii_lowercase();
+        if let Some(name) = shader_guids.get(&orig_key).cloned() {
+            shader_guids.entry(alias_key).or_insert(name);
         }
     }
     res_index.shader_names = shader_names.into_iter().collect();

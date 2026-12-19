@@ -595,7 +595,7 @@ struct PackedAssetEntry {
     texture: Option<PackedTextureMeta>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct PackedTextureMeta {
     srgb: bool,
     filter_mode: i32,
@@ -615,7 +615,7 @@ struct PackedTextureMeta {
     sprites: Vec<PackedSpriteMeta>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct PackedSpriteMeta {
     file_id: i64,
     name: String,
@@ -1032,6 +1032,24 @@ pub(crate) fn build_android_with_runtime(
     let aar_extract_root = stage.join("aar-extracted");
     let mut plugins =
         build_android_gradle::collect_android_sdk_plugins(&project, &abis, &aar_extract_root)?;
+    {
+        let mut sdk_sources: Vec<PathBuf> = Vec::new();
+        for libs in plugins.native_libs.values() {
+            sdk_sources.extend(libs.iter().cloned());
+        }
+        for libs in plugins.direct_native_libs.values() {
+            sdk_sources.extend(libs.iter().cloned());
+        }
+        sdk_sources.extend(plugins.jars.iter().cloned());
+        sdk_sources.extend(plugins.direct_jars.iter().cloned());
+        sdk_sources.extend(plugins.aars.iter().cloned());
+        sdk_sources.extend(plugins.java_sources.iter().cloned());
+        sdk_sources.extend(plugins.direct_java_sources.iter().cloned());
+        sdk_sources.extend(plugins.kotlin_sources.iter().cloned());
+        sdk_sources.extend(plugins.res_dirs.iter().cloned());
+        sdk_sources.extend(plugins.asset_dirs.iter().cloned());
+        crate::package_gate::verify_player_outputs(&project, &sdk_sources)?;
+    }
     for jar in &runtime_jars {
         plugins.jars.push(jar.clone());
         plugins.direct_jars.push(jar.clone());
@@ -2617,7 +2635,13 @@ fn compile_android_scripts_and_facades(
 )> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
-    let graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    let mut graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    graph_sources.extend(
+        plugins
+            .iter()
+            .filter(|p| p.compatible_with("Android"))
+            .map(|p| p.file.clone()),
+    );
     crate::package_gate::verify_player_outputs(project, &graph_sources)?;
     let runtime = runtime_slot.get_or_init()?;
 
@@ -2726,6 +2750,7 @@ fn compile_android_scripts_and_facades(
                     };
                     fs::copy(dll, game_out_dir.join(&file_name))?;
                     let mut scripts = Vec::new();
+                    let file_aliases = project.compat_guid_aliases_by_file();
                     if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
                         for src in &graph_asm.sources {
                             let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
@@ -2754,10 +2779,27 @@ fn compile_android_scripts_and_facades(
                                 Some((ns, name)) => (Some(ns), name),
                                 None => (None, stem.to_string()),
                             };
+                            let primary_guid = guid.to_string();
+                            if let Some(aliases) = file_aliases
+                                .get(&src.file)
+                                .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
+                            {
+                                for alias in aliases {
+                                    if alias != &primary_guid {
+                                        scripts.push(PackedScript {
+                                            file_name: stem.to_string(),
+                                            class_name: Some(class_name.clone()),
+                                            guid: alias.clone(),
+                                            namespace: namespace.clone(),
+                                            execution_order,
+                                        });
+                                    }
+                                }
+                            }
                             scripts.push(PackedScript {
                                 file_name: stem.to_string(),
                                 class_name: Some(class_name),
-                                guid: guid.to_string(),
+                                guid: primary_guid,
                                 namespace,
                                 execution_order,
                             });
@@ -3093,6 +3135,22 @@ fn pack_reachable_scenes_and_assets(
             } else {
                 None
             };
+            if let Some(aliases) = discovered.path_to_alias_guids.get(asset_path) {
+                for alias_guid in aliases {
+                    if alias_guid != guid {
+                        asset_index.push(PackedAssetEntry {
+                            guid: alias_guid.to_string(),
+                            unity_path: unity_path.clone(),
+                            pack_path: pack_rel.clone(),
+                            kind: kind.to_string(),
+                            main_file_id,
+                            main_name: None,
+                            shader_name: shader_name.clone(),
+                            texture: texture.clone(),
+                        });
+                    }
+                }
+            }
             asset_index.push(PackedAssetEntry {
                 guid: guid.to_string(),
                 unity_path,
@@ -4180,7 +4238,10 @@ fn compress_android_textures(
 fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
     if let Some(rest) = unity_path.strip_prefix("Packages/")
         && let Some((pkg_name, rel)) = rest.split_once('/')
-        && let Some(pkg) = project.packages.iter().find(|p| p.name == pkg_name)
+        && let Some(pkg) = project.packages.iter().find(|p| {
+            p.name == pkg_name
+                || (p.virtual_path_alias() && p.replaces.as_deref() == Some(pkg_name))
+        })
     {
         return pkg.root.join(rel);
     }

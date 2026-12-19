@@ -4742,6 +4742,9 @@ pub(crate) fn generate_ios_xcode_project(
         &excluded_plugins,
     )?;
     let excluded_plugin_count = filter_excluded_ios_plugins(&mut ios_plugins, &excluded_plugins);
+    let ios_plugin_sources: Vec<PathBuf> =
+        ios_plugins.iter().map(|p| p.source_path.clone()).collect();
+    crate::package_gate::verify_player_outputs(&project, &ios_plugin_sources)?;
     if !excluded_plugins.is_empty() {
         println!(
             "Applied {} PluginImporter.SetIncludeInBuildDelegate exclusion(s) ({} post-filtered)",
@@ -8581,7 +8584,13 @@ fn compile_ios_scripts(
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
-    let graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    let mut graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    graph_sources.extend(
+        plugins
+            .iter()
+            .filter(|p| p.compatible_with("iOS"))
+            .map(|p| p.file.clone()),
+    );
     crate::package_gate::verify_player_outputs(project, &graph_sources)?;
     let editor_only_assemblies: BTreeSet<String> = graph
         .assemblies
@@ -8640,6 +8649,7 @@ fn compile_ios_scripts(
     }
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
+    let file_aliases = project.compat_guid_aliases_by_file();
     let mut player_class_bases: Vec<(String, String, String, bool, Vec<String>)> = Vec::new();
     let mut all_player_types_by_simple: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut di_bound_type_refs: BTreeSet<String> = BTreeSet::new();
@@ -8738,15 +8748,24 @@ fn compile_ios_scripts(
                     .and_then(|m| m.get("executionOrder"))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0) as i32;
-                result.script_map.insert(
-                    guid.to_ascii_lowercase(),
-                    IosScriptEntry {
-                        assembly: asm.name.clone(),
-                        namespace,
-                        class_name,
-                        execution_order,
-                    },
-                );
+                let entry = IosScriptEntry {
+                    assembly: asm.name.clone(),
+                    namespace,
+                    class_name,
+                    execution_order,
+                };
+                if let Some(aliases) = file_aliases
+                    .get(&src.file)
+                    .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
+                {
+                    for alias in aliases {
+                        result
+                            .script_map
+                            .entry(alias.to_ascii_lowercase())
+                            .or_insert_with(|| entry.clone());
+                    }
+                }
+                result.script_map.insert(guid.to_ascii_lowercase(), entry);
             }
         }
     }

@@ -34,6 +34,8 @@ pub struct DiscoveredAssets {
     pub guid_to_path: BTreeMap<Guid, PathBuf>,
     /// Absolute file path -> GUID.
     pub path_to_guid: BTreeMap<PathBuf, Guid>,
+    /// Absolute file path -> sorted `unbound-compat.json` alias GUIDs pointing to that file.
+    pub path_to_alias_guids: BTreeMap<PathBuf, Vec<Guid>>,
     /// Absolute file path -> Unity virtual path (`Assets/...` or `Packages/<name>/...`).
     pub path_to_unity: BTreeMap<PathBuf, String>,
     /// Enabled build scenes (or fallback `.unity` scenes under `Assets/` when none are configured),
@@ -308,6 +310,26 @@ pub fn discover_mobile_assets_with_scenes(
         } else if opts.seed_shaders && (ext == "shader" || ext == "shadergraph") {
             seeds.push(asset.file.clone());
         }
+    }
+
+    // Include `unbound-compat.json` GUID aliases for every discovered runtime asset so reachability
+    // walking and packed mobile asset indices resolve original Unity GUIDs transparently.
+    for (alias_guid, target_asset) in asset_db.guid_aliases() {
+        if out.path_to_guid.contains_key(&target_asset.file) {
+            out.guid_to_path
+                .entry(alias_guid)
+                .or_insert_with(|| target_asset.file.clone());
+            let list = out
+                .path_to_alias_guids
+                .entry(target_asset.file.clone())
+                .or_default();
+            if !list.contains(&alias_guid) {
+                list.push(alias_guid);
+            }
+        }
+    }
+    for list in out.path_to_alias_guids.values_mut() {
+        list.sort_by_key(|g| g.0);
     }
 
     // StreamingAssets files do not always have `.meta` files (e.g. raw data files or test fixtures);
@@ -868,6 +890,128 @@ mod tests {
                 .contains(&assets_canon.join("Unreferenced.exr")),
             "control: unreferenced EXR must stay unreachable"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_reaches_and_aliases_unbound_package_assets_referenced_by_unity_guid() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-disc-compat-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let pkg_root = dir.join("unbound-store/com.unbound.sample");
+        fs::create_dir_all(assets.join("Scenes")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(pkg_root.join("Materials")).unwrap();
+
+        let unity_mat_guid = "44444444444444444444444444444444";
+        let clean_mat_guid = "cccccccccccccccccccccccccccccccc";
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"com.unbound.sample","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Materials/CleanMat.mat"),
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: CleanMat\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Materials/CleanMat.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {clean_mat_guid}\nNativeFormatImporter:\n"),
+        )
+        .unwrap();
+
+        // Scene references the material via the original Unity GUID (not the clean-room GUID).
+        fs::write(
+            assets.join("Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!23 &1\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {unity_mat_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("Scenes/Main.unity.meta"),
+            "fileFormatVersion: 2\nguid: 55555555555555555555555555555555\nDefaultImporter:\n",
+        )
+        .unwrap();
+
+        let mut guid_map = BTreeMap::new();
+        guid_map.insert(
+            unity_mat_guid.to_string(),
+            "Materials/CleanMat.mat".to_string(),
+        );
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let project = Project {
+            root: dir.clone(),
+            assets,
+            packages_root: dir.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: dir.join("UnityEditor/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages: vec![unbound_project::Package {
+                name: "com.unbound.sample".into(),
+                version: "2.0.0".into(),
+                source: unbound_project::PackageSource::Unbound,
+                root: pkg_root.clone(),
+                testable: false,
+                replaces: Some("com.unity.sample".into()),
+                replaced_requested_version: Some("2.0.0".into()),
+                compat_version: Some("2.0.0".into()),
+                compat: Some(unbound_project::UnboundCompat {
+                    schema_version: 1,
+                    replaces: "com.unity.sample".into(),
+                    compat_version: "2.0.0".into(),
+                    supported_versions: ">=2.0.0 <3.0.0".into(),
+                    virtual_path_alias: true,
+                    asmdef_guid_map: BTreeMap::new(),
+                    guid_map,
+                }),
+            }],
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+        );
+        let mat_file = pkg_root.join("Materials/CleanMat.mat");
+        let unity_guid_parsed = Guid::parse(unity_mat_guid).unwrap();
+        assert_eq!(
+            discovered.guid_to_path.get(&unity_guid_parsed),
+            Some(&mat_file)
+        );
+        assert!(
+            discovered.all_reachable_files.contains(&mat_file),
+            "material in com.unbound.sample referenced by Unity guidMap GUID must be reachable"
+        );
+        assert_eq!(
+            discovered.path_to_alias_guids.get(&mat_file),
+            Some(&vec![unity_guid_parsed])
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

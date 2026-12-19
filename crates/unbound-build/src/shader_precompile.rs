@@ -214,11 +214,11 @@ pub fn precompile_project_shaders(
     let has_urp = project
         .packages
         .iter()
-        .any(|p| p.name == "com.unity.render-pipelines.universal");
+        .any(|p| p.matches_name("com.unity.render-pipelines.universal"));
     let has_postprocessing = project
         .packages
         .iter()
-        .any(|p| p.name == "com.unity.postprocessing");
+        .any(|p| p.matches_name("com.unity.postprocessing"));
     let linear = project_uses_linear_color_space(project);
     let active_pipeline = detect_active_pipeline(project, has_urp);
 
@@ -258,8 +258,10 @@ pub fn precompile_project_shaders(
     let mut index = ShaderIndex::scan_with(&roots, rules, Some(unbound_project::is_unbound_dir));
     index.set_pipeline(&active_pipeline);
 
-    // 2. Harvest project `.shader` GUIDs, installed built-in shader fileIDs, and `.mat` usage.
-    let guid_to_shader_name = collect_shader_guids(&roots);
+    // 2. Harvest project `.shader` GUIDs (including `unbound-compat.json` aliases), installed
+    //    built-in shader fileIDs, and `.mat` usage.
+    let mut guid_to_shader_name = collect_shader_guids(&roots);
+    add_compat_shader_guid_aliases(project, &mut guid_to_shader_name);
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
     let material_usage =
         harvest_material_keywords(project, &guid_to_shader_name, &builtin_file_ids);
@@ -1398,12 +1400,17 @@ fn collect_compute_shader_files(
             if let Ok(rel) = entry.path().strip_prefix(&pkg.root)
                 && let Ok(bytes) = fs::read(entry.path())
             {
-                let key = format!(
-                    "Packages/{}/{}",
-                    pkg.name,
-                    rel.to_string_lossy().replace('\\', "/")
-                );
-                by_key.insert(key, (entry.path().to_path_buf(), bytes));
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                let key = format!("Packages/{}/{rel_norm}", pkg.name);
+                by_key.insert(key, (entry.path().to_path_buf(), bytes.clone()));
+                if pkg.virtual_path_alias()
+                    && let Some(orig) = &pkg.replaces
+                {
+                    let alias_key = format!("Packages/{orig}/{rel_norm}");
+                    by_key
+                        .entry(alias_key)
+                        .or_insert_with(|| (entry.path().to_path_buf(), bytes));
+                }
             }
         }
     }
@@ -1719,6 +1726,39 @@ pub(crate) fn declared_shadergraph_name_from_text(
 fn declared_shadergraph_name(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok();
     declared_shadergraph_name_from_text(path, text.as_deref())
+}
+
+fn add_compat_shader_guid_aliases(project: &Project, map: &mut HashMap<String, String>) {
+    for pkg in &project.packages {
+        let Some(compat) = &pkg.compat else {
+            continue;
+        };
+        for (guid_str, rel_path) in &compat.guid_map {
+            let rel_norm = rel_path.replace('\\', "/");
+            let rel_norm = rel_norm.trim_start_matches('/');
+            let path = pkg.root.join(rel_norm);
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let is_shader = ext.eq_ignore_ascii_case("shader");
+            let is_shadergraph = ext.eq_ignore_ascii_case("shadergraph");
+            if !is_shader && !is_shadergraph {
+                continue;
+            }
+            let alias_key = guid_str.trim().to_ascii_lowercase();
+            if is_shader {
+                if let Ok(bytes) = fs::read(&path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
+                        map.entry(alias_key).or_insert_with(|| name.to_string());
+                    }
+                }
+            } else {
+                let text = fs::read_to_string(&path).ok();
+                if let Some(name) = declared_shadergraph_name_from_text(&path, text.as_deref()) {
+                    map.entry(alias_key).or_insert(name);
+                }
+            }
+        }
+    }
 }
 
 fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
@@ -2082,7 +2122,7 @@ pub fn detect_active_pipeline_for_project(project: &Project) -> String {
     let has_urp = project
         .packages
         .iter()
-        .any(|p| p.name == "com.unity.render-pipelines.universal");
+        .any(|p| p.matches_name("com.unity.render-pipelines.universal"));
     detect_active_pipeline(project, has_urp)
 }
 

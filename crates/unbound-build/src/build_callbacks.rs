@@ -342,8 +342,10 @@ fn parse_meta_guid(meta_text: &str) -> Option<Guid> {
 }
 
 fn collect_scripts_by_assembly(
+    project: &Project,
     graph: &unbound_project::assemblies::Graph,
 ) -> BTreeMap<String, Vec<serde_json::Value>> {
+    let file_aliases = project.compat_guid_aliases_by_file();
     let mut scripts_by_asm: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
     for graph_asm in &graph.assemblies {
         let mut entries = Vec::new();
@@ -364,9 +366,25 @@ fn collect_scripts_by_assembly(
                 Some((ns, name)) => (Some(ns), name),
                 None => (None, stem.to_string()),
             };
+            let primary_guid = guid.to_string();
+            if let Some(aliases) = file_aliases
+                .get(&src.file)
+                .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
+            {
+                for alias in aliases {
+                    if alias != &primary_guid {
+                        entries.push(json!({
+                            "className": class_name,
+                            "guid": alias,
+                            "namespace": namespace,
+                            "fileName": stem,
+                        }));
+                    }
+                }
+            }
             entries.push(json!({
                 "className": class_name,
-                "guid": guid.to_string(),
+                "guid": primary_guid,
                 "namespace": namespace,
                 "fileName": stem,
             }));
@@ -505,7 +523,7 @@ pub fn prepare_editor_build_callbacks(
         }),
     )?;
 
-    let scripts_by_asm = collect_scripts_by_assembly(&graph);
+    let scripts_by_asm = collect_scripts_by_assembly(project, &graph);
     let packages_json = collect_packages_json(project);
     let view_dir = unbound_runtime::view::build(project).ok();
     let (native_plugins, preloaded_native_plugins) = collect_native_plugin_view_paths(project);

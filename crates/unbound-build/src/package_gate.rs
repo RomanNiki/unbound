@@ -13,7 +13,7 @@ use std::{
 };
 use unbound_project::{
     PackageProvider, PackageSource, Project,
-    packages::{find_unbound_replacement, is_replaceable_unity_package, major_minor_of},
+    packages::{UnboundPackageIndex, is_replaceable_unity_package, major_minor_of},
 };
 
 /// Whether a package contributes runtime artifacts to player builds or is verified strictly
@@ -100,7 +100,10 @@ pub fn classify_package_role(root: &Path) -> PackageBuildRole {
         let Ok(rel) = file.strip_prefix(root) else {
             continue;
         };
-        if has_non_runtime_folder_component(rel) {
+        // Only skip hidden Unity `~` documentation/samples folders, which Unity never imports.
+        // Do NOT blindly skip `Editor/` or `Tests/`: `.asmdef` platform filters and `.dll`
+        // PluginImporter settings apply regardless of folder name.
+        if has_ignored_tilde_folder_component(rel) {
             continue;
         }
         let ext = file
@@ -115,8 +118,9 @@ pub fn classify_package_role(root: &Path) -> PackageBuildRole {
             continue;
         }
 
+        let in_editor_folder = has_folder_component(rel, "Editor");
         // Anything inside a `Resources/` folder outside `Editor/` is bundled into player builds.
-        if has_folder_component(rel, "Resources") {
+        if !in_editor_folder && has_folder_component(rel, "Resources") {
             return PackageBuildRole::Runtime;
         }
 
@@ -129,11 +133,19 @@ pub fn classify_package_role(root: &Path) -> PackageBuildRole {
                 }
             }
             "asmref" => {
-                // Conservatively treat non-Editor `.asmref` as runtime unless proven editor-only.
-                return PackageBuildRole::Runtime;
+                // Conservatively treat `.asmref` as runtime unless strictly inside an `Editor/`
+                // folder with no non-editor `.asmdef` owner.
+                if !in_editor_folder || owned_by_non_editor_asmdef(file, root, &asmdef_editor_only)
+                {
+                    return PackageBuildRole::Runtime;
+                }
             }
             "cs" => {
-                if !owned_by_editor_only_asmdef(file, root, &asmdef_editor_only) {
+                let is_ed_cs = match owning_asmdef_editor_only(file, root, &asmdef_editor_only) {
+                    Some(is_ed) => is_ed,
+                    None => in_editor_folder,
+                };
+                if !is_ed_cs {
                     return PackageBuildRole::Runtime;
                 }
             }
@@ -142,16 +154,14 @@ pub fn classify_package_role(root: &Path) -> PackageBuildRole {
                     return PackageBuildRole::Runtime;
                 }
             }
-            "shader" | "compute" | "cginc" | "hlsl" | "glslinc" | "shadergraph"
-            | "shadersubgraph" | "so" | "dylib" | "a" | "framework" | "xcframework" | "aar"
-            | "jar" | "bundle" | "mm" | "m" | "c" | "cc" | "cpp" | "prefab" | "mat" | "unity"
-            | "asset" | "controller" | "anim" | "overridecontroller" | "physicmaterial"
-            | "physicsmaterial2d" | "mixer" | "rendertexture" | "fontsettings" | "ttf" | "otf"
-            | "png" | "jpg" | "jpeg" | "tga" | "exr" | "hdr" | "wav" | "mp3" | "ogg" | "aif"
-            | "aiff" | "fbx" | "obj" | "glb" | "gltf" | "bytes" | "uss" | "uxml" => {
-                return PackageBuildRole::Runtime;
+            _ => {
+                // Strict allowlist outside `Editor/`: any unrecognized file (such as
+                // `Runtime/Config.json`, `Runtime/link.xml`, `Runtime/Bridge.jslib`, `.java`,
+                // `.txt`, `.shader`, assets) fails closed to `Runtime`.
+                if !in_editor_folder && !is_proven_non_runtime_file(rel, &ext) {
+                    return PackageBuildRole::Runtime;
+                }
             }
-            _ => {}
         }
     }
 
@@ -177,6 +187,23 @@ fn is_package_metadata_file(rel: &Path) -> bool {
         || lower.starts_with("readme")
 }
 
+fn is_proven_non_runtime_file(rel: &Path, ext: &str) -> bool {
+    if ext == "md" {
+        return true;
+    }
+    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("license")
+            || lower.starts_with("third party notices")
+            || lower.starts_with("changelog")
+            || lower.starts_with("readme")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_folder_component(rel: &Path, target: &str) -> bool {
     rel.parent().is_some_and(|parent| {
         parent
@@ -185,15 +212,11 @@ fn has_folder_component(rel: &Path, target: &str) -> bool {
     })
 }
 
-fn has_non_runtime_folder_component(rel: &Path) -> bool {
+fn has_ignored_tilde_folder_component(rel: &Path) -> bool {
     rel.parent().is_some_and(|parent| {
-        parent.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s.eq_ignore_ascii_case("Editor")
-                || s.eq_ignore_ascii_case("Tests")
-                || s.eq_ignore_ascii_case("Documentation~")
-                || s.eq_ignore_ascii_case("Samples~")
-        })
+        parent
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with('~'))
     })
 }
 
@@ -214,22 +237,30 @@ fn is_editor_only_asmdef(path: &Path) -> bool {
             .all(|v| v.as_str().is_some_and(|p| p == "Editor"))
 }
 
-fn owned_by_editor_only_asmdef(
+fn owning_asmdef_editor_only(
     file: &Path,
     root: &Path,
     asmdef_editor_only: &BTreeMap<PathBuf, bool>,
-) -> bool {
+) -> Option<bool> {
     let mut cur = file.parent();
     while let Some(dir) = cur {
         if let Some(&is_ed) = asmdef_editor_only.get(dir) {
-            return is_ed;
+            return Some(is_ed);
         }
         if dir == root {
             break;
         }
         cur = dir.parent();
     }
-    false
+    None
+}
+
+fn owned_by_non_editor_asmdef(
+    file: &Path,
+    root: &Path,
+    asmdef_editor_only: &BTreeMap<PathBuf, bool>,
+) -> bool {
+    owning_asmdef_editor_only(file, root, asmdef_editor_only) == Some(false)
 }
 
 fn is_editor_only_dll_plugin(file: &Path) -> bool {
@@ -259,6 +290,7 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
     let mut replaced = Vec::new();
     let mut missing_runtime = Vec::new();
     let mut missing_editor_only = Vec::new();
+    let unbound_index = UnboundPackageIndex::scan(&project.package_policy.unbound_package_dirs);
 
     for pkg in &project.packages {
         if let Some(orig) = &pkg.replaces {
@@ -276,11 +308,7 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
         if !is_replaceable_unity_package(&pkg.name) || pkg.source == PackageSource::Unbound {
             continue;
         }
-        if let Err(reason) = find_unbound_replacement(
-            &project.package_policy.unbound_package_dirs,
-            &pkg.name,
-            &pkg.version,
-        ) {
+        if let Err(reason) = unbound_index.find_replacement(&pkg.name, &pkg.version) {
             let role = classify_package_role(&pkg.root);
             let entry = OffendingPackage {
                 name: pkg.name.clone(),
@@ -464,13 +492,28 @@ pub fn verify_player_outputs(project: &Project, artifact_sources: &[PathBuf]) ->
     let project_pkg_cache =
         normalize_for_prefix(&project.packages_root.join("Library/PackageCache"));
     let unbound_pkg_cache = normalize_for_prefix(&unbound_project::cache_root().join("packages"));
+    let allowed_unbound_dirs: BTreeSet<PathBuf> = project
+        .package_policy
+        .unbound_package_dirs
+        .iter()
+        .map(|d| normalize_for_prefix(d))
+        .collect();
+    let user_unity_dirs: Vec<PathBuf> = unbound_project::packages::user_package_dirs()
+        .into_iter()
+        .map(|d| normalize_for_prefix(&d))
+        .filter(|d| !allowed_unbound_dirs.contains(d))
+        .collect();
 
     let mut violations: BTreeSet<(String, String)> = BTreeSet::new();
     for path in artifact_sources {
         let norm = normalize_for_prefix(path);
-        if let Some(origin) =
-            forbidden_unity_origin(&norm, &builtin_dir, &project_pkg_cache, &unbound_pkg_cache)
-        {
+        if let Some(origin) = forbidden_unity_origin(
+            &norm,
+            &builtin_dir,
+            &project_pkg_cache,
+            &unbound_pkg_cache,
+            &user_unity_dirs,
+        ) {
             violations.insert((path.display().to_string(), origin));
         }
     }
@@ -498,6 +541,7 @@ fn forbidden_unity_origin(
     builtin_dir: &Path,
     project_pkg_cache: &Path,
     unbound_pkg_cache: &Path,
+    user_unity_dirs: &[PathBuf],
 ) -> Option<String> {
     if let Ok(rel) = path.strip_prefix(builtin_dir)
         && let Some(pkg_folder) = first_folder_name(rel)
@@ -516,6 +560,14 @@ fn forbidden_unity_origin(
         && is_non_module_unity_folder(&pkg_folder)
     {
         return Some(format!("unbound cache packages/{pkg_folder}"));
+    }
+    for user_dir in user_unity_dirs {
+        if let Ok(rel) = path.strip_prefix(user_dir)
+            && let Some(pkg_folder) = first_folder_name(rel)
+            && is_non_module_unity_folder(&pkg_folder)
+        {
+            return Some(format!("user package dir/{pkg_folder}"));
+        }
     }
 
     // Fallback structural check in case a path came through an alternate mount/symlink spelling.
@@ -799,6 +851,80 @@ mod tests {
             }],
         );
         assert!(enforce_strict_package_gate(&hybrid_explicit_fail).is_err());
+
+        // 6. Negative controls for `classify_package_role`: fail closed on runtime JSON/jslib,
+        //    and on non-editor-only `.asmdef` inside `Tests/` or `Editor/`.
+        let json_pkg = dir.join("pkg-runtime-json");
+        std::fs::create_dir_all(json_pkg.join("Runtime")).unwrap();
+        std::fs::write(
+            json_pkg.join("package.json"),
+            r#"{"name":"com.unity.j","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(json_pkg.join("Runtime/Config.json"), "{}").unwrap();
+        assert_eq!(classify_package_role(&json_pkg), PackageBuildRole::Runtime);
+
+        let jslib_pkg = dir.join("pkg-runtime-jslib");
+        std::fs::create_dir_all(jslib_pkg.join("Runtime")).unwrap();
+        std::fs::write(
+            jslib_pkg.join("package.json"),
+            r#"{"name":"com.unity.js","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            jslib_pkg.join("Runtime/Bridge.jslib"),
+            "mergeInto(LibraryManager.library, {});",
+        )
+        .unwrap();
+        assert_eq!(classify_package_role(&jslib_pkg), PackageBuildRole::Runtime);
+
+        let tests_runtime_pkg = dir.join("pkg-tests-runtime-asmdef");
+        std::fs::create_dir_all(tests_runtime_pkg.join("Tests/Runtime")).unwrap();
+        std::fs::write(
+            tests_runtime_pkg.join("package.json"),
+            r#"{"name":"com.unity.t","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tests_runtime_pkg.join("Tests/Runtime/PlayTests.asmdef"),
+            r#"{"name":"PlayTests","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&tests_runtime_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        let bad_editor_asmdef_pkg = dir.join("pkg-editor-bad-asmdef");
+        std::fs::create_dir_all(bad_editor_asmdef_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            bad_editor_asmdef_pkg.join("package.json"),
+            r#"{"name":"com.unity.e","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bad_editor_asmdef_pkg.join("Editor/Bad.asmdef"),
+            r#"{"name":"Bad","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&bad_editor_asmdef_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 7. Extra user Unity package directory (`--packages`) is also caught by forbidden_unity_origin.
+        let user_unity_dir = dir.join("extra-user-unity-pkgs");
+        let bad_user_file = user_unity_dir.join("com.unity.ugui@2.0.0/Runtime/Image.cs");
+        assert!(
+            forbidden_unity_origin(
+                &bad_user_file,
+                &dir.join("UnityEditor/Data/Resources/PackageManager/BuiltInPackages"),
+                &dir.join("Library/PackageCache"),
+                &unbound_project::cache_root().join("packages"),
+                std::slice::from_ref(&user_unity_dir),
+            )
+            .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
