@@ -9,19 +9,38 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
 };
 
 /// File header magic for `shaders.ushader`.
 pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 
 /// Binary envelope format version. Bumped whenever the `shaders.ushader` envelope changes.
-/// Version 3 encodes the LZ4 payload in a compact little-endian binary format instead of JSON
-/// so mobile cold boot skips multi-megabyte JSON parsing.
-pub const BUNDLE_FORMAT_VERSION: u32 = 3;
+/// Version 4 splits the bundle into a small LZ4-compressed metadata TOC followed by
+/// independently LZ4-compressed payload chunks (~256 KiB uncompressed each) so standalone players
+/// keep only the compact TOC in RAM, preserve cross-variant LZ4 compression on disk, and
+/// decompress individual shader variants on demand.
+pub const BUNDLE_FORMAT_VERSION: u32 = 4;
+
+/// Header size of a v4 `shaders.ushader` file: magic (8) + bundle_ver (4) + shader_ver (4) +
+/// compressed TOC length (4).
+const BUNDLE_HEADER_LEN: usize = 20;
+
+/// Target uncompressed byte budget per LZ4 payload chunk in `shaders.ushader` v4.
+/// Grouping adjacent variants of the same shader into ~256 KiB chunks preserves LZ4's 64 KiB
+/// sliding-window deduplication across shader variants while keeping on-demand single-variant
+/// reads fast and temporary decompression buffers small.
+const PAYLOAD_CHUNK_TARGET_BYTES: usize = 256 * 1024;
+
+/// Maximum uncompressed TOC or payload chunk size accepted on decode.
+const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Line prefix injected into stripped ShaderLab program blocks to identify the precompiled pass.
 pub const PRECOMPILED_MARKER: &str = "// __UNBOUND_PRECOMPILED__:";
@@ -138,57 +157,360 @@ pub fn strip_content_key_suffix(name: &str) -> Option<&str> {
     }
 }
 
+fn decompress_bounded_lz4(block: &[u8], context_label: &str) -> Result<Vec<u8>> {
+    if block.len() < 4 {
+        bail!(
+            "{context_label}: truncated LZ4 block ({} bytes)",
+            block.len()
+        );
+    }
+    let expected = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+    if expected > MAX_DECOMPRESSED_BLOCK_BYTES {
+        bail!(
+            "{context_label}: uncompressed block size {expected} exceeds limit {MAX_DECOMPRESSED_BLOCK_BYTES}"
+        );
+    }
+    lz4_flex::decompress_size_prepended(block).with_context(|| context_label.to_string())
+}
+
+fn validate_bundle_header(header: &[u8]) -> Result<usize> {
+    if header.len() < BUNDLE_HEADER_LEN {
+        bail!(
+            "precompiled shader bundle truncated ({} bytes)",
+            header.len()
+        );
+    }
+    if &header[..8] != BUNDLE_MAGIC {
+        bail!("invalid precompiled shader bundle magic");
+    }
+    let bundle_ver = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    if bundle_ver != BUNDLE_FORMAT_VERSION {
+        bail!(
+            "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION})"
+        );
+    }
+    let shader_ver = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    if shader_ver != crate::FORMAT_VERSION {
+        bail!(
+            "precompiled shader bundle shader format version {shader_ver} does not match runtime {}",
+            crate::FORMAT_VERSION
+        );
+    }
+    let toc_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    Ok(toc_len)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ChunkLocation {
+    chunk_index: u32,
+    offset: u32,
+    len: u32,
+}
+
+struct VariantTocEntry {
+    shader_name: String,
+    program_key: String,
+    keywords: Vec<String>,
+    linear: bool,
+    uav_formats: Vec<(u32, String)>,
+    location: ChunkLocation,
+}
+
+struct ComputeTocEntry {
+    file: String,
+    kernel: String,
+    keywords: Vec<String>,
+    workgroup_size: [u32; 3],
+    location: ChunkLocation,
+}
+
+struct BundleToc {
+    device: String,
+    unity_version: String,
+    shaders: Vec<PackedShaderEntry>,
+    chunks: Vec<(u64, u32)>,
+    variants: Vec<VariantTocEntry>,
+    compute_kernels: Vec<ComputeTocEntry>,
+}
+
+fn build_shader_index_from_entries(
+    shaders: &[PackedShaderEntry],
+    rules: Option<shaderlab::SelectionRules>,
+) -> shaderlab::ShaderIndex {
+    let mut seen: HashSet<String> = HashSet::with_capacity(shaders.len());
+    let mut entries: Vec<(String, PathBuf, String)> = Vec::with_capacity(shaders.len());
+    for s in shaders {
+        seen.insert(s.name.clone());
+        entries.push((
+            s.name.clone(),
+            PathBuf::from(&s.virtual_path),
+            s.stripped_shaderlab.clone(),
+        ));
+    }
+    // Register base-name aliases for generated shaders (e.g. `Shader Graphs/Example#...`
+    // -> `Shader Graphs/Example`) when no unhashed shader with that exact name exists.
+    for s in shaders {
+        if let Some(base) = strip_content_key_suffix(&s.name)
+            && seen.insert(base.to_string())
+        {
+            entries.push((
+                base.to_string(),
+                PathBuf::from(&s.virtual_path),
+                s.stripped_shaderlab.clone(),
+            ));
+        }
+    }
+    shaderlab::ShaderIndex::from_in_memory(entries, rules)
+}
+
 impl PrecompiledShaderBundle {
-    /// Encodes this bundle into the versioned LZ4-compressed binary `shaders.ushader` format.
+    /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v4 format.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut writer = BinWriter::with_capacity(self.estimated_binary_size());
-        writer.write_bundle(self);
-        let compressed = lz4_flex::compress_prepend_size(&writer.buf);
-        let mut out = Vec::with_capacity(8 + 4 + 4 + compressed.len());
+        let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 4);
+        let mut chunk_buf = BinWriter::with_capacity(PAYLOAD_CHUNK_TARGET_BYTES + 64 * 1024);
+        let mut chunks: Vec<(u64, u32)> = Vec::new();
+
+        let flush_chunk = |chunk_buf: &mut BinWriter,
+                           chunks: &mut Vec<(u64, u32)>,
+                           payload_section: &mut Vec<u8>|
+         -> Result<()> {
+            if chunk_buf.buf.is_empty() {
+                return Ok(());
+            }
+            if chunk_buf.buf.len() > MAX_DECOMPRESSED_BLOCK_BYTES {
+                bail!(
+                    "precompiled shader payload chunk size {} exceeds limit {MAX_DECOMPRESSED_BLOCK_BYTES}",
+                    chunk_buf.buf.len()
+                );
+            }
+            let compressed = lz4_flex::compress_prepend_size(&chunk_buf.buf);
+            let offset = payload_section.len() as u64;
+            let len = u32::try_from(compressed.len())
+                .context("precompiled shader payload chunk exceeds u32::MAX")?;
+            payload_section.extend_from_slice(&compressed);
+            chunks.push((offset, len));
+            chunk_buf.buf.clear();
+            Ok(())
+        };
+
+        let mut variant_locs = Vec::with_capacity(self.variants.len());
+        for v in &self.variants {
+            if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
+                flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+            }
+            let chunk_index =
+                u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
+            let start = chunk_buf.buf.len();
+            chunk_buf.write_compiled(&v.compiled);
+            let len = chunk_buf.buf.len() - start;
+            variant_locs.push(ChunkLocation {
+                chunk_index,
+                offset: u32::try_from(start).context("variant chunk offset exceeds u32::MAX")?,
+                len: u32::try_from(len).context("variant payload length exceeds u32::MAX")?,
+            });
+        }
+
+        let mut compute_locs = Vec::with_capacity(self.compute_kernels.len());
+        for k in &self.compute_kernels {
+            if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
+                flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+            }
+            let chunk_index =
+                u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
+            let start = chunk_buf.buf.len();
+            chunk_buf.write_compiled_kernel(&k.compiled);
+            let len = chunk_buf.buf.len() - start;
+            compute_locs.push(ChunkLocation {
+                chunk_index,
+                offset: u32::try_from(start).context("compute chunk offset exceeds u32::MAX")?,
+                len: u32::try_from(len).context("compute payload length exceeds u32::MAX")?,
+            });
+        }
+
+        flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+
+        let mut toc_writer = BinWriter::with_capacity(
+            64 + self.device.len()
+                + self.unity_version.len()
+                + self.shaders.len() * 256
+                + chunks.len() * 12
+                + self.variants.len() * 128
+                + self.compute_kernels.len() * 96,
+        );
+        toc_writer.write_toc(self, &chunks, &variant_locs, &compute_locs);
+        let toc_compressed = lz4_flex::compress_prepend_size(&toc_writer.buf);
+        let toc_len = u32::try_from(toc_compressed.len())
+            .context("precompiled shader bundle TOC exceeds u32::MAX")?;
+
+        let mut out =
+            Vec::with_capacity(BUNDLE_HEADER_LEN + toc_compressed.len() + payload_section.len());
         out.extend_from_slice(BUNDLE_MAGIC);
         out.extend_from_slice(&BUNDLE_FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&compressed);
+        out.extend_from_slice(&toc_len.to_le_bytes());
+        out.extend_from_slice(&toc_compressed);
+        out.extend_from_slice(&payload_section);
         Ok(out)
     }
 
-    /// Decodes a `shaders.ushader` binary bundle, validating magic and format versions.
+    /// Decodes a `shaders.ushader` v4 binary bundle in full, validating magic, format versions,
+    /// TOC integrity, every payload chunk, and every variant/kernel entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 16 {
+        let toc_len = validate_bundle_header(bytes)?;
+        let data_base = BUNDLE_HEADER_LEN
+            .checked_add(toc_len)
+            .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
+        if data_base > bytes.len() {
             bail!(
-                "precompiled shader bundle truncated ({} bytes)",
+                "precompiled shader bundle TOC truncated (need {data_base} bytes, got {})",
                 bytes.len()
             );
         }
-        if &bytes[..8] != BUNDLE_MAGIC {
-            bail!("invalid precompiled shader bundle magic");
-        }
-        let bundle_ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if bundle_ver != BUNDLE_FORMAT_VERSION {
+        let toc_payload = decompress_bounded_lz4(
+            &bytes[BUNDLE_HEADER_LEN..data_base],
+            "decompressing precompiled shader bundle TOC",
+        )?;
+        let mut toc_reader = BinReader::new(&toc_payload);
+        let toc = toc_reader
+            .read_toc()
+            .context("decoding binary precompiled shader bundle TOC")?;
+        if toc_reader.remaining() != 0 {
             bail!(
-                "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION})"
+                "precompiled shader bundle TOC has {} trailing byte(s)",
+                toc_reader.remaining()
             );
         }
-        let shader_ver = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-        if shader_ver != crate::FORMAT_VERSION {
+
+        let payload_bytes = &bytes[data_base..];
+        let mut consumed_end = 0usize;
+        for (idx, &(rel_offset, comp_len)) in toc.chunks.iter().enumerate() {
+            let start = usize::try_from(rel_offset).context("chunk offset overflow")?;
+            let end = start
+                .checked_add(comp_len as usize)
+                .ok_or_else(|| anyhow::anyhow!("chunk end overflow"))?;
+            if end > payload_bytes.len() {
+                bail!(
+                    "precompiled shader payload chunk #{idx} truncated (need {end}, len {})",
+                    payload_bytes.len()
+                );
+            }
+            consumed_end = consumed_end.max(end);
+        }
+        if consumed_end != payload_bytes.len() {
             bail!(
-                "precompiled shader bundle shader format version {shader_ver} does not match runtime {}",
-                crate::FORMAT_VERSION
+                "precompiled shader bundle has {} trailing payload byte(s)",
+                payload_bytes.len().saturating_sub(consumed_end)
             );
         }
-        let payload = lz4_flex::decompress_size_prepended(&bytes[16..])
-            .context("decompressing precompiled shader bundle")?;
-        let mut reader = BinReader::new(&payload);
-        let bundle = reader
-            .read_bundle()
-            .context("decoding binary precompiled shader bundle")?;
-        if reader.remaining() != 0 {
-            bail!(
-                "precompiled shader bundle has {} trailing byte(s)",
-                reader.remaining()
-            );
+
+        fn load_decoded_chunk<'a>(
+            cached: &'a mut Option<(u32, Vec<u8>)>,
+            chunks: &[(u64, u32)],
+            payload_bytes: &[u8],
+            chunk_index: u32,
+        ) -> Result<&'a [u8]> {
+            if cached.as_ref().is_none_or(|(idx, _)| *idx != chunk_index) {
+                let &(rel_offset, comp_len) =
+                    chunks.get(chunk_index as usize).ok_or_else(|| {
+                        anyhow::anyhow!("precompiled shader chunk index {chunk_index} out of range")
+                    })?;
+                let start = rel_offset as usize;
+                let end = start + comp_len as usize;
+                let raw = decompress_bounded_lz4(
+                    &payload_bytes[start..end],
+                    "decompressing precompiled shader payload chunk",
+                )?;
+                *cached = Some((chunk_index, raw));
+            }
+            Ok(&cached.as_ref().unwrap().1)
         }
-        Ok(bundle)
+
+        let mut cached_chunk: Option<(u32, Vec<u8>)> = None;
+
+        let mut variants = Vec::with_capacity(toc.variants.len());
+        for v in toc.variants {
+            let raw_chunk = load_decoded_chunk(
+                &mut cached_chunk,
+                &toc.chunks,
+                payload_bytes,
+                v.location.chunk_index,
+            )?;
+            let start = v.location.offset as usize;
+            let end = start
+                .checked_add(v.location.len as usize)
+                .ok_or_else(|| anyhow::anyhow!("variant slice end overflow"))?;
+            if end > raw_chunk.len() {
+                bail!(
+                    "precompiled shader variant `{}` out of chunk bounds (need {end}, chunk len {})",
+                    v.shader_name,
+                    raw_chunk.len()
+                );
+            }
+            let mut r = BinReader::new(&raw_chunk[start..end]);
+            let compiled = r
+                .read_compiled()
+                .context("decoding precompiled shader variant")?;
+            if r.remaining() != 0 {
+                bail!(
+                    "precompiled shader variant has {} trailing byte(s)",
+                    r.remaining()
+                );
+            }
+            variants.push(PrecompiledVariant {
+                shader_name: v.shader_name,
+                program_key: v.program_key,
+                keywords: v.keywords,
+                linear: v.linear,
+                uav_formats: v.uav_formats,
+                compiled,
+            });
+        }
+
+        let mut compute_kernels = Vec::with_capacity(toc.compute_kernels.len());
+        for k in toc.compute_kernels {
+            let raw_chunk = load_decoded_chunk(
+                &mut cached_chunk,
+                &toc.chunks,
+                payload_bytes,
+                k.location.chunk_index,
+            )?;
+            let start = k.location.offset as usize;
+            let end = start
+                .checked_add(k.location.len as usize)
+                .ok_or_else(|| anyhow::anyhow!("compute slice end overflow"))?;
+            if end > raw_chunk.len() {
+                bail!(
+                    "precompiled compute kernel `{}:{}` out of chunk bounds (need {end}, chunk len {})",
+                    k.file,
+                    k.kernel,
+                    raw_chunk.len()
+                );
+            }
+            let mut r = BinReader::new(&raw_chunk[start..end]);
+            let compiled = r
+                .read_compiled_kernel()
+                .context("decoding precompiled compute kernel")?;
+            if r.remaining() != 0 {
+                bail!(
+                    "precompiled compute kernel has {} trailing byte(s)",
+                    r.remaining()
+                );
+            }
+            compute_kernels.push(PrecompiledComputeKernel {
+                file: k.file,
+                kernel: k.kernel,
+                keywords: k.keywords,
+                compiled,
+            });
+        }
+
+        Ok(Self {
+            device: toc.device,
+            unity_version: toc.unity_version,
+            shaders: toc.shaders,
+            variants,
+            compute_kernels,
+        })
     }
 
     fn estimated_binary_size(&self) -> usize {
@@ -240,30 +562,7 @@ impl PrecompiledShaderBundle {
         &self,
         rules: Option<shaderlab::SelectionRules>,
     ) -> shaderlab::ShaderIndex {
-        let mut seen: HashSet<String> = HashSet::with_capacity(self.shaders.len());
-        let mut entries: Vec<(String, PathBuf, String)> = Vec::with_capacity(self.shaders.len());
-        for s in &self.shaders {
-            seen.insert(s.name.clone());
-            entries.push((
-                s.name.clone(),
-                PathBuf::from(&s.virtual_path),
-                s.stripped_shaderlab.clone(),
-            ));
-        }
-        // Register base-name aliases for generated shaders (e.g. `Shader Graphs/Example#...`
-        // -> `Shader Graphs/Example`) when no unhashed shader with that exact name exists.
-        for s in &self.shaders {
-            if let Some(base) = strip_content_key_suffix(&s.name)
-                && seen.insert(base.to_string())
-            {
-                entries.push((
-                    base.to_string(),
-                    PathBuf::from(&s.virtual_path),
-                    s.stripped_shaderlab.clone(),
-                ));
-            }
-        }
-        shaderlab::ShaderIndex::from_in_memory(entries, rules)
+        build_shader_index_from_entries(&self.shaders, rules)
     }
 }
 
@@ -273,21 +572,253 @@ struct IndexedVariant {
     keywords: Vec<String>,
     linear: bool,
     uav_formats: Vec<(u32, String)>,
-    compiled: Arc<Compiled>,
+    variant_id: usize,
 }
 
 struct IndexedCompute {
     keywords: Vec<String>,
-    compiled: Arc<compute::CompiledKernel>,
+    workgroup_size: [u32; 3],
+    compute_id: usize,
 }
 
-/// Fast runtime lookup table constructed from a [`PrecompiledShaderBundle`].
+enum VariantBacking {
+    /// Eager in-memory storage (constructed via [`PrecompiledShaderIndex::from_bundle`]).
+    Memory {
+        variants: Vec<Arc<Compiled>>,
+        computes: Vec<Arc<compute::CompiledKernel>>,
+    },
+    /// Lazy on-demand storage backed by a `shaders.ushader` v4 file on disk. Only the lightweight
+    /// metadata TOC stays resident in RAM; individual ~256 KiB payload chunks are read and
+    /// LZ4-decompressed on demand, with weak handles deduplicating live active variants without
+    /// retaining unused entries.
+    File {
+        file: File,
+        #[cfg(not(unix))]
+        io_lock: Mutex<()>,
+        data_base: u64,
+        chunks: Vec<(u64, u32)>,
+        variant_locs: Vec<ChunkLocation>,
+        compute_locs: Vec<ChunkLocation>,
+        live_variants: Mutex<HashMap<usize, Weak<Compiled>>>,
+        live_computes: Mutex<HashMap<usize, Weak<compute::CompiledKernel>>>,
+    },
+}
+
+impl VariantBacking {
+    fn read_file_slice(
+        file: &File,
+        #[cfg(not(unix))] io_lock: &Mutex<()>,
+        abs_offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; len as usize];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(&mut buf, abs_offset)
+                .with_context(|| format!("reading shader payload at offset {abs_offset}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut f = file;
+            f.seek(SeekFrom::Start(abs_offset))
+                .with_context(|| format!("seeking shader payload at offset {abs_offset}"))?;
+            f.read_exact(&mut buf)
+                .with_context(|| format!("reading shader payload at offset {abs_offset}"))?;
+        }
+        Ok(buf)
+    }
+
+    fn read_chunk(
+        file: &File,
+        #[cfg(not(unix))] io_lock: &Mutex<()>,
+        data_base: u64,
+        chunks: &[(u64, u32)],
+        chunk_index: u32,
+    ) -> Result<Vec<u8>> {
+        let &(rel_offset, comp_len) = chunks
+            .get(chunk_index as usize)
+            .ok_or_else(|| anyhow::anyhow!("shader payload chunk #{chunk_index} out of bounds"))?;
+        let abs_offset = data_base.checked_add(rel_offset).ok_or_else(|| {
+            anyhow::anyhow!("shader payload chunk #{chunk_index} offset overflow")
+        })?;
+        let compressed = Self::read_file_slice(
+            file,
+            #[cfg(not(unix))]
+            io_lock,
+            abs_offset,
+            comp_len,
+        )?;
+        decompress_bounded_lz4(&compressed, "decompressing lazy precompiled shader chunk")
+    }
+
+    fn load_variant(&self, id: usize) -> Option<Arc<Compiled>> {
+        match self {
+            VariantBacking::Memory { variants, .. } => variants.get(id).cloned(),
+            VariantBacking::File {
+                file,
+                #[cfg(not(unix))]
+                io_lock,
+                data_base,
+                chunks,
+                variant_locs,
+                live_variants,
+                ..
+            } => {
+                if let Some(existing) = live_variants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .and_then(Weak::upgrade)
+                {
+                    return Some(existing);
+                }
+                let loc = *variant_locs.get(id)?;
+                let raw_chunk = match Self::read_chunk(
+                    file,
+                    #[cfg(not(unix))]
+                    io_lock,
+                    *data_base,
+                    chunks,
+                    loc.chunk_index,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::error!("failed reading precompiled shader variant #{id}: {e}");
+                        return None;
+                    }
+                };
+                let start = loc.offset as usize;
+                let Some(end) = start.checked_add(loc.len as usize) else {
+                    tracing::error!("precompiled shader variant #{id} slice overflow");
+                    return None;
+                };
+                let Some(slice) = raw_chunk.get(start..end) else {
+                    tracing::error!(
+                        "precompiled shader variant #{id} slice {start}..{end} out of chunk bounds ({})",
+                        raw_chunk.len()
+                    );
+                    return None;
+                };
+                let mut reader = BinReader::new(slice);
+                let compiled = match reader.read_compiled() {
+                    Ok(compiled) if reader.remaining() == 0 => compiled,
+                    Ok(_) => {
+                        tracing::error!(
+                            "lazy precompiled shader variant #{id} has {} trailing byte(s)",
+                            reader.remaining()
+                        );
+                        return None;
+                    }
+                    Err(e) => {
+                        tracing::error!("failed decoding precompiled shader variant #{id}: {e}");
+                        return None;
+                    }
+                };
+                let arc = Arc::new(compiled);
+                let mut live = live_variants.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = live.get(&id).and_then(Weak::upgrade) {
+                    return Some(existing);
+                }
+                live.insert(id, Arc::downgrade(&arc));
+                Some(arc)
+            }
+        }
+    }
+
+    fn load_compute(&self, id: usize) -> Option<Arc<compute::CompiledKernel>> {
+        match self {
+            VariantBacking::Memory { computes, .. } => computes.get(id).cloned(),
+            VariantBacking::File {
+                file,
+                #[cfg(not(unix))]
+                io_lock,
+                data_base,
+                chunks,
+                compute_locs,
+                live_computes,
+                ..
+            } => {
+                if let Some(existing) = live_computes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .and_then(Weak::upgrade)
+                {
+                    return Some(existing);
+                }
+                let loc = *compute_locs.get(id)?;
+                let raw_chunk = match Self::read_chunk(
+                    file,
+                    #[cfg(not(unix))]
+                    io_lock,
+                    *data_base,
+                    chunks,
+                    loc.chunk_index,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::error!("failed reading precompiled compute kernel #{id}: {e}");
+                        return None;
+                    }
+                };
+                let start = loc.offset as usize;
+                let Some(end) = start.checked_add(loc.len as usize) else {
+                    tracing::error!("precompiled compute kernel #{id} slice overflow");
+                    return None;
+                };
+                let Some(slice) = raw_chunk.get(start..end) else {
+                    tracing::error!(
+                        "precompiled compute kernel #{id} slice {start}..{end} out of chunk bounds ({})",
+                        raw_chunk.len()
+                    );
+                    return None;
+                };
+                let mut reader = BinReader::new(slice);
+                let compiled = match reader.read_compiled_kernel() {
+                    Ok(compiled) if reader.remaining() == 0 => compiled,
+                    Ok(_) => {
+                        tracing::error!(
+                            "lazy precompiled compute kernel #{id} has {} trailing byte(s)",
+                            reader.remaining()
+                        );
+                        return None;
+                    }
+                    Err(e) => {
+                        tracing::error!("failed decoding precompiled compute kernel #{id}: {e}");
+                        return None;
+                    }
+                };
+                let arc = Arc::new(compiled);
+                let mut live = live_computes.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = live.get(&id).and_then(Weak::upgrade) {
+                    return Some(existing);
+                }
+                live.insert(id, Arc::downgrade(&arc));
+                Some(arc)
+            }
+        }
+    }
+
+    fn resident_variant_count(&self) -> usize {
+        match self {
+            VariantBacking::Memory { variants, .. } => variants.len(),
+            VariantBacking::File { .. } => 0,
+        }
+    }
+}
+
+/// Fast runtime lookup table constructed from a [`PrecompiledShaderBundle`] or opened lazily from
+/// a `shaders.ushader` v4 file on disk.
 pub struct PrecompiledShaderIndex {
-    exact: HashMap<ExactVariantKey, Arc<Compiled>>,
+    backing: VariantBacking,
+    exact: HashMap<ExactVariantKey, usize>,
     by_program: HashMap<String, Vec<IndexedVariant>>,
     by_shader_name: HashMap<String, Vec<IndexedVariant>>,
-    compute_exact: HashMap<(String, String, Vec<String>), Arc<compute::CompiledKernel>>,
+    compute_exact: HashMap<(String, String, Vec<String>), usize>,
     compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>>,
+    compute_workgroup_sizes: Vec<[u32; 3]>,
     compute_files: HashMap<String, Vec<String>>,
     shader_guid_by_name: HashMap<String, String>,
     shader_name_by_guid: HashMap<String, String>,
@@ -300,21 +831,173 @@ impl std::fmt::Debug for PrecompiledShaderIndex {
         f.debug_struct("PrecompiledShaderIndex")
             .field("shaders", &self.shader_sources_by_name.len())
             .field("variants", &self.exact.len())
+            .field("resident_variants", &self.backing.resident_variant_count())
             .field("compute_kernels", &self.compute_exact.len())
             .finish()
     }
 }
 
 impl PrecompiledShaderIndex {
+    /// Opens a `shaders.ushader` v4 file lazily, reading only its compact metadata TOC into RAM
+    /// and returning both the [`PrecompiledShaderIndex`] and the [`shaderlab::ShaderIndex`].
+    /// Individual variant/kernel WGSL payloads remain compressed on disk until looked up.
+    pub fn open_file(
+        path: &Path,
+        rules: Option<shaderlab::SelectionRules>,
+    ) -> Result<(Self, shaderlab::ShaderIndex)> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        let mut header = [0u8; BUNDLE_HEADER_LEN];
+        file.read_exact(&mut header)
+            .with_context(|| format!("reading header of {}", path.display()))?;
+        let toc_len = validate_bundle_header(&header)?;
+        let data_base = (BUNDLE_HEADER_LEN as u64)
+            .checked_add(toc_len as u64)
+            .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
+        if data_base > file_len {
+            bail!(
+                "precompiled shader bundle '{}' TOC truncated (need {data_base} bytes, file len {file_len})",
+                path.display()
+            );
+        }
+        let mut toc_compressed = vec![0u8; toc_len];
+        file.read_exact(&mut toc_compressed)
+            .with_context(|| format!("reading TOC of {}", path.display()))?;
+        let toc_raw = decompress_bounded_lz4(
+            &toc_compressed,
+            "decompressing precompiled shader bundle TOC",
+        )?;
+        let mut toc_reader = BinReader::new(&toc_raw);
+        let toc = toc_reader
+            .read_toc()
+            .with_context(|| format!("decoding TOC of {}", path.display()))?;
+        if toc_reader.remaining() != 0 {
+            bail!(
+                "precompiled shader bundle TOC has {} trailing byte(s)",
+                toc_reader.remaining()
+            );
+        }
+
+        let payload_len = file_len.saturating_sub(data_base);
+        for (idx, &(rel_offset, comp_len)) in toc.chunks.iter().enumerate() {
+            let end = rel_offset
+                .checked_add(u64::from(comp_len))
+                .ok_or_else(|| anyhow::anyhow!("payload chunk #{idx} offset overflow"))?;
+            if end > payload_len {
+                bail!(
+                    "precompiled shader payload chunk #{idx} out of bounds (end {end} > payload {payload_len})"
+                );
+            }
+        }
+        let mut variant_locs = Vec::with_capacity(toc.variants.len());
+        for v in &toc.variants {
+            if (v.location.chunk_index as usize) >= toc.chunks.len() {
+                bail!(
+                    "precompiled shader variant `{}` references missing chunk #{}",
+                    v.shader_name,
+                    v.location.chunk_index
+                );
+            }
+            if v.location.offset.checked_add(v.location.len).is_none() {
+                bail!(
+                    "precompiled shader variant `{}` slice overflow",
+                    v.shader_name
+                );
+            }
+            variant_locs.push(v.location);
+        }
+        let mut compute_locs = Vec::with_capacity(toc.compute_kernels.len());
+        for k in &toc.compute_kernels {
+            if (k.location.chunk_index as usize) >= toc.chunks.len() {
+                bail!(
+                    "precompiled compute kernel `{}:{}` references missing chunk #{}",
+                    k.file,
+                    k.kernel,
+                    k.location.chunk_index
+                );
+            }
+            if k.location.offset.checked_add(k.location.len).is_none() {
+                bail!(
+                    "precompiled compute kernel `{}:{}` slice overflow",
+                    k.file,
+                    k.kernel
+                );
+            }
+            compute_locs.push(k.location);
+        }
+
+        let shader_index = build_shader_index_from_entries(&toc.shaders, rules);
+        let backing = VariantBacking::File {
+            file,
+            #[cfg(not(unix))]
+            io_lock: Mutex::new(()),
+            data_base,
+            chunks: toc.chunks,
+            variant_locs,
+            compute_locs,
+            live_variants: Mutex::new(HashMap::new()),
+            live_computes: Mutex::new(HashMap::new()),
+        };
+        let index =
+            Self::from_toc_and_backing(toc.shaders, toc.variants, toc.compute_kernels, backing);
+        Ok((index, shader_index))
+    }
+
     /// Indexes all precompiled variants and compute kernels in `bundle` for O(1) exact lookups.
     pub fn from_bundle(bundle: PrecompiledShaderBundle) -> Self {
-        let mut exact = HashMap::with_capacity(bundle.variants.len());
-        let mut by_program: HashMap<String, Vec<IndexedVariant>> =
-            HashMap::with_capacity(bundle.shaders.len().saturating_mul(2));
-        let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> =
-            HashMap::with_capacity(bundle.shaders.len());
+        let mut variant_storage = Vec::with_capacity(bundle.variants.len());
+        let mut variant_toc = Vec::with_capacity(bundle.variants.len());
+        for v in bundle.variants {
+            variant_storage.push(Arc::new(v.compiled));
+            variant_toc.push(VariantTocEntry {
+                shader_name: v.shader_name,
+                program_key: v.program_key,
+                keywords: v.keywords,
+                linear: v.linear,
+                uav_formats: v.uav_formats,
+                location: ChunkLocation::default(),
+            });
+        }
+        let mut compute_storage = Vec::with_capacity(bundle.compute_kernels.len());
+        let mut compute_toc = Vec::with_capacity(bundle.compute_kernels.len());
+        for k in bundle.compute_kernels {
+            let wg = k.compiled.workgroup_size;
+            compute_storage.push(Arc::new(k.compiled));
+            compute_toc.push(ComputeTocEntry {
+                file: k.file,
+                kernel: k.kernel,
+                keywords: k.keywords,
+                workgroup_size: wg,
+                location: ChunkLocation::default(),
+            });
+        }
+        Self::from_toc_and_backing(
+            bundle.shaders,
+            variant_toc,
+            compute_toc,
+            VariantBacking::Memory {
+                variants: variant_storage,
+                computes: compute_storage,
+            },
+        )
+    }
 
-        for mut v in bundle.variants {
+    fn from_toc_and_backing(
+        shaders: Vec<PackedShaderEntry>,
+        variants: Vec<VariantTocEntry>,
+        compute_kernels: Vec<ComputeTocEntry>,
+        backing: VariantBacking,
+    ) -> Self {
+        let mut exact = HashMap::with_capacity(variants.len());
+        let mut by_program: HashMap<String, Vec<IndexedVariant>> =
+            HashMap::with_capacity(shaders.len().saturating_mul(2));
+        let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> =
+            HashMap::with_capacity(shaders.len());
+
+        for (variant_id, mut v) in variants.into_iter().enumerate() {
             if v.keywords.len() > 1 {
                 v.keywords.sort();
                 v.keywords.dedup();
@@ -322,14 +1005,13 @@ impl PrecompiledShaderIndex {
             if v.uav_formats.len() > 1 {
                 v.uav_formats.sort();
             }
-            let compiled = Arc::new(v.compiled);
             let key = (
                 v.program_key.clone(),
                 v.keywords.clone(),
                 v.linear,
                 v.uav_formats.clone(),
             );
-            exact.entry(key).or_insert_with(|| compiled.clone());
+            exact.entry(key).or_insert(variant_id);
             // Alias the first declared-UAV variant under `uav_formats: []` in memory so callers
             // without explicit UAV format overrides get an O(1) hit without duplicating WGSL in
             // the serialized bundle.
@@ -340,7 +1022,7 @@ impl PrecompiledShaderIndex {
                     v.linear,
                     Vec::new(),
                 );
-                exact.entry(default_key).or_insert_with(|| compiled.clone());
+                exact.entry(default_key).or_insert(variant_id);
             }
             by_program
                 .entry(v.program_key)
@@ -349,7 +1031,7 @@ impl PrecompiledShaderIndex {
                     keywords: v.keywords.clone(),
                     linear: v.linear,
                     uav_formats: v.uav_formats.clone(),
-                    compiled: compiled.clone(),
+                    variant_id,
                 });
             let base_alias = strip_content_key_suffix(&v.shader_name).map(str::to_string);
             if let Some(base) = base_alias {
@@ -360,7 +1042,7 @@ impl PrecompiledShaderIndex {
                         keywords: v.keywords.clone(),
                         linear: v.linear,
                         uav_formats: v.uav_formats.clone(),
-                        compiled: compiled.clone(),
+                        variant_id,
                     });
                 by_shader_name
                     .entry(base)
@@ -369,7 +1051,7 @@ impl PrecompiledShaderIndex {
                         keywords: v.keywords,
                         linear: v.linear,
                         uav_formats: v.uav_formats,
-                        compiled,
+                        variant_id,
                     });
             } else {
                 by_shader_name
@@ -379,19 +1061,20 @@ impl PrecompiledShaderIndex {
                         keywords: v.keywords,
                         linear: v.linear,
                         uav_formats: v.uav_formats,
-                        compiled,
+                        variant_id,
                     });
             }
         }
 
-        let mut compute_exact = HashMap::with_capacity(bundle.compute_kernels.len());
+        let mut compute_exact = HashMap::with_capacity(compute_kernels.len());
         let mut compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>> = HashMap::new();
+        let mut compute_workgroup_sizes = Vec::with_capacity(compute_kernels.len());
         let mut compute_files: HashMap<String, Vec<String>> = HashMap::new();
-        for mut k in bundle.compute_kernels {
+        for (compute_id, mut k) in compute_kernels.into_iter().enumerate() {
             k.keywords.sort();
             k.keywords.dedup();
             let norm_file = normalize_compute_file_key(&k.file);
-            let compiled = Arc::new(k.compiled);
+            compute_workgroup_sizes.push(k.workgroup_size);
             let kw_list = compute_files.entry(norm_file.clone()).or_default();
             for kw in &k.keywords {
                 if !kw_list.contains(kw) {
@@ -400,20 +1083,21 @@ impl PrecompiledShaderIndex {
             }
             compute_exact
                 .entry((norm_file.clone(), k.kernel.clone(), k.keywords.clone()))
-                .or_insert_with(|| compiled.clone());
+                .or_insert(compute_id);
             compute_by_kernel
                 .entry((norm_file, k.kernel))
                 .or_default()
                 .push(IndexedCompute {
                     keywords: k.keywords,
-                    compiled,
+                    workgroup_size: k.workgroup_size,
+                    compute_id,
                 });
         }
 
         let mut shader_guid_by_name = HashMap::new();
         let mut shader_name_by_guid = HashMap::new();
-        let mut shader_sources_by_name = HashMap::with_capacity(bundle.shaders.len());
-        for s in &bundle.shaders {
+        let mut shader_sources_by_name = HashMap::with_capacity(shaders.len());
+        for s in &shaders {
             shader_sources_by_name.insert(s.name.clone(), s.stripped_shaderlab.clone());
             if let Some(guid) = &s.guid {
                 let g = guid.to_ascii_lowercase();
@@ -421,7 +1105,7 @@ impl PrecompiledShaderIndex {
                 shader_name_by_guid.insert(g, s.name.clone());
             }
         }
-        for s in &bundle.shaders {
+        for s in &shaders {
             if let Some(base) = strip_content_key_suffix(&s.name) {
                 shader_sources_by_name
                     .entry(base.to_string())
@@ -435,11 +1119,13 @@ impl PrecompiledShaderIndex {
         }
 
         Self {
+            backing,
             exact,
             by_program,
             by_shader_name,
             compute_exact,
             compute_by_kernel,
+            compute_workgroup_sizes,
             compute_files,
             shader_guid_by_name,
             shader_name_by_guid,
@@ -450,6 +1136,12 @@ impl PrecompiledShaderIndex {
 
     pub fn variant_count(&self) -> usize {
         self.exact.len()
+    }
+
+    /// Number of decoded `Compiled` variants permanently retained in RAM by this index
+    /// (`0` for file-backed lazy bundles).
+    pub fn resident_variant_count(&self) -> usize {
+        self.backing.resident_variant_count()
     }
 
     pub fn compute_kernel_count(&self) -> usize {
@@ -493,8 +1185,8 @@ impl PrecompiledShaderIndex {
             linear,
             norm_uav.clone(),
         );
-        if let Some(hit) = self.exact.get(&exact_key) {
-            return Some(hit.clone());
+        if let Some(&variant_id) = self.exact.get(&exact_key) {
+            return self.backing.load_variant(variant_id);
         }
 
         // Never cross-fallback an additive `ForwardAdd` or depth-only `ShadowCaster` pass to
@@ -523,7 +1215,7 @@ impl PrecompiledShaderIndex {
                 best.linear,
             );
         }
-        Some(best.compiled.clone())
+        self.backing.load_variant(best.variant_id)
     }
 
     /// Looks up a precompiled compute kernel variant, falling back to the nearest compatible
@@ -539,11 +1231,11 @@ impl PrecompiledShaderIndex {
         norm_kw.sort();
         norm_kw.dedup();
         let norm_file = normalize_compute_file_key(file);
-        if let Some(hit) =
+        if let Some(&compute_id) =
             self.compute_exact
                 .get(&(norm_file.clone(), kernel.to_string(), norm_kw.clone()))
         {
-            return Some(hit.clone());
+            return self.backing.load_compute(compute_id);
         }
         let candidates = self
             .compute_by_kernel
@@ -551,18 +1243,34 @@ impl PrecompiledShaderIndex {
         let best = candidates
             .iter()
             .max_by_key(|c| keyword_match_score(&c.keywords, &norm_kw))?;
-        Some(best.compiled.clone())
+        self.backing.load_compute(best.compute_id)
     }
 
-    /// Returns the workgroup thread-group dimensions `[x, y, z]` of a precompiled compute kernel.
+    /// Returns the workgroup thread-group dimensions `[x, y, z]` of a precompiled compute kernel
+    /// directly from the metadata TOC without decompressing its WGSL payload.
     pub fn compute_kernel_threads(
         &self,
         file: &str,
         kernel: &str,
         keywords: &[String],
     ) -> Option<[u32; 3]> {
-        self.lookup_compute(file, kernel, keywords)
-            .map(|k| k.workgroup_size)
+        let mut norm_kw: Vec<String> = keywords.to_vec();
+        norm_kw.sort();
+        norm_kw.dedup();
+        let norm_file = normalize_compute_file_key(file);
+        if let Some(&compute_id) =
+            self.compute_exact
+                .get(&(norm_file.clone(), kernel.to_string(), norm_kw.clone()))
+        {
+            return self.compute_workgroup_sizes.get(compute_id).copied();
+        }
+        let candidates = self
+            .compute_by_kernel
+            .get(&(norm_file, kernel.to_string()))?;
+        let best = candidates
+            .iter()
+            .max_by_key(|c| keyword_match_score(&c.keywords, &norm_kw))?;
+        Some(best.workgroup_size)
     }
 
     /// Returns all known precompiled keywords for a compute shader file, or `None` if not in bundle.
@@ -1201,7 +1909,13 @@ impl BinWriter {
         self.write_str_slice(keywords);
     }
 
-    fn write_bundle(&mut self, bundle: &PrecompiledShaderBundle) {
+    fn write_toc(
+        &mut self,
+        bundle: &PrecompiledShaderBundle,
+        chunks: &[(u64, u32)],
+        variant_locs: &[ChunkLocation],
+        compute_locs: &[ChunkLocation],
+    ) {
         let PrecompiledShaderBundle {
             device,
             unity_version,
@@ -1224,15 +1938,23 @@ impl BinWriter {
             self.write_str(virtual_path);
             self.write_str(stripped_shaderlab);
         }
+        self.write_len(chunks.len());
+        for &(offset, len) in chunks {
+            self.write_u64(offset);
+            self.write_u32(len);
+        }
         self.write_len(variants.len());
-        for PrecompiledVariant {
-            shader_name,
-            program_key,
-            keywords,
-            linear,
-            uav_formats,
-            compiled,
-        } in variants
+        for (
+            PrecompiledVariant {
+                shader_name,
+                program_key,
+                keywords,
+                linear,
+                uav_formats,
+                ..
+            },
+            loc,
+        ) in variants.iter().zip(variant_locs)
         {
             self.write_str(shader_name);
             self.write_str(program_key);
@@ -1243,20 +1965,30 @@ impl BinWriter {
                 self.write_u32(*reg);
                 self.write_str(fmt);
             }
-            self.write_compiled(compiled);
+            self.write_u32(loc.chunk_index);
+            self.write_u32(loc.offset);
+            self.write_u32(loc.len);
         }
         self.write_len(compute_kernels.len());
-        for PrecompiledComputeKernel {
-            file,
-            kernel,
-            keywords,
-            compiled,
-        } in compute_kernels
+        for (
+            PrecompiledComputeKernel {
+                file,
+                kernel,
+                keywords,
+                compiled,
+            },
+            loc,
+        ) in compute_kernels.iter().zip(compute_locs)
         {
             self.write_str(file);
             self.write_str(kernel);
             self.write_str_slice(keywords);
-            self.write_compiled_kernel(compiled);
+            self.write_u32(compiled.workgroup_size[0]);
+            self.write_u32(compiled.workgroup_size[1]);
+            self.write_u32(compiled.workgroup_size[2]);
+            self.write_u32(loc.chunk_index);
+            self.write_u32(loc.offset);
+            self.write_u32(loc.len);
         }
     }
 }
@@ -1621,7 +2353,7 @@ impl<'a> BinReader<'a> {
         })
     }
 
-    fn read_bundle(&mut self) -> Result<PrecompiledShaderBundle> {
+    fn read_toc(&mut self) -> Result<BundleToc> {
         let device = self.read_str()?;
         let unity_version = self.read_str()?;
         let shaders = self.read_vec(|r| {
@@ -1632,28 +2364,39 @@ impl<'a> BinReader<'a> {
                 stripped_shaderlab: r.read_str()?,
             })
         })?;
+        let chunks = self.read_vec(|r| Ok((r.read_u64()?, r.read_u32()?)))?;
         let variants = self.read_vec(|r| {
-            Ok(PrecompiledVariant {
+            Ok(VariantTocEntry {
                 shader_name: r.read_str()?,
                 program_key: r.read_str()?,
                 keywords: r.read_str_vec()?,
                 linear: r.read_bool()?,
                 uav_formats: r.read_vec(|r2| Ok((r2.read_u32()?, r2.read_str()?)))?,
-                compiled: r.read_compiled()?,
+                location: ChunkLocation {
+                    chunk_index: r.read_u32()?,
+                    offset: r.read_u32()?,
+                    len: r.read_u32()?,
+                },
             })
         })?;
         let compute_kernels = self.read_vec(|r| {
-            Ok(PrecompiledComputeKernel {
+            Ok(ComputeTocEntry {
                 file: r.read_str()?,
                 kernel: r.read_str()?,
                 keywords: r.read_str_vec()?,
-                compiled: r.read_compiled_kernel()?,
+                workgroup_size: [r.read_u32()?, r.read_u32()?, r.read_u32()?],
+                location: ChunkLocation {
+                    chunk_index: r.read_u32()?,
+                    offset: r.read_u32()?,
+                    len: r.read_u32()?,
+                },
             })
         })?;
-        Ok(PrecompiledShaderBundle {
+        Ok(BundleToc {
             device,
             unity_version,
             shaders,
+            chunks,
             variants,
             compute_kernels,
         })
@@ -2275,5 +3018,154 @@ mod tests {
 
         // Truncated payload must be rejected cleanly.
         assert!(PrecompiledShaderBundle::decode(&encoded[..encoded.len() - 4]).is_err());
+
+        // Lazy file-backed index keeps 0 compiled variants resident in RAM and decodes on demand.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-shader-v4-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bundle_path = tmp_dir.join("shaders.ushader");
+        std::fs::write(&bundle_path, &encoded).expect("write v4 bundle");
+        let (lazy_index, mut shader_idx) =
+            PrecompiledShaderIndex::open_file(&bundle_path, None).expect("open_file v4");
+        assert_eq!(lazy_index.resident_variant_count(), 0);
+        assert_eq!(lazy_index.variant_count(), 2); // explicit UAV format + empty-UAV alias
+        assert_eq!(lazy_index.compute_kernel_count(), 1);
+        assert!(shader_idx.get("Test/Rich").is_some());
+
+        let prog = Program {
+            cg: false,
+            source: "// __UNBOUND_PRECOMPILED__:pk_rich\n".into(),
+            file: PathBuf::from("precompiled/Rich.shader"),
+            light_mode: None,
+        };
+        let loaded = lazy_index
+            .lookup_graphics(
+                "Test/Rich",
+                &prog,
+                &["KW_A".to_string()],
+                true,
+                &[(1, "Rgba16Float".to_string())],
+            )
+            .expect("lazy graphics variant");
+        assert_eq!(*loaded, bundle.variants[0].compiled);
+        assert_eq!(
+            lazy_index.compute_kernel_threads(
+                "Assets/Shaders/Sim.compute",
+                "CSMain",
+                &["USE_FAST".to_string()],
+            ),
+            Some([8, 8, 1])
+        );
+        let loaded_compute = lazy_index
+            .lookup_compute(
+                "Assets/Shaders/Sim.compute",
+                "CSMain",
+                &["USE_FAST".to_string()],
+            )
+            .expect("lazy compute kernel");
+        assert_eq!(*loaded_compute, bundle.compute_kernels[0].compiled);
+        // Lazy index never retains decoded variants in RAM after lookup.
+        assert_eq!(lazy_index.resident_variant_count(), 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lazy_v4_multi_chunk_round_trip_deduplicates_live_variants_and_reloads_after_drop() {
+        // Build 6 variants (~96 KiB each = ~576 KiB total) so v4 spans multiple ~256 KiB chunks
+        // and exercises cross-variant LZ4 compression as well as chunk-indexed lazy loading.
+        let shared_body =
+            "fn helper(x: vec4<f32>) -> vec4<f32> { return x * 0.5 + vec4<f32>(0.25); }\n"
+                .repeat(1200);
+        let mut variants = Vec::new();
+        for i in 0..6 {
+            let mut c = dummy_compiled(&format!("var_{i}"), &[&format!("KW_{i}")]);
+            c.vertex = format!("// variant {i}\n{shared_body}");
+            c.fragment = format!("// frag {i}\n{shared_body}");
+            variants.push(PrecompiledVariant {
+                shader_name: "Test/Chunked".into(),
+                program_key: "pk_chunked".into(),
+                keywords: vec![format!("KW_{i}")],
+                linear: i % 2 == 0,
+                uav_formats: Vec::new(),
+                compiled: c,
+            });
+        }
+        let bundle = PrecompiledShaderBundle {
+            device: "test-gpu".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/Chunked".into(),
+                guid: None,
+                virtual_path: "precompiled/Chunked.shader".into(),
+                stripped_shaderlab: "Shader \"Test/Chunked\" { SubShader { Pass {} } }".into(),
+            }],
+            variants,
+            compute_kernels: Vec::new(),
+        };
+
+        let encoded = bundle.encode().expect("encode multi-chunk v4");
+        // Verify chunked LZ4 compresses repetitive WGSL far below raw payload size.
+        assert!(
+            encoded.len() < 32 * 1024,
+            "expected multi-variant LZ4 chunking to compress ~1 MiB WGSL below 32 KiB, got {} bytes",
+            encoded.len()
+        );
+        let decoded = PrecompiledShaderBundle::decode(&encoded).expect("decode multi-chunk v4");
+        assert_eq!(bundle, decoded);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "unbound-shader-v4-multichunk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bundle_path = tmp_dir.join("shaders.ushader");
+        std::fs::write(&bundle_path, &encoded).expect("write multi-chunk v4");
+
+        let (lazy_index, _) =
+            PrecompiledShaderIndex::open_file(&bundle_path, None).expect("open_file multi-chunk");
+        assert_eq!(lazy_index.resident_variant_count(), 0);
+        if let VariantBacking::File { chunks, .. } = &lazy_index.backing {
+            assert!(
+                chunks.len() >= 3,
+                "expected >= 3 payload chunks for ~1 MiB of variants, got {}",
+                chunks.len()
+            );
+        } else {
+            panic!("expected file-backed lazy index");
+        }
+
+        let prog = Program {
+            cg: false,
+            source: "// __UNBOUND_PRECOMPILED__:pk_chunked\n".into(),
+            file: PathBuf::from("precompiled/Chunked.shader"),
+            light_mode: None,
+        };
+        // Lookup variants from first, middle, and last chunks.
+        let v0 = lazy_index
+            .lookup_graphics("Test/Chunked", &prog, &["KW_0".into()], true, &[])
+            .expect("variant 0");
+        let v0_again = lazy_index
+            .lookup_graphics("Test/Chunked", &prog, &["KW_0".into()], true, &[])
+            .expect("variant 0 again");
+        assert!(
+            Arc::ptr_eq(&v0, &v0_again),
+            "live weak cache should return the exact same Arc without re-allocating"
+        );
+        let v5 = lazy_index
+            .lookup_graphics("Test/Chunked", &prog, &["KW_5".into()], false, &[])
+            .expect("variant 5");
+        assert_eq!(*v0, bundle.variants[0].compiled);
+        assert_eq!(*v5, bundle.variants[5].compiled);
+
+        // Drop all strong references and verify subsequent lookup reloads cleanly from disk.
+        drop(v0);
+        drop(v0_again);
+        drop(v5);
+        assert_eq!(lazy_index.resident_variant_count(), 0);
+        let v5_reloaded = lazy_index
+            .lookup_graphics("Test/Chunked", &prog, &["KW_5".into()], false, &[])
+            .expect("variant 5 reloaded");
+        assert_eq!(*v5_reloaded, bundle.variants[5].compiled);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

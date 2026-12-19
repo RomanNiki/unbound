@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 20;
+const PRECOMPILE_CACHE_VERSION: u32 = 21;
 
 /// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
 /// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].

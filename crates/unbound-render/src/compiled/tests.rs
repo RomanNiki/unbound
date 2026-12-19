@@ -2140,3 +2140,174 @@ fn constant_buffer_non_zero_offset_slices_and_separates_cache_entries() {
     assert_eq!(read_f32(d0.offsets[1]), 1.0);
     assert_eq!(read_f32(d1.offsets[1]), 9.0);
 }
+
+#[test]
+fn canonical_variant_fallback_does_not_leak_dangling_ptr_key_into_ids() {
+    let instance = wgpu::Instance::default();
+    let Some(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+    else {
+        return;
+    };
+    let Ok((device, _queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("canonical-fallback-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+    else {
+        return;
+    };
+    let main_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("test-main-tex"),
+        entries: &[],
+    });
+
+    let minimal_wgsl_vs = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }";
+    let minimal_wgsl_fs_a = "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+    let minimal_wgsl_fs_b = "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }";
+
+    let make_compiled = |fs: &str| Compiled {
+        vertex: minimal_wgsl_vs.to_string(),
+        fragment: fs.to_string(),
+        vertex_entry: "vs_main".to_string(),
+        fragment_entry: "fs_main".to_string(),
+        uniforms: Vec::new(),
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 0,
+        uniform_bindings: Vec::new(),
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        main_texture: false,
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        keywords: Vec::new(),
+        blocks: Vec::new(),
+        extra_vertex_inputs: false,
+        vertex_inputs: false,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+
+    let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+        device: "test-gpu".into(),
+        unity_version: "6000.0.71f1".into(),
+        shaders: vec![
+            unbound_shaders::bundle::PackedShaderEntry {
+                name: "Test/ShaderA".into(),
+                guid: None,
+                virtual_path: "precompiled/ShaderA.shader".into(),
+                stripped_shaderlab: "Shader \"Test/ShaderA\" { SubShader { Pass {} } }".into(),
+            },
+            unbound_shaders::bundle::PackedShaderEntry {
+                name: "Test/ShaderB".into(),
+                guid: None,
+                virtual_path: "precompiled/ShaderB.shader".into(),
+                stripped_shaderlab: "Shader \"Test/ShaderB\" { SubShader { Pass {} } }".into(),
+            },
+        ],
+        variants: vec![
+            unbound_shaders::bundle::PrecompiledVariant {
+                shader_name: "Test/ShaderA".into(),
+                program_key: "pk_shader_a".into(),
+                keywords: Vec::new(),
+                linear: false,
+                uav_formats: Vec::new(),
+                compiled: make_compiled(minimal_wgsl_fs_a),
+            },
+            unbound_shaders::bundle::PrecompiledVariant {
+                shader_name: "Test/ShaderB".into(),
+                program_key: "pk_shader_b".into(),
+                keywords: Vec::new(),
+                linear: false,
+                uav_formats: Vec::new(),
+                compiled: make_compiled(minimal_wgsl_fs_b),
+            },
+        ],
+        compute_kernels: Vec::new(),
+    };
+
+    let encoded = bundle.encode().expect("encode v4 bundle");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-render-canonical-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let path = tmp_dir.join("shaders.ushader");
+    std::fs::write(&path, &encoded).expect("write v4 bundle");
+    let (precompiled, _) = unbound_shaders::bundle::PrecompiledShaderIndex::open_file(&path, None)
+        .expect("open lazy v4 bundle");
+
+    let mut shaders = CompiledPrograms::new(None).with_precompiled(Arc::new(precompiled));
+    let prog_a = unbound_shaders::Program {
+        cg: false,
+        source: "// __UNBOUND_PRECOMPILED__:pk_shader_a\n".into(),
+        file: std::path::PathBuf::from("precompiled/ShaderA.shader"),
+        light_mode: None,
+    };
+    let prog_b = unbound_shaders::Program {
+        cg: false,
+        source: "// __UNBOUND_PRECOMPILED__:pk_shader_b\n".into(),
+        file: std::path::PathBuf::from("precompiled/ShaderB.shader"),
+        light_mode: None,
+    };
+
+    let id_a_1 = shaders
+        .variant(
+            &device,
+            "Test/ShaderA",
+            &prog_a,
+            &["FALLBACK_KW_1".to_string()],
+            false,
+            &main_texture_layout,
+        )
+        .expect("ShaderA fallback 1");
+    let id_a_2 = shaders
+        .variant(
+            &device,
+            "Test/ShaderA",
+            &prog_a,
+            &["FALLBACK_KW_2".to_string()],
+            false,
+            &main_texture_layout,
+        )
+        .expect("ShaderA fallback 2");
+    assert_eq!(id_a_1, id_a_2, "canonical fallback should reuse ShaderA id");
+    assert_eq!(
+        shaders.ids.len(),
+        shaders.programs.len(),
+        "ids map must only hold pointers owned by live ProgramGpu entries"
+    );
+
+    let id_b = shaders
+        .variant(
+            &device,
+            "Test/ShaderB",
+            &prog_b,
+            &["FALLBACK_KW_3".to_string()],
+            false,
+            &main_texture_layout,
+        )
+        .expect("ShaderB fallback");
+    assert_ne!(id_a_1, id_b, "ShaderB must compile its own ProgramGpu");
+    assert_eq!(shaders.ids.len(), 2);
+    assert_eq!(shaders.programs.len(), 2);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

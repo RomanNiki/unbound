@@ -554,7 +554,9 @@ impl CompiledPrograms {
             &variant_key.uav_formats,
         );
         if let Some(&id) = self.canonical_variants.get(&canonical_key) {
-            self.ids.insert(ptr_key, id);
+            // Do not insert `ptr_key` into `self.ids` here: `program` is dropped on return (not
+            // stored in `self.programs`), so caching its address would leave a dangling pointer
+            // key that can alias a newly loaded lazy shader variant at the reused heap address.
             self.variant_cache.insert(variant_key, id);
             return Some(id);
         }

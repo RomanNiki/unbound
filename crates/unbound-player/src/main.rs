@@ -23,14 +23,28 @@ use unbound_runtime::{
     standalone_pack::{DesktopBootConfig, StandaloneGame, StandalonePack},
 };
 use unbound_shaders::{
-    bundle::{PrecompiledShaderBundle, PrecompiledShaderIndex},
-    materials::Resolver,
-    shaderlab::SelectionRules,
+    bundle::PrecompiledShaderIndex, materials::Resolver, shaderlab::SelectionRules,
 };
 
 #[cfg(all(unix, not(target_os = "macos")))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Bound standalone player arena count and dirty-page decay so transient scene/asset load spikes
+/// return freed pages to the OS promptly instead of retaining them across 64 arenas for 10 s.
+/// Runtime `_RJEM_MALLOC_CONF` environment overrides continue to take precedence.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[repr(transparent)]
+struct JemallocConfPtr(*const std::ffi::c_char);
+
+#[cfg(all(unix, not(target_os = "macos")))]
+unsafe impl Sync for JemallocConfPtr {}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+#[used]
+static MALLOC_CONF: JemallocConfPtr =
+    JemallocConfPtr(c"narenas:4,dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr());
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct PlayerCli {
@@ -491,16 +505,14 @@ fn run() -> Result<i32> {
     boot_cfg.batch_mode = cli.batchmode;
     boot_cfg.command_line = cli.command_line.clone();
 
-    // Load precompiled shaders (`<Data>/shaders.ushader`) — zero runtime shader compilation.
+    // Open precompiled shaders (`<Data>/shaders.ushader`) lazily: only the compact metadata TOC
+    // stays resident in RAM; individual variant WGSL payloads are decompressed on demand.
     let shader_bundle_path = data_dir.join("shaders.ushader");
     let (precompiled_index, resolver) = if shader_bundle_path.is_file() {
-        let bytes = fs::read(&shader_bundle_path)
-            .with_context(|| format!("reading {}", shader_bundle_path.display()))?;
-        let bundle = PrecompiledShaderBundle::decode(&bytes)
-            .with_context(|| format!("decoding {}", shader_bundle_path.display()))?;
-        let resolver = Resolver::new(bundle.build_shader_index(selection_rules));
-        let index = Arc::new(PrecompiledShaderIndex::from_bundle(bundle));
-        (Some(index), Some(resolver))
+        let (index, shader_index) =
+            PrecompiledShaderIndex::open_file(&shader_bundle_path, selection_rules)
+                .with_context(|| format!("opening {}", shader_bundle_path.display()))?;
+        (Some(Arc::new(index)), Some(Resolver::new(shader_index)))
     } else {
         (None, None)
     };
