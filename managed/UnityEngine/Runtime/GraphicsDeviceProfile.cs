@@ -551,6 +551,15 @@ namespace Unbound.Runtime
             },
         };
 
+        /// <summary>Headless no-graphics profile (<c>-nographics</c>, <see cref="GraphicsDeviceType.Null"/>).</summary>
+        internal static readonly GraphicsDeviceProfile Null = new GraphicsDeviceProfile(
+            GraphicsDeviceType.Null, uvStartsAtTop: false, reversedZ: false, loadStore: false,
+            resolveStencil: false, autoResolve: false, cbufferAlignment: 256,
+            RenderingThreadingMode.Direct, GraphicsFormat.D24_UNorm_S8_UInt,
+            BatchBufferTarget.ConstantBuffer, GraphicsCapsTable.OpenGLCore,
+            () => new MachineIdentity.Gpu { Name = "Null Device", Vendor = "Unity Technologies", Version = "NULL 1.0" },
+            framebufferReadback: false, alpha8Readback: Alpha8ReadbackMode.Unsupported);
+
         /// <summary>The run's device: OpenGL Core until the host says (tests, tools).</summary>
         internal static GraphicsDeviceProfile Current { get; private set; } = OpenGLCore;
 
@@ -589,6 +598,7 @@ namespace Unbound.Runtime
             "OpenGLES3" => OpenGLES3,
             "Vulkan" => Vulkan,
             "Metal" => Metal,
+            "Null" => Null,
             _ => throw new System.ArgumentException($"Unbound has no {name} graphics device"),
         };
 
