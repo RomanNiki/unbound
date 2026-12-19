@@ -2452,7 +2452,9 @@ impl Importer for TextureImporter {
     //     overshoot (e.g. 990 * (512f/990f) = 512.00003 > 512).
     // 73: downscaled sprite texture_pixels_per_unit uses min(scale_x, scale_y) matching Unity 6000.0
     //     so rounding a narrow odd axis at maxTextureSize does not skew sprite world dimensions.
-    const VERSION: u32 = 73;
+    // 74: linear_to_gamma_channel sanitizes NaN HDR channels to 0.0 during Gamma-space HDR texture
+    //     and reflection cubemap encoding.
+    const VERSION: u32 = 74;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

@@ -17,7 +17,7 @@
 //! The pseudo-random tables come from a fixed xorshift128 sequence, so the result is the same on
 //! every run. Only the solid-angle weights of the second path differ by a fraction of a percent:
 //! they use an exact reciprocal square root.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -521,12 +521,29 @@ fn whole_prepared(texels: &[WholeTexel], a2: f32, n: [f32; 3]) -> [f32; 4] {
     ]
 }
 
+/// Maximum finite value representable in IEEE-754 binary16.
+const MAX_HALF_FLOAT: f32 = 65504.0;
+
+/// Clamps one HDR radiance channel to `[0.0, MAX_HALF_FLOAT]`, mapping NaN and non-positive values
+/// to `0.0` and `+Inf` / out-of-range values to `65504.0` so default-reflection convolution and
+/// `RGBAHalf` packing never emit non-finite or overflowing binary16 texels.
+#[inline]
+pub fn clamp_hdr_channel(v: f32) -> f32 {
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v >= MAX_HALF_FLOAT {
+        MAX_HALF_FLOAT
+    } else {
+        v
+    }
+}
+
 /// Encodes one linear radiance channel to gamma space as the Unity 6000.0.71f1 Editor encodes
 /// HDR reflection cubemaps in Gamma color space projects (exact sRGB curve below 1.0,
 /// `v^(1/2.2)` above 1.0).
 #[inline]
 pub fn linear_to_gamma_channel(v: f32) -> f32 {
-    if v <= 0.0 {
+    if v.is_nan() || v <= 0.0 {
         0.0
     } else if v <= 0.003_130_8 {
         v * 12.92
@@ -652,7 +669,8 @@ pub fn convolve_default_reflection_rgba16f(
         "the default reflection's faces have {} values for 6 faces of {size} texels a side",
         rgb_faces.len()
     );
-    let stored = |v: f32| crate::astc_hdr::f16_to_f32(crate::astc_hdr::f32_to_f16(v));
+    let stored =
+        |v: f32| crate::astc_hdr::f16_to_f32(crate::astc_hdr::f32_to_f16(clamp_hdr_channel(v)));
     let faces: [Vec<[f32; 4]>; 6] = std::array::from_fn(|face| {
         rgb_faces[face * texels * 3..(face + 1) * texels * 3]
             .chunks_exact(3)
@@ -673,12 +691,16 @@ pub fn convolve_default_reflection_rgba16f(
             for px in &face[level] {
                 let rgb = if gamma {
                     [
-                        linear_to_gamma_channel(px[0]),
-                        linear_to_gamma_channel(px[1]),
-                        linear_to_gamma_channel(px[2]),
+                        clamp_hdr_channel(linear_to_gamma_channel(px[0])),
+                        clamp_hdr_channel(linear_to_gamma_channel(px[1])),
+                        clamp_hdr_channel(linear_to_gamma_channel(px[2])),
                     ]
                 } else {
-                    [px[0], px[1], px[2]]
+                    [
+                        clamp_hdr_channel(px[0]),
+                        clamp_hdr_channel(px[1]),
+                        clamp_hdr_channel(px[2]),
+                    ]
                 };
                 for c in [rgb[0], rgb[1], rgb[2], px[3]] {
                     bytes.extend_from_slice(&crate::astc_hdr::f32_to_f16(c).to_le_bytes());
@@ -843,10 +865,49 @@ mod tests {
                 "{mip_name}: gam={gam:?} want=({want_r},{want_g},{want_b})"
             );
         }
-        // Negative/zero channels clamp cleanly to 0.0 in linear_to_gamma_channel.
+        // Negative/zero/NaN/Inf channels clamp cleanly in clamp_hdr_channel and linear_to_gamma_channel.
+        assert_eq!(clamp_hdr_channel(f32::NAN), 0.0);
+        assert_eq!(clamp_hdr_channel(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_hdr_channel(-0.5), 0.0);
+        assert_eq!(clamp_hdr_channel(0.0), 0.0);
+        assert_eq!(clamp_hdr_channel(f32::INFINITY), MAX_HALF_FLOAT);
+        assert_eq!(clamp_hdr_channel(100_000.0), MAX_HALF_FLOAT);
+        assert_eq!(linear_to_gamma_channel(f32::NAN), 0.0);
         assert_eq!(linear_to_gamma_channel(-0.5), 0.0);
         assert_eq!(linear_to_gamma_channel(0.0), 0.0);
         assert_eq!(linear_to_gamma_channel(1.0), 1.0);
+        // Out-of-range HDR / NaN / Inf inputs must stay finite across every convolved mip level.
+        let mut extreme = vec![0.0f32; 6 * (size as usize) * (size as usize) * 3];
+        for (idx, px) in extreme.chunks_exact_mut(3).enumerate() {
+            match idx % 4 {
+                0 => {
+                    px[0] = f32::NAN;
+                    px[1] = f32::NEG_INFINITY;
+                    px[2] = -2.0;
+                }
+                1 => {
+                    px[0] = f32::INFINITY;
+                    px[1] = 120_000.0;
+                    px[2] = 0.5;
+                }
+                _ => {
+                    px[0] = 0.25;
+                    px[1] = 1.0;
+                    px[2] = 4.0;
+                }
+            }
+        }
+        for gamma in [false, true] {
+            let (lv, out) = convolve_default_reflection_rgba16f(size, &extreme, gamma).unwrap();
+            assert_eq!(lv, 3);
+            for pair in out.chunks_exact(2) {
+                let val = crate::astc_hdr::f16_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
+                assert!(
+                    val.is_finite() && val >= 0.0,
+                    "gamma={gamma} non-finite val={val}"
+                );
+            }
+        }
         // Reject zero, non-power-of-two, and wrong buffer lengths.
         assert!(convolve_default_reflection_rgba16f(0, &[], false).is_err());
         assert!(convolve_default_reflection_rgba16f(3, &faces, false).is_err());
