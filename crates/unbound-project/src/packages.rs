@@ -9,13 +9,24 @@
 //! release's rules say so no version below the Editor's own minimum for the package:
 //! [`PackageResolutionRules`]).
 use crate::install::UnityInstall;
+use crate::semver;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 use unbound_compat::{PackageResolutionRules, UnityVersion};
+
+/// Environment variable for the global package provider (`unity` | `hybrid` | `unbound`).
+pub const ENV_PACKAGE_PROVIDER: &str = "UNBOUND_PACKAGE_PROVIDER";
+/// Environment variable for per-package provider overrides (`PKG=PROVIDER,...`).
+pub const ENV_PACKAGE_OVERRIDES: &str = "UNBOUND_PACKAGE_OVERRIDES";
+/// Environment variable for extra `com.unbound.*` package directories (`:` / `;` separated).
+pub const ENV_UNBOUND_PACKAGES: &str = "UNBOUND_UNBOUND_PACKAGES";
+/// Optional per-project package provider configuration file under `unbound_dir(&project)`.
+pub const PROJECT_PROVIDER_CONFIG: &str = "package-provider.toml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageSource {
@@ -26,6 +37,281 @@ pub enum PackageSource {
     Git,
     /// A `file:<path>.tgz` dependency, unpacked into the store.
     LocalTarball,
+    /// A clean-room `com.unbound.*` package resolved from an Unbound package store.
+    /// Immutable, like `Registry` and `BuiltIn`.
+    Unbound,
+}
+
+impl PackageSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Local => "local",
+            Self::BuiltIn => "builtin",
+            Self::Registry => "registry",
+            Self::Git => "git",
+            Self::LocalTarball => "local-tarball",
+            Self::Unbound => "unbound",
+        }
+    }
+}
+
+/// Strategy for resolving non-module `com.unity.*` package dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageProvider {
+    /// Resolve `com.unity.*` from Unity's built-ins, caches, or registry (default).
+    #[default]
+    Unity,
+    /// Resolve non-module `com.unity.*` to a compatible `com.unbound.*` package when available;
+    /// fall back to Unity otherwise.
+    Hybrid,
+    /// Strict mode: every non-module `com.unity.*` package must resolve to a compatible
+    /// `com.unbound.*` replacement; missing or incompatible replacements fail loudly.
+    Unbound,
+}
+
+impl PackageProvider {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "unity" => Ok(Self::Unity),
+            "hybrid" => Ok(Self::Hybrid),
+            "unbound" => Ok(Self::Unbound),
+            other => anyhow::bail!(
+                "invalid package provider '{other}': expected 'unity', 'hybrid', or 'unbound'"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unity => "unity",
+            Self::Hybrid => "hybrid",
+            Self::Unbound => "unbound",
+        }
+    }
+}
+
+impl std::fmt::Display for PackageProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deserialized `<unbound_dir>/package-provider.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectProviderConfig {
+    #[serde(default)]
+    pub provider: Option<PackageProvider>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, PackageProvider>,
+}
+
+/// Active package-provider configuration for resolving a project's packages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackagePolicy {
+    pub provider: PackageProvider,
+    pub overrides: BTreeMap<String, PackageProvider>,
+    pub unbound_package_dirs: Vec<PathBuf>,
+}
+
+impl PackagePolicy {
+    /// Parses a single `PKG=PROVIDER` override entry.
+    pub fn parse_override(spec: &str) -> Result<(String, PackageProvider)> {
+        let Some((pkg, provider)) = spec.split_once('=') else {
+            anyhow::bail!(
+                "invalid package override '{spec}': expected '<PKG>=<unity|hybrid|unbound>'"
+            );
+        };
+        let pkg = pkg.trim();
+        if pkg.is_empty() {
+            anyhow::bail!("invalid package override '{spec}': package name is empty");
+        }
+        let provider = PackageProvider::parse(provider)?;
+        Ok((pkg.to_string(), provider))
+    }
+
+    /// Parses comma-separated `PKG=PROVIDER` overrides (later entries override earlier ones).
+    pub fn parse_overrides_list(raw: &str) -> Result<BTreeMap<String, PackageProvider>> {
+        let mut map = BTreeMap::new();
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (pkg, provider) = Self::parse_override(trimmed)?;
+            map.insert(pkg, provider);
+        }
+        Ok(map)
+    }
+
+    /// Formats an overrides map as a comma-separated `PKG=PROVIDER` string.
+    pub fn format_overrides_list(overrides: &BTreeMap<String, PackageProvider>) -> String {
+        overrides
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Default search locations for `com.unbound.*` stores appended after explicit dirs:
+    /// 1. `<cache_root>/unbound-packages`
+    /// 2. `<binary_dir>/unbound-packages` (when present)
+    pub fn default_unbound_package_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![crate::cache_root().join("unbound-packages")];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let bundled = dir.join("unbound-packages");
+            if bundled.is_dir() && !dirs.contains(&bundled) {
+                dirs.push(bundled);
+            }
+        }
+        dirs
+    }
+
+    /// Reads optional `<unbound_dir>/package-provider.toml`.
+    pub fn load_project_config(unbound_dir: &Path) -> Result<ProjectProviderConfig> {
+        let path = unbound_dir.join(PROJECT_PROVIDER_CONFIG);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ProjectProviderConfig::default());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading {}", path.display()));
+            }
+        };
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Builds a `PackagePolicy` from explicit layers with the exact precedence (highest wins):
+    /// 1. CLI `--package-override`
+    /// 2. Env `UNBOUND_PACKAGE_OVERRIDES`
+    /// 3. Per-project `package-provider.toml` `[overrides]`
+    /// 4. CLI `--package-provider`
+    /// 5. Env `UNBOUND_PACKAGE_PROVIDER`
+    /// 6. Per-project `package-provider.toml` `provider`
+    /// 7. Default (`unity`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_layers(
+        cli_provider: Option<PackageProvider>,
+        cli_overrides: &[(String, PackageProvider)],
+        cli_unbound_dirs: &[PathBuf],
+        env_provider: Option<&str>,
+        env_overrides: Option<&str>,
+        env_unbound_dirs: &[PathBuf],
+        project_config: &ProjectProviderConfig,
+        default_dirs: &[PathBuf],
+    ) -> Result<Self> {
+        let parsed_env_provider = match env_provider.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(PackageProvider::parse(raw)?),
+            None => None,
+        };
+        let provider = cli_provider
+            .or(parsed_env_provider)
+            .or(project_config.provider)
+            .unwrap_or(PackageProvider::Unity);
+
+        let mut overrides = project_config.overrides.clone();
+        if let Some(raw) = env_overrides.filter(|s| !s.trim().is_empty()) {
+            overrides.extend(Self::parse_overrides_list(raw)?);
+        }
+        for (pkg, prov) in cli_overrides {
+            overrides.insert(pkg.clone(), *prov);
+        }
+
+        let mut unbound_package_dirs = Vec::new();
+        for dir in cli_unbound_dirs
+            .iter()
+            .chain(env_unbound_dirs.iter())
+            .chain(default_dirs.iter())
+        {
+            if !dir.as_os_str().is_empty() && !unbound_package_dirs.contains(dir) {
+                unbound_package_dirs.push(dir.clone());
+            }
+        }
+
+        Ok(Self {
+            provider,
+            overrides,
+            unbound_package_dirs,
+        })
+    }
+
+    /// Resolves the effective policy for a project from environment variables (including CLI flags
+    /// forwarded by `unbound`), `<unbound_dir>/package-provider.toml`, and default store locations.
+    pub fn resolve_for_project(unbound_dir: &Path) -> Result<Self> {
+        let project_config = Self::load_project_config(unbound_dir)?;
+        let env_provider = std::env::var(ENV_PACKAGE_PROVIDER).ok();
+        let env_overrides = std::env::var(ENV_PACKAGE_OVERRIDES).ok();
+        let env_unbound_dirs: Vec<PathBuf> = std::env::var_os(ENV_UNBOUND_PACKAGES)
+            .map(|list| {
+                std::env::split_paths(&list)
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_dirs = Self::default_unbound_package_dirs();
+        Self::from_layers(
+            None,
+            &[],
+            &[],
+            env_provider.as_deref(),
+            env_overrides.as_deref(),
+            &env_unbound_dirs,
+            &project_config,
+            &default_dirs,
+        )
+    }
+
+    /// Effective provider for `package_name` (override wins over global provider).
+    pub fn effective_provider(&self, package_name: &str) -> PackageProvider {
+        self.overrides
+            .get(package_name)
+            .copied()
+            .unwrap_or(self.provider)
+    }
+
+    /// Whether any non-default provider switching is configured.
+    pub fn is_active(&self) -> bool {
+        self.provider != PackageProvider::Unity
+            || self
+                .overrides
+                .values()
+                .any(|&p| p != PackageProvider::Unity)
+    }
+}
+
+/// Clean-room replacement descriptor (`unbound-compat.json`) stored in a `com.unbound.*` package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnboundCompat {
+    pub schema_version: u32,
+    pub replaces: String,
+    #[serde(default)]
+    pub compat_version: String,
+    #[serde(default)]
+    pub supported_versions: String,
+    #[serde(default)]
+    pub virtual_path_alias: bool,
+    #[serde(default)]
+    pub asmdef_guid_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub guid_map: BTreeMap<String, String>,
+}
+
+/// Whether `name` is a built-in engine module toggle (`com.unity.modules.*`).
+/// Built-in engine modules are not replaceable UPM packages and are never flagged in strict
+/// `unbound` provider mode.
+pub fn is_builtin_engine_module(name: &str) -> bool {
+    name.starts_with("com.unity.modules.")
+}
+
+/// Whether `name` is a non-module `com.unity.*` package subject to provider switching.
+pub fn is_replaceable_unity_package(name: &str) -> bool {
+    name.starts_with("com.unity.") && !is_builtin_engine_module(name)
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +322,47 @@ pub struct Package {
     pub root: PathBuf,
     /// Its test assemblies build: listed in the manifest's `testables`, or embedded.
     pub testable: bool,
+    /// Original `com.unity.*` package name when transparently replaced by `com.unbound.*`.
+    pub replaces: Option<String>,
+    /// Version of the original `com.unity.*` package requested by the project manifest/lock.
+    pub replaced_requested_version: Option<String>,
+    /// Effective Unity-compatible version reported to `versionDefines` under `replaces`.
+    pub compat_version: Option<String>,
+    /// Parsed `unbound-compat.json` descriptor when `source == PackageSource::Unbound`.
+    pub compat: Option<UnboundCompat>,
+}
+
+impl Package {
+    /// Effective version reported under `replaces` for `versionDefines`.
+    pub fn compat_version_or_version(&self) -> &str {
+        self.compat_version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&self.version)
+    }
+
+    /// Whether `Packages/<replaces>/...` should alias to this package's root.
+    pub fn virtual_path_alias(&self) -> bool {
+        self.replaces.is_some()
+            && self
+                .compat
+                .as_ref()
+                .is_some_and(|compat| compat.virtual_path_alias)
+    }
+}
+
+/// A non-module `com.unity.*` package that required `PackageProvider::Unbound` (globally or via
+/// `--package-override`) and had no compatible `com.unbound.*` replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreplacedUnityPackage {
+    pub name: String,
+    pub requested_version: String,
+    pub requested_major_minor: String,
+    pub reason: String,
+    pub explicit_override: bool,
+    /// Optional local Unity package root found on disk, used only for read-only diagnostics
+    /// (such as classifying runtime vs editor-only packages in `unbound doctor` and build gates).
+    pub inspected_unity_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -46,7 +373,43 @@ pub struct Resolution {
     /// Registry packages taken at another version than asked for (a cached one, offline or when
     /// the download failed): `(name, asked for)`.
     pub inexact: Vec<(String, String)>,
+    /// Non-module `com.unity.*` packages that required `unbound` provider and lacked a compatible
+    /// `com.unbound.*` replacement (sorted by name).
+    pub unreplaced_unity: Vec<UnreplacedUnityPackage>,
     pub feature_lock: FeatureLock,
+}
+
+/// Formats a clear diagnostic error for unreplaced `com.unity.*` packages.
+pub fn format_unreplaced_unity_error(unreplaced: &[UnreplacedUnityPackage]) -> String {
+    let mut sorted: Vec<&UnreplacedUnityPackage> = unreplaced.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut out = format!(
+        "strict unbound package provider failed: {} com.unity.* package(s) lack a compatible com.unbound.* replacement:",
+        sorted.len()
+    );
+    for entry in sorted {
+        let override_tag = if entry.explicit_override {
+            " [explicit override]"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n  - {} (requested {}, major.minor {}){}: {}",
+            entry.name,
+            entry.requested_version,
+            entry.requested_major_minor,
+            override_tag,
+            entry.reason
+        ));
+    }
+    out
+}
+
+/// Extracts `major.minor` from a version string, or returns the raw string if not parseable.
+pub fn major_minor_of(version: &str) -> String {
+    semver::Version::parse(version)
+        .map(|v| v.major_minor_string())
+        .unwrap_or_else(|| version.to_string())
 }
 
 /// Requirements selected while resolving built-in features for a fresh lock.
@@ -172,10 +535,12 @@ pub fn lock_text(
     let manifest: Manifest = serde_json::from_slice(
         &std::fs::read(project.join("Packages/manifest.json")).context("Packages/manifest.json")?,
     )?;
-    if packages
-        .iter()
-        .any(|p| matches!(p.source, PackageSource::Git | PackageSource::LocalTarball))
-    {
+    if packages.iter().any(|p| {
+        matches!(
+            p.source,
+            PackageSource::Git | PackageSource::LocalTarball | PackageSource::Unbound
+        )
+    }) {
         return Ok(None);
     }
     let by_name: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -331,10 +696,248 @@ pub fn package_caches(project: &Path) -> Vec<PathBuf> {
     caches
 }
 
+/// Summary of a matched `com.unbound.*` replacement candidate, for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundReplacementPreview {
+    pub name: String,
+    pub version: String,
+    pub compat_version: String,
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedUnboundPackage {
+    dir_idx: usize,
+    name: String,
+    version: String,
+    pkg_ver: Option<semver::Version>,
+    root: PathBuf,
+    compat: Option<UnboundCompat>,
+    compat_version: String,
+    compat_ver: Option<semver::Version>,
+}
+
+/// Index over `com.unbound.*` package directories (`--unbound-packages`, cache, bundled).
+pub(crate) struct UnboundPackageIndex {
+    by_replaces: HashMap<String, Vec<IndexedUnboundPackage>>,
+    by_name: HashMap<String, Vec<IndexedUnboundPackage>>,
+}
+
+impl UnboundPackageIndex {
+    pub(crate) fn scan(dirs: &[PathBuf]) -> Self {
+        let mut by_replaces: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
+        for (dir_idx, dir) in dirs.iter().enumerate() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let root = entry.path();
+                if !root.is_dir() {
+                    continue;
+                }
+                let Some(pkg_json) = read_package_json(&root) else {
+                    continue;
+                };
+                if !pkg_json.name.starts_with("com.unbound.") {
+                    continue;
+                }
+                let compat_path = root.join("unbound-compat.json");
+                let compat = if compat_path.is_file() {
+                    match std::fs::read(&compat_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<UnboundCompat>(&bytes).ok())
+                    {
+                        Some(compat) if compat.schema_version == 1 => Some(compat),
+                        Some(compat) => {
+                            tracing::warn!(
+                                "{}: unsupported unbound-compat.json schemaVersion {}",
+                                compat_path.display(),
+                                compat.schema_version
+                            );
+                            continue;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "{}: invalid unbound-compat.json; skipping package {}",
+                                compat_path.display(),
+                                pkg_json.name
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let compat_version = compat
+                    .as_ref()
+                    .map(|c| c.compat_version.trim())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&pkg_json.version)
+                    .to_string();
+                let indexed = IndexedUnboundPackage {
+                    dir_idx,
+                    name: pkg_json.name.clone(),
+                    version: pkg_json.version.clone(),
+                    pkg_ver: semver::Version::parse(&pkg_json.version),
+                    root,
+                    compat_ver: semver::Version::parse(&compat_version),
+                    compat_version,
+                    compat,
+                };
+                if let Some(compat) = &indexed.compat
+                    && !compat.replaces.is_empty()
+                {
+                    by_replaces
+                        .entry(compat.replaces.clone())
+                        .or_default()
+                        .push(indexed.clone());
+                }
+                by_name.entry(pkg_json.name).or_default().push(indexed);
+            }
+        }
+        Self {
+            by_replaces,
+            by_name,
+        }
+    }
+
+    /// Selects the best `com.unbound.*` replacement for `unity_name` at `requested_version`:
+    /// - Must match `replaces == unity_name`, `supportedVersions`, and the same `major` version.
+    /// - Prefers exact `major.minor` match, then highest matching `compatVersion` within the same
+    ///   `major`, then highest `package.json` version, then earlier directory priority.
+    pub(crate) fn select_replacement(
+        &self,
+        unity_name: &str,
+        requested_version: &str,
+    ) -> std::result::Result<&IndexedUnboundPackage, String> {
+        let Some(candidates) = self.by_replaces.get(unity_name) else {
+            return Err(format!(
+                "no com.unbound.* replacement found for {unity_name}"
+            ));
+        };
+        let Some(req_ver) = semver::Version::parse(requested_version) else {
+            return Err(format!(
+                "requested version '{requested_version}' is not a valid semver"
+            ));
+        };
+        let mut best: Option<&IndexedUnboundPackage> = None;
+        for cand in candidates {
+            let Some(compat) = &cand.compat else {
+                continue;
+            };
+            let Some(cand_compat_ver) = &cand.compat_ver else {
+                continue;
+            };
+            // Never match across different major versions.
+            if cand_compat_ver.major() != req_ver.major() {
+                continue;
+            }
+            if !semver::matches_range(&compat.supported_versions, requested_version) {
+                continue;
+            }
+            let replace_best = match best {
+                None => true,
+                Some(prev) => {
+                    let prev_compat_ver = prev.compat_ver.as_ref().expect("checked");
+                    let cand_exact_mm = cand_compat_ver.major() == req_ver.major()
+                        && cand_compat_ver.minor() == req_ver.minor();
+                    let prev_exact_mm = prev_compat_ver.major() == req_ver.major()
+                        && prev_compat_ver.minor() == req_ver.minor();
+                    (
+                        cand_exact_mm,
+                        cand_compat_ver,
+                        cand.pkg_ver.as_ref(),
+                        Reverse(cand.dir_idx),
+                    ) > (
+                        prev_exact_mm,
+                        prev_compat_ver,
+                        prev.pkg_ver.as_ref(),
+                        Reverse(prev.dir_idx),
+                    )
+                }
+            };
+            if replace_best {
+                best = Some(cand);
+            }
+        }
+        if let Some(chosen) = best {
+            return Ok(chosen);
+        }
+        let available: Vec<String> = candidates
+            .iter()
+            .map(|c| {
+                let range = c
+                    .compat
+                    .as_ref()
+                    .map(|compat| compat.supported_versions.as_str())
+                    .unwrap_or("");
+                format!("{}@{} ({range})", c.name, c.compat_version)
+            })
+            .collect();
+        Err(format!(
+            "no version-compatible com.unbound.* replacement for {unity_name}@{requested_version} (available: {})",
+            available.join(", ")
+        ))
+    }
+
+    /// Resolves a direct `com.unbound.*` dependency by package name and requested version.
+    fn select_direct(
+        &self,
+        unbound_name: &str,
+        requested_version: &str,
+    ) -> Option<&IndexedUnboundPackage> {
+        let candidates = self.by_name.get(unbound_name)?;
+        if let Some(exact) = candidates.iter().find(|c| c.version == requested_version) {
+            return Some(exact);
+        }
+        let req_ver = semver::Version::parse(requested_version);
+        candidates
+            .iter()
+            .filter(|c| match (&req_ver, &c.pkg_ver) {
+                (Some(r), Some(v)) => v.major() == r.major() && v >= r,
+                _ => true,
+            })
+            .max_by(|a, b| {
+                (a.pkg_ver.as_ref(), Reverse(a.dir_idx))
+                    .cmp(&(b.pkg_ver.as_ref(), Reverse(b.dir_idx)))
+            })
+    }
+}
+
+/// Checks whether a compatible `com.unbound.*` replacement exists in `dirs` for
+/// `unity_name@requested_version`, without resolving Unity packages.
+pub fn find_unbound_replacement(
+    dirs: &[PathBuf],
+    unity_name: &str,
+    requested_version: &str,
+) -> std::result::Result<UnboundReplacementPreview, String> {
+    let index = UnboundPackageIndex::scan(dirs);
+    index
+        .select_replacement(unity_name, requested_version)
+        .map(|cand| UnboundReplacementPreview {
+            name: cand.name.clone(),
+            version: cand.version.clone(),
+            compat_version: cand.compat_version.clone(),
+            root: cand.root.clone(),
+        })
+}
+
 pub fn resolve(
     project: &Path,
     install: &UnityInstall,
     rules: PackageResolutionRules,
+) -> Result<Resolution> {
+    resolve_with_policy(project, install, rules, &PackagePolicy::default())
+}
+
+pub fn resolve_with_policy(
+    project: &Path,
+    install: &UnityInstall,
+    rules: PackageResolutionRules,
+    policy: &PackagePolicy,
 ) -> Result<Resolution> {
     let packages_dir = project.join("Packages");
     let manifest: Manifest = serde_json::from_slice(
@@ -393,6 +996,11 @@ pub fn resolve(
     let user_dirs = user_package_dirs().len();
     let project_caches_len = caches.len().saturating_sub(1);
     let mut cache_index = CacheDirIndex::scan(&caches);
+    let unbound_index = if policy.is_active() || !policy.unbound_package_dirs.is_empty() {
+        Some(UnboundPackageIndex::scan(&policy.unbound_package_dirs))
+    } else {
+        None
+    };
     let builtin = install.builtin_packages_dir();
     let bundled = install.data.join("Resources/PackageManager/Editor");
     let store = crate::cache_root().join("packages");
@@ -484,8 +1092,11 @@ pub fn resolve(
             // Without a lock, a package asked for again at a higher version replaces the first.
             if let Some(previous) = seen.get(&name) {
                 if !has_lock && source == "registry" && newer(&version, previous) {
-                    resolution.packages.retain(|p| p.name != name);
+                    resolution
+                        .packages
+                        .retain(|p| p.name != name && p.replaces.as_deref() != Some(name.as_str()));
                     resolution.missing.retain(|m| m.0 != name);
+                    resolution.unreplaced_unity.retain(|u| u.name != name);
                     if reconcile {
                         resolution.inexact.retain(|m| m.0 != name);
                     }
@@ -494,6 +1105,111 @@ pub fn resolve(
                 }
             }
             seen.insert(name.clone(), version.clone());
+
+            // Transparent `com.unity.*` -> `com.unbound.*` replacement for non-module packages.
+            if is_replaceable_unity_package(&name) {
+                let effective = policy.effective_provider(&name);
+                if matches!(
+                    effective,
+                    PackageProvider::Hybrid | PackageProvider::Unbound
+                ) {
+                    let replacement = match unbound_index.as_ref() {
+                        Some(index) => index.select_replacement(&name, &version),
+                        None => Err(format!("no com.unbound.* replacement found for {name}")),
+                    };
+                    match replacement {
+                        Ok(chosen) => {
+                            let resolved_name = chosen.name.clone();
+                            let resolved_root = chosen.root.clone();
+                            let resolved_version = chosen.version.clone();
+                            let compat_version = chosen.compat_version.clone();
+                            let compat = chosen.compat.clone();
+                            // Always follow a `com.unbound.*` package's own `dependencies`
+                            // (even when the project had a Unity packages-lock.json).
+                            queue.extend(dependency_requests(&resolved_root, &builtin));
+                            // Avoid duplicates if the replacement package was also requested directly.
+                            resolution.packages.retain(|p| p.name != resolved_name);
+                            resolution.packages.push(Package {
+                                testable: manifest.testables.contains(&name)
+                                    || manifest.testables.contains(&resolved_name),
+                                name: resolved_name,
+                                version: resolved_version,
+                                source: PackageSource::Unbound,
+                                root: resolved_root,
+                                replaces: Some(name),
+                                replaced_requested_version: Some(version),
+                                compat_version: Some(compat_version),
+                                compat,
+                            });
+                            continue;
+                        }
+                        Err(reason) if effective == PackageProvider::Unbound => {
+                            // Never silently fall back to Unity in strict mode or explicit
+                            // `=unbound` override; optionally locate any local Unity folder only
+                            // for read-only diagnostics (e.g. editor-only classification).
+                            let inspected_unity_root = match source.as_str() {
+                                "embedded" => embedded_roots.get(&name).cloned(),
+                                "local" => {
+                                    let root = local_path(&packages_dir, &version);
+                                    root.is_dir().then_some(root)
+                                }
+                                "builtin" => cache_index
+                                    .find_exact(project_caches_len, &name, &version)
+                                    .map(|(root, _)| root)
+                                    .or_else(|| {
+                                        let root = builtin.join(&name);
+                                        read_package_json(&root).map(|_| root)
+                                    }),
+                                _ => cache_index
+                                    .find_in_caches(&name, Some(&version))
+                                    .map(|(root, _)| root),
+                            };
+                            resolution.unreplaced_unity.push(UnreplacedUnityPackage {
+                                requested_major_minor: major_minor_of(&version),
+                                name: name.clone(),
+                                requested_version: version,
+                                reason,
+                                explicit_override: policy.overrides.contains_key(&name),
+                                inspected_unity_root,
+                            });
+                            continue;
+                        }
+                        Err(_) => {
+                            // Hybrid mode: fall back to Unity's standard resolution below.
+                        }
+                    }
+                }
+            }
+
+            // Direct `com.unbound.*` dependency (for example, declared in a `com.unbound.*`
+            // package's own `package.json`).
+            if name.starts_with("com.unbound.")
+                && source == "registry"
+                && let Some(chosen) = unbound_index
+                    .as_ref()
+                    .and_then(|idx| idx.select_direct(&name, &version))
+            {
+                let resolved_root = chosen.root.clone();
+                let resolved_version = chosen.version.clone();
+                let compat = chosen.compat.clone();
+                let compat_version = compat.as_ref().map(|_| chosen.compat_version.clone());
+                queue.extend(dependency_requests(&resolved_root, &builtin));
+                if !resolution.packages.iter().any(|p| p.name == name) {
+                    resolution.packages.push(Package {
+                        testable: manifest.testables.contains(&name),
+                        name,
+                        version: resolved_version,
+                        source: PackageSource::Unbound,
+                        root: resolved_root,
+                        replaces: None,
+                        replaced_requested_version: None,
+                        compat_version,
+                        compat,
+                    });
+                }
+                continue;
+            }
+
             let mut locate = || {
                 let mut inexact = false;
                 let found = match source.as_str() {
@@ -637,10 +1353,17 @@ pub fn resolve(
                     version,
                     source,
                     root,
+                    replaces: None,
+                    replaced_requested_version: None,
+                    compat_version: None,
+                    compat: None,
                 }),
                 None => resolution.missing.push((name, version, source)),
             }
         }
+        resolution
+            .unreplaced_unity
+            .sort_by(|a, b| a.name.cmp(&b.name));
         resolution
     };
     let mut floors: BTreeMap<String, String> = BTreeMap::new();
@@ -763,8 +1486,10 @@ pub fn module_packages(
     install: &UnityInstall,
     resolved: &[Package],
 ) -> std::collections::BTreeSet<String> {
-    let mut names: std::collections::BTreeSet<String> =
-        resolved.iter().map(|p| p.name.clone()).collect();
+    let mut names: std::collections::BTreeSet<String> = resolved
+        .iter()
+        .flat_map(|p| std::iter::once(p.name.clone()).chain(p.replaces.iter().cloned()))
+        .collect();
     if let Ok(bytes) = std::fs::read(project.join("Packages/manifest.json"))
         && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
     {
@@ -940,11 +1665,13 @@ fn feature_graph_requests(
     roots: &[PackageRequest],
     builtin: &Path,
 ) -> Vec<PackageRequest> {
-    let by_name: BTreeMap<_, _> = resolution
-        .packages
-        .iter()
-        .map(|package| (package.name.as_str(), package))
-        .collect();
+    let mut by_name: BTreeMap<&str, &Package> = BTreeMap::new();
+    for package in &resolution.packages {
+        by_name.insert(package.name.as_str(), package);
+        if let Some(orig) = package.replaces.as_deref() {
+            by_name.insert(orig, package);
+        }
+    }
     let mut reachable = BTreeSet::new();
     let mut requests = roots.to_vec();
     let mut index = 0;
@@ -1568,6 +2295,10 @@ mod tests {
                 source: PackageSource::BuiltIn,
                 version: "1.0.0".into(),
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             },
             Package {
                 name: "com.probe.member".into(),
@@ -1575,6 +2306,10 @@ mod tests {
                 source: PackageSource::Registry,
                 version: "2.0.0".into(),
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             },
             Package {
                 name: "com.probe.shared".into(),
@@ -1582,6 +2317,10 @@ mod tests {
                 source: PackageSource::Registry,
                 version: "1.0.0".into(),
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             },
             Package {
                 name: "com.probe.changed".into(),
@@ -1589,6 +2328,10 @@ mod tests {
                 source: PackageSource::Registry,
                 version: "2.0.0".into(),
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             },
         ];
         let mut features = FeatureLock::default();
@@ -1678,6 +2421,10 @@ mod tests {
                 root: path,
                 source: PackageSource::Registry,
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             });
         }
         let direct = |name: &str, version: &str| {
@@ -1765,6 +2512,10 @@ mod tests {
                     },
                     root,
                     testable: false,
+                    replaces: None,
+                    replaced_requested_version: None,
+                    compat_version: None,
+                    compat: None,
                 });
             }
             // Resolution order is not the lock's.
@@ -1795,6 +2546,10 @@ mod tests {
             source: PackageSource::Git,
             root: scratch.join("a"),
             testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
         };
         assert_eq!(
             lock_text(&scratch, &[git], &FeatureLock::default()).unwrap(),
@@ -1836,6 +2591,10 @@ mod tests {
             source,
             root: root.to_path_buf(),
             testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
         };
         let packages = [
             package(
@@ -2485,6 +3244,450 @@ mod tests {
         assert!(second_lock.contains("\"com.probe.alpha\""));
         assert!(second_lock.contains("\"com.probe.beta\""));
         assert!(second_lock.contains("\"version\": \"2.1.0\""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_unbound_pkg(
+        store: &Path,
+        folder: &str,
+        name: &str,
+        version: &str,
+        deps_json: &str,
+        compat_json: Option<&str>,
+    ) -> PathBuf {
+        let dir = store.join(folder);
+        package(&dir, name, version, deps_json);
+        if let Some(compat) = compat_json {
+            write(&dir.join("unbound-compat.json"), compat);
+        }
+        dir
+    }
+
+    #[test]
+    fn provider_modes_selection_overrides_and_zero_manifest_mutation() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-provider-switch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let unbound_store = root.join("unbound-packages");
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let builtin = install.builtin_packages_dir();
+        let pkg_cache = project.join("Library/PackageCache");
+
+        // Built-in engine module (must never be flagged in strict unbound mode).
+        package(
+            &builtin.join("com.unity.modules.core"),
+            "com.unity.modules.core",
+            "1.0.0",
+            "",
+        );
+        // Cached Unity packages.
+        package(
+            &pkg_cache.join("com.unity.sample@2.7.6"),
+            "com.unity.sample",
+            "2.7.6",
+            "",
+        );
+        package(
+            &pkg_cache.join("com.unity.other@1.2.0"),
+            "com.unity.other",
+            "1.2.0",
+            "",
+        );
+
+        // Unbound clean-room store: two versions of com.unbound.sample + a transitive helper.
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.sample@1.24",
+            "com.unbound.sample",
+            "1.24.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.sample",
+                    "compatVersion": "1.24.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.sample@2.9",
+            "com.unbound.sample",
+            "2.9.0",
+            r#""com.unbound.helper": "1.0.0""#,
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.sample",
+                    "compatVersion": "2.9.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.helper",
+            "com.unbound.helper",
+            "1.0.0",
+            "",
+            None,
+        );
+
+        let manifest_text = r#"{
+  "dependencies": {
+    "com.unity.modules.core": "1.0.0",
+    "com.unity.sample": "2.7.6",
+    "com.unity.other": "1.2.0"
+  }
+}
+"#;
+        let lock_text_orig = r#"{
+  "dependencies": {
+    "com.unity.sample": {
+      "version": "2.7.6",
+      "depth": 0,
+      "source": "registry",
+      "dependencies": {},
+      "url": "https://packages.unity.com"
+    },
+    "com.unity.other": {
+      "version": "1.2.0",
+      "depth": 0,
+      "source": "registry",
+      "dependencies": {},
+      "url": "https://packages.unity.com"
+    },
+    "com.unity.modules.core": {
+      "version": "1.0.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {}
+    }
+  }
+}
+"#;
+        write(&project.join("Packages/manifest.json"), manifest_text);
+        write(&project.join("Packages/packages-lock.json"), lock_text_orig);
+
+        // 1. unity mode ignores com.unbound.* stores and resolves Unity packages normally.
+        let unity_policy = PackagePolicy {
+            provider: PackageProvider::Unity,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let unity_res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &unity_policy,
+        )
+        .unwrap();
+        assert!(unity_res.unreplaced_unity.is_empty());
+        assert!(
+            unity_res
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.sample" && p.source == PackageSource::Registry)
+        );
+        assert!(
+            !unity_res
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.sample")
+        );
+
+        // 2. hybrid mode replaces com.unity.sample -> com.unbound.sample@2.9 (plus transitive
+        //    com.unbound.helper), and falls back to Unity for com.unity.other.
+        let hybrid_policy = PackagePolicy {
+            provider: PackageProvider::Hybrid,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let hybrid_res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &hybrid_policy,
+        )
+        .unwrap();
+        assert!(hybrid_res.unreplaced_unity.is_empty());
+        let replaced = hybrid_res
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.sample")
+            .expect("replaced sample");
+        assert_eq!(replaced.source, PackageSource::Unbound);
+        assert_eq!(replaced.version, "2.9.0");
+        assert_eq!(replaced.replaces.as_deref(), Some("com.unity.sample"));
+        assert_eq!(
+            replaced.replaced_requested_version.as_deref(),
+            Some("2.7.6")
+        );
+        assert_eq!(replaced.compat_version.as_deref(), Some("2.9.0"));
+        assert!(
+            hybrid_res
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.helper" && p.source == PackageSource::Unbound)
+        );
+        assert!(
+            hybrid_res
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.other" && p.source == PackageSource::Registry)
+        );
+        // lock_text must never write com.unbound.* into packages-lock.json.
+        assert_eq!(
+            lock_text(&project, &hybrid_res.packages, &hybrid_res.feature_lock).unwrap(),
+            None
+        );
+
+        // 3. unbound strict mode records com.unity.other in unreplaced_unity while allowing
+        //    com.unity.modules.core.
+        let strict_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let strict_res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &strict_policy,
+        )
+        .unwrap();
+        assert_eq!(strict_res.unreplaced_unity.len(), 1);
+        assert_eq!(strict_res.unreplaced_unity[0].name, "com.unity.other");
+        assert_eq!(strict_res.unreplaced_unity[0].requested_major_minor, "1.2");
+        assert!(
+            strict_res
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.modules.core")
+        );
+        let msg = format_unreplaced_unity_error(&strict_res.unreplaced_unity);
+        assert!(msg.contains("com.unity.other"));
+        assert!(msg.contains("1.2"));
+
+        // 4. Explicit override `com.unity.other=unbound` fails loudly even when global is `unity`.
+        let mut override_map = BTreeMap::new();
+        override_map.insert("com.unity.other".into(), PackageProvider::Unbound);
+        let override_policy = PackagePolicy {
+            provider: PackageProvider::Unity,
+            overrides: override_map,
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let override_res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &override_policy,
+        )
+        .unwrap();
+        assert_eq!(override_res.unreplaced_unity.len(), 1);
+        assert_eq!(override_res.unreplaced_unity[0].name, "com.unity.other");
+        assert!(override_res.unreplaced_unity[0].explicit_override);
+
+        // 5. Project manifest.json and packages-lock.json are byte-for-byte untouched.
+        assert_eq!(
+            std::fs::read_to_string(project.join("Packages/manifest.json")).unwrap(),
+            manifest_text
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("Packages/packages-lock.json")).unwrap(),
+            lock_text_orig
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unbound_version_selection_respects_major_boundary_and_prefers_exact_minor() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-ver-select-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("store");
+
+        // Only v2.9 exists initially: 1.24.0 must NOT match across major boundary.
+        write_unbound_pkg(
+            &store,
+            "com.unbound.addr@2.9",
+            "com.unbound.addr",
+            "2.9.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.addressables",
+                    "compatVersion": "2.9.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        let idx = UnboundPackageIndex::scan(std::slice::from_ref(&store));
+        assert!(
+            idx.select_replacement("com.unity.addressables", "1.24.0")
+                .is_err()
+        );
+        assert_eq!(
+            idx.select_replacement("com.unity.addressables", "2.7.6")
+                .unwrap()
+                .compat_version,
+            "2.9.0"
+        );
+
+        // Add @1.24 and @2.7: 1.24.5 picks @1.24; 2.7.6 prefers exact minor @2.7; 2.8.0 picks
+        // highest matching in major 2 (@2.9).
+        write_unbound_pkg(
+            &store,
+            "com.unbound.addr@1.24",
+            "com.unbound.addr",
+            "1.24.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.addressables",
+                    "compatVersion": "1.24.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &store,
+            "com.unbound.addr@2.7",
+            "com.unbound.addr",
+            "2.7.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.addressables",
+                    "compatVersion": "2.7.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        let idx2 = UnboundPackageIndex::scan(std::slice::from_ref(&store));
+        assert_eq!(
+            idx2.select_replacement("com.unity.addressables", "1.24.5")
+                .unwrap()
+                .compat_version,
+            "1.24.0"
+        );
+        assert_eq!(
+            idx2.select_replacement("com.unity.addressables", "2.7.6")
+                .unwrap()
+                .compat_version,
+            "2.7.0"
+        );
+        assert_eq!(
+            idx2.select_replacement("com.unity.addressables", "2.8.0")
+                .unwrap()
+                .compat_version,
+            "2.9.0"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn policy_precedence_layers_and_toml_config() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-policy-prec-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write(
+            &root.join(PROJECT_PROVIDER_CONFIG),
+            r#"
+provider = "hybrid"
+
+[overrides]
+"com.unity.a" = "unbound"
+"com.unity.b" = "unbound"
+"com.unity.c" = "unity"
+"#,
+        );
+        let proj_cfg = PackagePolicy::load_project_config(&root).unwrap();
+        assert_eq!(proj_cfg.provider, Some(PackageProvider::Hybrid));
+
+        // Precedence: CLI override > Env override > TOML override > CLI provider > Env provider > TOML provider > default.
+        let policy = PackagePolicy::from_layers(
+            Some(PackageProvider::Unbound),
+            &[("com.unity.a".into(), PackageProvider::Unity)],
+            &[PathBuf::from("/cli/pkgs")],
+            Some("unity"),
+            Some("com.unity.a=hybrid,com.unity.b=unity"),
+            &[PathBuf::from("/env/pkgs")],
+            &proj_cfg,
+            &[PathBuf::from("/default/pkgs")],
+        )
+        .unwrap();
+
+        assert_eq!(policy.provider, PackageProvider::Unbound); // CLI provider beats Env & TOML
+        assert_eq!(
+            policy.effective_provider("com.unity.a"),
+            PackageProvider::Unity
+        ); // CLI override beats Env & TOML
+        assert_eq!(
+            policy.effective_provider("com.unity.b"),
+            PackageProvider::Unity
+        ); // Env override beats TOML
+        assert_eq!(
+            policy.effective_provider("com.unity.c"),
+            PackageProvider::Unity
+        ); // TOML override beats CLI provider
+        assert_eq!(
+            policy.effective_provider("com.unity.d"),
+            PackageProvider::Unbound
+        ); // falls back to global CLI provider
+        assert_eq!(
+            policy.unbound_package_dirs,
+            vec![
+                PathBuf::from("/cli/pkgs"),
+                PathBuf::from("/env/pkgs"),
+                PathBuf::from("/default/pkgs"),
+            ]
+        );
+
+        // Without CLI/Env provider, TOML provider applies.
+        let from_toml =
+            PackagePolicy::from_layers(None, &[], &[], None, None, &[], &proj_cfg, &[]).unwrap();
+        assert_eq!(from_toml.provider, PackageProvider::Hybrid);
+
+        // Without anything, default is Unity.
+        let default_pol = PackagePolicy::from_layers(
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            &[],
+            &ProjectProviderConfig::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(default_pol.provider, PackageProvider::Unity);
 
         let _ = std::fs::remove_dir_all(&root);
     }

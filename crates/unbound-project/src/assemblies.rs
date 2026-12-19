@@ -178,6 +178,9 @@ pub struct GraphInput<'a> {
     pub plugins: &'a [Plugin],
     /// GUID of every asmdef, for `GUID:` references.
     pub asmdef_guid: &'a dyn Fn(&Path) -> Option<String>,
+    /// Alias GUIDs mapped from `unbound-compat.json` `asmdefGuidMap`:
+    /// `(lowercase_unity_guid, lowercase_target_virtual_path)`.
+    pub asmdef_guid_aliases: &'a [(String, String)],
     /// File names of the class library references; a plugin of the same name is not referenced.
     pub bcl_names: &'a HashSet<String>,
     /// The target's API compatibility level is .NET Standard 2.1 (runtime assemblies only; the
@@ -211,6 +214,7 @@ impl Graph {
 struct Definition {
     json: AsmdefJson,
     file: PathBuf,
+    virtual_path: String,
     guid: Option<String>,
     sources: Vec<Source>,
     /// From a package not listed in `testables`.
@@ -255,11 +259,15 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
                     ));
                     return Ok(());
                 }
+                let relative = file.strip_prefix(&root.dir).unwrap_or(file);
+                let asmdef_virtual_path =
+                    format!("{}/{}", root.virtual_path, crate::unity_path(relative));
                 owners.insert(dir, Owner::Asmdef(definitions.len()));
                 definitions.push(Definition {
                     guid: (input.asmdef_guid)(file),
                     json,
                     file: file.to_path_buf(),
+                    virtual_path: asmdef_virtual_path,
                     sources: Vec::new(),
                     untestable_package: root.is_package && !root.testable,
                 });
@@ -329,11 +337,33 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
         .enumerate()
         .map(|(i, d)| (d.json.name.clone(), i))
         .collect();
-    let by_guid: HashMap<String, usize> = definitions
+    let mut by_guid: HashMap<String, usize> = definitions
         .iter()
         .enumerate()
-        .filter_map(|(i, d)| Some((d.guid.clone()?, i)))
+        .filter_map(|(i, d)| Some((d.guid.as_ref()?.to_ascii_lowercase(), i)))
         .collect();
+    if !input.asmdef_guid_aliases.is_empty() {
+        let by_virtual_path: HashMap<String, usize> = definitions
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.virtual_path.to_ascii_lowercase(), i))
+            .collect();
+        for (alias_guid, target_vpath) in input.asmdef_guid_aliases {
+            let Some(&idx) = by_virtual_path.get(target_vpath) else {
+                continue;
+            };
+            if let Some(&existing) = by_guid.get(alias_guid) {
+                if existing != idx {
+                    graph.warnings.push(format!(
+                        "asmdef GUID alias {alias_guid} for '{}' collides with '{}'",
+                        definitions[idx].virtual_path, definitions[existing].virtual_path
+                    ));
+                }
+                continue;
+            }
+            by_guid.insert(alias_guid.clone(), idx);
+        }
+    }
     let resolve_reference = |reference: &str| -> Option<usize> {
         match reference.strip_prefix("GUID:") {
             Some(guid) => by_guid.get(&guid.to_ascii_lowercase()).copied(),
@@ -985,6 +1015,7 @@ mod plugin_tie_tests {
             package_versions: &package_versions,
             plugins,
             asmdef_guid: &|_| None,
+            asmdef_guid_aliases: &[],
             bcl_names: &bcl_names,
             net_standard: true,
             has_engine_module: &|_| false,

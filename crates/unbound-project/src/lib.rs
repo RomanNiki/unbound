@@ -35,7 +35,9 @@ pub use assemblies::{Graph, ScriptAssembly};
 pub use assetdb::AssetDb;
 pub use compile::CodeOptimization;
 pub use install::UnityInstall;
-pub use packages::{Package, PackageSource};
+pub use packages::{
+    Package, PackagePolicy, PackageProvider, PackageSource, UnboundCompat, UnreplacedUnityPackage,
+};
 pub use settings::{PlayModeAtlases, Settings};
 
 /// The global cache: `UNBOUND_CACHE`, else `UNBOUND_CACHE_DIR`, else `$XDG_CACHE_HOME/unbound`,
@@ -77,6 +79,14 @@ pub struct OpenOptions {
     /// Read-only asset database (`-readonly`): do not create or modify `ProjectSettings/`,
     /// `Packages/` or asset `.meta` files.
     pub read_only: bool,
+    /// Explicit package provider policy; when `None`, resolved from environment variables
+    /// (`UNBOUND_PACKAGE_PROVIDER`, `UNBOUND_PACKAGE_OVERRIDES`, `UNBOUND_UNBOUND_PACKAGES`)
+    /// and `<unbound_dir>/package-provider.toml`.
+    pub package_policy: Option<packages::PackagePolicy>,
+    /// When `true`, do not fail `Project::open_with_options` on unreplaced `com.unity.*` packages
+    /// in strict `unbound` mode or explicit `=unbound` overrides (used by `unbound doctor`,
+    /// `unbound info`, and player build gate diagnostics).
+    pub allow_unreplaced_unity: bool,
 }
 
 impl OpenOptions {
@@ -129,6 +139,11 @@ pub struct Project {
     pub missing_packages: Vec<(String, String, String)>,
     /// Registry packages resolved at another version than asked for (`Resolution::inexact`).
     pub inexact_packages: Vec<(String, String)>,
+    /// Active package provider policy used to resolve `packages`.
+    pub package_policy: packages::PackagePolicy,
+    /// Non-module `com.unity.*` packages that required `unbound` provider and lacked a compatible
+    /// `com.unbound.*` replacement (only non-empty when opened with `allow_unreplaced_unity`).
+    pub unreplaced_unity_packages: Vec<packages::UnreplacedUnityPackage>,
     pub package_feature_lock: packages::FeatureLock,
 }
 
@@ -748,11 +763,22 @@ impl Project {
             settings::write_missing_input_manager(&root, &profile);
         }
         let settings = Settings::read(&root)?;
-        let resolution = packages::resolve(
+        let package_policy = match &options.package_policy {
+            Some(policy) => policy.clone(),
+            None => packages::PackagePolicy::resolve_for_project(&data)?,
+        };
+        let resolution = packages::resolve_with_policy(
             &packages_root,
             &install,
             unbound_compat::PackageResolutionRules::for_version(version),
+            &package_policy,
         )?;
+        if !options.allow_unreplaced_unity && !resolution.unreplaced_unity.is_empty() {
+            anyhow::bail!(
+                "{}",
+                packages::format_unreplaced_unity_error(&resolution.unreplaced_unity)
+            );
+        }
         Ok(Self {
             assets: root.join("Assets"),
             root,
@@ -766,6 +792,8 @@ impl Project {
             packages: resolution.packages,
             missing_packages: resolution.missing,
             inexact_packages: resolution.inexact,
+            package_policy,
+            unreplaced_unity_packages: resolution.unreplaced_unity,
             package_feature_lock: resolution.feature_lock,
         })
     }
@@ -861,8 +889,26 @@ impl Project {
         builtin_shaders::release_revision(&self.install, self.version, text.as_deref())
     }
 
+    /// Package `(name, root)` mappings for shader `#include "Packages/<name>/..."` resolution.
+    /// Includes each resolved package's own name plus, for replaced packages with
+    /// `virtualPathAlias == true`, the original `com.unity.*` package name pointing to the same root.
+    pub fn shader_include_packages(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::with_capacity(self.packages.len());
+        for p in &self.packages {
+            out.push((p.name.clone(), p.root.clone()));
+            if p.virtual_path_alias()
+                && let Some(orig) = &p.replaces
+            {
+                out.push((orig.clone(), p.root.clone()));
+            }
+        }
+        out
+    }
+
     pub fn asset_db(&self) -> AssetDb {
-        AssetDb::scan_with_cache(&self.asset_roots(), Some(&self.unbound_dir()))
+        let mut db = AssetDb::scan_with_cache(&self.asset_roots(), Some(&self.unbound_dir()));
+        db.apply_package_aliases(&self.packages);
+        db
     }
 
     /// The .NET Framework 4.8 class library the Editor compiles against: every Editor-only
@@ -1057,6 +1103,7 @@ impl Project {
 
         let mut db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
         db.set_has_symlinks(has_symlinks);
+        db.apply_package_aliases(&self.packages);
         ProjectScan {
             db,
             plugins,
@@ -1341,11 +1388,23 @@ impl Project {
                 testable: package.testable,
             });
         }
-        let package_versions: BTreeMap<String, String> = self
-            .packages
-            .iter()
-            .map(|p| (p.name.clone(), p.version.clone()))
-            .collect();
+        let mut package_versions: BTreeMap<String, String> = BTreeMap::new();
+        let mut asmdef_guid_aliases: Vec<(String, String)> = Vec::new();
+        for p in &self.packages {
+            package_versions.insert(p.name.clone(), p.version.clone());
+            if let Some(orig) = &p.replaces {
+                package_versions.insert(orig.clone(), p.compat_version_or_version().to_string());
+            }
+            if let Some(compat) = &p.compat {
+                for (guid, rel_path) in &compat.asmdef_guid_map {
+                    let rel_norm = rel_path.replace('\\', "/");
+                    let rel_norm = rel_norm.trim_start_matches('/');
+                    let target_vpath =
+                        format!("packages/{}/{rel_norm}", p.name).to_ascii_lowercase();
+                    asmdef_guid_aliases.push((guid.to_ascii_lowercase(), target_vpath));
+                }
+            }
+        }
         let guid_of = |file: &Path| {
             if let Some(db) = db
                 && let Some(virtual_path) = roots.iter().find_map(|root| {
@@ -1389,6 +1448,7 @@ impl Project {
             package_versions: &package_versions,
             plugins,
             asmdef_guid: &guid_of,
+            asmdef_guid_aliases: &asmdef_guid_aliases,
         })?;
         (graph.excluded_modules, graph.disabled_modules) =
             self.excluded_modules(mode, target_group)?;
@@ -1982,6 +2042,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let file = root.join("ProjectSettings/ProjectVersion.txt");
@@ -2033,6 +2095,8 @@ mod tests {
                 packages: Vec::new(),
                 missing_packages: Vec::new(),
                 inexact_packages: Vec::new(),
+                package_policy: packages::PackagePolicy::default(),
+                unreplaced_unity_packages: Vec::new(),
                 package_feature_lock: packages::FeatureLock::default(),
             };
             let graph = project
@@ -2090,6 +2154,10 @@ mod tests {
                 source,
                 root: dir,
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             }
         };
         let data = scratch.join("install/Editor/Data");
@@ -2110,6 +2178,8 @@ mod tests {
             ],
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let paths: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2168,6 +2238,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let managed: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2225,6 +2297,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2303,6 +2377,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2392,6 +2468,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: packages::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let graph = project
@@ -2510,6 +2588,7 @@ mod tests {
         let opts = OpenOptions {
             library_redirect: Some(PathBuf::from("../..")),
             read_only: true,
+            ..Default::default()
         };
         let opened = Project::open_with_options(&clone, &opts).unwrap();
         assert_eq!(opened.root, clone.canonicalize().unwrap());
@@ -2528,6 +2607,7 @@ mod tests {
         let bad = OpenOptions {
             library_redirect: Some(PathBuf::from("no/such/dir")),
             read_only: true,
+            ..Default::default()
         };
         assert!(Project::open_with_options(&clone, &bad).is_err());
 
@@ -2670,6 +2750,8 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_policy: Default::default(),
+            unreplaced_unity_packages: Vec::new(),
             package_feature_lock: Default::default(),
         };
 
@@ -2773,5 +2855,275 @@ mod tests {
         assert_eq!(graph_sig(&g_db), graph_sig(&g_walk));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unbound_replacement_wires_version_defines_asmdef_guids_assetdb_aliases_and_compile_fingerprint()
+     {
+        let root = scratch_project("unbound-compat-e2e");
+        let assets = root.join("Assets");
+        let unity_pkg_root = root.join("Library/PackageCache/com.unity.sample@2.7.6");
+        let unbound_pkg_root = root.join("unbound-store/com.unbound.sample@2.9");
+
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+
+        // Unity version of com.unity.sample (used as control before switching).
+        write(
+            &unity_pkg_root.join("package.json"),
+            r#"{"name":"com.unity.sample","version":"2.7.6"}"#,
+        );
+        write(
+            &unity_pkg_root.join("Runtime/Unity.Sample.asmdef"),
+            r#"{"name":"Unity.Sample"}"#,
+        );
+        write(
+            &unity_pkg_root.join("Runtime/Unity.Sample.asmdef.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nAssemblyDefinitionImporter:\n",
+        );
+        write(
+            &unity_pkg_root.join("Runtime/SampleComponent.cs"),
+            "namespace SamplePkg { public class SampleComponent {} }\n",
+        );
+        write(
+            &unity_pkg_root.join("Runtime/SampleComponent.cs.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nMonoImporter:\n",
+        );
+
+        // Clean-room com.unbound.sample with distinct real GUIDs + unbound-compat.json mappings.
+        write(
+            &unbound_pkg_root.join("package.json"),
+            r#"{"name":"com.unbound.sample","version":"2.9.0"}"#,
+        );
+        write(
+            &unbound_pkg_root.join("unbound-compat.json"),
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.sample",
+                "compatVersion": "2.9.0",
+                "supportedVersions": ">=2.0.0 <3.0.0",
+                "virtualPathAlias": true,
+                "asmdefGuidMap": {
+                    "11111111111111111111111111111111": "Runtime/Unbound.Sample.asmdef"
+                },
+                "guidMap": {
+                    "22222222222222222222222222222222": "Runtime/SampleComponent.cs",
+                    "99999999999999999999999999999999": "Runtime/SampleComponent.cs"
+                }
+            }"#,
+        );
+        write(
+            &unbound_pkg_root.join("Runtime/Unbound.Sample.asmdef"),
+            r#"{"name":"Unity.Sample"}"#,
+        );
+        write(
+            &unbound_pkg_root.join("Runtime/Unbound.Sample.asmdef.meta"),
+            "fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nAssemblyDefinitionImporter:\n",
+        );
+        write(
+            &unbound_pkg_root.join("Runtime/SampleComponent.cs"),
+            "namespace SamplePkg {\n  public class SampleComponent {}\n}\n",
+        );
+        write(
+            &unbound_pkg_root.join("Runtime/SampleComponent.cs.meta"),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nMonoImporter:\n",
+        );
+
+        // Game asmdef referencing Unity's asmdef GUID + versionDefines on `com.unity.sample`.
+        write(
+            &assets.join("Game/Game.asmdef"),
+            r#"{
+                "name": "Game",
+                "references": ["GUID:11111111111111111111111111111111"],
+                "versionDefines": [
+                    { "name": "com.unity.sample", "expression": "2.0.0", "define": "HAS_SAMPLE_2" },
+                    { "name": "com.unity.sample", "expression": "3.0.0", "define": "HAS_SAMPLE_3" }
+                ]
+            }"#,
+        );
+        write(
+            &assets.join("Game/Game.asmdef.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nAssemblyDefinitionImporter:\n",
+        );
+        write(&assets.join("Game/Player.cs"), "public class Player {}\n");
+        write(
+            &assets.join("Game/Player.cs.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nMonoImporter:\n",
+        );
+        // Real asset in Assets/ whose GUID intentionally collides with `9999...` in guidMap.
+        write(&assets.join("Game/Collision.txt"), "real asset\n");
+        write(
+            &assets.join("Game/Collision.txt.meta"),
+            "fileFormatVersion: 2\nguid: 99999999999999999999999999999999\nDefaultImporter:\n",
+        );
+
+        let version = UnityVersion::new(6000, 0, 71);
+        let install = UnityInstall {
+            version,
+            data: root.join("UnityEditor/Data"),
+        };
+        std::fs::create_dir_all(install.data.join("Managed/UnityEngine")).unwrap();
+
+        let compat: UnboundCompat = serde_json::from_slice(
+            &std::fs::read(unbound_pkg_root.join("unbound-compat.json")).unwrap(),
+        )
+        .unwrap();
+
+        let make_proj = |pkg: Package, provider: PackageProvider| Project {
+            root: root.clone(),
+            assets: assets.clone(),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: OpenOptions::default(),
+            version,
+            profile: Profile::for_version(version).unwrap(),
+            install: install.clone(),
+            settings: Settings::default(),
+            packages: vec![pkg],
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: PackagePolicy {
+                provider,
+                ..Default::default()
+            },
+            unreplaced_unity_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
+        };
+
+        let unity_proj = make_proj(
+            Package {
+                name: "com.unity.sample".into(),
+                version: "2.7.6".into(),
+                source: PackageSource::Registry,
+                root: unity_pkg_root.clone(),
+                testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            },
+            PackageProvider::Unity,
+        );
+        let unbound_proj = make_proj(
+            Package {
+                name: "com.unbound.sample".into(),
+                version: "2.9.0".into(),
+                source: PackageSource::Unbound,
+                root: unbound_pkg_root.clone(),
+                testable: false,
+                replaces: Some("com.unity.sample".into()),
+                replaced_requested_version: Some("2.7.6".into()),
+                compat_version: Some("2.9.0".into()),
+                compat: Some(compat),
+            },
+            PackageProvider::Unbound,
+        );
+
+        // 1. PackageSource::Unbound is immutable (never in project_roots).
+        assert_eq!(unbound_proj.project_roots(), vec![assets.as_path()]);
+
+        // 2. Script graph resolves `versionDefines` under `com.unity.sample` AND `GUID:` asmdef ref.
+        let graph = unbound_proj
+            .script_graph(CompileMode::Player, "Standalone")
+            .unwrap();
+        let game = graph.get("Game").expect("Game assembly");
+        assert!(game.defines.iter().any(|d| d == "HAS_SAMPLE_2"));
+        assert!(!game.defines.iter().any(|d| d == "HAS_SAMPLE_3"));
+        assert!(
+            game.references.iter().any(|r| r == "Unity.Sample"),
+            "GUID: asmdef ref should resolve via asmdefGuidMap: {:?}",
+            game.references
+        );
+
+        // 3. Switching unity -> unbound -> unity changes CompileRequest.package_fingerprint.
+        let unity_graph = unity_proj
+            .script_graph(CompileMode::Player, "Standalone")
+            .unwrap();
+        let req_unity = unity_proj.compile_request(
+            &unity_graph,
+            CompileMode::Player,
+            false,
+            CodeOptimization::Release,
+        );
+        let req_unbound = unbound_proj.compile_request(
+            &graph,
+            CompileMode::Player,
+            false,
+            CodeOptimization::Release,
+        );
+        assert!(!req_unity.package_fingerprint.is_empty());
+        assert_ne!(
+            req_unity.package_fingerprint, req_unbound.package_fingerprint,
+            "toggling providers must produce distinct compile cache fingerprints"
+        );
+        assert_eq!(
+            unity_proj.package_fingerprint(),
+            req_unity.package_fingerprint,
+            "fingerprint must be deterministic when toggling back"
+        );
+
+        // 4. AssetDb GUID alias resolves Unity script GUID + script_class resolves namespace/type,
+        //    virtual path alias resolves `Packages/com.unity.sample/...`, and collision with a real
+        //    Assets/ asset is reported in `db.problems` without overwriting the real asset.
+        let mut db = unbound_proj.asset_db();
+        let unity_script_guid =
+            unbound_yaml::Guid::parse("22222222222222222222222222222222").unwrap();
+        let script_asset = db
+            .by_guid(unity_script_guid)
+            .expect("Unity m_Script GUID must resolve via guidMap");
+        assert_eq!(
+            script_asset.path,
+            "Packages/com.unbound.sample/Runtime/SampleComponent.cs"
+        );
+        let src_text = script_class::read_source_text(&script_asset.file).unwrap();
+        let stem = script_asset.file.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(
+            script_class::script_class(&src_text, stem),
+            Some(("SamplePkg".into(), "SampleComponent".into()))
+        );
+
+        // Virtual path alias (including mixed case / Windows separators).
+        let by_vpath = db
+            .by_path(r"Packages\com.unity.sample\Runtime\SampleComponent.cs")
+            .expect("virtualPathAlias must resolve com.unity.sample path");
+        assert_eq!(by_vpath.file, script_asset.file);
+
+        // Real Assets/ GUID wins over colliding guidMap entry and records a problem.
+        let colliding_guid = unbound_yaml::Guid::parse("99999999999999999999999999999999").unwrap();
+        assert_eq!(
+            db.by_guid(colliding_guid).unwrap().path,
+            "Assets/Game/Collision.txt"
+        );
+        assert!(
+            db.problems
+                .iter()
+                .any(|p| p.contains("collides with existing asset")),
+            "expected collision problem, got {:?}",
+            db.problems
+        );
+
+        // Removing an unrelated asset (which swap_removes the last entry) preserves guid_aliases.
+        db.remove_path("Assets/Game/Player.cs");
+        assert_eq!(
+            db.by_guid(unity_script_guid).unwrap().path,
+            "Packages/com.unbound.sample/Runtime/SampleComponent.cs"
+        );
+
+        // 5. Shader include packages include both com.unbound.sample and aliased com.unity.sample.
+        let shader_pkgs = unbound_proj.shader_include_packages();
+        assert!(
+            shader_pkgs
+                .iter()
+                .any(|(n, r)| n == "com.unbound.sample" && r == &unbound_pkg_root)
+        );
+        assert!(
+            shader_pkgs
+                .iter()
+                .any(|(n, r)| n == "com.unity.sample" && r == &unbound_pkg_root)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

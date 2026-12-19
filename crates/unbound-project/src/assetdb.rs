@@ -80,6 +80,12 @@ pub struct AssetDb {
     has_symlinks: bool,
     by_guid: HashMap<Guid, usize>,
     by_path: HashMap<String, usize>,
+    /// Read-only GUID aliases populated from `com.unbound.*` `unbound-compat.json` descriptors
+    /// (`guidMap` / `asmdefGuidMap` and replaced package root GUIDs).
+    guid_aliases: HashMap<Guid, usize>,
+    /// Read-only virtual package path prefix aliases (`packages/<orig>` -> `packages/<unbound>`,
+    /// ASCII lowercase) when `virtualPathAlias == true`.
+    path_prefix_aliases: Vec<(String, String)>,
     /// Assets whose `.meta` has no readable GUID, or a GUID another asset has.
     pub problems: Vec<String>,
 }
@@ -905,14 +911,107 @@ impl AssetDb {
     }
 
     pub fn by_guid(&self, guid: Guid) -> Option<&Asset> {
-        self.by_guid.get(&guid).map(|&i| &self.assets[i])
+        self.by_guid
+            .get(&guid)
+            .or_else(|| self.guid_aliases.get(&guid))
+            .map(|&i| &self.assets[i])
     }
 
     /// Unity paths compare case-insensitively and normalize Windows backslashes to `/`.
     pub fn by_path(&self, path: &str) -> Option<&Asset> {
-        self.by_path
-            .get(&normalize_path_key(path))
-            .map(|&i| &self.assets[i])
+        let key = normalize_path_key(path);
+        if let Some(&i) = self.by_path.get(&key) {
+            return Some(&self.assets[i]);
+        }
+        for (from_prefix, to_prefix) in &self.path_prefix_aliases {
+            if key == *from_prefix {
+                if let Some(&i) = self.by_path.get(to_prefix) {
+                    return Some(&self.assets[i]);
+                }
+            } else if let Some(rest) = key.strip_prefix(from_prefix.as_str())
+                && rest.starts_with('/')
+            {
+                let aliased = format!("{to_prefix}{rest}");
+                if let Some(&i) = self.by_path.get(&aliased) {
+                    return Some(&self.assets[i]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Populates read-only GUID and virtual-path aliases from replaced `com.unbound.*` packages'
+    /// `unbound-compat.json` descriptors. Collisions with real project assets or conflicting
+    /// aliases are recorded in [`Self::problems`] without overwriting existing mappings.
+    pub fn apply_package_aliases(&mut self, packages: &[crate::packages::Package]) {
+        self.guid_aliases.clear();
+        self.path_prefix_aliases.clear();
+        for package in packages {
+            let Some(compat) = &package.compat else {
+                continue;
+            };
+            if package.virtual_path_alias()
+                && let Some(orig) = &package.replaces
+            {
+                let from_prefix = format!("packages/{}", orig.to_ascii_lowercase());
+                let to_prefix = format!("packages/{}", package.name.to_ascii_lowercase());
+                if !self
+                    .path_prefix_aliases
+                    .iter()
+                    .any(|(f, _)| f == &from_prefix)
+                {
+                    self.path_prefix_aliases
+                        .push((from_prefix, to_prefix.clone()));
+                }
+                if let Some(&root_idx) = self.by_path.get(&to_prefix) {
+                    let orig_root_guid = package_root_guid(orig);
+                    if !self.by_guid.contains_key(&orig_root_guid)
+                        && !self.guid_aliases.contains_key(&orig_root_guid)
+                    {
+                        self.guid_aliases.insert(orig_root_guid, root_idx);
+                    }
+                }
+            }
+            for (guid_str, rel_path) in compat.guid_map.iter().chain(compat.asmdef_guid_map.iter())
+            {
+                let Some(alias_guid) = Guid::parse(guid_str) else {
+                    self.problems.push(format!(
+                        "package {}: invalid alias guid '{guid_str}' for '{rel_path}'",
+                        package.name
+                    ));
+                    continue;
+                };
+                let rel_norm = rel_path.replace('\\', "/");
+                let rel_norm = rel_norm.trim_start_matches('/');
+                let target_vpath = format!("Packages/{}/{rel_norm}", package.name);
+                let Some(&target_idx) = self.by_path.get(&normalize_path_key(&target_vpath)) else {
+                    self.problems.push(format!(
+                        "package {}: guidMap target '{target_vpath}' does not exist",
+                        package.name
+                    ));
+                    continue;
+                };
+                if let Some(&existing_idx) = self.by_guid.get(&alias_guid) {
+                    if existing_idx != target_idx {
+                        self.problems.push(format!(
+                            "package {}: guid alias {alias_guid} for '{}' collides with existing asset '{}'",
+                            package.name, self.assets[target_idx].path, self.assets[existing_idx].path
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(&existing_idx) = self.guid_aliases.get(&alias_guid) {
+                    if existing_idx != target_idx {
+                        self.problems.push(format!(
+                            "package {}: guid alias {alias_guid} for '{}' collides with alias for '{}'",
+                            package.name, self.assets[target_idx].path, self.assets[existing_idx].path
+                        ));
+                    }
+                    continue;
+                }
+                self.guid_aliases.insert(alias_guid, target_idx);
+            }
+        }
     }
 
     /// Whether any tracked asset lives strictly beneath any normalized/unnormalized folder path
@@ -980,14 +1079,21 @@ impl AssetDb {
         let Some(index) = self.by_path.remove(&normalize_path_key(path)) else {
             return;
         };
+        let last_index = self.assets.len() - 1;
         let removed = self.assets.swap_remove(index);
         if index < self.meta_stamps.len() {
             self.meta_stamps.swap_remove(index);
         }
         self.by_guid.remove(&removed.guid);
+        self.guid_aliases.retain(|_, v| *v != index);
         if let Some(moved) = self.assets.get(index) {
             self.by_guid.insert(moved.guid, index);
             self.by_path.insert(normalize_path_key(&moved.path), index);
+            for slot in self.guid_aliases.values_mut() {
+                if *slot == last_index {
+                    *slot = index;
+                }
+            }
         }
     }
 }

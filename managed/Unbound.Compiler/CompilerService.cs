@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-14";
+    const string FormatVersion = "unbound-compiler-15";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -1474,6 +1474,8 @@ public sealed partial class CompilerService
             }
         }
         builder.Append(request.ProjectPath).Append('\n');
+        if (!string.IsNullOrEmpty(request.PackageFingerprint))
+            builder.Append("packages ").Append(request.PackageFingerprint).Append('\n');
         foreach (var entry in request.PathMap)
             builder.Append("pathmap ").Append(entry.From).Append('=').Append(entry.To).Append('\n');
         var baseKey = Hash(Encoding.UTF8.GetBytes(builder.ToString())).Substring(0, 32);

@@ -39,6 +39,9 @@ public sealed class CompileRequest
     /// and <c>[CallerFilePath]</c> values so stack traces agree with the runtime <c>ProjectView</c>
     /// directory (<c>Application.dataPath</c>).</summary>
     public List<PathMapEntry> PathMap { get; set; } = new();
+    /// <summary>Deterministic fingerprint of resolved packages (name, version, source, replaces, root)
+    /// so toggling package providers never reuses stale compiled assemblies.</summary>
+    public string PackageFingerprint { get; set; } = "";
 }
 
 public sealed class PathMapEntry

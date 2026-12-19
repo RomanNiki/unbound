@@ -38,6 +38,11 @@ pub struct CompileRequest {
     /// (`Application.dataPath`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_map: Vec<PathMapEntry>,
+    /// Deterministic fingerprint of resolved packages `(name, version, source, replaces, root)`
+    /// so switching package providers (`unity` <-> `unbound`) invalidates compiled assembly cache
+    /// entries cleanly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package_fingerprint: String,
 }
 
 /// A source path prefix mapping applied when emitting debug info and `[CallerFilePath]`.
@@ -259,6 +264,39 @@ impl Project {
         self.unbound_dir().join("ScriptAssemblies")
     }
 
+    /// Deterministic BLAKE3 fingerprint of resolved packages `(name, version, source, replaces, root)`.
+    /// Included in every [`CompileRequest`] so switching package providers never reuses stale DLLs.
+    pub fn package_fingerprint(&self) -> String {
+        let mut entries: Vec<(&str, &str, &str, &str, String)> = self
+            .packages
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.version.as_str(),
+                    p.source.as_str(),
+                    p.replaces.as_deref().unwrap_or(""),
+                    p.root.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        entries.sort();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(entries.len() as u64).to_le_bytes());
+        let feed = |h: &mut blake3::Hasher, s: &str| {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        for (name, version, source, replaces, root) in &entries {
+            feed(&mut hasher, name);
+            feed(&mut hasher, version);
+            feed(&mut hasher, source);
+            feed(&mut hasher, replaces);
+            feed(&mut hasher, root);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
     pub fn compile_request(
         &self,
         graph: &Graph,
@@ -301,6 +339,7 @@ impl Project {
                         | PackageSource::Git
                         | PackageSource::BuiltIn
                         | PackageSource::LocalTarball
+                        | PackageSource::Unbound
                 )
             })
             .map(|p| p.root.as_path())
@@ -390,6 +429,7 @@ impl Project {
                 .collect(),
             project_path: self.root.clone(),
             path_map: Vec::new(),
+            package_fingerprint: self.package_fingerprint(),
         }
     }
 }

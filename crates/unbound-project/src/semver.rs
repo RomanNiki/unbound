@@ -32,6 +32,26 @@ impl Version {
         }
         Some(Self { numbers, pre })
     }
+
+    pub fn major(&self) -> u64 {
+        self.numbers.first().copied().unwrap_or(0)
+    }
+
+    pub fn minor(&self) -> u64 {
+        self.numbers.get(1).copied().unwrap_or(0)
+    }
+
+    pub fn patch(&self) -> u64 {
+        self.numbers.get(2).copied().unwrap_or(0)
+    }
+
+    pub fn major_minor_string(&self) -> String {
+        format!("{}.{}", self.major(), self.minor())
+    }
+
+    fn core_tuple(&self) -> (u64, u64, u64) {
+        (self.major(), self.minor(), self.patch())
+    }
 }
 
 impl PartialOrd for Version {
@@ -103,9 +123,178 @@ pub fn matches(expression: &str, version: &str) -> bool {
     true
 }
 
+/// Whether `version` satisfies a semver range expression such as `>=2.0.0 <3.0.0`,
+/// `>=1.0.0 <2.0.0 || >=2.0.0 <3.0.0`, `^2.1.0`, `~2.1.0`, `2.x`, or a Unity bracket interval
+/// `[2.0.0,3.0.0)`. Returns `false` for empty or malformed ranges.
+pub fn matches_range(range: &str, version: &str) -> bool {
+    let Some(parsed) = Version::parse(version) else {
+        return false;
+    };
+    let range = range.trim();
+    if range.is_empty() {
+        return false;
+    }
+    range
+        .split("||")
+        .any(|branch| matches_range_branch(branch.trim(), &parsed, version))
+}
+
+fn matches_range_branch(branch: &str, version: &Version, raw_version: &str) -> bool {
+    if branch.is_empty() {
+        return false;
+    }
+    let bytes = branch.as_bytes();
+    if (bytes[0] == b'[' || bytes[0] == b'(')
+        && (bytes[bytes.len() - 1] == b']' || bytes[bytes.len() - 1] == b')')
+    {
+        return matches(branch, raw_version);
+    }
+    // Tokenize comparators: operators (`>=`, `<=`, `>`, `<`, `=`, `^`, `~`) may be attached to
+    // their version or separated by whitespace; commas also separate comparators.
+    let mut tokens: Vec<&str> = Vec::new();
+    for part in branch.split(|c: char| c.is_whitespace() || c == ',') {
+        let part = part.trim();
+        if !part.is_empty() {
+            tokens.push(part);
+        }
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let (op, ver_str) = if let Some(rest) = tok.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = tok.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = tok.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = tok.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = tok.strip_prefix('=') {
+            ("=", rest)
+        } else if let Some(rest) = tok.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = tok.strip_prefix('~') {
+            ("~", rest)
+        } else {
+            ("", tok)
+        };
+        let ver_str = if ver_str.is_empty() {
+            i += 1;
+            let Some(&next) = tokens.get(i) else {
+                return false;
+            };
+            next
+        } else {
+            ver_str
+        };
+        if !matches_comparator(op, ver_str, version) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn matches_comparator(op: &str, ver_str: &str, version: &Version) -> bool {
+    if op.is_empty() && matches!(ver_str, "*" | "x" | "X") {
+        return true;
+    }
+    // Wildcards like `2.x`, `2.*`, `2.1.x` (only with bare/equality operator).
+    if (op.is_empty() || op == "=") && ver_str.split('.').any(|p| matches!(p, "*" | "x" | "X")) {
+        let parts: Vec<&str> = ver_str.split('.').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return false;
+        }
+        let Ok(major) = parts[0].parse::<u64>() else {
+            return false;
+        };
+        if version.major() != major {
+            return false;
+        }
+        if let Some(&minor_part) = parts.get(1)
+            && !matches!(minor_part, "*" | "x" | "X")
+        {
+            let Ok(minor) = minor_part.parse::<u64>() else {
+                return false;
+            };
+            if version.minor() != minor {
+                return false;
+            }
+        }
+        return true;
+    }
+    let Some(bound) = Version::parse(ver_str) else {
+        return false;
+    };
+    match op {
+        ">=" => version >= &bound,
+        "<=" => version <= &bound,
+        ">" => version > &bound,
+        "<" => {
+            if bound.pre.is_none()
+                && version.pre.is_some()
+                && version.core_tuple() == bound.core_tuple()
+            {
+                return false;
+            }
+            version < &bound
+        }
+        "=" | "" => version == &bound,
+        "^" => {
+            if version < &bound {
+                return false;
+            }
+            let upper = if bound.major() > 0 {
+                Version {
+                    numbers: vec![bound.major() + 1, 0, 0],
+                    pre: None,
+                }
+            } else if bound.minor() > 0 {
+                Version {
+                    numbers: vec![0, bound.minor() + 1, 0],
+                    pre: None,
+                }
+            } else {
+                Version {
+                    numbers: vec![0, 0, bound.patch() + 1],
+                    pre: None,
+                }
+            };
+            if version.pre.is_some() && version.core_tuple() == upper.core_tuple() {
+                return false;
+            }
+            version < &upper
+        }
+        "~" => {
+            if version < &bound {
+                return false;
+            }
+            let upper = if bound.numbers.len() <= 1 {
+                Version {
+                    numbers: vec![bound.major() + 1, 0, 0],
+                    pre: None,
+                }
+            } else {
+                Version {
+                    numbers: vec![bound.major(), bound.minor() + 1, 0],
+                    pre: None,
+                }
+            };
+            if version.pre.is_some() && version.core_tuple() == upper.core_tuple() {
+                return false;
+            }
+            version < &upper
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::{matches, matches_range};
 
     #[test]
     fn expressions() {
@@ -119,5 +308,26 @@ mod tests {
         assert!(matches("2021.2", "6000.0.71f1"));
         assert!(matches("6000.0.0f1", "6000.0.71f1"));
         assert!(matches("", "1.0.0"));
+    }
+
+    #[test]
+    fn semver_ranges() {
+        assert!(matches_range(">=2.0.0 <3.0.0", "2.0.0"));
+        assert!(matches_range(">=2.0.0 <3.0.0", "2.9.4"));
+        assert!(!matches_range(">=2.0.0 <3.0.0", "1.24.0"));
+        assert!(!matches_range(">=2.0.0 <3.0.0", "3.0.0"));
+        assert!(!matches_range(">=2.0.0 <3.0.0", "3.0.0-pre.1"));
+        assert!(matches_range(">= 1.24.0, < 2.0.0", "1.24.5"));
+        assert!(matches_range(">=1.0.0 <2.0.0 || >=2.5.0 <3.0.0", "2.7.6"));
+        assert!(!matches_range(">=1.0.0 <2.0.0 || >=2.5.0 <3.0.0", "2.1.0"));
+        assert!(matches_range("^2.1.0", "2.9.0"));
+        assert!(!matches_range("^2.1.0", "3.0.0"));
+        assert!(matches_range("~2.1.0", "2.1.9"));
+        assert!(!matches_range("~2.1.0", "2.2.0"));
+        assert!(matches_range("2.x", "2.7.6"));
+        assert!(!matches_range("2.x", "1.24.0"));
+        assert!(matches_range("[2.0.0,3.0.0)", "2.7.6"));
+        assert!(!matches_range("", "2.0.0"));
+        assert!(!matches_range(">=", "2.0.0"));
     }
 }
