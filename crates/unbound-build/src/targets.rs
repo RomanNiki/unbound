@@ -153,24 +153,9 @@ pub fn list_available_build_targets_with_probes(
         .iter()
         .map(|&id| {
             let unavailable_reason = match id {
-                BuildTargetId::Macos => (host != "macos").then(|| {
-                    format!(
-                        "Standalone macOS (.app) builds require a macOS host (current host: {host}); \
-                         cross-building desktop players is not supported."
-                    )
-                }),
-                BuildTargetId::Linux => (host != "linux").then(|| {
-                    format!(
-                        "Standalone Linux builds require a Linux host (current host: {host}); \
-                         cross-building desktop players is not supported."
-                    )
-                }),
-                BuildTargetId::Windows => (host != "windows").then(|| {
-                    format!(
-                        "Standalone Windows builds require a Windows host (current host: {host}); \
-                         cross-building desktop players is not supported."
-                    )
-                }),
+                // Cross-OS desktop standalone builds are supported from any host OS via
+                // PlaybackEngine templates (local dev build, installed, cached, or on-demand).
+                BuildTargetId::Macos | BuildTargetId::Linux | BuildTargetId::Windows => None,
                 BuildTargetId::Ios => {
                     if host != "macos" {
                         Some(format!(
@@ -263,25 +248,13 @@ mod tests {
         assert_eq!(by_name("macos").artifact_kind, ".app");
         assert!(by_name("macos").unavailable_reason.is_none());
 
-        assert!(!by_name("linux").available);
+        assert!(by_name("linux").available);
         assert_eq!(by_name("linux").artifact_kind, "directory");
-        assert!(
-            by_name("linux")
-                .unavailable_reason
-                .as_deref()
-                .unwrap()
-                .contains("Linux host")
-        );
+        assert!(by_name("linux").unavailable_reason.is_none());
 
-        assert!(!by_name("windows").available);
+        assert!(by_name("windows").available);
         assert_eq!(by_name("windows").artifact_kind, "directory");
-        assert!(
-            by_name("windows")
-                .unavailable_reason
-                .as_deref()
-                .unwrap()
-                .contains("Windows host")
-        );
+        assert!(by_name("windows").unavailable_reason.is_none());
 
         assert!(by_name("ios-sim").available);
         assert_eq!(by_name("ios-sim").artifact_kind, ".app");
@@ -322,8 +295,8 @@ mod tests {
         assert_eq!(list.len(), 7);
         let by_name = |name: &str| list.iter().find(|t| t.target == name).unwrap();
         assert!(by_name("linux").available);
-        assert!(!by_name("macos").available);
-        assert!(!by_name("windows").available);
+        assert!(by_name("macos").available);
+        assert!(by_name("windows").available);
         assert!(!by_name("ios").available);
         assert!(
             by_name("ios")
@@ -357,8 +330,8 @@ mod tests {
         assert_eq!(list.len(), 7);
         let by_name = |name: &str| list.iter().find(|t| t.target == name).unwrap();
         assert!(by_name("windows").available);
-        assert!(!by_name("macos").available);
-        assert!(!by_name("linux").available);
+        assert!(by_name("macos").available);
+        assert!(by_name("linux").available);
         assert!(!by_name("ios").available);
         assert!(!by_name("ios-sim").available);
         assert!(by_name("ios-xcode").available);

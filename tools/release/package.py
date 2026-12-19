@@ -108,6 +108,12 @@ REQUIRED_PLAYBACK_MANAGED_FILES = (
     'UnityEngine.CoreModule.dll',
 )
 
+REQUIRED_PLAYER_HOST_MANAGED_FILES = (
+    'Unbound.PlayerHost.dll',
+    'Unbound.PlayerHost.runtimeconfig.json',
+    'UnityEngine.CoreModule.dll',
+)
+
 
 def validate_managed_dir(managed, platform_name):
     """Return missing required files/libraries under `managed` for `platform_name`."""
@@ -124,9 +130,14 @@ def validate_managed_dir(managed, platform_name):
 
 def validate_playback_managed_dir(managed, platform_name):
     """Return missing required player runtime files/libraries under `managed`."""
+    required = (
+        REQUIRED_PLAYER_HOST_MANAGED_FILES
+        if (managed / 'Unbound.PlayerHost.dll').exists()
+        else REQUIRED_PLAYBACK_MANAGED_FILES
+    )
     missing = [
         str(managed / name)
-        for name in REQUIRED_PLAYBACK_MANAGED_FILES
+        for name in required
         if not (managed / name).exists()
     ]
     native_glob = native_library_glob(platform_name)
@@ -343,7 +354,12 @@ def package_playback_engine(
     windows = is_windows_platform(platform_name)
     bin_name = player_binary_filename(platform_name)
     binary = target / 'release' / bin_name
-    managed = target / 'managed'
+    managed_player = target / 'managed-player'
+    managed = (
+        managed_player
+        if (managed_player / 'Unbound.PlayerHost.dll').is_file()
+        else target / 'managed'
+    )
     if not binary.exists():
         sys.exit(
             f'package: {binary} is missing; run `cargo build --release --locked -p unbound-player` first'

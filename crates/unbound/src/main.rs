@@ -546,6 +546,9 @@ enum Command {
         /// Override minimum macOS deployment version (`LSMinimumSystemVersion`, default `13.0`).
         #[arg(long)]
         min_macos_version: Option<String>,
+        /// Explicit PlaybackEngine template directory for cross-OS desktop builds (`<dir>` or `<dir>/<platform>`).
+        #[arg(long = "playback-engine", value_name = "PATH")]
+        playback_engine: Option<PathBuf>,
         /// Override build scenes (`Assets/.../*.unity`, repeatable; defaults to enabled `EditorBuildSettings.scenes`).
         #[arg(long = "scene", value_name = "PATH")]
         scenes: Vec<String>,
@@ -597,6 +600,9 @@ struct DesktopBuildCliArgs {
     /// Override minimum macOS deployment version (`LSMinimumSystemVersion`, default `13.0`).
     #[arg(long)]
     min_macos_version: Option<String>,
+    /// Explicit PlaybackEngine template directory for cross-OS desktop builds (`<dir>` or `<dir>/<platform>`).
+    #[arg(long = "playback-engine", value_name = "PATH")]
+    playback_engine: Option<PathBuf>,
     /// Override build scenes (`Assets/.../*.unity`, repeatable; defaults to enabled `EditorBuildSettings.scenes`).
     #[arg(long = "scene", value_name = "PATH")]
     scenes: Vec<String>,
@@ -626,11 +632,11 @@ struct DesktopBuildCliArgs {
 
 #[derive(Subcommand)]
 enum BuildCommand {
-    /// Build a standalone macOS `.app` player bundle (native macOS host).
+    /// Build a standalone macOS `.app` player bundle (native or cross-OS via PlaybackEngine).
     Macos(DesktopBuildCliArgs),
-    /// Build a standalone Linux player directory bundle (native Linux host).
+    /// Build a standalone Linux player directory bundle (native or cross-OS via PlaybackEngine).
     Linux(DesktopBuildCliArgs),
-    /// Build a standalone Windows player directory bundle (native Windows host).
+    /// Build a standalone Windows player directory bundle (native or cross-OS via PlaybackEngine).
     Windows(DesktopBuildCliArgs),
     /// Build a standalone Android `.apk` (or export a Gradle project for `.aab`) directly from the
     /// Unity project.
@@ -1311,6 +1317,7 @@ fn main() -> anyhow::Result<()> {
             bundle_id,
             product_name,
             min_macos_version,
+            playback_engine,
             scenes,
             skip_scripts,
             export_xcode,
@@ -1376,6 +1383,7 @@ fn main() -> anyhow::Result<()> {
                                             bundle_id: a.bundle_id,
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
+                                            playback_engine_dir: a.playback_engine,
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
@@ -1406,6 +1414,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
+                                playback_engine_dir: a.playback_engine,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -1433,6 +1442,7 @@ fn main() -> anyhow::Result<()> {
                                             bundle_id: a.bundle_id,
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
+                                            playback_engine_dir: a.playback_engine,
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
@@ -1463,6 +1473,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
+                                playback_engine_dir: a.playback_engine,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -1490,6 +1501,7 @@ fn main() -> anyhow::Result<()> {
                                             bundle_id: a.bundle_id,
                                             product_name: a.product_name,
                                             min_macos_version: a.min_macos_version,
+                                            playback_engine_dir: a.playback_engine,
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
@@ -1520,6 +1532,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
+                                playback_engine_dir: a.playback_engine,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -1770,6 +1783,7 @@ fn main() -> anyhow::Result<()> {
                             bundle_id,
                             product_name,
                             min_macos_version,
+                            playback_engine_dir: playback_engine,
                             skip_scripts,
                             simulator: is_ios_sim,
                             device: !is_ios_sim,
@@ -1820,6 +1834,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id,
                                 product_name,
                                 min_macos_version,
+                                playback_engine_dir: playback_engine,
                                 scenes,
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -1841,6 +1856,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id,
                                 product_name,
                                 min_macos_version,
+                                playback_engine_dir: playback_engine,
                                 scenes,
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -1862,6 +1878,7 @@ fn main() -> anyhow::Result<()> {
                                 bundle_id,
                                 product_name,
                                 min_macos_version,
+                                playback_engine_dir: playback_engine,
                                 scenes,
                                 skip_scripts,
                                 extra_scripting_defines: Vec::new(),
@@ -2636,5 +2653,51 @@ mod cli_tests {
                 ..
             })
         ));
+
+        // `--playback-engine` parses on desktop subcommands and `--target` form.
+        let win_cli = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "windows",
+            "-p",
+            "/proj",
+            "-o",
+            "/out",
+            "--playback-engine",
+            "/opt/playback",
+        ])
+        .unwrap();
+        match win_cli.command {
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Windows(a)),
+                ..
+            }) => assert_eq!(a.playback_engine, Some(PathBuf::from("/opt/playback"))),
+            _ => panic!("expected BuildCommand::Windows"),
+        }
+
+        let target_cli = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "--target",
+            "macos",
+            "-p",
+            "/proj",
+            "-o",
+            "/out",
+            "--playback-engine",
+            "/opt/playback-mac",
+        ])
+        .unwrap();
+        match target_cli.command {
+            Some(Command::Build {
+                target: Some(t),
+                playback_engine,
+                ..
+            }) => {
+                assert_eq!(t, "macos");
+                assert_eq!(playback_engine, Some(PathBuf::from("/opt/playback-mac")));
+            }
+            _ => panic!("expected Command::Build with --target macos"),
+        }
     }
 }

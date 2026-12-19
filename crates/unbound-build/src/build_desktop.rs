@@ -24,6 +24,13 @@ use crate::build_android::{
 };
 use crate::build_android_gradle::{resize_icon_to_png, resolve_icon_path_by_guid, xml_escape};
 use crate::build_ios::sanitize_bundle_id;
+use crate::desktop_icns::write_icns_from_path;
+use crate::desktop_pe::{
+    PePatchOptions, PeSubsystem, PeVersionInfo, build_ico_from_path, patch_pe_resources,
+};
+use crate::desktop_templates::{
+    PLAYBACK_ENGINES_ENV, PlaybackPlatform, TemplateResolveOptions, resolve_playback_engine,
+};
 use crate::shader_precompile::{PrecompileTarget, precompile_project_shaders};
 use crate::targets::current_host_os;
 use anyhow::{Context, Result, anyhow, bail};
@@ -118,28 +125,43 @@ impl DesktopTarget {
         }
     }
 
+    pub fn build_target_name(self) -> &'static str {
+        match self {
+            Self::Macos => "StandaloneOSX",
+            Self::Linux => "StandaloneLinux64",
+            Self::Windows => "StandaloneWindows64",
+        }
+    }
+
+    pub fn native_plugin_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Macos => &["bundle", "dylib"],
+            Self::Linux => &["so"],
+            Self::Windows => &["dll"],
+        }
+    }
+
+    pub fn physx_library_name(self) -> &'static str {
+        match self {
+            Self::Macos => "libunbound_physx.dylib",
+            Self::Linux => "libunbound_physx.so",
+            Self::Windows => "unbound_physx.dll",
+        }
+    }
+
+    pub fn is_current_host(self) -> bool {
+        let normalized = match current_host_os().trim() {
+            "darwin" | "osx" => "macos",
+            other => other,
+        };
+        normalized == self.host_os()
+    }
+
     pub fn pe_machine(self) -> Option<u16> {
         match self {
             Self::Macos => Some(0xAA64),
             Self::Linux | Self::Windows => Some(0x8664),
         }
-    }
-
-    pub fn validate_host(self, host_os: &str) -> Result<()> {
-        let normalized = match host_os.trim() {
-            "darwin" | "osx" => "macos",
-            other => other,
-        };
-        if normalized != self.host_os() {
-            bail!(
-                "standalone '{}' build requires a '{}' host (current host: '{}'); \
-                 cross-building desktop standalone players is not supported",
-                self.as_str(),
-                self.host_os(),
-                normalized
-            );
-        }
-        Ok(())
     }
 }
 
@@ -154,6 +176,8 @@ pub struct DesktopBuildArgs {
     pub bundle_id: Option<String>,
     pub product_name: Option<String>,
     pub min_macos_version: Option<String>,
+    /// Optional explicit PlaybackEngine template directory (`--playback-engine <PATH>`).
+    pub playback_engine_dir: Option<PathBuf>,
     pub scenes: Vec<String>,
     pub skip_scripts: bool,
     /// Extra C# preprocessor defines forwarded from `BuildPlayerOptions.extraScriptingDefines`.
@@ -484,7 +508,8 @@ pub fn generate_macos_info_plist(meta: &MacosPlistMetadata) -> String {
     )
 }
 
-/// Builds a self-contained standalone desktop player package for the native host OS.
+/// Builds a self-contained standalone desktop player package for any supported target OS
+/// (Linux, Windows, or macOS) from any host OS using local or PlaybackEngine templates.
 pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     build_desktop_with_runtime(
         args,
@@ -499,7 +524,6 @@ pub(crate) fn build_desktop_with_runtime(
     from_build_pipeline: bool,
 ) -> Result<DesktopBuildReport> {
     let started = Instant::now();
-    args.target.validate_host(current_host_os())?;
 
     let is_dev = args.development || !args.release;
     let config_label = if is_dev { "Development" } else { "Release" };
@@ -507,7 +531,14 @@ pub(crate) fn build_desktop_with_runtime(
 
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
-    let project = Project::open(&project_root)?;
+    let project = Project::open_with_options(
+        &project_root,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
+    crate::package_gate::enforce_strict_package_gate(&project)?;
 
     // Check for registered BuildPlayerWindow handlers before running the standard build.
     let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
@@ -529,6 +560,7 @@ pub(crate) fn build_desktop_with_runtime(
             bundle_id: args.bundle_id.clone(),
             product_name: args.product_name.clone(),
             min_macos_version: args.min_macos_version.clone(),
+            playback_engine_dir: args.playback_engine_dir.clone(),
             skip_scripts: args.skip_scripts,
             run_build_callbacks: args.run_build_callbacks,
             no_build_callbacks: args.no_build_callbacks,
@@ -637,11 +669,11 @@ pub(crate) fn build_desktop_with_runtime(
     let paths = resolve_desktop_output_paths(args.target, &args.out, &product_name)?;
     validate_output_not_inside_project_sources(&project_root, &paths.bundle_root)?;
 
-    let callback_platform = match args.target {
-        DesktopTarget::Macos => "StandaloneOSX",
-        DesktopTarget::Linux => "StandaloneLinux64",
-        DesktopTarget::Windows => "StandaloneWindows64",
-    };
+    // Resolve target PlaybackEngine early so missing cross-OS templates fail fast before baking.
+    let playback =
+        resolve_desktop_playback_payload(args.target, args.playback_engine_dir.as_deref())?;
+
+    let callback_platform = args.target.build_target_name();
     let mut editor_domain_prepared = preloaded_callbacks.is_some()
         || matches!(
             managed_runtime,
@@ -767,6 +799,8 @@ pub(crate) fn build_desktop_with_runtime(
         },
         override_discovery_scenes.as_deref(),
     );
+    let discovered_sources = crate::package_gate::collect_discovered_asset_paths(&discovered);
+    crate::package_gate::verify_player_outputs(&project, &discovered_sources)?;
 
     let resolved_scenes = match explicit_resolved {
         Some(scenes) => scenes,
@@ -807,6 +841,7 @@ pub(crate) fn build_desktop_with_runtime(
             is_dev,
             &args.extra_scripting_defines,
             &paths,
+            &playback.managed_dir,
             &mut managed_runtime,
         )?
     };
@@ -869,6 +904,14 @@ pub(crate) fn build_desktop_with_runtime(
 
     // 4. Precompile shaders into `<Data>/shaders.ushader` (v3) targeting the desktop GPU backend
     //    (now including all `.shader` files generated by ShaderGraphImporter and RP resources).
+    let mut post_pack_sources = extra_shader_files.clone();
+    post_pack_sources.extend(
+        additional_streaming_assets
+            .iter()
+            .map(|a| a.source_path.clone()),
+    );
+    crate::package_gate::verify_player_outputs(&project, &post_pack_sources)?;
+
     let shader_bundle_path = paths.data_dir.join("shaders.ushader");
     let shader_summary = precompile_project_shaders(
         &project,
@@ -974,35 +1017,32 @@ pub(crate) fn build_desktop_with_runtime(
         &mut boot_cfg,
     );
     // Ensure Standalone OS & build-mode scripting defines match the compiled player assemblies.
-    ensure_define(&mut boot_cfg.scripting_defines, "UNITY_STANDALONE");
-    ensure_define(
+    normalize_standalone_target_defines(
         &mut boot_cfg.scripting_defines,
-        args.target.standalone_os_define(),
+        args.target,
+        is_dev,
+        &args.extra_scripting_defines,
     );
-    if is_dev {
-        ensure_define(&mut boot_cfg.scripting_defines, "DEVELOPMENT_BUILD");
-        ensure_define(&mut boot_cfg.scripting_defines, "DEBUG");
-    } else {
-        boot_cfg
-            .scripting_defines
-            .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
-    }
-    for extra in &args.extra_scripting_defines {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            ensure_define(&mut boot_cfg.scripting_defines, trimmed);
-        }
-    }
     fs::write(paths.data_dir.join("boot.ubc"), boot_cfg.encode_ubc1())?;
 
     // 6. Stage slim native `unbound-player` binary directly as `<ProductName>[.exe]` (stripping
-    //    debug info in release builds), slim `managed-player/`, and self-contained CoreCLR `dotnet/`.
-    stage_player_binary(&paths, is_dev)?;
-    stage_managed_player(&paths, is_dev)?;
-    stage_bundled_dotnet(&paths.dotnet_dir)?;
+    //    debug info in host release builds), slim `managed-player/`, and target CoreCLR `dotnet/`.
+    stage_player_binary(&paths, args.target, &playback.player_binary, is_dev)?;
+    stage_managed_player(&paths, args.target, &playback.managed_dir, is_dev)?;
+    stage_bundled_dotnet(&playback.dotnet_dir, args.target, &paths.dotnet_dir)?;
 
-    // 7. Stage window/app icon and macOS `.app` bundle metadata (zero wrapper scripts!).
+    // 7. Pure-Rust cross-OS icon/metadata injection and macOS `.app` bundle metadata (zero wrapper scripts!).
     stage_window_icon(&project_root, &project, &paths.data_dir);
+    if args.target == DesktopTarget::Windows {
+        patch_windows_player_executable(
+            &project_root,
+            &project,
+            &paths,
+            &product_name,
+            &version,
+            is_dev,
+        )?;
+    }
     let icon_file = if args.target == DesktopTarget::Macos {
         stage_macos_app_icon(&project_root, &project, &paths.resources_dir)
     } else {
@@ -1098,6 +1138,56 @@ pub(crate) fn build_desktop_with_runtime(
 fn ensure_define(defines: &mut Vec<String>, name: &str) {
     if !defines.iter().any(|d| d == name) {
         defines.push(name.to_string());
+    }
+}
+
+/// Ensures target-OS Standalone scripting defines (`UNITY_STANDALONE`, `UNITY_64`, and the
+/// target OS's `UNITY_STANDALONE_{LINUX,WIN,OSX}`) match `target`, stripping any other desktop
+/// OS defines so cross-OS builds never mix host and target defines.
+fn normalize_standalone_target_defines(
+    defines: &mut Vec<String>,
+    target: DesktopTarget,
+    development: bool,
+    extra_scripting_defines: &[String],
+) {
+    let target_os_define = target.standalone_os_define();
+    let target_platform_define = match target {
+        DesktopTarget::Macos => "PLATFORM_STANDALONE_OSX",
+        DesktopTarget::Linux => "PLATFORM_STANDALONE_LINUX",
+        DesktopTarget::Windows => "PLATFORM_STANDALONE_WIN",
+    };
+    defines.retain(|d| {
+        if matches!(
+            d.as_str(),
+            "UNITY_STANDALONE_LINUX" | "UNITY_STANDALONE_WIN" | "UNITY_STANDALONE_OSX"
+        ) {
+            return d == target_os_define;
+        }
+        if matches!(
+            d.as_str(),
+            "PLATFORM_STANDALONE_LINUX" | "PLATFORM_STANDALONE_WIN" | "PLATFORM_STANDALONE_OSX"
+        ) {
+            return d == target_platform_define;
+        }
+        if d == "UNITY_STANDALONE_LINUX_API" && target != DesktopTarget::Linux {
+            return false;
+        }
+        true
+    });
+    ensure_define(defines, "UNITY_STANDALONE");
+    ensure_define(defines, "UNITY_64");
+    ensure_define(defines, target_os_define);
+    if development {
+        ensure_define(defines, "DEVELOPMENT_BUILD");
+        ensure_define(defines, "DEBUG");
+    } else {
+        defines.retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+    }
+    for extra in extra_scripting_defines {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            ensure_define(defines, trimmed);
+        }
     }
 }
 
@@ -2595,6 +2685,7 @@ fn compile_and_stage_desktop_managed(
     development: bool,
     extra_scripting_defines: &[String],
     paths: &DesktopOutputPaths,
+    playback_managed_dir: &Path,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<(
     Vec<DesktopAssemblyEntry>,
@@ -2605,7 +2696,12 @@ fn compile_and_stage_desktop_managed(
     Vec<String>,
 )> {
     let plugins = unbound_runtime::prepare_plugins(project);
-    let graph = project.script_graph_with_plugins(CompileMode::Player, "Standalone", &plugins)?;
+    let graph = project.script_graph_with_plugins(
+        CompileMode::Player,
+        target.build_target_name(),
+        &plugins,
+    )?;
+    let mut graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
     let runtime = managed_runtime
         .get_or_init()
         .context("starting CoreCLR to compile standalone player scripts")?;
@@ -2647,31 +2743,23 @@ fn compile_and_stage_desktop_managed(
             },
         );
         for asm in &mut request.assemblies {
-            ensure_define(&mut asm.defines, "UNITY_STANDALONE");
-            ensure_define(&mut asm.defines, target.standalone_os_define());
-            if development {
-                ensure_define(&mut asm.defines, "DEVELOPMENT_BUILD");
-                ensure_define(&mut asm.defines, "DEBUG");
-            } else {
-                asm.defines
-                    .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
-            }
+            normalize_standalone_target_defines(
+                &mut asm.defines,
+                target,
+                development,
+                extra_scripting_defines,
+            );
             // Player compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on
             // Unbound's `UnityEngine.CoreModule.dll`), both of which define
             // `ENABLE_UNITY_COLLECTIONS_CHECKS` (`NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle)`).
             ensure_define(&mut asm.defines, "ENABLE_UNITY_COLLECTIONS_CHECKS");
-            for define in extra_scripting_defines {
-                let trimmed = define.trim();
-                if !trimmed.is_empty() {
-                    ensure_define(&mut asm.defines, trimmed);
-                }
-            }
         }
 
         if !request.assemblies.is_empty() {
             let compile_cache = project
                 .unbound_dir()
                 .join("DesktopPlayerScriptAssemblies")
+                .join(target.as_str())
                 .join(if development { "dev" } else { "release" });
             fs::create_dir_all(&compile_cache)?;
             request.cache_dir = compile_cache;
@@ -2829,6 +2917,7 @@ fn compile_and_stage_desktop_managed(
     );
     let mut plugin_dll_names = Vec::new();
     for plugin in selected_managed {
+        graph_sources.push(plugin.file.clone());
         let name_str = plugin.file_name().to_string();
         let asm_name = name_str.trim_end_matches(".dll").to_string();
         fs::copy(&plugin.file, paths.assemblies_dir.join(&name_str))?;
@@ -2863,6 +2952,9 @@ fn compile_and_stage_desktop_managed(
     }
     if let Ok(managed_player) = unbound_host::player_managed_dir() {
         search_dirs.push(managed_player);
+    }
+    if playback_managed_dir.is_dir() && !search_dirs.iter().any(|d| d == playback_managed_dir) {
+        search_dirs.push(playback_managed_dir.to_path_buf());
     }
     let report = crate::il_passes::rewrite_mobile_assemblies(
         runtime,
@@ -2937,7 +3029,9 @@ fn compile_and_stage_desktop_managed(
 
     let _ = normalize_staged_game_dlls(&paths.assemblies_dir, target.pe_machine());
 
-    // 5. Stage desktop native plugins (`.so` / `.dylib` / `.bundle` / native `.dll`).
+    // 5. Stage target-OS desktop native plugins (`.so` / `.dylib` / `.bundle` / native `.dll`).
+    const ALL_DESKTOP_NATIVE_EXTS: &[&str] = &["so", "dylib", "bundle", "dll"];
+    let target_native_exts = target.native_plugin_extensions();
     let mut native_plugins = Vec::new();
     let mut preloaded_native_plugins = Vec::new();
     let mut copied_native = BTreeSet::new();
@@ -2946,11 +3040,22 @@ fn compile_and_stage_desktop_managed(
             continue;
         }
         let path = asset.file.as_path();
-        let is_native_ext = path
+        let ext_lower = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| unbound_project::plugins::NATIVE_EXTENSIONS.contains(&e));
+            .map(|e| e.to_ascii_lowercase());
+        let is_native_ext = ext_lower
+            .as_deref()
+            .is_some_and(|e| target_native_exts.contains(&e));
         if !is_native_ext || is_editor_path(path) {
+            continue;
+        }
+        // On Windows, managed `.dll` plugins are staged in `Assemblies/` above; only native DLLs
+        // belong in `Plugins/`.
+        if target == DesktopTarget::Windows
+            && path.is_file()
+            && unbound_project::plugins::is_managed_assembly(path)
+        {
             continue;
         }
         let inside_native_bundle = Path::new(&asset.path)
@@ -2961,7 +3066,8 @@ fn compile_and_stage_desktop_managed(
                 ancestor
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| unbound_project::plugins::NATIVE_EXTENSIONS.contains(&e))
+                    .map(|e| e.to_ascii_lowercase())
+                    .is_some_and(|e| ALL_DESKTOP_NATIVE_EXTS.contains(&e.as_str()))
             });
         if inside_native_bundle
             || unbound_project::assetdb::is_special_default_imported_folder(&asset.path)
@@ -2980,6 +3086,7 @@ fn compile_and_stage_desktop_managed(
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        graph_sources.push(path.to_path_buf());
         if path.is_dir() {
             let dst_dir = paths.plugins_dir.join(file_name);
             copy_tree_filtered(path, path, &dst_dir, false, true, &mut copied_native)?;
@@ -3007,6 +3114,8 @@ fn compile_and_stage_desktop_managed(
         }
     }
 
+    crate::package_gate::verify_player_outputs(project, &graph_sources)?;
+
     Ok((
         desktop_assemblies,
         compiled_names,
@@ -3017,7 +3126,63 @@ fn compile_and_stage_desktop_managed(
     ))
 }
 
-fn locate_player_binary() -> Result<PathBuf> {
+struct DesktopPlaybackPayload {
+    player_binary: PathBuf,
+    managed_dir: PathBuf,
+    dotnet_dir: PathBuf,
+}
+
+fn resolve_desktop_playback_payload(
+    target: DesktopTarget,
+    playback_engine_dir: Option<&Path>,
+) -> Result<DesktopPlaybackPayload> {
+    let platform = PlaybackPlatform::from_desktop_target(target);
+    let has_env_override = std::env::var_os(PLAYBACK_ENGINES_ENV).is_some_and(|v| !v.is_empty());
+
+    // Fast local dev path when targeting the current host OS with no explicit PlaybackEngine
+    // override (falls back to `desktop_templates::resolve_playback_engine` when running from a
+    // packaged release without a local Cargo dev target).
+    if target.is_current_host()
+        && playback_engine_dir.is_none()
+        && !has_env_override
+        && let (Ok(player_binary), Ok(managed_dir), Ok(dotnet_dir)) = (
+            locate_local_player_binary(),
+            unbound_host::player_managed_dir(),
+            unbound_host::dotnet_root(),
+        )
+    {
+        return Ok(DesktopPlaybackPayload {
+            player_binary,
+            managed_dir,
+            dotnet_dir,
+        });
+    }
+
+    let mut opts = TemplateResolveOptions::for_platform(platform);
+    opts.override_dir = playback_engine_dir.map(Path::to_path_buf);
+    let template = resolve_playback_engine(&opts)?;
+    let dotnet_dir = match template.dotnet_dir {
+        Some(dir) => dir,
+        None if target.is_current_host() => unbound_host::dotnet_root().with_context(|| {
+            format!(
+                "locating host .NET runtime for PlaybackEngine template at {}",
+                template.root.display()
+            )
+        })?,
+        None => bail!(
+            "PlaybackEngine template {} for {} is missing self-contained dotnet/ runtime",
+            template.root.display(),
+            platform
+        ),
+    };
+    Ok(DesktopPlaybackPayload {
+        player_binary: template.player_binary,
+        managed_dir: template.managed_dir,
+        dotnet_dir,
+    })
+}
+
+fn locate_local_player_binary() -> Result<PathBuf> {
     let bin_name = if cfg!(windows) {
         "unbound-player.exe"
     } else {
@@ -3063,14 +3228,19 @@ fn locate_player_binary() -> Result<PathBuf> {
         .with_context(|| {
             format!(
                 "slim standalone player binary '{bin_name}' was not found next to `unbound`; \
-                 build it with `cargo build --release -p unbound-player` or set UNBOUND_PLAYER_BIN"
+                 build it with `cargo build --release -p unbound-player`, set UNBOUND_PLAYER_BIN, \
+                 or pass --playback-engine <dir>"
             )
         })
 }
 
-fn stage_player_binary(paths: &DesktopOutputPaths, development: bool) -> Result<()> {
-    let player_src = locate_player_binary()?;
-    let player_src = fs::canonicalize(&player_src).unwrap_or(player_src);
+fn stage_player_binary(
+    paths: &DesktopOutputPaths,
+    target: DesktopTarget,
+    player_src: &Path,
+    development: bool,
+) -> Result<()> {
+    let player_src = fs::canonicalize(player_src).unwrap_or_else(|_| player_src.to_path_buf());
     if let Some(parent) = paths.executable_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -3081,10 +3251,13 @@ fn stage_player_binary(paths: &DesktopOutputPaths, development: bool) -> Result<
             paths.executable_path.display()
         )
     })?;
-    set_executable(&paths.executable_path)?;
+    if target != DesktopTarget::Windows {
+        set_executable(&paths.executable_path)?;
+    }
 
-    // Strip debug info on the staged release player binary so standalone output stays lean.
-    if !development {
+    // Only strip when targeting the current host OS so cross-OS PE / Mach-O / ELF binaries are
+    // never passed to an incompatible host `strip` tool.
+    if !development && target.is_current_host() {
         strip_staged_binary(&paths.executable_path);
     }
     Ok(())
@@ -3112,18 +3285,74 @@ fn strip_staged_binary(path: &Path) {
     }
 }
 
-fn stage_managed_player(paths: &DesktopOutputPaths, development: bool) -> Result<()> {
-    let managed_src = unbound_host::player_managed_dir()
-        .context("locating slim standalone managed host (Unbound.PlayerHost.dll)")?;
+fn is_physx_native_library(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "unbound_physx.dll"
+        || lower == "libunbound_physx.so"
+        || lower == "libunbound_physx.dylib"
+}
+
+fn stage_managed_player(
+    paths: &DesktopOutputPaths,
+    target: DesktopTarget,
+    managed_src: &Path,
+    development: bool,
+) -> Result<()> {
     let mut copied = BTreeSet::new();
-    copy_tree_filtered(
-        &managed_src,
-        &managed_src,
-        &paths.managed_dir,
-        false,
-        !development,
-        &mut copied,
-    )?;
+    if managed_src.join("Unbound.PlayerHost.dll").is_file() {
+        copy_tree_filtered(
+            managed_src,
+            managed_src,
+            &paths.managed_dir,
+            false,
+            !development,
+            &mut copied,
+        )?;
+    } else if let Ok(local_player_managed) = unbound_host::player_managed_dir() {
+        // Compatibility bridge for PlaybackEngine templates whose `managed/` contains legacy
+        // `Unbound.Host.dll` + the target OS's native `unbound_physx.*`: stage the AnyCPU
+        // `Unbound.PlayerHost` assemblies locally and overlay the target OS's native physx library
+        // from the PlaybackEngine template.
+        copy_tree_filtered(
+            &local_player_managed,
+            &local_player_managed,
+            &paths.managed_dir,
+            false,
+            !development,
+            &mut copied,
+        )?;
+        // Remove any host native physx library before overlaying the target OS library.
+        for entry in fs::read_dir(&paths.managed_dir)?.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_physx_native_library)
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        let target_physx = managed_src.join(target.physx_library_name());
+        if target_physx.is_file() {
+            fs::copy(
+                &target_physx,
+                paths.managed_dir.join(target.physx_library_name()),
+            )
+            .with_context(|| {
+                format!(
+                    "staging target native library {} -> {}",
+                    target_physx.display(),
+                    paths.managed_dir.display()
+                )
+            })?;
+        }
+    } else {
+        bail!(
+            "PlaybackEngine managed directory '{}' is missing Unbound.PlayerHost.dll",
+            managed_src.display()
+        );
+    }
+
     if !paths.managed_dir.join("Unbound.PlayerHost.dll").is_file() {
         bail!(
             "staged managed directory '{}' is missing Unbound.PlayerHost.dll",
@@ -3188,12 +3417,9 @@ fn is_skippable_dotnet_runtime_file(name: &str) -> bool {
 }
 
 /// Stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
-/// `shared/Microsoft.NETCore.App/<ver>/`) matching `unbound_host::DOTNET_MAJOR` into
-/// `<Data>/dotnet/` so built standalone players boot cleanly even when `DOTNET_ROOT` is unset or
-/// invalid.
-fn stage_bundled_dotnet(dotnet_dst: &Path) -> Result<()> {
-    let dotnet_src = unbound_host::dotnet_root()
-        .context("locating host .NET runtime to bundle into standalone player")?;
+/// `shared/Microsoft.NETCore.App/<ver>/`) for `target` from `dotnet_src` into `<Data>/dotnet/`
+/// so built standalone players boot cleanly even when `DOTNET_ROOT` is unset or invalid.
+fn stage_bundled_dotnet(dotnet_src: &Path, target: DesktopTarget, dotnet_dst: &Path) -> Result<()> {
     let major = unbound_host::DOTNET_MAJOR;
     let fxr_parent = dotnet_src.join("host/fxr");
     let (fxr_ver, fxr_src) = pick_latest_semver_subdir(&fxr_parent, Some(major), None)
@@ -3225,6 +3451,16 @@ fn stage_bundled_dotnet(dotnet_dst: &Path) -> Result<()> {
         fs::copy(&src, fxr_dst.join(name))?;
     }
 
+    let expected_fxr = PlaybackPlatform::from_desktop_target(target).hostfxr_filename();
+    if !fxr_dst.join(expected_fxr).is_file() {
+        bail!(
+            "bundled .NET runtime from {} is missing {} for {}",
+            dotnet_src.display(),
+            expected_fxr,
+            target.as_str()
+        );
+    }
+
     for entry in fs::read_dir(&app_src)?.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -3241,6 +3477,74 @@ fn stage_bundled_dotnet(dotnet_dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Patches the staged Windows PE32+ executable (`<ProductName>.exe`) in pure Rust with
+/// `VS_VERSION_INFO`, optional `.ico` (`RT_ICON`/`RT_GROUP_ICON`), and target subsystem
+/// (`WINDOWS_GUI` for release builds, `WINDOWS_CUI` for development builds).
+fn patch_windows_player_executable(
+    project_root: &Path,
+    project: &Project,
+    paths: &DesktopOutputPaths,
+    product_name: &str,
+    version: &str,
+    development: bool,
+) -> Result<()> {
+    let company_name = if project.settings.company_name.trim().is_empty() {
+        "DefaultCompany"
+    } else {
+        project.settings.company_name.trim()
+    };
+    let mut version_info = PeVersionInfo::new(product_name, company_name, version, product_name);
+    version_info.original_filename = Some(format!("{}.exe", paths.executable_name));
+    version_info.internal_name = Some(paths.executable_name.clone());
+
+    let ico_bytes = match project
+        .settings
+        .default_icon_guid
+        .as_deref()
+        .and_then(|guid| resolve_icon_path_by_guid(project_root, guid))
+    {
+        Some(src_icon) => Some(build_ico_from_path(&src_icon).with_context(|| {
+            format!(
+                "encoding Windows .ico from project icon {}",
+                src_icon.display()
+            )
+        })?),
+        None => None,
+    };
+
+    let pe_bytes = fs::read(&paths.executable_path).with_context(|| {
+        format!(
+            "reading staged Windows executable {}",
+            paths.executable_path.display()
+        )
+    })?;
+    let patched = patch_pe_resources(
+        &pe_bytes,
+        &PePatchOptions {
+            ico_bytes,
+            version_info: Some(version_info),
+            subsystem: Some(if development {
+                PeSubsystem::WindowsCui
+            } else {
+                PeSubsystem::WindowsGui
+            }),
+        },
+    )
+    .with_context(|| {
+        format!(
+            "patching PE32+ icon/metadata resources on {}",
+            paths.executable_path.display()
+        )
+    })?;
+    fs::write(&paths.executable_path, patched).with_context(|| {
+        format!(
+            "writing patched Windows executable {}",
+            paths.executable_path.display()
+        )
+    })?;
+    Ok(())
+}
+
 fn stage_window_icon(project_root: &Path, project: &Project, data_dir: &Path) {
     let Some(guid) = project.settings.default_icon_guid.as_deref() else {
         return;
@@ -3251,6 +3555,8 @@ fn stage_window_icon(project_root: &Path, project: &Project, data_dir: &Path) {
     let _ = resize_icon_to_png(&src_icon, &data_dir.join("app_icon.png"), 256, false);
 }
 
+/// Generates `<ProductName>.app/Contents/Resources/AppIcon.icns` in pure Rust from the project's
+/// default icon (works identically on Linux, Windows, and macOS without `iconutil`).
 fn stage_macos_app_icon(
     project_root: &Path,
     project: &Project,
@@ -3258,47 +3564,16 @@ fn stage_macos_app_icon(
 ) -> Option<String> {
     let guid = project.settings.default_icon_guid.as_deref()?;
     let src_icon = resolve_icon_path_by_guid(project_root, guid)?;
-    let png_512 = resources_dir.join("AppIcon.png");
-    if resize_icon_to_png(&src_icon, &png_512, 512, false).is_err() {
-        return None;
-    }
-
-    let iconset_dir = resources_dir.join(".AppIcon.iconset");
     let icns_path = resources_dir.join("AppIcon.icns");
-    let build_icns = (|| -> Result<()> {
-        fs::create_dir_all(&iconset_dir)?;
-        let sizes = [
-            ("icon_16x16.png", 16),
-            ("icon_16x16@2x.png", 32),
-            ("icon_32x32.png", 32),
-            ("icon_32x32@2x.png", 64),
-            ("icon_128x128.png", 128),
-            ("icon_128x128@2x.png", 256),
-            ("icon_256x256.png", 256),
-            ("icon_256x256@2x.png", 512),
-            ("icon_512x512.png", 512),
-            ("icon_512x512@2x.png", 1024),
-        ];
-        for (name, px) in sizes {
-            resize_icon_to_png(&src_icon, &iconset_dir.join(name), px, false)?;
+    match write_icns_from_path(&src_icon, &icns_path) {
+        Ok(()) => Some("AppIcon".to_string()),
+        Err(err) => {
+            tracing::warn!(
+                "failed to encode macOS AppIcon.icns from {}: {err:#}",
+                src_icon.display()
+            );
+            None
         }
-        let status = Command::new("iconutil")
-            .args(["-c", "icns"])
-            .arg(&iconset_dir)
-            .arg("-o")
-            .arg(&icns_path)
-            .status()?;
-        if !status.success() || !icns_path.is_file() {
-            bail!("iconutil failed with status {status}");
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&iconset_dir);
-    if build_icns.is_ok() {
-        let _ = fs::remove_file(&png_512);
-        Some("AppIcon".to_string())
-    } else {
-        Some("AppIcon.png".to_string())
     }
 }
 
@@ -3483,23 +3758,6 @@ mod tests {
         );
         assert_eq!(sanitize_executable_name("My Cool Game"), "My-Cool-Game");
         assert_eq!(sanitize_executable_name("///"), "UnboundPlayer");
-    }
-
-    #[test]
-    fn host_validation_rejects_unsupported_cross_target_desktop_builds() {
-        assert!(DesktopTarget::Macos.validate_host("macos").is_ok());
-        assert!(DesktopTarget::Macos.validate_host("darwin").is_ok());
-        assert!(DesktopTarget::Linux.validate_host("linux").is_ok());
-        assert!(DesktopTarget::Windows.validate_host("windows").is_ok());
-
-        let err = DesktopTarget::Linux.validate_host("macos").unwrap_err();
-        assert!(err.to_string().contains("requires a 'linux' host"));
-        let err = DesktopTarget::Windows.validate_host("macos").unwrap_err();
-        assert!(err.to_string().contains("requires a 'windows' host"));
-        let err = DesktopTarget::Macos.validate_host("linux").unwrap_err();
-        assert!(err.to_string().contains("requires a 'macos' host"));
-        let err = DesktopTarget::Macos.validate_host("windows").unwrap_err();
-        assert!(err.to_string().contains("requires a 'macos' host"));
     }
 
     #[test]
@@ -3890,5 +4148,686 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
 
         assert!(pick_latest_semver_subdir(&dir, Some(12), None).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_sample_icon_png(path: &Path, size: u32) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut img = image::RgbaImage::new(size, size);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                ((x * 255) / size.max(1)) as u8,
+                ((y * 255) / size.max(1)) as u8,
+                160,
+                255,
+            ]);
+        }
+        img.save(path).unwrap();
+    }
+
+    fn write_cross_os_project_fixture(
+        proj_dir: &Path,
+        product_name: &str,
+        company_name: &str,
+        bundle_version: &str,
+        with_icon: bool,
+    ) {
+        fs::create_dir_all(proj_dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(proj_dir.join("Packages")).unwrap();
+        fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let guid_scene = "11111111111111111111111111111111";
+        let guid_icon = "22222222222222222222222222222222";
+        let guid_script = "33333333333333333333333333333333";
+
+        let icon_yaml = if with_icon {
+            write_sample_icon_png(&proj_dir.join("Assets/Icons/AppIcon.png"), 64);
+            fs::write(
+                proj_dir.join("Assets/Icons/AppIcon.png.meta"),
+                format!("fileFormatVersion: 2\nguid: {guid_icon}\n"),
+            )
+            .unwrap();
+            format!(
+                "  m_BuildTargetIcons:\n  - m_BuildTarget: \n    m_Icons:\n    - m_Icon: {{fileID: 2800000, guid: {guid_icon}, type: 3}}\n      m_Width: 0\n      m_Height: 0\n      m_Kind: 0\n"
+            )
+        } else {
+            String::new()
+        };
+
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  companyName: {company_name}\n  productName: {product_name}\n  bundleVersion: {bundle_version}\n{icon_yaml}"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {guid_scene}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scenes/Main.unity"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: Root\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_scene}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scripts/Hello.cs"),
+            "public class Hello : UnityEngine.MonoBehaviour {}\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scripts/Hello.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_script}\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_synthetic_playback_engine(
+        template_dir: &Path,
+        platform: PlaybackPlatform,
+        player_bytes: &[u8],
+    ) {
+        let version = env!("CARGO_PKG_VERSION");
+        fs::create_dir_all(template_dir.join("bin")).unwrap();
+        fs::create_dir_all(template_dir.join("managed")).unwrap();
+        fs::create_dir_all(template_dir.join("dotnet/host/fxr/10.0.12")).unwrap();
+        fs::create_dir_all(template_dir.join("dotnet/shared/Microsoft.NETCore.App/10.0.12"))
+            .unwrap();
+
+        fs::write(
+            template_dir.join("bin").join(platform.player_binary_name()),
+            player_bytes,
+        )
+        .unwrap();
+        fs::write(
+            template_dir.join("managed/Unbound.PlayerHost.dll"),
+            b"PLAYER_HOST_DLL",
+        )
+        .unwrap();
+        fs::write(
+            template_dir.join("managed/Unbound.PlayerHost.runtimeconfig.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(
+            template_dir.join("managed/UnityEngine.CoreModule.dll"),
+            b"CORE_MODULE_DLL",
+        )
+        .unwrap();
+        let physx_name = match platform {
+            PlaybackPlatform::MacosArm64 => "libunbound_physx.dylib",
+            PlaybackPlatform::LinuxX86_64 => "libunbound_physx.so",
+            PlaybackPlatform::WindowsX86_64 => "unbound_physx.dll",
+        };
+        fs::write(template_dir.join("managed").join(physx_name), b"PHYSX").unwrap();
+        fs::write(
+            template_dir
+                .join("dotnet/host/fxr/10.0.12")
+                .join(platform.hostfxr_filename()),
+            b"HOSTFXR",
+        )
+        .unwrap();
+        fs::write(
+            template_dir
+                .join("dotnet/shared/Microsoft.NETCore.App/10.0.12/System.Private.CoreLib.dll"),
+            b"CORELIB",
+        )
+        .unwrap();
+        fs::write(template_dir.join("VERSION"), format!("{version}\n")).unwrap();
+        let manifest = crate::desktop_templates::PlaybackEngineManifest {
+            platform: platform.as_str().to_string(),
+            version: version.to_string(),
+            format: crate::desktop_templates::PLAYBACK_ENGINE_FORMAT.to_string(),
+            dotnet_rid: Some(platform.dotnet_rid().to_string()),
+            dotnet_runtime_version: Some("10.0.12".to_string()),
+        };
+        fs::write(
+            template_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
+        let encoded: Vec<u8> = needle
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        haystack.windows(encoded.len()).any(|w| w == encoded)
+    }
+
+    #[test]
+    fn cross_build_windows_bundle_from_any_host_injects_pe_icon_version_and_win_defines() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds04-cross-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_release = base.join("OutRelease");
+        let out_dev = base.join("OutDev");
+
+        write_cross_os_project_fixture(&proj_dir, "Cross Win App", "Unbound Studio", "2.4.7", true);
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, true);
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        // 1. Release Windows cross-build (GUI subsystem + icon + VS_VERSION_INFO).
+        let report = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out_release.clone(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(base.join("Templates")),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: vec!["CUSTOM_WIN_FLAG".into()],
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .unwrap();
+
+        let exe = report.executable_path;
+        assert!(exe.is_file(), "expected {}", exe.display());
+        assert_eq!(
+            exe.file_name().and_then(|n| n.to_str()),
+            Some("Cross-Win-App.exe")
+        );
+        let data_dir = report.artifact_path.join("Cross-Win-App_Data");
+        assert!(data_dir.join("boot.ubc").is_file());
+        assert!(data_dir.join("pack_index.json").is_file());
+        assert!(data_dir.join("shaders.ushader").is_file());
+        assert!(data_dir.join("manifest.json").is_file());
+        assert!(data_dir.join("managed/Unbound.PlayerHost.dll").is_file());
+        assert!(data_dir.join("managed/unbound_physx.dll").is_file());
+        assert!(
+            data_dir
+                .join("dotnet/host/fxr/10.0.12/hostfxr.dll")
+                .is_file()
+        );
+
+        // Inspect patched PE32+ binary: valid invariants, GUI subsystem, icon, VS_VERSION_INFO,
+        // and preserved RT_MANIFEST.
+        let patched_pe = fs::read(&exe).unwrap();
+        crate::desktop_pe::validate_pe_invariants(&patched_pe).unwrap();
+        let pe_info = crate::desktop_pe::inspect_pe(&patched_pe).unwrap();
+        assert_eq!(pe_info.subsystem, PeSubsystem::WindowsGui);
+        let tree = crate::desktop_pe::parse_pe_resources(&patched_pe).unwrap();
+        assert!(tree.contains_key(&crate::desktop_pe::ResourceKey::Id(
+            crate::desktop_pe::RT_GROUP_ICON
+        )));
+        let icons = tree
+            .get(&crate::desktop_pe::ResourceKey::Id(
+                crate::desktop_pe::RT_ICON,
+            ))
+            .expect("RT_ICON entries");
+        assert_eq!(icons.len(), crate::desktop_pe::STANDARD_ICO_SIZES.len());
+        assert!(tree.contains_key(&crate::desktop_pe::ResourceKey::Id(
+            crate::desktop_pe::RT_MANIFEST
+        )));
+        let ver_leaf = &tree[&crate::desktop_pe::ResourceKey::Id(crate::desktop_pe::RT_VERSION)]
+            [&crate::desktop_pe::ResourceKey::Id(1)]
+            [&crate::desktop_pe::ResourceKey::Id(crate::desktop_pe::LANG_EN_US)];
+        assert!(contains_utf16le(&ver_leaf.data, "Cross Win App"));
+        assert!(contains_utf16le(&ver_leaf.data, "Unbound Studio"));
+        assert!(contains_utf16le(&ver_leaf.data, "2.4.7"));
+
+        // Verify boot.ubc defines & graphics backend.
+        let boot =
+            DesktopBootConfig::decode_ubc1(&fs::read(data_dir.join("boot.ubc")).unwrap()).unwrap();
+        assert_eq!(boot.target_os, "windows");
+        assert_eq!(boot.graphics_device, "Vulkan");
+        assert!(
+            boot.scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_WIN")
+        );
+        assert!(
+            boot.scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE")
+        );
+        assert!(boot.scripting_defines.iter().any(|d| d == "UNITY_64"));
+        assert!(
+            boot.scripting_defines
+                .iter()
+                .any(|d| d == "CUSTOM_WIN_FLAG")
+        );
+        assert!(
+            !boot
+                .scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_LINUX")
+        );
+        assert!(
+            !boot
+                .scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_OSX")
+        );
+        assert!(
+            boot.shader_defines
+                .iter()
+                .any(|d| d == "SHADER_API_DESKTOP")
+        );
+
+        // Zero wrapper scripts or raw Unity source files anywhere in the bundle.
+        for entry in WalkDir::new(&report.artifact_path)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let ext = entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            assert!(
+                !matches!(
+                    ext.as_str(),
+                    "cmd" | "bat" | "sh" | "cs" | "unity" | "shader"
+                ),
+                "unexpected wrapper or raw source file in Windows bundle: {}",
+                entry.path().display()
+            );
+        }
+
+        // 2. Development Windows cross-build keeps CUI subsystem for live console/log behavior.
+        let dev_report = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out_dev,
+            release: false,
+            development: true,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .unwrap();
+        let dev_pe = fs::read(&dev_report.executable_path).unwrap();
+        assert_eq!(
+            crate::desktop_pe::inspect_pe(&dev_pe).unwrap().subsystem,
+            PeSubsystem::WindowsCui
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cross_build_macos_app_bundle_from_any_host_generates_icns_plist_and_osx_defines() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds04-cross-mac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/macos-arm64");
+        let out_dir = base.join("Out");
+
+        write_cross_os_project_fixture(&proj_dir, "Cross Mac App", "Unbound Studio", "3.1.0", true);
+        write_synthetic_playback_engine(
+            &tpl_dir,
+            PlaybackPlatform::MacosArm64,
+            b"\xCF\xFA\xED\xFEMACH_O_ARM64_PLAYER",
+        );
+
+        let report = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Macos,
+            project: proj_dir,
+            out: out_dir,
+            release: true,
+            development: false,
+            bundle_id: Some("com.unbound.crossmac".into()),
+            product_name: None,
+            min_macos_version: Some("14.0".into()),
+            playback_engine_dir: Some(base.join("Templates")),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .unwrap();
+
+        assert_eq!(
+            report.artifact_path.file_name().and_then(|n| n.to_str()),
+            Some("Cross Mac App.app")
+        );
+        let contents = report.artifact_path.join("Contents");
+        let plist = fs::read_to_string(contents.join("Info.plist")).unwrap();
+        assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>Cross-Mac-App</string>"));
+        assert!(
+            plist
+                .contains("<key>CFBundleIdentifier</key>\n\t<string>com.unbound.crossmac</string>")
+        );
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>AppIcon</string>"));
+        assert!(plist.contains("<key>LSMinimumSystemVersion</key>\n\t<string>14.0</string>"));
+        assert_eq!(fs::read(contents.join("PkgInfo")).unwrap(), b"APPL????");
+
+        let macos_exec = contents.join("MacOS/Cross-Mac-App");
+        assert!(macos_exec.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&macos_exec).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "macOS executable must have 0o755 permissions");
+        }
+
+        // Pure-Rust .icns generated cleanly without iconutil.
+        let icns_path = contents.join("Resources/AppIcon.icns");
+        assert!(icns_path.is_file());
+        let icns_bytes = fs::read(&icns_path).unwrap();
+        let chunks = crate::desktop_icns::parse_icns(&icns_bytes).unwrap();
+        assert_eq!(chunks.len(), crate::desktop_icns::STANDARD_ICNS_SPECS.len());
+        assert!(
+            chunks
+                .iter()
+                .all(|c| crate::desktop_icns::is_png_payload(&c.data))
+        );
+
+        let data_dir = contents.join("Resources/Data");
+        assert!(data_dir.join("boot.ubc").is_file());
+        assert!(data_dir.join("pack_index.json").is_file());
+        assert!(data_dir.join("shaders.ushader").is_file());
+        assert!(data_dir.join("managed/Unbound.PlayerHost.dll").is_file());
+        assert!(data_dir.join("managed/libunbound_physx.dylib").is_file());
+        assert!(
+            data_dir
+                .join("dotnet/host/fxr/10.0.12/libhostfxr.dylib")
+                .is_file()
+        );
+
+        let boot =
+            DesktopBootConfig::decode_ubc1(&fs::read(data_dir.join("boot.ubc")).unwrap()).unwrap();
+        assert_eq!(boot.target_os, "macos");
+        assert_eq!(boot.graphics_device, "Metal");
+        assert!(
+            boot.scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_OSX")
+        );
+        assert!(
+            boot.scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE")
+        );
+        assert!(boot.scripting_defines.iter().any(|d| d == "UNITY_64"));
+        assert!(
+            !boot
+                .scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_LINUX")
+        );
+        assert!(
+            !boot
+                .scripting_defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_WIN")
+        );
+        assert!(
+            boot.shader_defines
+                .iter()
+                .any(|d| d == "SHADER_API_DESKTOP")
+        );
+        assert!(
+            boot.shader_defines
+                .iter()
+                .any(|d| d == "UNITY_FRAMEBUFFER_FETCH_AVAILABLE")
+        );
+
+        // Zero wrapper scripts or raw source leaks in the .app bundle.
+        for entry in WalkDir::new(&report.artifact_path)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let ext = entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            assert!(
+                !matches!(
+                    ext.as_str(),
+                    "sh" | "cmd" | "bat" | "cs" | "unity" | "shader"
+                ),
+                "unexpected wrapper or raw source file in macOS bundle: {}",
+                entry.path().display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cross_os_script_graph_selects_target_defines_and_asmdefs() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds04-script-graph-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        write_cross_os_project_fixture(&proj_dir, "Graph App", "Unbound", "1.0.0", false);
+
+        for (dir, asm_name, platform, define_constraint) in [
+            (
+                "Assets/WinOnly",
+                "WinOnly",
+                "WindowsStandalone64",
+                "UNITY_STANDALONE_WIN",
+            ),
+            (
+                "Assets/MacOnly",
+                "MacOnly",
+                "macOSStandalone",
+                "UNITY_STANDALONE_OSX",
+            ),
+            (
+                "Assets/LinuxOnly",
+                "LinuxOnly",
+                "LinuxStandalone64",
+                "UNITY_STANDALONE_LINUX",
+            ),
+        ] {
+            let d = proj_dir.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join(format!("{asm_name}.asmdef")),
+                serde_json::json!({
+                    "name": asm_name,
+                    "includePlatforms": [platform],
+                    "defineConstraints": [define_constraint]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(
+                d.join(format!("{asm_name}.cs")),
+                format!("public class {asm_name} {{}}\n"),
+            )
+            .unwrap();
+        }
+
+        let project = Project::open(&proj_dir).unwrap();
+        let plugins = unbound_runtime::prepare_plugins(&project);
+
+        let win_graph = project
+            .script_graph_with_plugins(
+                CompileMode::Player,
+                DesktopTarget::Windows.build_target_name(),
+                &plugins,
+            )
+            .unwrap();
+        let win_names: Vec<&str> = win_graph
+            .assemblies
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(win_names.contains(&"WinOnly"), "{win_names:?}");
+        assert!(!win_names.contains(&"MacOnly"), "{win_names:?}");
+        assert!(!win_names.contains(&"LinuxOnly"), "{win_names:?}");
+        let win_asm = win_graph
+            .assemblies
+            .iter()
+            .find(|a| a.name == "WinOnly")
+            .unwrap();
+        assert!(win_asm.defines.iter().any(|d| d == "UNITY_STANDALONE_WIN"));
+        assert!(win_asm.defines.iter().any(|d| d == "UNITY_STANDALONE"));
+        assert!(win_asm.defines.iter().any(|d| d == "UNITY_64"));
+        assert!(
+            !win_asm
+                .defines
+                .iter()
+                .any(|d| d == "UNITY_STANDALONE_LINUX")
+        );
+
+        let mac_graph = project
+            .script_graph_with_plugins(
+                CompileMode::Player,
+                DesktopTarget::Macos.build_target_name(),
+                &plugins,
+            )
+            .unwrap();
+        let mac_names: Vec<&str> = mac_graph
+            .assemblies
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(mac_names.contains(&"MacOnly"), "{mac_names:?}");
+        assert!(!mac_names.contains(&"WinOnly"), "{mac_names:?}");
+        assert!(!mac_names.contains(&"LinuxOnly"), "{mac_names:?}");
+
+        let linux_graph = project
+            .script_graph_with_plugins(
+                CompileMode::Player,
+                DesktopTarget::Linux.build_target_name(),
+                &plugins,
+            )
+            .unwrap();
+        let linux_names: Vec<&str> = linux_graph
+            .assemblies
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert!(linux_names.contains(&"LinuxOnly"), "{linux_names:?}");
+        assert!(!linux_names.contains(&"WinOnly"), "{linux_names:?}");
+        assert!(!linux_names.contains(&"MacOnly"), "{linux_names:?}");
+
+        assert_eq!(DesktopTarget::Windows.native_plugin_extensions(), &["dll"]);
+        assert_eq!(DesktopTarget::Linux.native_plugin_extensions(), &["so"]);
+        assert_eq!(
+            DesktopTarget::Macos.native_plugin_extensions(),
+            &["bundle", "dylib"]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_desktop_enforces_strict_unbound_package_gate() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-ds04-pkg-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_dir = base.join("Out");
+
+        write_cross_os_project_fixture(&proj_dir, "Gated App", "Unbound", "1.0.0", false);
+        // Add an unresolved non-module com.unity.* runtime package and enable strict unbound provider.
+        fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.nonexistent.runtime":"1.2.3"}}"#,
+        )
+        .unwrap();
+        let cached_unity_pkg =
+            proj_dir.join("Library/PackageCache/com.unity.nonexistent.runtime@1.2.3");
+        fs::create_dir_all(cached_unity_pkg.join("Runtime")).unwrap();
+        fs::write(
+            cached_unity_pkg.join("package.json"),
+            r#"{"name":"com.unity.nonexistent.runtime","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        fs::write(
+            cached_unity_pkg.join("Runtime/Stub.cs"),
+            "public class Stub {}\n",
+        )
+        .unwrap();
+
+        let unbound_dir = unbound_project::unbound_dir_at(&proj_dir, None);
+        fs::create_dir_all(&unbound_dir).unwrap();
+        fs::write(
+            unbound_dir.join(unbound_project::packages::PROJECT_PROVIDER_CONFIG),
+            "provider = \"unbound\"\n",
+        )
+        .unwrap();
+
+        let minimal_pe = crate::desktop_pe::tests::build_minimal_pe32_plus(
+            PeSubsystem::WindowsCui,
+            false,
+            false,
+        );
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        let err = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir,
+            out: out_dir,
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            err.contains("strict --package-provider=unbound publication gate failed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("com.unity.nonexistent.runtime"),
+            "error should name offending package: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

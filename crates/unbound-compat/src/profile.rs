@@ -309,11 +309,28 @@ impl Profile {
         let d = &self.data;
         let mut out = self.version_defines();
         out.extend(d.common.iter().cloned());
-        let platform_key = match target_group {
-            "iPhone" => "iOS",
-            other => other,
+        let (platform_key, standalone_os) = match target_group {
+            "iPhone" => ("iOS", None),
+            "StandaloneLinux64" => ("Standalone", Some("LINUX")),
+            "StandaloneWindows64" => ("Standalone", Some("WIN")),
+            "StandaloneOSX" => ("Standalone", Some("OSX")),
+            other => (other, None),
         };
-        out.extend(d.platforms.get(platform_key).into_iter().flatten().cloned());
+        for define in d.platforms.get(platform_key).into_iter().flatten() {
+            match (standalone_os, define.as_str()) {
+                (Some("WIN"), "PLATFORM_STANDALONE_LINUX") => {
+                    out.push("PLATFORM_STANDALONE_WIN".into())
+                }
+                (Some("WIN"), "UNITY_STANDALONE_LINUX") => out.push("UNITY_STANDALONE_WIN".into()),
+                (Some("WIN"), "UNITY_STANDALONE_LINUX_API") => {}
+                (Some("OSX"), "PLATFORM_STANDALONE_LINUX") => {
+                    out.push("PLATFORM_STANDALONE_OSX".into())
+                }
+                (Some("OSX"), "UNITY_STANDALONE_LINUX") => out.push("UNITY_STANDALONE_OSX".into()),
+                (Some("OSX"), "UNITY_STANDALONE_LINUX_API") => {}
+                _ => out.push(define.clone()),
+            }
+        }
         // Editor-only assemblies build against .NET Framework whatever the level.
         if net_standard && !editor_only_assembly {
             out.extend(d.scripting_net_standard.iter().cloned());
@@ -455,6 +472,46 @@ mod tests {
         let other = Profile::for_version("6000.3.0f1".parse().unwrap()).unwrap();
         assert!(other.approximate);
         assert_eq!(other.shader_keyword_rules(), None);
+    }
+
+    #[test]
+    fn standalone_target_variants_select_target_os_defines() {
+        let profile = Profile::for_version("6000.0.71f1".parse().unwrap()).unwrap();
+        let defines = |target| {
+            profile.engine_defines(
+                CompileMode::Player,
+                target,
+                false,
+                true,
+                InputHandling::InputManager,
+                &|_| true,
+            )
+        };
+
+        let win = defines("StandaloneWindows64");
+        assert!(win.contains(&"UNITY_STANDALONE".to_string()));
+        assert!(win.contains(&"UNITY_64".to_string()));
+        assert!(win.contains(&"UNITY_STANDALONE_WIN".to_string()));
+        assert!(win.contains(&"PLATFORM_STANDALONE_WIN".to_string()));
+        assert!(!win.contains(&"UNITY_STANDALONE_LINUX".to_string()));
+        assert!(!win.contains(&"PLATFORM_STANDALONE_LINUX".to_string()));
+        assert!(!win.contains(&"UNITY_STANDALONE_LINUX_API".to_string()));
+
+        let osx = defines("StandaloneOSX");
+        assert!(osx.contains(&"UNITY_STANDALONE".to_string()));
+        assert!(osx.contains(&"UNITY_64".to_string()));
+        assert!(osx.contains(&"UNITY_STANDALONE_OSX".to_string()));
+        assert!(osx.contains(&"PLATFORM_STANDALONE_OSX".to_string()));
+        assert!(!osx.contains(&"UNITY_STANDALONE_LINUX".to_string()));
+        assert!(!osx.contains(&"UNITY_STANDALONE_WIN".to_string()));
+        assert!(!osx.contains(&"UNITY_STANDALONE_LINUX_API".to_string()));
+
+        let linux = defines("StandaloneLinux64");
+        assert!(linux.contains(&"UNITY_STANDALONE".to_string()));
+        assert!(linux.contains(&"UNITY_64".to_string()));
+        assert!(linux.contains(&"UNITY_STANDALONE_LINUX".to_string()));
+        assert!(!linux.contains(&"UNITY_STANDALONE_WIN".to_string()));
+        assert!(!linux.contains(&"UNITY_STANDALONE_OSX".to_string()));
     }
 
     #[test]

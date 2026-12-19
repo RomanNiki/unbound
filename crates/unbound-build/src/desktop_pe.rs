@@ -1623,12 +1623,12 @@ pub fn is_png_signature(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a valid minimal PE32+ (AMD64) executable fixture with a `.text` section
     /// (and optionally an existing `.rsrc` or trailing `.reloc` section).
-    fn build_minimal_pe32_plus(
+    pub(crate) fn build_minimal_pe32_plus(
         subsystem: PeSubsystem,
         with_existing_manifest: bool,
         with_trailing_reloc: bool,

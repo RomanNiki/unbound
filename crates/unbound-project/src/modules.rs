@@ -77,6 +77,9 @@ pub fn modules_for(
 /// The `PlaybackEngines` folder of a build target group's player.
 fn playback_engine(target_group: &str) -> Option<&'static str> {
     Some(match target_group {
+        "StandaloneOSX" => "MacStandaloneSupport",
+        "StandaloneWindows64" => "WindowsStandaloneSupport",
+        "StandaloneLinux64" => "LinuxStandaloneSupport",
         "Standalone" if cfg!(target_os = "macos") => "MacStandaloneSupport",
         "Standalone" if cfg!(target_os = "windows") => "WindowsStandaloneSupport",
         "Standalone" => "LinuxStandaloneSupport",

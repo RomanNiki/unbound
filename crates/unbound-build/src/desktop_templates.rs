@@ -67,11 +67,33 @@ const MAX_ARCHIVE_ENTRIES: usize = 65_536;
 const MAX_SHA256_FILE_BYTES: u64 = 64 << 10;
 
 /// Minimum required managed runtime files inside a PlaybackEngine template's `managed/` directory.
+///
+/// Modern slim PlaybackEngine templates (`managed-player/`) ship `Unbound.PlayerHost.dll` +
+/// `Unbound.PlayerHost.runtimeconfig.json`, while legacy v1 templates ship `Unbound.Host.dll` +
+/// `Unbound.Host.runtimeconfig.json`. Both require `UnityEngine.CoreModule.dll`.
 const REQUIRED_TEMPLATE_MANAGED_FILES: &[&str] = &[
     "Unbound.Host.dll",
     "Unbound.Host.runtimeconfig.json",
     "UnityEngine.CoreModule.dll",
 ];
+
+const REQUIRED_PLAYER_HOST_MANAGED_FILES: &[&str] = &[
+    "Unbound.PlayerHost.dll",
+    "Unbound.PlayerHost.runtimeconfig.json",
+    "UnityEngine.CoreModule.dll",
+];
+
+fn has_valid_template_managed_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    REQUIRED_PLAYER_HOST_MANAGED_FILES
+        .iter()
+        .all(|f| dir.join(f).is_file())
+        || REQUIRED_TEMPLATE_MANAGED_FILES
+            .iter()
+            .all(|f| dir.join(f).is_file())
+}
 
 /// Supported cross-platform desktop PlaybackEngine target platforms, matching `release.yml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -362,13 +384,26 @@ pub fn validate_template_dir(
             root.display()
         );
     }
-    for req in REQUIRED_TEMPLATE_MANAGED_FILES {
-        if !managed_dir.join(req).is_file() {
-            bail!(
-                "PlaybackEngine template {} is missing managed/{req}",
-                root.display()
-            );
-        }
+    if !managed_dir.join("UnityEngine.CoreModule.dll").is_file() {
+        bail!(
+            "PlaybackEngine template {} is missing managed/UnityEngine.CoreModule.dll",
+            root.display()
+        );
+    }
+    let has_player_host = managed_dir.join("Unbound.PlayerHost.dll").is_file()
+        && managed_dir
+            .join("Unbound.PlayerHost.runtimeconfig.json")
+            .is_file();
+    let has_legacy_host = managed_dir.join("Unbound.Host.dll").is_file()
+        && managed_dir
+            .join("Unbound.Host.runtimeconfig.json")
+            .is_file();
+    if !has_player_host && !has_legacy_host {
+        bail!(
+            "PlaybackEngine template {} is missing managed/Unbound.PlayerHost.dll \
+             (and Unbound.PlayerHost.runtimeconfig.json) or legacy managed/Unbound.Host.dll",
+            root.display()
+        );
     }
 
     let dotnet_dir = root.join("dotnet");
@@ -844,7 +879,7 @@ pub fn resolve_playback_engine(options: &TemplateResolveOptions) -> Result<Playb
     if let Some(exe) = &current_exe
         && let Some(profile_dir) = exe.parent()
         && let Some(target_dir) = profile_dir.parent()
-        && target_dir.join("managed").is_dir()
+        && (target_dir.join("managed-player").is_dir() || target_dir.join("managed").is_dir())
     {
         dev_target_dirs.push(target_dir.to_path_buf());
     }
@@ -1093,18 +1128,18 @@ fn probe_dev_target_dirs(
     host_dotnet_root: Option<&Path>,
 ) -> Option<PlaybackEngineTemplate> {
     let bin_name = platform.player_binary_name();
-    let has_valid_managed = |dir: &Path| {
-        dir.is_dir()
-            && REQUIRED_TEMPLATE_MANAGED_FILES
-                .iter()
-                .all(|f| dir.join(f).is_file())
-    };
 
     for target_dir in dev_target_dirs {
-        let managed = target_dir.join("managed");
-        if !has_valid_managed(&managed) {
+        let managed_candidates = [
+            target_dir.join("managed-player"),
+            target_dir.join("managed"),
+        ];
+        let Some(managed) = managed_candidates
+            .into_iter()
+            .find(|d| has_valid_template_managed_dir(d))
+        else {
             continue;
-        }
+        };
         for profile in ["release", "debug"] {
             let bin = target_dir.join(profile).join(bin_name);
             if bin.is_file() {
@@ -1126,10 +1161,15 @@ fn probe_dev_target_dirs(
     {
         let bin = exe_dir.join(bin_name);
         if bin.is_file() {
-            let managed_candidates = [exe_dir.join("managed"), exe_dir.join("../managed")];
+            let managed_candidates = [
+                exe_dir.join("managed-player"),
+                exe_dir.join("../managed-player"),
+                exe_dir.join("managed"),
+                exe_dir.join("../managed"),
+            ];
             if let Some(managed) = managed_candidates
                 .into_iter()
-                .find(|d| has_valid_managed(d))
+                .find(|d| has_valid_template_managed_dir(d))
             {
                 return Some(PlaybackEngineTemplate {
                     platform,
@@ -1974,5 +2014,44 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(&raw).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn validate_template_dir_accepts_slim_player_host_managed_layout() {
+        let root = test_temp_dir("player-host-managed");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("managed")).unwrap();
+        fs::create_dir_all(root.join("dotnet/host/fxr/10.0.12")).unwrap();
+        fs::create_dir_all(root.join("dotnet/shared/Microsoft.NETCore.App/10.0.12")).unwrap();
+        fs::write(root.join("bin/unbound-player.exe"), b"PE").unwrap();
+        for f in REQUIRED_PLAYER_HOST_MANAGED_FILES {
+            fs::write(root.join("managed").join(f), b"DLL").unwrap();
+        }
+        fs::write(root.join("dotnet/host/fxr/10.0.12/hostfxr.dll"), b"FXR").unwrap();
+        fs::write(root.join("VERSION"), "6.0.5\n").unwrap();
+        let manifest = PlaybackEngineManifest {
+            platform: "windows-x86_64".into(),
+            version: "6.0.5".into(),
+            format: PLAYBACK_ENGINE_FORMAT.into(),
+            dotnet_rid: Some("win-x64".into()),
+            dotnet_runtime_version: Some("10.0.12".into()),
+        };
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let tpl = validate_template_dir(
+            &root,
+            PlaybackPlatform::WindowsX86_64,
+            Some("6.0.5"),
+            TemplateSource::ExplicitOverride,
+        )
+        .unwrap();
+        assert_eq!(tpl.platform, PlaybackPlatform::WindowsX86_64);
+        assert_eq!(tpl.managed_dir, root.join("managed"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

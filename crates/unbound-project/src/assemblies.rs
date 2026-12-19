@@ -508,7 +508,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
         let platform = if editor {
             "Editor"
         } else {
-            player_platform(input.target_group)
+            plugin_player_platform(input.target_group)
         };
         plugin.compatible_with(platform)
             && (!editor || plugin.editor_machine_allowed())
@@ -1249,7 +1249,19 @@ fn predefined_for(path: &str) -> Predefined {
 /// The asmdef platform name of a Player of a build target group.
 fn player_platform(group: &str) -> &str {
     match group {
-        "Standalone" => "LinuxStandalone64",
+        "Standalone" | "StandaloneLinux64" => "LinuxStandalone64",
+        "StandaloneWindows64" => "WindowsStandalone64",
+        "StandaloneOSX" => "macOSStandalone",
+        "iPhone" => "iOS",
+        other => other,
+    }
+}
+
+fn plugin_player_platform(group: &str) -> &str {
+    match group {
+        "Standalone" | "StandaloneLinux64" => "Linux64",
+        "StandaloneWindows64" => "Win64",
+        "StandaloneOSX" => "OSXUniversal",
         "iPhone" => "iOS",
         other => other,
     }

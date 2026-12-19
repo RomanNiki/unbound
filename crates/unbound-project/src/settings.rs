@@ -1017,7 +1017,7 @@ impl Settings {
 
     /// API compatibility level of the group is .NET Standard 2.1 (6), not .NET Framework (3).
     pub fn uses_net_standard(&self, group: &str) -> bool {
-        let key = if group == "iOS" { "iPhone" } else { group };
+        let key = defines_key(group);
         self.api_compatibility
             .get(key)
             .copied()
@@ -1026,9 +1026,14 @@ impl Settings {
     }
 }
 
-/// The key PlayerSettings stores a build target group's defines under (`iPhone` for iOS).
+/// The key PlayerSettings stores a build target group's defines under (`iPhone` for iOS,
+/// `Standalone` for desktop standalone OS targets).
 pub fn defines_key(group: &str) -> &str {
-    if group == "iOS" { "iPhone" } else { group }
+    match group {
+        "iOS" => "iPhone",
+        "StandaloneLinux64" | "StandaloneWindows64" | "StandaloneOSX" => "Standalone",
+        other => other,
+    }
 }
 
 /// Scripting defines as PlayerSettings holds them: separated by `;`, trimmed, empty ones dropped.
