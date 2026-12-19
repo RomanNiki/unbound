@@ -439,6 +439,8 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 EditorGUI.RequireGUI();
+                var r = GUILayoutUtility.GetRect(6f, 6f, s_ExpandWidthTrue);
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = r;
                 EditorGuiStream.RecordSeparator();
                 return;
             }
@@ -454,6 +456,8 @@ namespace UnityEditor
             EditorGUI.RequireGUI();
             if (EditorGuiStream.IsRecording)
             {
+                var r = GUILayoutUtility.GetRect(width, width, expand ? s_ExpandWidthTrue : s_ExpandWidthFalse);
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = r;
                 EditorGuiStream.RecordSpace(width);
                 return;
             }
@@ -536,6 +540,8 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 EditorGUI.RequireGUI();
+                var toggleRect = GetControlRect();
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = toggleRect;
                 toggle = EditorGuiStream.RecordToggle(label, toggle);
                 EditorGUI.BeginDisabledGroup(!toggle);
                 GUILayout.BeginVertical();

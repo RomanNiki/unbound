@@ -582,7 +582,7 @@ namespace UnityEditor
         public void RecordGuiSpace(float pixels) => Unbound.Editor.EditorGuiStream.RecordSpace(pixels);
         public void RecordGuiBeginVertical(GUIStyle style) => Unbound.Editor.EditorGuiStream.RecordBeginVertical(style);
         public void RecordGuiEndVertical() => Unbound.Editor.EditorGuiStream.RecordEndVertical();
-        public void RecordGuiBeginHorizontal() => Unbound.Editor.EditorGuiStream.RecordBeginHorizontal();
+        public void RecordGuiBeginHorizontal(GUIStyle style) => Unbound.Editor.EditorGuiStream.RecordBeginHorizontal(style);
         public void RecordGuiEndHorizontal() => Unbound.Editor.EditorGuiStream.RecordEndHorizontal();
         public Object LoadEditorFontAsset(string pathName) => UnityEditor.EditorTextSettings.TryLoadEditorSdfFontAsset(pathName);
     }

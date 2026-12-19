@@ -60,6 +60,8 @@ namespace Unbound.Runtime
         internal int Indent;
         internal string ObjectType = "";
         internal Rect? Rect;
+        internal Rect? LayoutRect;
+        internal bool FromMixedLayoutPromotion;
         internal GuiStreamTexture Texture;
         internal Color? Color;
         internal Color? StrokeColor;
@@ -151,6 +153,9 @@ namespace Unbound.Editor
             internal float PrevViewWidth;
             internal float PrevStreamViewWidth;
             internal float PrevLayoutCursorY;
+            internal bool PrevHasCompletedLayoutPass;
+            internal int PrevActiveScopeId;
+            internal Rect? PrevPendingLayoutRect;
             internal GUILayoutUtility.OuterLayout PrevOuterLayout;
         }
 
@@ -284,8 +289,12 @@ namespace Unbound.Editor
             return arr;
         }
 
-        internal static void Begin(IReadOnlyList<GuiStreamEvent> events = null, int scopeId = 0)
+        internal static void Begin(
+            IReadOnlyList<GuiStreamEvent> events = null,
+            int scopeId = 0,
+            bool hasCompletedLayoutPass = false)
         {
+            int effectiveScope = scopeId != 0 ? scopeId : 0x554E4244;
             var frame = new RecordingFrame
             {
                 PrevEvent = Event.current,
@@ -302,6 +311,9 @@ namespace Unbound.Editor
                 PrevViewWidth = EditorGUIUtility.s_CurrentViewWidth,
                 PrevStreamViewWidth = Unbound.Runtime.EditorGuiStream.CurrentViewWidth,
                 PrevLayoutCursorY = Unbound.Runtime.EditorGuiStream.LayoutCursorY,
+                PrevHasCompletedLayoutPass = Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass,
+                PrevActiveScopeId = Unbound.Runtime.EditorGuiStream.ActiveScopeId,
+                PrevPendingLayoutRect = Unbound.Runtime.EditorGuiStream.PendingLayoutRect,
                 PrevOuterLayout = GUILayoutUtility.SaveOuter(),
                 OwnsGuiSession = s_Current == null,
             };
@@ -324,9 +336,12 @@ namespace Unbound.Editor
             try
             {
                 Event.current = new Event { type = EventType.Repaint };
+                Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass = hasCompletedLayoutPass;
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = null;
                 if (frame.OwnsGuiSession)
                 {
-                    int effectiveScope = scopeId != 0 ? scopeId : 0x554E4244;
+                    Unbound.Runtime.EditorGuiStream.ActiveScopeId = effectiveScope;
+                    Unbound.Runtime.EditorGuiStream.ResetMaterialTexturePool(effectiveScope);
                     GUIUtility.BeginGUI(skinMode: 1, instanceID: effectiveScope, useGUILayout: 1);
                 }
                 GUI.enabled = true;
@@ -366,6 +381,9 @@ namespace Unbound.Editor
             EditorGUIUtility.s_CurrentViewWidth = frame.PrevViewWidth;
             Unbound.Runtime.EditorGuiStream.CurrentViewWidth = frame.PrevStreamViewWidth;
             Unbound.Runtime.EditorGuiStream.LayoutCursorY = frame.PrevLayoutCursorY;
+            Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass = frame.PrevHasCompletedLayoutPass;
+            Unbound.Runtime.EditorGuiStream.ActiveScopeId = frame.PrevActiveScopeId;
+            Unbound.Runtime.EditorGuiStream.PendingLayoutRect = frame.PrevPendingLayoutRect;
         }
 
         internal static List<GuiStreamCommand> End(out bool guiChanged, bool hadException = false)
@@ -404,13 +422,116 @@ namespace Unbound.Editor
             return wrapCanvases ? WrapPositionedRunsInCanvases(commands) : commands;
         }
 
+        static bool RunLayoutPass(int effectiveScope, Action drawAction)
+        {
+            var prevEvent = Event.current;
+            bool prevEnabled = GUI.enabled;
+            bool prevChanged = GUI.changed;
+            var prevColor = GUI.color;
+            var prevContentColor = GUI.contentColor;
+            var prevBackgroundColor = GUI.backgroundColor;
+            int prevIndent = EditorGUI.indentLevel;
+            bool prevMixed = EditorGUI.showMixedValue;
+            bool prevWide = EditorGUIUtility.wideMode;
+            float prevLabelW = EditorGUIUtility.labelWidth;
+            float prevFieldW = EditorGUIUtility.fieldWidth;
+            float prevViewW = EditorGUIUtility.s_CurrentViewWidth;
+            float prevStreamW = Unbound.Runtime.EditorGuiStream.CurrentViewWidth;
+            float prevCursorY = Unbound.Runtime.EditorGuiStream.LayoutCursorY;
+            bool prevRecording = Unbound.Runtime.EditorGuiStream.IsRecording;
+            bool prevLayoutActive = Unbound.Runtime.EditorGuiStream.IsLayoutStreamActive;
+            bool prevHasLayout = Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass;
+            bool prevMeasuring = Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass;
+            var prevPendingRect = Unbound.Runtime.EditorGuiStream.PendingLayoutRect;
+            var prevOuterLayout = GUILayoutUtility.SaveOuter();
+
+            try
+            {
+                Unbound.Runtime.EditorGuiStream.IsRecording = false;
+                Unbound.Runtime.EditorGuiStream.IsLayoutStreamActive = false;
+                Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass = false;
+                Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass = true;
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = null;
+
+                Event.current = new Event { type = EventType.Layout };
+                GUIUtility.BeginGUI(skinMode: 1, instanceID: effectiveScope, useGUILayout: 1);
+                GUI.enabled = true;
+                GUI.changed = false;
+                EditorGUI.indentLevel = 0;
+                EditorGUI.showMixedValue = false;
+                EditorGUIUtility.wideMode = CurrentViewWidth > 330f;
+                EditorGUIUtility.labelWidth = 0f;
+                EditorGUIUtility.fieldWidth = 0f;
+                EditorGUIUtility.currentViewWidth = CurrentViewWidth;
+                Unbound.Runtime.EditorGuiStream.CurrentViewWidth = CurrentViewWidth;
+                Unbound.Runtime.EditorGuiStream.LayoutCursorY = 0f;
+
+                bool exited = false;
+                try
+                {
+                    drawAction();
+                }
+                catch (Exception ex) when (GUIUtility.IsExitGUIException(ex))
+                {
+                    exited = true;
+                }
+                catch
+                {
+                    GUIUtility.EndGUIAfterException();
+                    throw;
+                }
+
+                if (exited)
+                {
+                    GUIUtility.EndGUIAfterException();
+                    return false;
+                }
+
+                GUILayoutUtility.LayoutFromContainer(CurrentViewWidth, float.NaN);
+                // layoutType: 0 preserves the container-width layout computed above.
+                GUIUtility.EndGUI(0);
+                return true;
+            }
+            finally
+            {
+                GUILayoutUtility.RestoreOuter(prevOuterLayout);
+                Event.current = prevEvent;
+                GUI.enabled = prevEnabled;
+                GUI.changed = prevChanged;
+                GUI.color = prevColor;
+                GUI.contentColor = prevContentColor;
+                GUI.backgroundColor = prevBackgroundColor;
+                EditorGUI.indentLevel = prevIndent;
+                EditorGUI.showMixedValue = prevMixed;
+                EditorGUIUtility.wideMode = prevWide;
+                EditorGUIUtility.labelWidth = prevLabelW;
+                EditorGUIUtility.fieldWidth = prevFieldW;
+                EditorGUIUtility.s_CurrentViewWidth = prevViewW;
+                Unbound.Runtime.EditorGuiStream.CurrentViewWidth = prevStreamW;
+                Unbound.Runtime.EditorGuiStream.LayoutCursorY = prevCursorY;
+                Unbound.Runtime.EditorGuiStream.IsRecording = prevRecording;
+                Unbound.Runtime.EditorGuiStream.IsLayoutStreamActive = prevLayoutActive;
+                Unbound.Runtime.EditorGuiStream.HasCompletedLayoutPass = prevHasLayout;
+                Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass = prevMeasuring;
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = prevPendingRect;
+            }
+        }
+
         internal static List<GuiStreamCommand> Record(
             int scopeId,
             IReadOnlyList<GuiStreamEvent> events,
             Action drawAction,
-            out bool guiChanged)
+            out bool guiChanged,
+            bool runLayoutPass = true)
         {
-            Begin(events, scopeId);
+            int effectiveScope = scopeId != 0 ? scopeId : 0x554E4244;
+            bool layoutCompleted = false;
+            if (runLayoutPass && s_Current == null && drawAction != null)
+            {
+                layoutCompleted = RunLayoutPass(effectiveScope, drawAction);
+            }
+
+            Begin(events, scopeId, hasCompletedLayoutPass: layoutCompleted);
             bool failed = false;
             bool exitedGui = false;
             try
@@ -461,8 +582,12 @@ namespace Unbound.Editor
 
         internal static void Emit(GuiStreamCommand cmd)
         {
+            var pendingLayout = Unbound.Runtime.EditorGuiStream.PendingLayoutRect;
+            Unbound.Runtime.EditorGuiStream.PendingLayoutRect = null;
             var f = s_Current;
             if (f == null || cmd == null) return;
+            if (!cmd.LayoutRect.HasValue && pendingLayout.HasValue)
+                cmd.LayoutRect = UnclipRect(pendingLayout.Value);
             f.Commands.Add(cmd);
             if (cmd.Rect.HasValue)
             {
@@ -545,10 +670,14 @@ namespace Unbound.Editor
 
         static Rect? ResolveExplicitRect(Rect? position)
         {
-            if (position.HasValue && ShouldUseExplicitRect(position.Value))
+            if (position.HasValue)
             {
-                MarkHasPositioned();
-                return UnclipRect(position.Value);
+                if (ShouldUseExplicitRect(position.Value))
+                {
+                    MarkHasPositioned();
+                    return UnclipRect(position.Value);
+                }
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = position.Value;
             }
             return null;
         }
@@ -1147,9 +1276,229 @@ namespace Unbound.Editor
             }
         }
 
+        static bool IsValidLayoutRect(Rect? r) =>
+            r.HasValue
+            && float.IsFinite(r.Value.x)
+            && float.IsFinite(r.Value.y)
+            && float.IsFinite(r.Value.width)
+            && float.IsFinite(r.Value.height)
+            && r.Value.width > 0.5f
+            && r.Value.height > 0.5f;
+
+        static bool RectsOverlapOrTouch(Rect a, Rect b, float pad = 4f) =>
+            a.xMin <= b.xMax + pad
+            && a.xMax >= b.xMin - pad
+            && a.yMin <= b.yMax + pad
+            && a.yMax >= b.yMin - pad;
+
+        static bool IsPromotableContainerBegin(string kind, out string closeKind)
+        {
+            switch (kind)
+            {
+                case "horizontal_begin": closeKind = "horizontal_end"; return true;
+                case "toolbar_begin": closeKind = "toolbar_end"; return true;
+                case "vertical_begin": closeKind = "vertical_end"; return true;
+                case "box_begin": closeKind = "box_end"; return true;
+                default: closeKind = null; return false;
+            }
+        }
+
+        static bool IsCanvasRenderableLeaf(string kind) => kind switch
+        {
+            "label" or "button" or "toolbar_button" or "dropdown_button"
+            or "toggle" or "toolbar_toggle" or "foldout"
+            or "text" or "text_area" or "search_field"
+            or "float" or "double" or "int" or "long"
+            or "slider" or "int_slider" or "color"
+            or "popup" or "enum_popup" or "mask"
+            or "object_field" or "curve" or "gradient"
+            or "progress_bar" or "help_box" or "min_max_slider"
+            or "vector2" or "vector3" or "vector4"
+            or "texture" or "rect_fill" or "box"
+            or "lines" or "polyline" or "mesh" => true,
+            _ => false,
+        };
+
+        static int FindMatchingContainerEnd(List<GuiStreamCommand> raw, int openIdx, string openKind, string closeKind)
+        {
+            int depth = 1;
+            for (int k = openIdx + 1; k < raw.Count; k++)
+            {
+                string kind = raw[k]?.Kind;
+                if (kind == openKind) depth++;
+                else if (kind == closeKind)
+                {
+                    depth--;
+                    if (depth == 0) return k;
+                }
+            }
+            return -1;
+        }
+
+        static bool TryPromoteMixedContainer(
+            List<GuiStreamCommand> raw,
+            int openIdx,
+            int closeIdx,
+            List<GuiStreamCommand> dest)
+        {
+            if (!IsValidLayoutRect(raw[openIdx].LayoutRect))
+                return false;
+            var containerRect = raw[openIdx].LayoutRect.Value;
+
+            bool hasDirectPositionedOverlap = false;
+            bool hasFlowLeaf = false;
+            int nestedContainerDepth = 0;
+
+            for (int k = openIdx + 1; k < closeIdx; k++)
+            {
+                var c = raw[k];
+                if (c == null) continue;
+                string kind = c.Kind;
+                if (kind == "scroll_begin" || kind == "split_begin" || kind == "popup_card_begin"
+                    || kind == "canvas_begin" || kind == "imgui_substream_begin")
+                    return false;
+
+                if (kind == "horizontal_begin" || kind == "toolbar_begin"
+                    || kind == "vertical_begin" || kind == "box_begin")
+                {
+                    nestedContainerDepth++;
+                    continue;
+                }
+                if (kind == "horizontal_end" || kind == "toolbar_end"
+                    || kind == "vertical_end" || kind == "box_end")
+                {
+                    if (nestedContainerDepth > 0) nestedContainerDepth--;
+                    continue;
+                }
+                if (kind == "disabled_begin" || kind == "disabled_end"
+                    || kind == "space" || kind == "separator"
+                    || kind == "clip_begin" || kind == "clip_end")
+                    continue;
+
+                if (kind == "foldout_begin")
+                {
+                    // Single-line EditorGUILayout.Foldout emits an adjacent foldout_begin + foldout_end pair.
+                    if (k + 1 >= closeIdx || raw[k + 1]?.Kind != "foldout_end")
+                        return false;
+                    if (!IsValidLayoutRect(c.LayoutRect))
+                        return false;
+                    hasFlowLeaf = true;
+                    k++;
+                    continue;
+                }
+
+                if (c.Rect.HasValue)
+                {
+                    if (nestedContainerDepth == 0 && RectsOverlapOrTouch(containerRect, c.Rect.Value))
+                        hasDirectPositionedOverlap = true;
+                    continue;
+                }
+
+                if (!IsCanvasRenderableLeaf(kind) || !IsValidLayoutRect(c.LayoutRect))
+                    return false;
+                hasFlowLeaf = true;
+            }
+
+            if (!hasDirectPositionedOverlap || !hasFlowLeaf)
+                return false;
+
+            if (raw[openIdx].Kind == "box_begin")
+            {
+                dest.Add(new GuiStreamCommand
+                {
+                    Id = $"{raw[openIdx].Id}_bg",
+                    Kind = "box",
+                    Rect = containerRect,
+                    FromMixedLayoutPromotion = true,
+                    Enabled = raw[openIdx].Enabled,
+                    Indent = raw[openIdx].Indent,
+                });
+            }
+
+            for (int k = openIdx + 1; k < closeIdx; k++)
+            {
+                var c = raw[k];
+                if (c == null) continue;
+                string kind = c.Kind;
+                if (kind == "horizontal_begin" || kind == "horizontal_end"
+                    || kind == "toolbar_begin" || kind == "toolbar_end"
+                    || kind == "vertical_begin" || kind == "vertical_end"
+                    || kind == "box_end" || kind == "disabled_begin" || kind == "disabled_end"
+                    || kind == "space" || kind == "separator")
+                    continue;
+
+                if (kind == "box_begin")
+                {
+                    if (IsValidLayoutRect(c.LayoutRect))
+                    {
+                        dest.Add(new GuiStreamCommand
+                        {
+                            Id = $"{c.Id}_bg",
+                            Kind = "box",
+                            Rect = c.LayoutRect.Value,
+                            FromMixedLayoutPromotion = true,
+                            Enabled = c.Enabled,
+                            Indent = c.Indent,
+                        });
+                    }
+                    continue;
+                }
+
+                if (kind == "foldout_begin" && k + 1 < closeIdx && raw[k + 1]?.Kind == "foldout_end")
+                {
+                    c.Kind = "foldout";
+                    c.Rect = c.LayoutRect;
+                    c.FromMixedLayoutPromotion = true;
+                    dest.Add(c);
+                    k++;
+                    continue;
+                }
+
+                if (c.Rect.HasValue || kind == "clip_begin" || kind == "clip_end")
+                {
+                    c.FromMixedLayoutPromotion = true;
+                    dest.Add(c);
+                    continue;
+                }
+
+                c.Rect = c.LayoutRect;
+                c.FromMixedLayoutPromotion = true;
+                dest.Add(c);
+            }
+
+            return true;
+        }
+
+        /// <summary>Promotes IMGUI layout containers that mix flow controls (labels, foldouts,
+        /// fields) with overlapping explicit-rect draws (buttons, icons, borders, backgrounds)
+        /// into a single unified coordinate space using the real Layout-pass rects.</summary>
+        static List<GuiStreamCommand> PromoteMixedLayoutContainers(List<GuiStreamCommand> raw)
+        {
+            if (raw == null || raw.Count == 0) return raw;
+            var promoted = new List<GuiStreamCommand>(raw.Count);
+            int i = 0;
+            while (i < raw.Count)
+            {
+                var c = raw[i];
+                if (c != null && IsPromotableContainerBegin(c.Kind, out string closeKind))
+                {
+                    int closeIdx = FindMatchingContainerEnd(raw, i, c.Kind, closeKind);
+                    if (closeIdx > i && TryPromoteMixedContainer(raw, i, closeIdx, promoted))
+                    {
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                }
+                promoted.Add(c);
+                i++;
+            }
+            return promoted;
+        }
+
         static List<GuiStreamCommand> WrapPositionedRunsInCanvases(List<GuiStreamCommand> raw)
         {
             if (raw == null || raw.Count == 0) return raw;
+            raw = PromoteMixedLayoutContainers(raw);
             var output = new List<GuiStreamCommand>(raw.Count + 8);
             int i = 0;
             while (i < raw.Count)
@@ -1172,10 +1521,12 @@ namespace Unbound.Editor
                 float minX = float.PositiveInfinity, minY = float.PositiveInfinity;
                 float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity;
                 int visibleCount = 0;
+                bool fromMixedPromotion = false;
                 var clipBounds = new Stack<Rect>();
                 for (int k = runStart; k < runEnd; k++)
                 {
                     var c = raw[k];
+                    if (c.FromMixedLayoutPromotion) fromMixedPromotion = true;
                     if (c.Kind == "clip_begin")
                     {
                         if (c.Rect.HasValue && c.Rect.Value.width > 0f && c.Rect.Value.height > 0f
@@ -1268,14 +1619,17 @@ namespace Unbound.Editor
                     maxY = 360f;
                 }
 
-                float canvasW = MathF.Max(64f, MathF.Min(4096f, maxX - minX));
-                float canvasH = MathF.Max(24f, MathF.Min(2048f, maxY - minY));
+                float minCanvasW = fromMixedPromotion ? 16f : 64f;
+                float minCanvasH = fromMixedPromotion ? 16f : 24f;
+                float canvasW = MathF.Max(minCanvasW, MathF.Min(4096f, maxX - minX));
+                float canvasH = MathF.Max(minCanvasH, MathF.Min(2048f, maxY - minY));
 
                 output.Add(new GuiStreamCommand
                 {
                     Id = $"canvas_{runStart}",
                     Kind = "canvas_begin",
                     Rect = new Rect(0f, 0f, canvasW, canvasH),
+                    Color = fromMixedPromotion ? Color.clear : (Color?)null,
                     Enabled = true,
                 });
 
@@ -1994,7 +2348,7 @@ namespace Unbound.Editor
                 WalkVisualElement(root, serializedObject);
                 if (serializedObject != null && (GUI.changed || (s_Current != null && s_Current.GuiChanged)))
                     serializedObject.ApplyModifiedProperties();
-            }, out changed);
+            }, out changed, runLayoutPass: false);
         }
 
         static bool IsElementHidden(VisualElement el)

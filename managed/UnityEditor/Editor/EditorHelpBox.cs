@@ -17,6 +17,11 @@ namespace UnityEditor
                 EditorGuiStream.RecordHelpBox(message, type, position);
                 return;
             }
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass)
+            {
+                RequireGUI();
+                return;
+            }
             if (Unmeasured("UnityEditor.EditorGUI.HelpBox")) return;
             RequireGUI();
             HelpBox(position, EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.GetHelpIcon(type)));
@@ -40,16 +45,59 @@ namespace UnityEditor
     {
         public static void HelpBox(string message, MessageType type) => HelpBox(message, type, true);
 
+        static GUIStyle ResolveHelpBoxStyleForStream()
+        {
+            try { return EditorStyles.helpBox; }
+            catch (InvalidOperationException) { return GUIStyle.none; }
+        }
+
+        static Rect ReserveHelpBoxLayoutRect(GUIContent content, bool wide)
+        {
+            var style = ResolveHelpBoxStyleForStream();
+            if (!style.wordWrap)
+                return GetControlRect(true, MathF.Max(EditorGUIUtility.singleLineHeight, 38f));
+
+            Rect r = BeginHorizontal();
+            int savedIndent = EditorGUI.indentLevel;
+            try
+            {
+                PrefixLabel(wide ? GUIContent.none : EditorGUIUtility.blankContent, style);
+                _ = GUILayoutUtility.GetRect(content, style);
+            }
+            finally
+            {
+                EditorGUI.indentLevel = savedIndent;
+                EndHorizontal();
+            }
+            return r;
+        }
+
         public static void HelpBox(string message, MessageType type, bool wide)
         {
             if (EditorGuiStream.IsRecording)
             {
                 EditorGUI.RequireGUI();
+                if (Compat.InspectorGuiStylesMeasured)
+                {
+                    Rect r;
+                    using (EditorGuiStream.Suppress())
+                    {
+                        var content = EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.TryGetHelpIcon(type));
+                        r = ReserveHelpBoxLayoutRect(content, wide);
+                    }
+                    Unbound.Runtime.EditorGuiStream.PendingLayoutRect = r;
+                }
                 EditorGuiStream.RecordHelpBox(message, type);
                 return;
             }
             if (EditorGUI.Unmeasured("UnityEditor.EditorGUILayout.HelpBox")) return;
             EditorGUI.RequireGUI();
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass)
+            {
+                var content = EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.TryGetHelpIcon(type));
+                ReserveHelpBoxLayoutRect(content, wide);
+                return;
+            }
             HelpBox(EditorGUIUtility.TempHelpContent(message, EditorGUIUtility.GetHelpIcon(type)), wide);
         }
 
@@ -58,11 +106,23 @@ namespace UnityEditor
             if (EditorGuiStream.IsRecording)
             {
                 EditorGUI.RequireGUI();
+                if (Compat.InspectorGuiStylesMeasured)
+                {
+                    Rect r;
+                    using (EditorGuiStream.Suppress())
+                        r = ReserveHelpBoxLayoutRect(content, wide);
+                    Unbound.Runtime.EditorGuiStream.PendingLayoutRect = r;
+                }
                 EditorGuiStream.RecordHelpBox(content?.text ?? "", MessageType.Info);
                 return;
             }
             if (EditorGUI.Unmeasured("UnityEditor.EditorGUILayout.HelpBox")) return;
             EditorGUI.RequireGUI();
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass)
+            {
+                ReserveHelpBoxLayoutRect(content, wide);
+                return;
+            }
             LabelField(wide ? GUIContent.none : EditorGUIUtility.blankContent, content, EditorStyles.helpBox);
         }
     }
@@ -89,6 +149,12 @@ namespace UnityEditor
                 MessageType.Error => errorIcon,
                 _ => null,
             };
+        }
+
+        internal static Texture2D TryGetHelpIcon(MessageType type)
+        {
+            try { return GetHelpIcon(type); }
+            catch (InvalidOperationException) { return null; }
         }
 
         internal static GUIContent TempHelpContent(string message, Texture image)

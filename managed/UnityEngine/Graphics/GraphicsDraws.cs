@@ -564,9 +564,123 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ DrawTexture
 
+        static readonly int s_MainTexId = Shader.PropertyToID("_MainTex");
         static Mesh s_TextureQuad;
+        static Vector3[] s_TextureQuadVerts;
+        static Vector2[] s_TextureQuadUvs;
+        static Color[] s_TextureQuadColors;
         static Material s_TextureMaterial;
         static bool s_WarnedBorders;
+        const int MaxGuiMaterialRtPerScope = 64;
+        const int MaxGuiMaterialRtScopes = 16;
+        sealed class GuiMaterialRtScopePool
+        {
+            internal readonly List<RenderTexture> Rts = new List<RenderTexture>(8);
+            internal int NextSlot;
+            internal ulong LastUseStamp;
+        }
+        static readonly Dictionary<int, GuiMaterialRtScopePool> s_GuiMaterialRtPools = new Dictionary<int, GuiMaterialRtScopePool>();
+        static ulong s_GuiMaterialRtStamp;
+
+        internal static void ResetGuiMaterialRtPool(int scopeId)
+        {
+            if (s_GuiMaterialRtPools.TryGetValue(scopeId, out var pool))
+            {
+                pool.NextSlot = 0;
+                pool.LastUseStamp = ++s_GuiMaterialRtStamp;
+            }
+        }
+
+        static GuiMaterialRtScopePool GetOrCreateGuiMaterialRtPool(int scopeId)
+        {
+            if (!s_GuiMaterialRtPools.TryGetValue(scopeId, out var pool))
+            {
+                if (s_GuiMaterialRtPools.Count >= MaxGuiMaterialRtScopes)
+                {
+                    int oldestKey = 0;
+                    ulong oldestStamp = ulong.MaxValue;
+                    foreach (var kv in s_GuiMaterialRtPools)
+                    {
+                        if (kv.Value.LastUseStamp < oldestStamp)
+                        {
+                            oldestStamp = kv.Value.LastUseStamp;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (s_GuiMaterialRtPools.Remove(oldestKey, out var evicted))
+                    {
+                        for (int i = 0; i < evicted.Rts.Count; i++)
+                        {
+                            if (evicted.Rts[i] != null && !evicted.Rts[i].m_Destroyed)
+                                evicted.Rts[i].Release();
+                        }
+                    }
+                }
+                pool = new GuiMaterialRtScopePool();
+                s_GuiMaterialRtPools[scopeId] = pool;
+            }
+            pool.LastUseStamp = ++s_GuiMaterialRtStamp;
+            return pool;
+        }
+
+        /// <summary>Renders a custom-material <see cref="DrawTexture"/> call into a pooled
+        /// offscreen <see cref="RenderTexture"/> on the GPU (zero CPU readback, zero per-frame
+        /// allocation) so custom inspector shaders (SDF icon atlases, gradients, graphs) composite
+        /// natively inside the Editor UI.</summary>
+        static bool TryRenderMaterialTextureForGuiStream(
+            Rect screenRect, Texture texture, Rect sourceRect,
+            int leftBorder, int rightBorder, int topBorder, int bottomBorder,
+            Color color, Material mat, int pass, out RenderTexture resultRt)
+        {
+            resultRt = null;
+            if (!float.IsFinite(screenRect.width) || !float.IsFinite(screenRect.height)
+                || screenRect.width <= 0.5f || screenRect.height <= 0.5f)
+                return false;
+            int scopeId = EditorGuiStream.ActiveScopeId;
+            var pool = GetOrCreateGuiMaterialRtPool(scopeId);
+            if (pool.NextSlot >= MaxGuiMaterialRtPerScope)
+                return false;
+
+            float scale = (screenRect.width <= 64f && screenRect.height <= 64f) ? 2f : 1f;
+            int rtW = Math.Clamp((int)MathF.Ceiling(screenRect.width * scale), 4, 512);
+            int rtH = Math.Clamp((int)MathF.Ceiling(screenRect.height * scale), 4, 512);
+
+            int slot = pool.NextSlot++;
+            RenderTexture rt = slot < pool.Rts.Count ? pool.Rts[slot] : null;
+            if (rt == null || rt.m_Destroyed || rt.width != rtW || rt.height != rtH)
+            {
+                if (rt != null && !rt.m_Destroyed)
+                    rt.Release();
+                rt = new RenderTexture(rtW, rtH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default)
+                {
+                    name = $"UnboundGuiMaterialRt_{scopeId}_{slot}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                };
+                rt.Create();
+                if (slot < pool.Rts.Count) pool.Rts[slot] = rt;
+                else pool.Rts.Add(rt);
+            }
+
+            var prevRt = RenderTexture.active;
+            RenderTexture.active = rt;
+            GL.PushMatrix();
+            GL.LoadPixelMatrix(0f, rtW, rtH, 0f);
+            GL.Clear(clearDepth: false, clearColor: true, backgroundColor: Color.clear);
+            try
+            {
+                DrawTextureImpl(new Rect(0f, 0f, rtW, rtH), texture, sourceRect,
+                    leftBorder, rightBorder, topBorder, bottomBorder, color, mat, pass);
+            }
+            finally
+            {
+                GL.PopMatrix();
+                RenderTexture.active = prevRt;
+            }
+            resultRt = rt;
+            return true;
+        }
 
         /// <summary>A textured quad over <paramref name="screenRect"/> in the current GL matrices
         /// (GL.LoadPixelMatrix's pixels): the texture's top at the rect's y (GUI's orientation,
@@ -577,6 +691,13 @@ namespace UnityEngine
             if (texture == null) throw new ArgumentNullException(nameof(texture));
             if (EditorGuiStream.IsRecording && RenderTexture.active == null)
             {
+                if (mat != null && Native.IsReady
+                    && TryRenderMaterialTextureForGuiStream(screenRect, texture, sourceRect,
+                        leftBorder, rightBorder, topBorder, bottomBorder, color, mat, pass, out var renderedRt))
+                {
+                    EditorGuiStream.RecordDrawTexture(screenRect, renderedRt, new Rect(0f, 0f, 1f, 1f), Color.white, channelMask: 6, mipLevel: 0f);
+                    return;
+                }
                 var recTint = new Color(
                     Mathf.Clamp01(color.r * 2f),
                     Mathf.Clamp01(color.g * 2f),
@@ -593,24 +714,33 @@ namespace UnityEngine
             if (s_TextureQuad == null)
             {
                 s_TextureQuad = new Mesh { name = "Unbound DrawTexture" };
-                s_TextureQuad.vertices = new Vector3[4];
-                s_TextureQuad.uv = new Vector2[4];
-                s_TextureQuad.colors = new Color[4];
-                s_TextureQuad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                s_TextureQuadVerts = new Vector3[4];
+                s_TextureQuadUvs = new Vector2[4];
+                s_TextureQuadColors = new Color[4];
+                s_TextureQuad.vertices = s_TextureQuadVerts;
+                s_TextureQuad.uv = s_TextureQuadUvs;
+                s_TextureQuad.colors = s_TextureQuadColors;
+                // Clockwise in GUI top-down pixel projection (v0=TL, v3=TR, v2=BR, v1=BL) so
+                // shaders with default Cull Back (such as custom editor SDF icon shaders) render.
+                s_TextureQuad.triangles = new[] { 0, 3, 2, 0, 2, 1 };
             }
-            s_TextureQuad.vertices = new[]
-            {
-                new Vector3(screenRect.xMin, screenRect.yMin, 0f), new Vector3(screenRect.xMin, screenRect.yMax, 0f),
-                new Vector3(screenRect.xMax, screenRect.yMax, 0f), new Vector3(screenRect.xMax, screenRect.yMin, 0f),
-            };
+            s_TextureQuadVerts[0] = new Vector3(screenRect.xMin, screenRect.yMin, 0f);
+            s_TextureQuadVerts[1] = new Vector3(screenRect.xMin, screenRect.yMax, 0f);
+            s_TextureQuadVerts[2] = new Vector3(screenRect.xMax, screenRect.yMax, 0f);
+            s_TextureQuadVerts[3] = new Vector3(screenRect.xMax, screenRect.yMin, 0f);
+            s_TextureQuad.vertices = s_TextureQuadVerts;
             s_TextureQuad.UpdateBounds();
-            s_TextureQuad.uv = new[]
-            {
-                new Vector2(sourceRect.xMin, sourceRect.yMax), new Vector2(sourceRect.xMin, sourceRect.yMin),
-                new Vector2(sourceRect.xMax, sourceRect.yMin), new Vector2(sourceRect.xMax, sourceRect.yMax),
-            };
+            s_TextureQuadUvs[0] = new Vector2(sourceRect.xMin, sourceRect.yMax);
+            s_TextureQuadUvs[1] = new Vector2(sourceRect.xMin, sourceRect.yMin);
+            s_TextureQuadUvs[2] = new Vector2(sourceRect.xMax, sourceRect.yMin);
+            s_TextureQuadUvs[3] = new Vector2(sourceRect.xMax, sourceRect.yMax);
+            s_TextureQuad.uv = s_TextureQuadUvs;
             var tint = color * 2f;
-            s_TextureQuad.colors = new[] { tint, tint, tint, tint };
+            s_TextureQuadColors[0] = tint;
+            s_TextureQuadColors[1] = tint;
+            s_TextureQuadColors[2] = tint;
+            s_TextureQuadColors[3] = tint;
+            s_TextureQuad.colors = s_TextureQuadColors;
             var material = mat;
             if (material == null)
             {
@@ -618,9 +748,29 @@ namespace UnityEngine
                 s_TextureMaterial.SetVector("_TextureSampleAdd", texture is Texture2D t2 && t2.format == TextureFormat.Alpha8 ? new Vector4(1f, 1f, 1f, 0f) : Vector4.zero);
                 material = s_TextureMaterial;
             }
-            material.mainTexture = texture;
-            material.SetPass(pass < 0 ? 0 : pass);
-            DrawMeshNow(s_TextureQuad, Matrix4x4.identity);
+            var prevMainTex = mat != null ? mat.SlotTexture(s_MainTexId) : null;
+            material.SetBlitSource(s_MainTexId, texture);
+            try
+            {
+                if (pass < 0)
+                {
+                    int passCount = Math.Max(1, material.passCount);
+                    for (int p = 0; p < passCount; p++)
+                    {
+                        if (material.SetPass(p))
+                            DrawMeshNow(s_TextureQuad, Matrix4x4.identity);
+                    }
+                }
+                else if (material.SetPass(pass))
+                {
+                    DrawMeshNow(s_TextureQuad, Matrix4x4.identity);
+                }
+            }
+            finally
+            {
+                if (mat != null && prevMainTex != null && !ReferenceEquals(prevMainTex, texture))
+                    mat.SetBlitSource(s_MainTexId, prevMainTex);
+            }
         }
 
         /// <summary>What Graphics.DrawTexture and the GUI's textures draw (Unity's C# fills the

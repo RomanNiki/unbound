@@ -235,11 +235,37 @@ namespace UnityEditor
 
         public static bool IsShaderPropertyNonModifiableTexureProperty(Shader s, int propertyIdx) => (Given(s).GetPropertyFlags(propertyIdx) & ShaderPropertyFlags.NonModifiableTextureData) != 0;
 
-        public static Shader CreateShaderAsset(string source, bool compileInitialShaderVariants)
+        static bool HasShaderProgram(string source) =>
+            !string.IsNullOrEmpty(source)
+            && (source.IndexOf("CGPROGRAM", StringComparison.Ordinal) >= 0
+                || source.IndexOf("HLSLPROGRAM", StringComparison.Ordinal) >= 0
+                || source.IndexOf("GLSLPROGRAM", StringComparison.Ordinal) >= 0);
+
+        static void RegisterRuntimeShaderSource(Shader shader, string source)
+        {
+            if (shader == null || !HasShaderProgram(source) || string.IsNullOrEmpty(UnityEngine.ProjectInfo.ProjectPath))
+                return;
+            try
+            {
+                var file = GeneratedShaders.Write("", source, ".shader", out _);
+                GeneratedShaders.RememberFile(shader, file);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static Shader CreateShaderAssetCore(string source)
         {
             if (source == null) throw new System.ArgumentNullException(nameof(source));
             var shader = Shader.Create(ShaderLab.Name(source) ?? "", ShaderLab.Queue(source));
             Fill(shader, source);
+            return shader;
+        }
+
+        public static Shader CreateShaderAsset(string source, bool compileInitialShaderVariants)
+        {
+            var shader = CreateShaderAssetCore(source);
+            RegisterRuntimeShaderSource(shader, source);
             return shader;
         }
 
@@ -250,7 +276,7 @@ namespace UnityEditor
         {
             if (source == null) throw new System.ArgumentNullException(nameof(source));
             var file = GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out string key);
-            var shader = CreateShaderAsset(source, compileInitialShaderVariants);
+            var shader = CreateShaderAssetCore(source);
             shader.m_SourceKey = key;
             GeneratedShaders.RememberFile(shader, file);
             return shader;
@@ -258,7 +284,7 @@ namespace UnityEditor
 
         public static void UpdateShaderAsset(Shader shader, string source) => UpdateShaderAsset(shader, source, true);
 
-        public static void UpdateShaderAsset(Shader shader, string source, bool compileInitialShaderVariants)
+        static void UpdateShaderAssetCore(Shader shader, string source)
         {
             if (shader == null) throw new System.ArgumentNullException(nameof(shader));
             if (source == null) throw new System.ArgumentNullException(nameof(source));
@@ -268,6 +294,12 @@ namespace UnityEditor
             GeneratedShaders.RememberFile(shader, null);
             SetSourceKey(shader, null);
             Fill(shader, source);
+        }
+
+        public static void UpdateShaderAsset(Shader shader, string source, bool compileInitialShaderVariants)
+        {
+            UpdateShaderAssetCore(shader, source);
+            RegisterRuntimeShaderSource(shader, source);
         }
 
         /// <summary>Gives a shader the name the renderer knows it by; materials that sent the
@@ -284,7 +316,7 @@ namespace UnityEditor
             string key = null;
             string file = null;
             if (source != null) file = GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out key);
-            UpdateShaderAsset(shader, source, compileInitialShaderVariants);
+            UpdateShaderAssetCore(shader, source);
             GeneratedShaders.RememberFile(shader, file);
             SetSourceKey(shader, key);
         }

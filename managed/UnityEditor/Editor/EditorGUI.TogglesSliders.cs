@@ -17,6 +17,7 @@ namespace UnityEditor
         public static bool Toggle(Rect position, bool value)
         {
             if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value, position);
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass) { RequireGUI(); return value; }
             if (Unmeasured("UnityEditor.EditorGUI.Toggle")) return value;
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(IndentedRect(position), controlId, value, GUIContent.none, EditorStyles.toggle);
@@ -28,6 +29,7 @@ namespace UnityEditor
         public static bool Toggle(Rect position, bool value, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle((GUIContent)null, value, position);
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass) { RequireGUI(); return value; }
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(position, controlId, value, GUIContent.none, style);
         }
@@ -38,6 +40,7 @@ namespace UnityEditor
         public static bool Toggle(Rect position, GUIContent label, bool value)
         {
             if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value, position);
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass) { RequireGUI(); return value; }
             if (Unmeasured("UnityEditor.EditorGUI.Toggle")) return value;
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(PrefixLabel(position, controlId, label), controlId, value, GUIContent.none, EditorStyles.toggle, false);
@@ -46,6 +49,7 @@ namespace UnityEditor
         public static bool Toggle(Rect position, GUIContent label, bool value, GUIStyle style)
         {
             if (EditorGuiStream.IsRecording) return EditorGuiStream.RecordToggle(label, value, position);
+            if (Unbound.Runtime.EditorGuiStream.IsMeasuringLayoutPass) { RequireGUI(); return value; }
             int controlId = GUIUtility.GetControlID(s_ToggleControlHint, FocusType.Keyboard, position);
             return EditorGUIInternal.DoToggleForward(PrefixLabel(position, controlId, label), controlId, value, GUIContent.none, style);
         }

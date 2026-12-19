@@ -67,6 +67,7 @@ namespace UnityEditor
                 }
                 else
                 {
+                    Unbound.Runtime.EditorGuiStream.PendingLayoutRect = position;
                     EditorGuiStream.RecordLabel(label, label2, style);
                 }
                 return;
@@ -120,14 +121,14 @@ namespace UnityEditor
 
         public static void LabelField(GUIContent label, GUIContent label2, GUIStyle style, params GUILayoutOption[] options)
         {
-            if (EditorGuiStream.IsRecording)
-            {
-                EditorGUI.RequireGUI();
-                EditorGuiStream.RecordLabel(label, label2, style);
-                return;
-            }
             if (!Compat.InspectorGuiStylesMeasured)
             {
+                if (EditorGuiStream.IsRecording)
+                {
+                    EditorGUI.RequireGUI();
+                    EditorGuiStream.RecordLabel(label, label2, style);
+                    return;
+                }
                 Stubs.NotImplemented("UnityEditor.EditorGUILayout.LabelField");
                 return;
             }
@@ -136,6 +137,29 @@ namespace UnityEditor
             if (!style.wordWrap)
             {
                 EditorGUI.LabelField(GetControlRect(true, EditorGUIUtility.singleLineHeight, options), label, label2, style);
+                return;
+            }
+
+            if (EditorGuiStream.IsRecording)
+            {
+                Rect rowRect;
+                using (EditorGuiStream.Suppress())
+                {
+                    rowRect = BeginHorizontal();
+                    int savedIndent = EditorGUI.indentLevel;
+                    try
+                    {
+                        PrefixLabel(label, style);
+                        _ = GUILayoutUtility.GetRect(label2, style, options);
+                    }
+                    finally
+                    {
+                        EditorGUI.indentLevel = savedIndent;
+                        EndHorizontal();
+                    }
+                }
+                Unbound.Runtime.EditorGuiStream.PendingLayoutRect = rowRect;
+                EditorGuiStream.RecordLabel(label, label2, style);
                 return;
             }
 

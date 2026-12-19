@@ -537,7 +537,8 @@ fn render_canvas(
     let is_uitk = is_uitk_root || is_uitk_inspector;
     let avail = ui.available_size();
     let avail_w = if avail.x.is_finite() {
-        avail.x.clamp(120.0, 4096.0)
+        let min_w = if is_uitk { 120.0 } else { 16.0 };
+        avail.x.clamp(min_w, 4096.0)
     } else {
         800.0
     };
@@ -564,7 +565,7 @@ fn render_canvas(
     } else if is_uitk_inspector {
         Vec2::new(avail_w, req_h)
     } else {
-        Vec2::new(req_w.min(avail_w.max(64.0)), req_h)
+        Vec2::new(req_w.min(avail_w), req_h)
     };
     let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
         canvas_size,
@@ -575,7 +576,8 @@ fn render_canvas(
         },
     );
 
-    // Subtle canvas surface backdrop.
+    // Subtle canvas surface backdrop. An explicit transparent bg (alpha == 0) marks a promoted
+    // mixed-layout IMGUI block that draws its own borders/fills directly over the Inspector card.
     let bg = begin_cmd.color.map(rgba_f32_to_color32);
     let base_painter = ui.painter().with_clip_rect(canvas_rect);
     let outer_radius = if is_uitk {
@@ -584,11 +586,14 @@ fn render_canvas(
         CornerRadius::same(4)
     };
     if let Some(bg_col) = bg {
-        base_painter.rect_filled(canvas_rect, outer_radius, bg_col);
+        if bg_col.a() > 0 {
+            base_painter.rect_filled(canvas_rect, outer_radius, bg_col);
+        }
     } else if !is_uitk_inspector {
         base_painter.rect_filled(canvas_rect, outer_radius, theme.panel);
     }
-    if !is_uitk {
+    let draw_outer_border = !is_uitk && bg.is_none_or(|c| c.a() > 0);
+    if draw_outer_border {
         base_painter.rect_stroke(
             canvas_rect,
             outer_radius,
@@ -4164,6 +4169,121 @@ mod tests {
         assert!(
             hi > lo + 1.0,
             "expected hi to expand right of lo, got lo={lo} hi={hi}"
+        );
+    }
+
+    #[test]
+    fn transparent_mixed_layout_canvas_skips_outer_chrome_and_clamps_to_available_width() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_preset(crate::ThemePreset::Noir);
+        let mut foldouts = HashMap::new();
+        let textures = HashMap::new();
+
+        // Promoted mixed-layout canvas (explicit transparent background alpha == 0) inside a
+        // narrow 180px container: must clamp cleanly without overflowing and skip opaque panel
+        // backdrop / outer border strokes.
+        let transparent_cmds = vec![
+            GuiCmd {
+                id: "canvas_0".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 320.0, 22.0]),
+                color: Some([0.0, 0.0, 0.0, 0.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "lbl_0".into(),
+                kind: "label".into(),
+                text: "Installers".into(),
+                rect: Some([4.0, 2.0, 120.0, 18.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "btn_add".into(),
+                kind: "button".into(),
+                rect: Some([150.0, 2.0, 22.0, 18.0]),
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "canvas_end_0".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+
+        let mut allocated_transparent = Rect::NOTHING;
+        let out_transparent = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_width(180.0);
+            let _ = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "mixed_canvas",
+                &transparent_cmds,
+                &mut foldouts,
+                &textures,
+            );
+            allocated_transparent = ui.min_rect();
+        });
+        assert!(
+            allocated_transparent.width() <= 181.0,
+            "mixed canvas must clamp to available width 180, got {}",
+            allocated_transparent.width()
+        );
+        assert!(
+            allocated_transparent.height() <= 30.0,
+            "compact mixed canvas must not inflate vertically, got {}",
+            allocated_transparent.height()
+        );
+        let transparent_rect_shapes = out_transparent
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Rect(_)))
+            .count();
+
+        // Control: default canvas (color: None) renders the opaque panel fill + outer border.
+        let default_cmds = vec![
+            GuiCmd {
+                id: "canvas_1".into(),
+                kind: "canvas_begin".into(),
+                rect: Some([0.0, 0.0, 160.0, 60.0]),
+                color: None,
+                enabled: true,
+                ..Default::default()
+            },
+            GuiCmd {
+                id: "canvas_end_1".into(),
+                kind: "canvas_end".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let out_default = run_test_ui(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_width(180.0);
+            let _ = render_gui_stream_with_textures(
+                ui,
+                &theme,
+                "default_canvas",
+                &default_cmds,
+                &mut foldouts,
+                &textures,
+            );
+        });
+        let default_rect_shapes = out_default
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Rect(_)))
+            .count();
+        assert!(
+            default_rect_shapes >= 2,
+            "control default canvas must paint panel fill and outer border (got {default_rect_shapes})"
+        );
+        // Transparent canvas with 1 button (fill + border) emits 0 outer canvas rects.
+        assert_eq!(
+            transparent_rect_shapes, 2,
+            "transparent mixed canvas must not add outer panel/border rects beyond its child button"
         );
     }
 }

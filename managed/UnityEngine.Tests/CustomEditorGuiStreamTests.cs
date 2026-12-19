@@ -722,20 +722,209 @@ namespace UnityEngine.Tests
         public void GuiLayoutUtilityGetRectRespectsFixedWidthExpandWidthAndNonFiniteOptions()
         {
             EditorGuiStream.SetCurrentWindowSize(360f, 600f);
-            Rect rFixed = default, rExpanded = default, rAfterNan = default;
+            Rect rFixed = default, rDefaultStretch = default, rExpanded = default, rAfterNan = default;
             EditorGuiStream.Record(12349, null, () =>
             {
-                rFixed = GUILayoutUtility.GetRect(100f, 24f);
+                rFixed = GUILayoutUtility.GetRect(100f, 24f, GUILayout.Width(100f));
+                rDefaultStretch = GUILayoutUtility.GetRect(100f, 24f);
                 rExpanded = GUILayoutUtility.GetRect(100f, 24f, GUILayout.ExpandWidth(true));
                 _ = GUILayoutUtility.GetRect(100f, 24f, GUILayout.Height(float.NaN), GUILayout.Width(float.PositiveInfinity));
-                rAfterNan = GUILayoutUtility.GetRect(120f, 20f);
+                rAfterNan = GUILayoutUtility.GetRect(120f, 20f, GUILayout.ExpandWidth(false));
             }, out _);
 
             Assert.Equal(100f, rFixed.width, 1);
             Assert.Equal(24f, rFixed.height, 1);
+            // GUIStyle.none has stretchWidth = true in Unity, so without Width/ExpandWidth(false)
+            // a vertical group stretches the rect to the container width.
+            Assert.Equal(360f, rDefaultStretch.width, 1);
             Assert.Equal(360f, rExpanded.width, 1);
             Assert.True(float.IsFinite(rAfterNan.y) && rAfterNan.y > rExpanded.y);
             Assert.Equal(120f, rAfterNan.width, 1);
+        }
+
+        [Fact]
+        public void TwoPassLayoutProducesCompactEmptyVerticalAndAlignedMixedHorizontalToolbar()
+        {
+            EditorGuiStream.SetCurrentWindowSize(320f, 600f);
+            Rect headerRect = default, btnRect = default, emptyBodyRect = default, populatedBodyRect = default;
+
+            var cmds = EditorGuiStream.Record(12350, null, () =>
+            {
+                // Mixed horizontal toolbar header (flow labels + positioned button + border rects).
+                headerRect = EditorGUILayout.BeginHorizontal();
+                GUILayout.Label("Scriptable Object Installers");
+                GUILayout.Label("Empty");
+                btnRect = GUILayoutUtility.GetRect(22f, 18f, GUILayout.Width(22f), GUILayout.Height(18f));
+                GUI.Button(btnRect, "");
+                EditorGUI.DrawRect(new Rect(headerRect.x, headerRect.y, headerRect.width, 1f), Color.gray);
+                EditorGUI.DrawRect(new Rect(headerRect.x, headerRect.yMax - 1f, headerRect.width, 1f), Color.gray);
+                EditorGUILayout.EndHorizontal();
+
+                // Empty collection body: must have 0 height (no ~260px blowup) and emit no background box.
+                emptyBodyRect = EditorGUILayout.BeginVertical();
+                EditorGUI.DrawRect(emptyBodyRect, new Color(0.15f, 0.15f, 0.15f, 1f));
+                EditorGUILayout.EndVertical();
+
+                // Control 1: populated vertical body has compact content height (neither 0 nor 260)
+                // and promotes its background rect_fill together with its child labels.
+                populatedBodyRect = EditorGUILayout.BeginVertical();
+                EditorGUI.DrawRect(populatedBodyRect, new Color(0.15f, 0.15f, 0.15f, 1f));
+                GUILayout.Label("Item 0");
+                GUILayout.Label("Item 1");
+                EditorGUILayout.EndVertical();
+
+                // Control 2: pure flow horizontal group without positioned draws stays native flow.
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Label("PlainFlow");
+                GUILayout.Button("FlowBtn");
+                EditorGUILayout.EndHorizontal();
+            }, out _);
+
+            Assert.Equal(0f, emptyBodyRect.height, 1);
+            Assert.InRange(headerRect.width, 200f, 320f);
+            Assert.InRange(headerRect.height, 14f, 30f);
+            Assert.True(btnRect.x > 40f, $"Toolbar button must sit right of labels, got x={btnRect.x}");
+            Assert.True(MathF.Abs(btnRect.y - headerRect.y) <= 6f, $"Toolbar button must share header row y={headerRect.y}, got {btnRect.y}");
+
+            // Populated body control has real compact height for two labels.
+            Assert.InRange(populatedBodyRect.height, 24f, 64f);
+
+            // Header canvas is compact, transparent, and contains both promoted labels and button.
+            var canvases = cmds.FindAll(c => c.Kind == "canvas_begin");
+            Assert.Equal(2, canvases.Count);
+            Assert.True(canvases[0].Rect.HasValue);
+            Assert.InRange(canvases[0].Rect.Value.width, 200f, 320f);
+            Assert.InRange(canvases[0].Rect.Value.height, 16f, 30f);
+            Assert.True(canvases[0].Color.HasValue && canvases[0].Color.Value.a == 0f);
+            Assert.Contains(cmds, c => c.Kind == "label" && c.Text == "Scriptable Object Installers" && c.Rect.HasValue);
+            Assert.Contains(cmds, c => c.Kind == "label" && c.Text == "Empty" && c.Rect.HasValue);
+            Assert.Contains(cmds, c => c.Kind == "button" && c.Rect.HasValue);
+
+            // Zero ~260px empty box blowup anywhere in the command stream.
+            Assert.DoesNotContain(cmds, c => c.Rect.HasValue && c.Rect.Value.height > 100f);
+
+            // Pure flow control remains unpromoted native flow commands.
+            Assert.Contains(cmds, c => c.Kind == "horizontal_begin");
+            Assert.Contains(cmds, c => c.Kind == "label" && c.Text == "PlainFlow" && !c.Rect.HasValue);
+            Assert.Contains(cmds, c => c.Kind == "button" && c.Text == "FlowBtn" && !c.Rect.HasValue);
+        }
+
+        [Fact]
+        public void TwoPassLayoutPromotesFoldoutInMixedHeaderAndSurvivesDivergentRepaint()
+        {
+            EditorGuiStream.SetCurrentWindowSize(340f, 600f);
+            bool foldoutState = false;
+            Rect extraRepaintRect = default;
+
+            var cmds = EditorGuiStream.Record(12351, null, () =>
+            {
+                var row = EditorGUILayout.BeginHorizontal();
+                foldoutState = EditorGUILayout.Foldout(foldoutState, "Populated Items");
+                GUILayout.Label("2 items");
+                var addBtn = GUILayoutUtility.GetRect(22f, 18f, GUILayout.Width(22f), GUILayout.Height(18f));
+                GUI.Button(addBtn, "");
+                EditorGUI.DrawRect(new Rect(row.x, row.yMax - 1f, row.width, 1f), Color.gray);
+                EditorGUILayout.EndHorizontal();
+
+                // Edge case: script calls an extra GetRect only during Repaint (divergent from Layout).
+                if (Event.current.type == EventType.Repaint)
+                    extraRepaintRect = GUILayoutUtility.GetRect(40f, 20f);
+            }, out _);
+
+            // Adjacent foldout_begin/foldout_end promoted into a positioned "foldout" command.
+            var foldoutCmd = cmds.Find(c => c.Kind == "foldout" && c.Label == "Populated Items");
+            Assert.NotNull(foldoutCmd);
+            Assert.True(foldoutCmd.Rect.HasValue);
+            Assert.True(float.IsFinite(extraRepaintRect.width) && extraRepaintRect.width > 0f);
+            Assert.True(float.IsFinite(extraRepaintRect.height) && extraRepaintRect.height > 0f);
+
+            // Replay click event on the promoted foldout control to verify interactive state updates.
+            var evs = new List<GuiStreamEvent>
+            {
+                new GuiStreamEvent { ControlId = foldoutCmd.Id, Kind = "change", Value = System.Text.Json.Nodes.JsonValue.Create(true) },
+            };
+            EditorGuiStream.Record(12351, evs, () =>
+            {
+                var row = EditorGUILayout.BeginHorizontal();
+                foldoutState = EditorGUILayout.Foldout(foldoutState, "Populated Items");
+                GUILayout.Label("2 items");
+                var addBtn = GUILayoutUtility.GetRect(22f, 18f, GUILayout.Width(22f), GUILayout.Height(18f));
+                GUI.Button(addBtn, "");
+                EditorGUI.DrawRect(new Rect(row.x, row.yMax - 1f, row.width, 1f), Color.gray);
+                EditorGUILayout.EndHorizontal();
+            }, out bool changed);
+
+            Assert.True(changed);
+            Assert.True(foldoutState);
+        }
+
+        [Fact]
+        public void RuntimeCreateShaderAssetWithProgramRegistersGeneratedSourceAndKeepsDrawnName()
+        {
+            string prevProject = ProjectInfo.ProjectPath;
+            string tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-cb104-shader-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempProject);
+            ProjectInfo.ProjectPath = tempProject;
+            Shader programShader = null;
+            Shader stubShader = null;
+            try
+            {
+                const string programSource =
+                    "Shader \"Hidden/Tests/RuntimeIconShader\" { SubShader { Pass { CGPROGRAM\n"
+                    + "#pragma vertex vert\n#pragma fragment frag\n"
+                    + "float4 vert(float4 v : POSITION) : SV_POSITION { return v; }\n"
+                    + "float4 frag() : SV_Target { return float4(1,1,1,1); }\n"
+                    + "ENDCG } } }";
+                programShader = ShaderUtil.CreateShaderAsset(programSource);
+                Assert.Equal("Hidden/Tests/RuntimeIconShader", programShader.name);
+                Assert.Equal(programShader.name, programShader.DrawnName);
+                string genFile = GeneratedShaders.FileOf(programShader);
+                Assert.False(string.IsNullOrEmpty(genFile));
+                Assert.True(System.IO.File.Exists(genFile));
+
+                // Control: empty pass without CGPROGRAM/HLSLPROGRAM writes no generated shader file.
+                stubShader = ShaderUtil.CreateShaderAsset("Shader \"Hidden/Tests/StubOnly\" { SubShader { Pass { } } }");
+                Assert.Null(GeneratedShaders.FileOf(stubShader));
+            }
+            finally
+            {
+                if (programShader != null) Object.DestroyImmediate(programShader);
+                if (stubShader != null) Object.DestroyImmediate(stubShader);
+                ProjectInfo.ProjectPath = prevProject;
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void GraphicsDrawTextureQuadUsesClockwiseWindingAndSilentlyBindsUndeclaredMainTex()
+        {
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Hidden/Tests/NoMainTexProp\" { SubShader { Pass { } } }");
+            var mat = new Material(shader);
+            var tex = new Texture2D(4, 4, TextureFormat.Alpha8, false);
+            var errors = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) => { if (type == LogType.Error) errors.Add(msg); };
+            Application.logMessageReceived += onLog;
+            try
+            {
+                // Draw twice into a non-recording path (no active EditorGuiStream) to verify
+                // Graphics.DrawTexture binds _MainTex silently without missing-property errors.
+                Graphics.DrawTexture(new Rect(0f, 0f, 16f, 16f), tex, mat);
+                Graphics.DrawTexture(new Rect(0f, 0f, 16f, 16f), tex, mat);
+
+                Assert.Empty(errors);
+                var quadField = typeof(Graphics).GetField("s_TextureQuad", BindingFlags.Static | BindingFlags.NonPublic);
+                var quad = (Mesh)quadField.GetValue(null);
+                Assert.NotNull(quad);
+                // Clockwise in GUI top-down pixel projection: (0->3->2, 0->2->1) so Cull Back renders.
+                Assert.Equal(new[] { 0, 3, 2, 0, 2, 1 }, quad.triangles);
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+                Object.DestroyImmediate(tex);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
         }
 
         sealed class CyclicTestDropdown : UnityEditor.IMGUI.Controls.AdvancedDropdown

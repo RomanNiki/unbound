@@ -108,36 +108,62 @@ namespace UnityEngine
         public virtual void ApplyOptions(GUILayoutOption[] options)
         {
             if (options == null) return;
+            bool sanitize = EditorGuiStream.IsMeasuringLayoutPass;
             foreach (var option in options)
             {
+                if (option == null) continue;
                 switch (option.type)
                 {
                     case GUILayoutOption.Type.fixedWidth:
-                        minWidth = maxWidth = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        minWidth = maxWidth = v;
                         stretchWidth = 0;
                         break;
+                    }
                     case GUILayoutOption.Type.fixedHeight:
-                        minHeight = maxHeight = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        minHeight = maxHeight = v;
                         stretchHeight = 0;
                         break;
+                    }
                     case GUILayoutOption.Type.minWidth:
-                        minWidth = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        minWidth = v;
                         if (maxWidth < minWidth) maxWidth = minWidth;
                         break;
+                    }
                     case GUILayoutOption.Type.maxWidth:
-                        maxWidth = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        maxWidth = v;
                         if (minWidth > maxWidth) minWidth = maxWidth;
                         stretchWidth = 0;
                         break;
+                    }
                     case GUILayoutOption.Type.minHeight:
-                        minHeight = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        minHeight = v;
                         if (maxHeight < minHeight) maxHeight = minHeight;
                         break;
+                    }
                     case GUILayoutOption.Type.maxHeight:
-                        maxHeight = (float)option.value;
+                    {
+                        float v = (float)option.value;
+                        if (sanitize && !float.IsFinite(v)) break;
+                        maxHeight = v;
                         if (minHeight > maxHeight) minHeight = maxHeight;
                         stretchHeight = 0;
                         break;
+                    }
                     case GUILayoutOption.Type.stretchWidth:
                         stretchWidth = (int)option.value;
                         break;
@@ -290,6 +316,23 @@ namespace UnityEngine
         }
 
         public void ResetCursor() => m_Cursor = 0;
+
+        internal bool CanPeekNext() => m_Cursor < entries.Count;
+        internal GUILayoutEntry PeekNextEntry() => m_Cursor < entries.Count ? entries[m_Cursor] : null;
+        internal bool TryGetNextRect(out Rect rect)
+        {
+            if (m_Cursor < entries.Count)
+            {
+                var r = entries[m_Cursor++].rect;
+                if (float.IsFinite(r.x) && float.IsFinite(r.y) && float.IsFinite(r.width) && float.IsFinite(r.height))
+                {
+                    rect = r;
+                    return true;
+                }
+            }
+            rect = default;
+            return false;
+        }
 
         public Rect PeekNext()
         {
@@ -1039,12 +1082,31 @@ namespace UnityEngine
             // Unity's C# reads the current event: outside OnGUI this throws NullReferenceException
             // (measured: tests/projects/editorwindowgui reorderable.outsideGui, DoLayoutList).
             var eventType = Event.current.type;
-            if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
+            bool streamNeedsCreate = EditorGuiStream.IsLayoutStreamActive && !EditorGuiStream.HasCompletedLayoutPass;
+            if (eventType == EventType.Layout || streamNeedsCreate || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
             {
                 g = CreateGroup(layoutType);
                 g.style = style;
                 if (options != null) g.ApplyOptions(options);
-                if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive) current.groups.Peek().Add(g);
+                if (eventType == EventType.Layout || streamNeedsCreate) current.groups.Peek().Add(g);
+            }
+            else if (EditorGuiStream.IsLayoutStreamActive)
+            {
+                var parent = current.groups.Peek();
+                if (parent.CanPeekNext()
+                    && parent.PeekNextEntry() is GUILayoutGroup existing
+                    && (layoutType == null || layoutType == typeof(GUILayoutGroup) || layoutType.IsInstanceOfType(existing)))
+                {
+                    g = (GUILayoutGroup)parent.GetNext();
+                    g.ResetCursor();
+                }
+                else
+                {
+                    // Repaint diverged from Layout: synthesize a group instead of crashing the Inspector.
+                    g = CreateGroup(layoutType);
+                    g.style = style;
+                    if (options != null) g.ApplyOptions(options);
+                }
             }
             else
             {
@@ -1078,11 +1140,27 @@ namespace UnityEngine
         {
             GUILayoutGroup g;
             var eventType = Event.current.type;
-            if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
+            bool streamNeedsCreate = EditorGuiStream.IsLayoutStreamActive && !EditorGuiStream.HasCompletedLayoutPass;
+            if (eventType == EventType.Layout || streamNeedsCreate || (eventType == EventType.Used && Compat.UsedGUILayoutMeasured))
             {
                 g = CreateGroup(layoutType);
                 g.style = style;
-                if (eventType == EventType.Layout || EditorGuiStream.IsLayoutStreamActive) current.windows.Add(g);
+                if (eventType == EventType.Layout || streamNeedsCreate) current.windows.Add(g);
+            }
+            else if (EditorGuiStream.IsLayoutStreamActive)
+            {
+                if (current.windows.CanPeekNext()
+                    && current.windows.PeekNextEntry() is GUILayoutGroup existing
+                    && (layoutType == null || layoutType == typeof(GUILayoutGroup) || layoutType.IsInstanceOfType(existing)))
+                {
+                    g = (GUILayoutGroup)current.windows.GetNext();
+                    g.ResetCursor();
+                }
+                else
+                {
+                    g = CreateGroup(layoutType);
+                    g.style = style;
+                }
             }
             else
             {
@@ -1113,6 +1191,14 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
+                if (EditorGuiStream.HasCompletedLayoutPass
+                    && current.groups.Peek().TryGetNextRect(out var laidOut))
+                {
+                    EditorGuiStream.LayoutCursorY = MathF.Max(
+                        float.IsFinite(EditorGuiStream.LayoutCursorY) ? EditorGuiStream.LayoutCursorY : 0f,
+                        laidOut.yMax + 2f);
+                    return laidOut;
+                }
                 float viewW = float.IsFinite(EditorGuiStream.CurrentViewWidth) && EditorGuiStream.CurrentViewWidth >= 64f
                     ? EditorGuiStream.CurrentViewWidth : 340f;
                 float rw = viewW;
@@ -1170,6 +1256,15 @@ namespace UnityEngine
                         }
                     }
                     var size = style.CalcSizeWithConstraints(content, constraints);
+                    if (EditorGuiStream.IsMeasuringLayoutPass && size.x <= 0f && size.y <= 0f
+                        && content != null && !string.IsNullOrEmpty(content.text))
+                    {
+                        float estW = MathF.Max(16f, content.text.Length * 7f) + style.padding.horizontal;
+                        float estH = MathF.Max(18f, style.padding.vertical + 14f);
+                        if (constraints.x > 0f) estW = MathF.Min(estW, constraints.x);
+                        if (constraints.y > 0f) estH = MathF.Min(estH, constraints.y);
+                        size = new Vector2(estW, estH);
+                    }
                     size.x = Mathf.Ceil(size.x);
                     size.y = Mathf.Ceil(size.y);
                     current.groups.Peek().Add(new GUILayoutEntry(size.x, size.x, size.y, size.y, style, options));
@@ -1198,6 +1293,14 @@ namespace UnityEngine
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
             {
+                if (EditorGuiStream.HasCompletedLayoutPass
+                    && current.groups.Peek().TryGetNextRect(out var laidOut))
+                {
+                    EditorGuiStream.LayoutCursorY = MathF.Max(
+                        float.IsFinite(EditorGuiStream.LayoutCursorY) ? EditorGuiStream.LayoutCursorY : 0f,
+                        laidOut.yMax + 2f);
+                    return laidOut;
+                }
                 float viewW = float.IsFinite(EditorGuiStream.CurrentViewWidth) && EditorGuiStream.CurrentViewWidth >= 64f
                     ? EditorGuiStream.CurrentViewWidth : 340f;
                 bool? explicitExpandWidth = null;
@@ -1283,7 +1386,7 @@ namespace UnityEngine
         public static Rect GetLastRect()
         {
             GUIUtility.CheckOnGUI();
-            if (EditorGuiStream.IsLayoutStreamActive)
+            if (EditorGuiStream.IsLayoutStreamActive && !EditorGuiStream.HasCompletedLayoutPass)
             {
                 var entries = current.groups.Peek().entries;
                 return entries.Count > 0 ? entries[entries.Count - 1].rect : kDummyRect;
@@ -1304,7 +1407,12 @@ namespace UnityEngine
             GUIUtility.CheckOnGUI();
             var eventType = Event.current.type;
             if (EditorGuiStream.IsLayoutStreamActive && eventType != EventType.Layout)
+            {
+                if (EditorGuiStream.HasCompletedLayoutPass
+                    && current.groups.Peek().TryGetNextRect(out var laidOut))
+                    return laidOut;
                 return new Rect(0f, 0f, 240f, 240f / Math.Max(aspect, 0.01f));
+            }
             if (eventType == EventType.Layout)
             {
                 current.groups.Peek().Add(new GUIAspectSizer(aspect, options));
@@ -1334,6 +1442,8 @@ namespace UnityEngine
         {
             if (EditorGuiStream.IsRecording)
             {
+                var r = GUILayoutUtility.GetRect(content, style, options);
+                EditorGuiStream.PendingLayoutRect = r;
                 EditorGuiStream.RecordLabel(null, content, style);
                 return;
             }
@@ -1351,8 +1461,12 @@ namespace UnityEngine
         {
             if (EditorGuiStream.IsRecording)
             {
-                if (content != null && !string.IsNullOrEmpty(content.text))
+                var r = GUILayoutUtility.GetRect(content, style, options);
+                if (content != null && (!string.IsNullOrEmpty(content.text) || content.image != null))
+                {
+                    EditorGuiStream.PendingLayoutRect = r;
                     EditorGuiStream.RecordLabel(null, content, style);
+                }
                 return;
             }
             GUI.Box(GUILayoutUtility.GetRect(content, style, options), content, style);
@@ -1368,7 +1482,11 @@ namespace UnityEngine
         static bool DoButton(GUIContent content, GUIStyle style, GUILayoutOption[] options)
         {
             if (EditorGuiStream.IsRecording)
+            {
+                var r = GUILayoutUtility.GetRect(content, style, options);
+                EditorGuiStream.PendingLayoutRect = r;
                 return EditorGuiStream.RecordButton(content);
+            }
             return GUI.Button(GUILayoutUtility.GetRect(content, style, options), content, style);
         }
 
@@ -1382,7 +1500,11 @@ namespace UnityEngine
         static bool DoRepeatButton(GUIContent content, GUIStyle style, GUILayoutOption[] options)
         {
             if (EditorGuiStream.IsRecording)
+            {
+                var r = GUILayoutUtility.GetRect(content, style, options);
+                EditorGuiStream.PendingLayoutRect = r;
                 return EditorGuiStream.RecordButton(content);
+            }
             return GUI.RepeatButton(GUILayoutUtility.GetRect(content, style, options), content, style);
         }
 
@@ -1423,7 +1545,11 @@ namespace UnityEngine
         static bool DoToggle(bool value, GUIContent content, GUIStyle style, GUILayoutOption[] options)
         {
             if (EditorGuiStream.IsRecording)
+            {
+                var r = GUILayoutUtility.GetRect(content, style, options);
+                EditorGuiStream.PendingLayoutRect = r;
                 return EditorGuiStream.RecordToggle(content, value);
+            }
             return GUI.Toggle(GUILayoutUtility.GetRect(content, style, options), value, content, style);
         }
 
@@ -1439,7 +1565,11 @@ namespace UnityEngine
         public static int Toolbar(int selected, GUIContent[] contents, GUIStyle style, GUI.ToolbarButtonSize buttonSize, params GUILayoutOption[] options)
         {
             if (EditorGuiStream.IsRecording)
+            {
+                var r = GridRect(contents, contents?.Length ?? 0, style, options, buttonSize);
+                EditorGuiStream.PendingLayoutRect = r;
                 return EditorGuiStream.RecordToolbar(selected, contents);
+            }
             var rect = GridRect(contents, contents?.Length ?? 0, style, options, buttonSize);
             return GUI.Toolbar(rect, selected, contents, style, buttonSize);
         }
@@ -1508,6 +1638,10 @@ namespace UnityEngine
             GUIUtility.CheckOnGUI();
             if (EditorGuiStream.IsRecording)
             {
+                Rect r = GUILayoutUtility.current.groups.Peek().isVertical
+                    ? GUILayoutUtility.GetRect(0f, pixels, GUILayoutUtility.spaceStyle, Height(pixels))
+                    : GUILayoutUtility.GetRect(pixels, 0f, GUILayoutUtility.spaceStyle, Width(pixels));
+                EditorGuiStream.PendingLayoutRect = r;
                 EditorGuiStream.RecordSpace(pixels);
                 return;
             }
@@ -1565,15 +1699,17 @@ namespace UnityEngine
             group.isVertical = vertical;
             if (EditorGuiStream.IsRecording)
             {
-                if (vertical) EditorGuiStream.RecordBeginVertical(style);
-                else EditorGuiStream.RecordBeginHorizontal();
-                if (group.rect.width <= 0f || group.rect.height <= 0f)
+                if (!EditorGuiStream.HasCompletedLayoutPass && (group.rect.width <= 0f || group.rect.height <= 0f))
                 {
                     float viewW = EditorGuiStream.CurrentViewWidth >= 64f ? EditorGuiStream.CurrentViewWidth : 340f;
                     float gw = group.maxWidth > 0f && group.maxWidth < 4096f ? Math.Min(group.maxWidth, viewW) : (group.minWidth > 0f ? Math.Min(group.minWidth, viewW) : viewW);
-                    float gh = group.maxHeight > 0f && group.maxHeight < 4096f ? group.maxHeight : (group.minHeight > 0f ? group.minHeight : (vertical ? 260f : 22f));
+                    float padV = style != null ? Math.Max(0f, style.padding.vertical) : 0f;
+                    float gh = group.maxHeight > 0f && group.maxHeight < 4096f ? group.maxHeight : (group.minHeight > 0f ? group.minHeight : (vertical ? padV : 20f));
                     group.rect = new Rect(0f, 0f, gw, gh);
                 }
+                EditorGuiStream.PendingLayoutRect = group.rect;
+                if (vertical) EditorGuiStream.RecordBeginVertical(style);
+                else EditorGuiStream.RecordBeginHorizontal(style);
                 return group.rect;
             }
             if (style != GUIStyle.none || content != GUIContent.none)

@@ -285,7 +285,7 @@ namespace Unbound.Runtime
         void RecordGuiSpace(float pixels);
         void RecordGuiBeginVertical(GUIStyle style);
         void RecordGuiEndVertical();
-        void RecordGuiBeginHorizontal();
+        void RecordGuiBeginHorizontal(GUIStyle style);
         void RecordGuiEndHorizontal();
         Object LoadEditorFontAsset(string pathName);
     }
@@ -601,7 +601,7 @@ namespace Unbound.Runtime
         public void RecordGuiSpace(float pixels) { }
         public void RecordGuiBeginVertical(GUIStyle style) { }
         public void RecordGuiEndVertical() { }
-        public void RecordGuiBeginHorizontal() { }
+        public void RecordGuiBeginHorizontal(GUIStyle style) { }
         public void RecordGuiEndHorizontal() { }
         public Object LoadEditorFontAsset(string pathName) => null;
     }
@@ -697,8 +697,15 @@ namespace Unbound.Runtime
     {
         [ThreadStatic] internal static bool IsRecording;
         [ThreadStatic] internal static bool IsLayoutStreamActive;
+        [ThreadStatic] internal static bool HasCompletedLayoutPass;
+        [ThreadStatic] internal static bool IsMeasuringLayoutPass;
+        [ThreadStatic] internal static int ActiveScopeId;
         [ThreadStatic] internal static float CurrentViewWidth;
         [ThreadStatic] internal static float LayoutCursorY;
+        [ThreadStatic] internal static Rect? PendingLayoutRect;
+
+        internal static void ResetMaterialTexturePool(int scopeId) =>
+            UnityEngine.Graphics.ResetGuiMaterialRtPool(scopeId);
 
         internal static void RecordLabel(GUIContent label, GUIContent content, GUIStyle style) =>
             EditorHooks.Current.RecordGuiLabel(label, content, style);
@@ -731,7 +738,7 @@ namespace Unbound.Runtime
         internal static void RecordSpace(float pixels) => EditorHooks.Current.RecordGuiSpace(pixels);
         internal static void RecordBeginVertical(GUIStyle style = null) => EditorHooks.Current.RecordGuiBeginVertical(style);
         internal static void RecordEndVertical() => EditorHooks.Current.RecordGuiEndVertical();
-        internal static void RecordBeginHorizontal() => EditorHooks.Current.RecordGuiBeginHorizontal();
+        internal static void RecordBeginHorizontal(GUIStyle style = null) => EditorHooks.Current.RecordGuiBeginHorizontal(style);
         internal static void RecordEndHorizontal() => EditorHooks.Current.RecordGuiEndHorizontal();
     }
 }
