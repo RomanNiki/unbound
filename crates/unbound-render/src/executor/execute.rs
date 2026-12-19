@@ -2153,6 +2153,7 @@ impl UnityRenderer {
                             && prev.mip_count == mip_count
                             && prev.top_down == top_down
                             && prev.gamma_source == gamma_source
+                            && prev.alpha_only == gpu.alpha_only
                             && prev.is_render_target == is_render_target
                     });
                     if !same_resource {
@@ -2166,6 +2167,7 @@ impl UnityRenderer {
                             mip_count,
                             top_down,
                             gamma_source,
+                            alpha_only: gpu.alpha_only,
                             is_render_target,
                             generation: self.frame.preview_generation,
                         });
@@ -2204,13 +2206,14 @@ impl UnityRenderer {
                             mip_count,
                             top_down,
                             gamma_source,
+                            alpha_only: gpu.alpha_only,
                             is_render_target,
                             generation: self.frame.preview_generation,
                         };
                         if let Some(pos) = guard.iter().position(|e| e.handle == handle) {
                             guard[pos] = entry;
                         } else {
-                            if guard.len() >= 64 {
+                            if guard.len() >= 256 {
                                 guard.remove(0);
                             }
                             guard.push(entry);

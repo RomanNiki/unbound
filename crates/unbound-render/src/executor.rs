@@ -153,6 +153,8 @@ pub struct PublishedPreviewTexture {
     /// True when sampling `texture` directly returns already-gamma-encoded values (no `linear_to_gamma`
     /// needed for an `Rgba8Unorm` egui preview target).
     pub gamma_source: bool,
+    /// True when this texture is an `Alpha8` texture (stored in 1-byte `R8Unorm` GPU memory).
+    pub alpha_only: bool,
     pub is_render_target: bool,
     pub generation: u64,
 }

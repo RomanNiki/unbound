@@ -319,12 +319,13 @@ pub struct Presenter {
     preview_params: Option<wgpu::Buffer>,
     preview_params_bits: Option<[u32; 4]>,
     preview_bind_group: Option<(u64, u64, u32, wgpu::BindGroup)>,
-    /// Per-(gamma_source, srgb_target, top_down) immutable uniform buffers for thumbnail blits so
-    /// multiple thumbnail blits + Inspector preview in one encoder never clobber each other.
-    thumbnail_params: [Option<wgpu::Buffer>; 8],
-    /// Per-(gamma_source, srgb_target, top_down, channel_mask) immutable uniform buffers for
-    /// published custom-window texture blits (`8 * 7 = 56` combinations).
-    published_params: [Option<wgpu::Buffer>; 56],
+    /// Per-(gamma_source, srgb_target, top_down, alpha_only_r8) immutable uniform buffers for
+    /// thumbnail blits so multiple thumbnail blits + Inspector preview in one encoder never
+    /// clobber each other.
+    thumbnail_params: [Option<wgpu::Buffer>; 16],
+    /// Per-(gamma_source, srgb_target, top_down, alpha_only_r8, channel_mask) immutable uniform
+    /// buffers for published custom-window texture blits (`16 * 7 = 112` combinations).
+    published_params: [Option<wgpu::Buffer>; 112],
 }
 
 impl Drop for Presenter {
@@ -707,14 +708,14 @@ impl Presenter {
             .preview_params
             .get_or_insert_with(|| present_params(&self.device))
             .clone();
-        // channel_mask: 0=RGBA(checker), 1=RGB, 2=R, 3=G, 4=B, 5=A, 6=premultiplied RGBA -> shader mode.w 1..=7.
-        let shader_ch = f32::from(channel_mask.min(6) + 1);
-        let mode = [
-            if preview.gamma_source { 1.0 } else { 0.0 },
-            if target_format.is_srgb() { 1.0 } else { 0.0 },
-            if preview.top_down { 1.0 } else { 0.0 },
-            shader_ch,
-        ];
+        let alpha_only_r8 = preview.alpha_only && fmt == wgpu::TextureFormat::R8Unorm;
+        let mode = published_blit_shader_mode(
+            preview.gamma_source,
+            target_format.is_srgb(),
+            preview.top_down,
+            alpha_only_r8,
+            channel_mask,
+        );
         let bits = mode.map(f32::to_bits);
         if self.preview_params_bits != Some(bits) {
             self.queue
@@ -815,18 +816,21 @@ impl Presenter {
             return None;
         }
         let pipeline = self.pipelines.blit(&self.device, target_format);
+        let alpha_only_r8 = thumb.alpha_only && fmt == wgpu::TextureFormat::R8Unorm;
         let idx = usize::from(thumb.gamma_source)
             | (usize::from(target_format.is_srgb()) << 1)
-            | (usize::from(thumb.top_down) << 2);
+            | (usize::from(thumb.top_down) << 2)
+            | (usize::from(alpha_only_r8) << 3);
         let params = self.thumbnail_params[idx]
             .get_or_insert_with(|| {
                 let buf = present_params(&self.device);
-                let mode = [
-                    if thumb.gamma_source { 1.0f32 } else { 0.0 },
-                    if target_format.is_srgb() { 1.0 } else { 0.0 },
-                    if thumb.top_down { 1.0 } else { 0.0 },
-                    1.0, // RGBA over subtle checkerboard
-                ];
+                let mode = published_blit_shader_mode(
+                    thumb.gamma_source,
+                    target_format.is_srgb(),
+                    thumb.top_down,
+                    alpha_only_r8,
+                    0, // RGBA over subtle checkerboard
+                );
                 self.queue
                     .write_buffer(&buf, 0, bytemuck::cast_slice(&mode));
                 buf
@@ -1607,6 +1611,30 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
     }
 }
 
+/// Computes the uniform `mode` vector consumed by `crates/unbound-render/shaders/blit.wgsl`
+/// for published Editor preview, thumbnail, and custom-GUI texture blits.
+///
+/// `channel_mask`: `0` = RGBA over checker, `1` = RGB, `2` = R, `3` = G, `4` = B, `5` = A,
+/// `6` = premultiplied RGBA for `egui` compositing. When `alpha_only_r8` is true (`Alpha8`
+/// stored in 1-byte `R8Unorm` GPU memory), `16.0` is added to `mode.w` so `fs_blit` reads the
+/// alpha channel from `.r` instead of sampling red-on-black `(a, 0, 0, 1)`.
+fn published_blit_shader_mode(
+    gamma_source: bool,
+    srgb_target: bool,
+    top_down: bool,
+    alpha_only_r8: bool,
+    channel_mask: u8,
+) -> [f32; 4] {
+    let ch = channel_mask.min(6);
+    let mode_w = f32::from(ch + 1 + if alpha_only_r8 { 16 } else { 0 });
+    [
+        if gamma_source { 1.0 } else { 0.0 },
+        if srgb_target { 1.0 } else { 0.0 },
+        if top_down { 1.0 } else { 0.0 },
+        mode_w,
+    ]
+}
+
 /// Blits a published texture into `target_view` using a cached per-mode uniform buffer so multiple
 /// textures with different channel masks can safely share one `CommandEncoder` without overwriting
 /// each other's uniform state prior to submission and without per-call GPU buffer allocation.
@@ -1616,7 +1644,7 @@ fn blit_published_texture_stateless(
     queue: &wgpu::Queue,
     pipelines: &mut Pipelines,
     sampler: &wgpu::Sampler,
-    params_cache: &mut [Option<wgpu::Buffer>; 56],
+    params_cache: &mut [Option<wgpu::Buffer>; 112],
     tex: &PublishedPreviewTexture,
     encoder: &mut wgpu::CommandEncoder,
     target_view: &wgpu::TextureView,
@@ -1635,19 +1663,22 @@ fn blit_published_texture_stateless(
     let mip = mip_level.min(tex.mip_count.saturating_sub(1));
     let pipeline = pipelines.blit(device, target_format);
     let ch = channel_mask.min(6);
+    let alpha_only_r8 = tex.alpha_only && fmt == wgpu::TextureFormat::R8Unorm;
     let flags_idx = usize::from(tex.gamma_source)
         | (usize::from(target_format.is_srgb()) << 1)
-        | (usize::from(tex.top_down) << 2);
+        | (usize::from(tex.top_down) << 2)
+        | (usize::from(alpha_only_r8) << 3);
     let cache_idx = flags_idx * 7 + usize::from(ch);
     let params = params_cache[cache_idx]
         .get_or_insert_with(|| {
             let buf = present_params(device);
-            let mode = [
-                if tex.gamma_source { 1.0f32 } else { 0.0 },
-                if target_format.is_srgb() { 1.0 } else { 0.0 },
-                if tex.top_down { 1.0 } else { 0.0 },
-                f32::from(ch + 1),
-            ];
+            let mode = published_blit_shader_mode(
+                tex.gamma_source,
+                target_format.is_srgb(),
+                tex.top_down,
+                alpha_only_r8,
+                ch,
+            );
             queue.write_buffer(&buf, 0, bytemuck::cast_slice(&mode));
             buf
         })
@@ -2261,7 +2292,7 @@ struct HeadlessOverlayBlitter<'a> {
     queue: &'a wgpu::Queue,
     pipelines: &'a mut Pipelines,
     sampler: &'a wgpu::Sampler,
-    published_params: [Option<wgpu::Buffer>; 56],
+    published_params: [Option<wgpu::Buffer>; 112],
     frame: Option<&'a Presented>,
     scene_frame: Option<&'a Presented>,
     game_frame: Option<&'a Presented>,
@@ -3041,6 +3072,48 @@ mod tests {
                 "all presented drawables must drain unpresented_drawables back to 0"
             );
         });
+    }
+
+    #[test]
+    fn published_blit_shader_mode_encodes_alpha8_r8_flag_and_preserves_controls() {
+        // Alpha8 stored in 1-byte R8Unorm sets the +16 flag on mode.w so fs_blit reads alpha
+        // from .r instead of sampling red-on-black (a, 0, 0, 1).
+        assert_eq!(
+            published_blit_shader_mode(false, false, false, true, 6),
+            [0.0, 0.0, 0.0, 23.0],
+            "Alpha8 premultiplied UI blit (channel_mask=6) must set mode.w = 7 + 16"
+        );
+        assert_eq!(
+            published_blit_shader_mode(true, true, true, true, 0),
+            [1.0, 1.0, 1.0, 17.0],
+            "Alpha8 checkerboard preview (channel_mask=0) must set mode.w = 1 + 16"
+        );
+        assert_eq!(
+            published_blit_shader_mode(false, false, false, true, 5),
+            [0.0, 0.0, 0.0, 22.0],
+            "Alpha8 alpha-channel view (channel_mask=5) must set mode.w = 6 + 16"
+        );
+
+        // Control: regular R8 or RGBA32 textures (alpha_only_r8 = false) keep mode.w in 1..=7.
+        assert_eq!(
+            published_blit_shader_mode(false, false, false, false, 6),
+            [0.0, 0.0, 0.0, 7.0],
+            "non-Alpha8 premultiplied UI blit must keep mode.w = 7"
+        );
+        assert_eq!(
+            published_blit_shader_mode(true, false, true, false, 1),
+            [1.0, 0.0, 1.0, 2.0],
+            "non-Alpha8 RGB preview must keep mode.w = 2"
+        );
+        // Out-of-range channel masks clamp cleanly to 6.
+        assert_eq!(
+            published_blit_shader_mode(false, true, false, true, 99),
+            [0.0, 1.0, 0.0, 23.0],
+        );
+        assert_eq!(
+            published_blit_shader_mode(false, true, false, false, 99),
+            [0.0, 1.0, 0.0, 7.0],
+        );
     }
 
     #[cfg(target_os = "macos")]

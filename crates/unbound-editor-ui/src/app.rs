@@ -4175,7 +4175,7 @@ impl EditorApp {
                         if !active_tex_reqs.iter().any(|(k, _)| *k == key) {
                             let desired = (tex.width.clamp(16, 1024), tex.height.clamp(16, 1024));
                             active_tex_reqs.push((key, desired));
-                            if active_tex_reqs.len() >= 48 {
+                            if active_tex_reqs.len() >= 128 {
                                 break;
                             }
                         }
@@ -4239,7 +4239,7 @@ impl EditorApp {
                     renderer.free_texture(&slot.egui_id);
                 }
             }
-            if self.custom_gui_textures.len() > 64
+            if self.custom_gui_textures.len() > 192
                 || (active_tex_reqs.is_empty() && !self.custom_gui_textures.is_empty())
             {
                 let stale_keys: Vec<imgui_stream::CustomGuiTextureKey> = self
