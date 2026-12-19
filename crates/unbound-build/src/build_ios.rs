@@ -4556,7 +4556,14 @@ pub(crate) fn generate_ios_xcode_project(
 
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
-    let project = Project::open(&project_root)?;
+    let project = Project::open_with_options(
+        &project_root,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
+    crate::package_gate::enforce_strict_package_gate(&project)?;
 
     let mut _preloaded_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
     let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
@@ -8574,6 +8581,8 @@ fn compile_ios_scripts(
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
+    let graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    crate::package_gate::verify_player_outputs(project, &graph_sources)?;
     let editor_only_assemblies: BTreeSet<String> = graph
         .assemblies
         .iter()
@@ -11618,6 +11627,10 @@ PluginImporter:
             source: unbound_project::packages::PackageSource::Registry,
             root: pkg_root,
             testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
         };
 
         let edm = scan_edm4u_ios_pods_with_packages(&dir, std::slice::from_ref(&pkg)).unwrap();
@@ -11726,6 +11739,10 @@ PluginImporter:
             source: unbound_project::packages::PackageSource::Registry,
             root: pkg_root,
             testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
         };
 
         let rules = scan_unity_link_xml(&dir, std::slice::from_ref(&pkg)).unwrap();

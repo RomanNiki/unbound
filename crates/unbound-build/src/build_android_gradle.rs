@@ -4635,6 +4635,10 @@ PluginImporter:
                 root,
                 source,
                 testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
             }
         };
 

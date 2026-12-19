@@ -536,6 +536,17 @@ pub fn pack_ios_assets_with_scenes(
     let mut summary = IosAssetPackSummary::default();
     let (walk, discovered_scenes, mut discovered_shaders) =
         collect_reachable_assets(project, &asset_db, override_scenes);
+    {
+        let mut asset_sources: Vec<PathBuf> = discovered_scenes
+            .iter()
+            .map(|(_, p)| p.clone())
+            .chain(discovered_shaders.iter().cloned())
+            .collect();
+        if let Some(files) = &walk.reachable {
+            asset_sources.extend(files.iter().cloned());
+        }
+        crate::package_gate::verify_player_outputs(project, &asset_sources)?;
+    }
     summary.reachable_guids = walk.reachable_guids;
     let mut discovered_shaders_set: BTreeSet<PathBuf> =
         discovered_shaders.iter().cloned().collect();

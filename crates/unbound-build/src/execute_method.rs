@@ -753,7 +753,8 @@ fn prepare_editor_build_domain(
         .iter()
         .map(|p| {
             let source = match p.source {
-                unbound_project::PackageSource::Registry => 1,
+                unbound_project::PackageSource::Registry
+                | unbound_project::PackageSource::Unbound => 1,
                 unbound_project::PackageSource::BuiltIn => 2,
                 unbound_project::PackageSource::Embedded => 3,
                 unbound_project::PackageSource::Local => 4,

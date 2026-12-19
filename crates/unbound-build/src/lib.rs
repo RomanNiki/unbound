@@ -13,5 +13,6 @@ pub mod desktop_pe;
 pub mod desktop_templates;
 pub mod execute_method;
 pub mod il_passes;
+pub mod package_gate;
 pub mod shader_precompile;
 pub mod targets;

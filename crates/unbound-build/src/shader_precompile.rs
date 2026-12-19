@@ -502,11 +502,7 @@ fn build_mobile_shader_settings(
     Settings {
         includes: unbound_shaders::Includes {
             project: project.root.clone(),
-            packages: project
-                .packages
-                .iter()
-                .map(|p| (p.name.clone(), p.root.clone()))
-                .collect(),
+            packages: project.shader_include_packages(),
             cg_includes,
         },
         unity_version: format!("{}{}{}", v.major, v.minor, v.patch)

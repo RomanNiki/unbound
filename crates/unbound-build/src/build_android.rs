@@ -703,8 +703,15 @@ pub(crate) fn build_android_with_runtime(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
 
-    let project = Project::open(&args.project)
-        .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
+    let project = Project::open_with_options(
+        &args.project,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
+    crate::package_gate::enforce_strict_package_gate(&project)?;
 
     let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
     let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
@@ -2610,6 +2617,8 @@ fn compile_android_scripts_and_facades(
 )> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
+    let graph_sources = crate::package_gate::collect_graph_source_paths(&graph);
+    crate::package_gate::verify_player_outputs(project, &graph_sources)?;
     let runtime = runtime_slot.get_or_init()?;
 
     // Ensure UnityEngine module facades exist and pack all non-Editor UnityEngine*.dll facades.
@@ -3005,6 +3014,8 @@ fn pack_reachable_scenes_and_assets(
         },
         (!resolved_override_scenes.is_empty()).then_some(resolved_override_scenes.as_slice()),
     );
+    let discovered_sources = crate::package_gate::collect_discovered_asset_paths(&discovered);
+    crate::package_gate::verify_player_outputs(project, &discovered_sources)?;
 
     let scenes_dir = unbound_assets.join("scenes");
     fs::create_dir_all(&scenes_dir)?;
