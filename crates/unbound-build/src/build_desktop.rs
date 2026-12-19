@@ -68,7 +68,7 @@ const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 const DESKTOP_UMESH_CACHE_VERSION: u32 = 1;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
-const DESKTOP_UTEX_CACHE_VERSION: u32 = 1;
+const DESKTOP_UTEX_CACHE_VERSION: u32 = 2;
 
 /// Supported standalone desktop build targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1860,12 +1860,19 @@ fn parse_desktop_texture_meta(
             .ok()
             .and_then(|bytes| unbound_assets::texture::guid_only_image_size(asset_path, &bytes))
             .unwrap_or((1, 1));
+        let imported_dims =
+            unbound_assets::texture::imported_2d_dimensions(dims.0, dims.1, &settings);
         let tex_name = asset_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let defs =
-            unbound_assets::sprite::read_sprites(imp, &settings.sprite, tex_name, dims, dims);
+        let defs = unbound_assets::sprite::read_sprites(
+            imp,
+            &settings.sprite,
+            tex_name,
+            dims,
+            imported_dims,
+        );
         let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
         sprites.reserve(defs.len());
         for d in defs {
@@ -1873,10 +1880,15 @@ fn parse_desktop_texture_meta(
                 file_id: d.file_id,
                 name: d.name,
                 sprite_id: d.sprite_id,
-                rect: [d.rect.x, d.rect.y, d.rect.width, d.rect.height],
+                rect: [
+                    d.texture_rect.x,
+                    d.texture_rect.y,
+                    d.texture_rect.width,
+                    d.texture_rect.height,
+                ],
                 pivot: d.pivot,
                 border: d.border,
-                pixels_per_unit: d.pixels_per_unit,
+                pixels_per_unit: d.texture_pixels_per_unit,
                 mesh_type: d.mesh_type as i32,
                 polygon: is_polygon,
             });
@@ -2529,6 +2541,7 @@ fn bake_desktop_textures(
                     .ok()?
                 };
 
+                let encoded = unbound_bundle::utex::compress_envelope(encoded);
                 total_packed_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
                 let tmp = PathBuf::from(format!(
                     "{}.{}.{}.tmp",

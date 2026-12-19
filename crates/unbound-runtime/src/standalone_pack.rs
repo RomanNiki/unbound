@@ -988,10 +988,28 @@ impl StandalonePack {
     }
 
     pub fn asset_by_path(&self, path: &str) -> Option<&DesktopPackedAsset> {
-        let idx = *self
-            .by_path
-            .get(&path.replace('\\', "/").to_ascii_lowercase())?;
-        self.index.assets.get(idx)
+        let mut norm = path.replace('\\', "/");
+        if let Some(rest) = norm.strip_prefix("project://database/") {
+            norm = rest.to_string();
+        }
+        if let Some(idx) = norm.find('?') {
+            norm.truncate(idx);
+        }
+        if let Some(idx) = norm.find('#') {
+            norm.truncate(idx);
+        }
+        let trimmed = norm.trim_start_matches('/');
+        let key = trimmed.to_ascii_lowercase();
+        if let Some(&idx) = self.by_path.get(&key) {
+            return self.index.assets.get(idx);
+        }
+        if key.contains('%') {
+            let decoded = percent_decode_path(trimmed).to_ascii_lowercase();
+            if let Some(&idx) = self.by_path.get(&decoded) {
+                return self.index.assets.get(idx);
+            }
+        }
+        None
     }
 
     /// Synthesizes an [`unbound_project::AssetDb`] backed by the packed files in `<Data>/`
@@ -2011,6 +2029,35 @@ impl Drop for StandaloneGame {
     }
 }
 
+/// Percent-decodes UTF-8 `%XX` escapes in a Unity/USS asset path (`Curse%20Casual.ttf` -> `Curse Casual.ttf`).
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2142,5 +2189,17 @@ mod tests {
         assert!(DesktopBootConfig::decode_ubc1(b"XXXX\x64\x00\x00\x00").is_err());
         assert!(DesktopBootConfig::decode_ubc1(b"UBC1\x01\x00\x00\x00").is_err());
         assert!(DesktopBootConfig::decode_ubc1(b"UBC1").is_err());
+    }
+
+    #[test]
+    fn percent_decode_path_handles_spaces_and_invalid_escapes() {
+        assert_eq!(
+            percent_decode_path("Assets/Fonts/Curse%20Casual.ttf"),
+            "Assets/Fonts/Curse Casual.ttf"
+        );
+        assert_eq!(
+            percent_decode_path("Assets/100%ZZ.png"),
+            "Assets/100%ZZ.png"
+        );
     }
 }

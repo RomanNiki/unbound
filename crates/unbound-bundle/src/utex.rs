@@ -9,8 +9,13 @@
 use anyhow::{Context, Result, bail};
 
 pub const UTEX_MAGIC: &[u8; 4] = b"UTEX";
+/// LZ4-compressed envelope magic wrapping a raw `UTEX` v3 payload:
+/// `[b"UTZ1", u32_le uncompressed_len, lz4_block]`.
+pub const UTEX_LZ4_MAGIC: &[u8; 4] = b"UTZ1";
 pub const UTEX_FORMAT_VERSION: u16 = 3;
 const HEADER_LEN: usize = 32;
+const LZ4_HEADER_LEN: usize = 8;
+const MAX_DECOMPRESSED_UTEX_BYTES: usize = 512 * 1024 * 1024;
 const MIP_HEADER_LEN: usize = 12;
 const MAX_MIP_COUNT: usize = 16;
 const MAX_LAYER_COUNT: u32 = 2048;
@@ -545,13 +550,59 @@ pub fn encode_layered<T: AsRef<[u8]>>(
     Ok(out)
 }
 
-/// Returns true when `bytes` starts with the `.utex` magic header.
-pub fn is_utex(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && &bytes[..4] == UTEX_MAGIC
+/// Wraps an already-encoded raw `UTEX` payload in an LZ4-compressed `UTZ1` envelope whenever
+/// compression strictly shrinks the file; otherwise returns `raw_utex` unchanged.
+pub fn compress_envelope(raw_utex: Vec<u8>) -> Vec<u8> {
+    if raw_utex.len() < HEADER_LEN || &raw_utex[..4] != UTEX_MAGIC {
+        return raw_utex;
+    }
+    let Ok(uncompressed_len) = u32::try_from(raw_utex.len()) else {
+        return raw_utex;
+    };
+    let compressed = lz4_flex::block::compress(&raw_utex);
+    if LZ4_HEADER_LEN.saturating_add(compressed.len()) < raw_utex.len() {
+        let mut out = Vec::with_capacity(LZ4_HEADER_LEN + compressed.len());
+        out.extend_from_slice(UTEX_LZ4_MAGIC);
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    } else {
+        raw_utex
+    }
 }
 
-/// Parses a `.utex` v3 byte buffer into its header and validated subresource list.
+/// Returns true when `bytes` starts with either a raw `UTEX` or LZ4-compressed `UTZ1` header.
+pub fn is_utex(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && (&bytes[..4] == UTEX_MAGIC || &bytes[..4] == UTEX_LZ4_MAGIC)
+}
+
+/// Parses a `.utex` v3 byte buffer (raw `UTEX` or LZ4-compressed `UTZ1`) into its header and
+/// validated subresource list.
 pub fn decode(bytes: &[u8]) -> Result<UtexImage> {
+    if bytes.len() >= 4 && &bytes[..4] == UTEX_LZ4_MAGIC {
+        if bytes.len() < LZ4_HEADER_LEN {
+            bail!("truncated UTZ1 .utex header ({} bytes)", bytes.len());
+        }
+        let uncompressed_len = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
+        if uncompressed_len < HEADER_LEN {
+            bail!("invalid UTZ1 .utex uncompressed size {uncompressed_len}");
+        }
+        if uncompressed_len > MAX_DECOMPRESSED_UTEX_BYTES {
+            bail!(
+                "UTZ1 .utex uncompressed size {uncompressed_len} exceeds limit {MAX_DECOMPRESSED_UTEX_BYTES}"
+            );
+        }
+        let raw = lz4_flex::block::decompress(&bytes[LZ4_HEADER_LEN..], uncompressed_len)
+            .map_err(|e| anyhow::anyhow!("decompressing UTZ1 .utex payload: {e}"))?;
+        if raw.len() < HEADER_LEN || &raw[..4] != UTEX_MAGIC {
+            bail!("decompressed UTZ1 .utex payload does not start with UTEX magic");
+        }
+        return decode_raw(&raw);
+    }
+    decode_raw(bytes)
+}
+
+fn decode_raw(bytes: &[u8]) -> Result<UtexImage> {
     if bytes.len() < HEADER_LEN {
         bail!("truncated .utex header ({} bytes)", bytes.len());
     }
@@ -1158,5 +1209,50 @@ mod tests {
         }
         assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(true), 0);
         assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(false), 1);
+    }
+
+    #[test]
+    fn utz1_compress_envelope_round_trips_and_rejects_corrupt_header() {
+        let pixels = vec![0xABu8; 64 * 64 * 4];
+        let raw = encode_layered(
+            UtexFormat::Rgba8,
+            true,
+            UtexDimension::Tex2D,
+            64,
+            64,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(64, 64, pixels.as_slice())],
+        )
+        .unwrap();
+        let compressed = compress_envelope(raw.clone());
+        assert_eq!(&compressed[..4], UTEX_LZ4_MAGIC);
+        assert!(compressed.len() < raw.len() / 10);
+        assert!(is_utex(&compressed));
+
+        let decoded = decode(&compressed).unwrap();
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 64);
+        assert_eq!(decoded.format, UtexFormat::Rgba8);
+        assert_eq!(decoded.mips.len(), 1);
+        assert_eq!(decoded.mips[0].data, pixels);
+
+        // Corrupt uncompressed size smaller than header is rejected.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(UTEX_LZ4_MAGIC);
+        bad.extend_from_slice(&4u32.to_le_bytes());
+        assert!(decode(&bad).is_err());
+
+        // Non-UTEX inner payload is rejected even if LZ4 decompresses.
+        let garbage = lz4_flex::block::compress(&vec![0u8; 64]);
+        let mut bad_magic = Vec::new();
+        bad_magic.extend_from_slice(UTEX_LZ4_MAGIC);
+        bad_magic.extend_from_slice(&64u32.to_le_bytes());
+        bad_magic.extend_from_slice(&garbage);
+        assert!(decode(&bad_magic).is_err());
     }
 }

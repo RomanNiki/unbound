@@ -2898,8 +2898,7 @@ fn import_image(
         image.format = TextureFormat::Rgba32F;
     }
     let (original_width, original_height) = (image.width, image.height);
-    let (w, h) = npot_size(image.width, image.height, settings.npot_scale);
-    let (w, h) = fit_max_size(w, h, settings.max_size);
+    let (w, h) = imported_2d_dimensions(image.width, image.height, &settings);
     resolve_size_fallback(&mut settings, w, h, image.format);
     // HDR colour in a gamma project is gamma-encoded: a 2D texture's per level after resizing and
     // filtering (measured with tests/projects/textureimport), a cubemap's here before its faces
@@ -3676,6 +3675,13 @@ fn prev_power_of_two(v: u32) -> u32 {
     } else {
         1 << (31 - v.leading_zeros())
     }
+}
+
+/// Computes the final imported 2D texture dimensions after NPOT scaling and `maxTextureSize`
+/// clamping, matching [`import_texture`].
+pub fn imported_2d_dimensions(width: u32, height: u32, settings: &TextureSettings) -> (u32, u32) {
+    let (w, h) = npot_size(width, height, settings.npot_scale);
+    fit_max_size(w, h, settings.max_size)
 }
 
 /// The size after the max-size clamp: when the larger side exceeds `max`, the image is scaled so
