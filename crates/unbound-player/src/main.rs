@@ -573,6 +573,7 @@ fn run() -> Result<i32> {
         linux_warp_measured: measured_6000,
         ime_supported: measured_6000,
         metal_packed_measured: measured_6000,
+        ..AppOptions::default()
     };
     let code = unbound_app::run_returning_exit_code(Box::new(game), gpu_backend, options)?;
     Ok(code)

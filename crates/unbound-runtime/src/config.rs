@@ -1312,8 +1312,9 @@ pub fn populate_desktop_boot_config(
         settings.company_name.clone()
     };
     cfg.product_guid = settings.product_guid.clone();
-    cfg.default_screen_width = settings.default_screen_width.max(1);
-    cfg.default_screen_height = settings.default_screen_height.max(1);
+    let (def_w, def_h) = settings.default_screen_for(target_group);
+    cfg.default_screen_width = def_w.max(1);
+    cfg.default_screen_height = def_h.max(1);
     cfg.fullscreen_mode = settings.fullscreen_mode;
     cfg.resizable_window = settings.resizable_window;
     cfg.default_is_native_resolution = settings.default_is_native_resolution;
@@ -1430,11 +1431,7 @@ pub fn populate_desktop_boot_config(
         .into_iter()
         .map(str::to_string)
         .collect();
-    cfg.scripting_defines = settings
-        .defines_for(target_group)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    cfg.scripting_defines = settings.defines_for(target_group).to_vec();
     cfg.preloaded_assets = settings
         .preloaded_assets
         .iter()

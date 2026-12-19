@@ -1,34 +1,66 @@
 //! `unbound build <macos|linux|windows>` / `unbound build --target <macos|linux|windows>`:
-//! standalone desktop player bundler.
+//! self-contained native desktop standalone player builder (`unbound-desktop-standalone-v2`).
 //!
-//! Produces a self-contained native desktop player bundle:
+//! Produces a relocatable, self-contained native desktop player bundle with zero wrapper scripts,
+//! zero raw source files (`.cs`, `.fbx`, `.psd`, `.unity`, `.shader`), and zero host dependency on
+//! the Unity Editor or a system `.NET` installation:
 //! - macOS: `<OutDir>/<ProductName>.app` (`Contents/Info.plist`, `Contents/PkgInfo`,
-//!   `Contents/MacOS/<Executable>`, `Contents/MacOS/unbound-player`,
-//!   `Contents/Resources/{managed,Assemblies,Game,Data}` + optional `AppIcon.icns`/`.png`)
-//! - Linux: `<OutDir>/<ProductName>/` (`<Executable>`, `unbound-player`,
-//!   `{managed,Assemblies,Game,Data}`)
-//! - Windows: `<OutDir>/<ProductName>/` (`<Executable>.cmd`, `unbound-player.exe`,
-//!   `{managed,Assemblies,Game,Data}`)
+//!   `Contents/MacOS/<Executable>` (slim native `unbound-player`),
+//!   `Contents/Resources/Data/{boot.ubc,pack_index.json,shaders.ushader,manifest.json,managed,facades,Assemblies,Plugins,StreamingAssets,Resources,dotnet,scenes,assets,ProjectSettings}`
+//!   + optional `AppIcon.icns`/`.png`)
+//! - Linux: `<OutDir>/<ProductName>/` (`<Executable>` (slim native `unbound-player`),
+//!   `<Executable>_Data/{boot.ubc,pack_index.json,shaders.ushader,manifest.json,managed,facades,Assemblies,Plugins,StreamingAssets,Resources,dotnet,scenes,assets,ProjectSettings}`)
+//! - Windows: `<OutDir>/<ProductName>/` (`<Executable>.exe` (slim native `unbound-player.exe`),
+//!   `<Executable>_Data/{boot.ubc,pack_index.json,shaders.ushader,manifest.json,managed,facades,Assemblies,Plugins,StreamingAssets,Resources,dotnet,scenes,assets,ProjectSettings}`)
 
 use crate::asset_discovery::{
-    AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment, has_test_segment,
+    AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment,
+    has_native_bundle_segment, has_test_segment, is_excluded_runtime_asset,
+};
+use crate::build_android::{
+    extract_packed_shader_metadata, is_editor_path, is_excluded_player_assembly,
+    is_scripted_importer_meta, merge_precompiled_shader_headers, normalize_staged_game_dlls,
+    packed_asset_kind, parse_meta_guid, read_yaml_first_file_id, resolve_unity_source_path,
 };
 use crate::build_android_gradle::{resize_icon_to_png, resolve_icon_path_by_guid, xml_escape};
 use crate::build_ios::sanitize_bundle_id;
+use crate::shader_precompile::{PrecompileTarget, precompile_project_shaders};
 use crate::targets::current_host_os;
 use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use unbound_compat::CompileMode;
+use unbound_graphics::GraphicsDevice;
 use unbound_project::{
-    CodeOptimization, PackageSource, Project, assetdb::read_meta_guid, compile::CompileResponse,
+    CodeOptimization, Project, assetdb::read_meta_guid, compile::CompileResponse,
 };
+use unbound_runtime::standalone_pack::{
+    DesktopAssemblyEntry, DesktopAudioSettings, DesktopBootConfig, DesktopPackIndex,
+    DesktopPackedAsset, DesktopPackedScene, DesktopPackedSpriteMeta, DesktopPackedTextureMeta,
+    DesktopPluginScriptEntry, DesktopScriptEntry,
+};
+use unbound_yaml::Guid;
 use walkdir::WalkDir;
+
+/// Current desktop standalone manifest format identifier.
+pub const DESKTOP_STANDALONE_FORMAT: &str = "unbound-desktop-standalone-v2";
+
+/// Current `pack_index.json` schema version for desktop standalone players.
+const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
+
+/// Cache format version for host-baked desktop `.umesh` blobs.
+const DESKTOP_UMESH_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
+const DESKTOP_UTEX_CACHE_VERSION: u32 = 1;
 
 /// Supported standalone desktop build targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +84,44 @@ impl DesktopTarget {
             Self::Macos => "macos",
             Self::Linux => "linux",
             Self::Windows => "windows",
+        }
+    }
+
+    pub fn graphics_device(self) -> GraphicsDevice {
+        match self {
+            Self::Macos => GraphicsDevice::Metal,
+            Self::Linux | Self::Windows => GraphicsDevice::Vulkan,
+        }
+    }
+
+    pub fn plugin_platform(self) -> &'static str {
+        match self {
+            Self::Macos => "OSXUniversal",
+            Self::Linux => "Linux64",
+            Self::Windows => "Win64",
+        }
+    }
+
+    pub fn standalone_os_define(self) -> &'static str {
+        match self {
+            Self::Macos => "UNITY_STANDALONE_OSX",
+            Self::Linux => "UNITY_STANDALONE_LINUX",
+            Self::Windows => "UNITY_STANDALONE_WIN",
+        }
+    }
+
+    pub fn addressables_subdir(self) -> &'static str {
+        match self {
+            Self::Macos => "OSX",
+            Self::Linux => "Linux",
+            Self::Windows => "Windows",
+        }
+    }
+
+    pub fn pe_machine(self) -> Option<u16> {
+        match self {
+            Self::Macos => Some(0xAA64),
+            Self::Linux | Self::Windows => Some(0x8664),
         }
     }
 
@@ -114,18 +184,20 @@ pub struct DesktopBuildReport {
     pub duration_ms: u64,
 }
 
-/// Computed output paths for a desktop standalone bundle.
+/// Computed output paths for a desktop standalone v2 bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopOutputPaths {
     pub bundle_root: PathBuf,
     pub contents_dir: Option<PathBuf>,
     pub executable_path: PathBuf,
-    pub runtime_binary_path: PathBuf,
     pub resources_dir: PathBuf,
-    pub managed_dir: PathBuf,
-    pub assemblies_dir: PathBuf,
-    pub game_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub managed_dir: PathBuf,
+    pub facades_dir: PathBuf,
+    pub assemblies_dir: PathBuf,
+    pub plugins_dir: PathBuf,
+    pub streaming_assets_dir: PathBuf,
+    pub dotnet_dir: PathBuf,
     pub executable_name: String,
 }
 
@@ -197,7 +269,7 @@ pub fn sanitize_executable_name(product_name: &str) -> String {
     }
 }
 
-/// Resolves all internal paths for a desktop standalone bundle from `--out` and product metadata.
+/// Resolves all internal paths for a desktop standalone v2 bundle from `--out` and product metadata.
 pub fn resolve_desktop_output_paths(
     target: DesktopTarget,
     out: &Path,
@@ -223,13 +295,16 @@ pub fn resolve_desktop_output_paths(
             let contents_dir = bundle_root.join("Contents");
             let macos_dir = contents_dir.join("MacOS");
             let resources_dir = contents_dir.join("Resources");
+            let data_dir = resources_dir.join("Data");
             Ok(DesktopOutputPaths {
                 executable_path: macos_dir.join(&safe_exec),
-                runtime_binary_path: macos_dir.join("unbound-player"),
-                managed_dir: resources_dir.join("managed"),
-                assemblies_dir: resources_dir.join("Assemblies"),
-                game_dir: resources_dir.join("Game"),
-                data_dir: resources_dir.join("Data"),
+                managed_dir: data_dir.join("managed"),
+                facades_dir: data_dir.join("facades"),
+                assemblies_dir: data_dir.join("Assemblies"),
+                plugins_dir: data_dir.join("Plugins"),
+                streaming_assets_dir: data_dir.join("StreamingAssets"),
+                dotnet_dir: data_dir.join("dotnet"),
+                data_dir,
                 resources_dir,
                 contents_dir: Some(contents_dir),
                 bundle_root,
@@ -239,13 +314,16 @@ pub fn resolve_desktop_output_paths(
         DesktopTarget::Linux => {
             let bundle_root = out.join(&safe_bundle);
             let resources_dir = bundle_root.clone();
+            let data_dir = bundle_root.join(format!("{safe_exec}_Data"));
             Ok(DesktopOutputPaths {
                 executable_path: bundle_root.join(&safe_exec),
-                runtime_binary_path: bundle_root.join("unbound-player"),
-                managed_dir: bundle_root.join("managed"),
-                assemblies_dir: bundle_root.join("Assemblies"),
-                game_dir: bundle_root.join("Game"),
-                data_dir: bundle_root.join("Data"),
+                managed_dir: data_dir.join("managed"),
+                facades_dir: data_dir.join("facades"),
+                assemblies_dir: data_dir.join("Assemblies"),
+                plugins_dir: data_dir.join("Plugins"),
+                streaming_assets_dir: data_dir.join("StreamingAssets"),
+                dotnet_dir: data_dir.join("dotnet"),
+                data_dir,
                 resources_dir,
                 contents_dir: None,
                 bundle_root,
@@ -255,13 +333,16 @@ pub fn resolve_desktop_output_paths(
         DesktopTarget::Windows => {
             let bundle_root = out.join(&safe_bundle);
             let resources_dir = bundle_root.clone();
+            let data_dir = bundle_root.join(format!("{safe_exec}_Data"));
             Ok(DesktopOutputPaths {
-                executable_path: bundle_root.join(format!("{safe_exec}.cmd")),
-                runtime_binary_path: bundle_root.join("unbound-player.exe"),
-                managed_dir: bundle_root.join("managed"),
-                assemblies_dir: bundle_root.join("Assemblies"),
-                game_dir: bundle_root.join("Game"),
-                data_dir: bundle_root.join("Data"),
+                executable_path: bundle_root.join(format!("{safe_exec}.exe")),
+                managed_dir: data_dir.join("managed"),
+                facades_dir: data_dir.join("facades"),
+                assemblies_dir: data_dir.join("Assemblies"),
+                plugins_dir: data_dir.join("Plugins"),
+                streaming_assets_dir: data_dir.join("StreamingAssets"),
+                dotnet_dir: data_dir.join("dotnet"),
+                data_dir,
                 resources_dir,
                 contents_dir: None,
                 bundle_root,
@@ -307,9 +388,6 @@ fn resolve_lexically_against_existing_ancestor(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
 
-    // Walk components left-to-right, canonicalizing symlinks on existing segments before popping
-    // `..`, then normalize any remaining `.`/`..` segments and re-canonicalize the longest
-    // existing prefix so symlinked roots (e.g. `/tmp` -> `/private/tmp`) always match canonical paths.
     let mut cur = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -335,8 +413,6 @@ fn resolve_lexically_against_existing_ancestor(path: &Path) -> Result<PathBuf> {
         }
     }
 
-    // Peel trailing non-existent components via `components().next_back()` and canonicalize
-    // the longest existing ancestor.
     let mut existing = cur.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
@@ -408,114 +484,7 @@ pub fn generate_macos_info_plist(meta: &MacosPlistMetadata) -> String {
     )
 }
 
-/// Generates the POSIX launcher script for macOS `.app` or Linux standalone bundles.
-pub fn generate_unix_launcher_script(
-    target: DesktopTarget,
-    bundle_id: &str,
-    development: bool,
-) -> String {
-    let safe_id = sanitize_executable_name(bundle_id);
-    let opt_mode = if development { "debug" } else { "release" };
-    match target {
-        DesktopTarget::Macos => format!(
-            r#"#!/bin/sh
-set -eu
-
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-RESOURCES_DIR="$SCRIPT_DIR/../Resources"
-
-export UNBOUND_MANAGED_DIR="$RESOURCES_DIR/managed"
-export UNBOUND_NO_HOT_RELOAD=1
-export UNBOUND_CODE_OPTIMIZATION="{opt_mode}"
-
-if [ -z "${{UNBOUND_PROJECT_DATA:-}}" ]; then
-    if [ -n "${{HOME:-}}" ]; then
-        PROJECT_DATA="$HOME/Library/Caches/{safe_id}/UnboundData"
-    else
-        PROJECT_DATA="${{TMPDIR:-/tmp}}/unbound-player-{safe_id}"
-    fi
-else
-    PROJECT_DATA="$UNBOUND_PROJECT_DATA"
-fi
-mkdir -p "$PROJECT_DATA"
-
-# Strip macOS LaunchServices process serial number argument (`-psn_*`) when opened via Finder/`open`.
-if [ "$#" -gt 0 ]; then
-    case "$1" in
-        -psn_*)
-            shift
-            ;;
-    esac
-fi
-
-exec "$SCRIPT_DIR/unbound-player" \
-    --project-data "$PROJECT_DATA" \
-    run \
-    --project "$RESOURCES_DIR/Game" \
-    --target Standalone \
-    --player \
-    --no-watch \
-    "$@"
-"#
-        ),
-        DesktopTarget::Linux => format!(
-            r#"#!/bin/sh
-set -eu
-
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-
-export UNBOUND_MANAGED_DIR="$SCRIPT_DIR/managed"
-export UNBOUND_NO_HOT_RELOAD=1
-export UNBOUND_CODE_OPTIMIZATION="{opt_mode}"
-
-if [ -z "${{UNBOUND_PROJECT_DATA:-}}" ]; then
-    CACHE_BASE="${{XDG_CACHE_HOME:-${{HOME:-/tmp}}/.cache}}"
-    PROJECT_DATA="$CACHE_BASE/unbound-player/{safe_id}"
-else
-    PROJECT_DATA="$UNBOUND_PROJECT_DATA"
-fi
-mkdir -p "$PROJECT_DATA"
-
-exec "$SCRIPT_DIR/unbound-player" \
-    --project-data "$PROJECT_DATA" \
-    run \
-    --project "$SCRIPT_DIR/Game" \
-    --target Standalone \
-    --player \
-    --no-watch \
-    "$@"
-"#
-        ),
-        DesktopTarget::Windows => String::new(),
-    }
-}
-
-/// Generates the Windows `.cmd` launcher script for Windows standalone bundles.
-pub fn generate_windows_launcher_script(bundle_id: &str, development: bool) -> String {
-    let safe_id = sanitize_executable_name(bundle_id);
-    let opt_mode = if development { "debug" } else { "release" };
-    format!(
-        "@echo off\r\n\
-setlocal\r\n\
-set \"SCRIPT_DIR=%~dp0\"\r\n\
-set \"UNBOUND_MANAGED_DIR=%SCRIPT_DIR%managed\"\r\n\
-set \"UNBOUND_NO_HOT_RELOAD=1\"\r\n\
-set \"UNBOUND_CODE_OPTIMIZATION={opt_mode}\"\r\n\
-if \"%UNBOUND_PROJECT_DATA%\"==\"\" (\r\n\
-  if not \"%LOCALAPPDATA%\"==\"\" (\r\n\
-    set \"PROJECT_DATA=%LOCALAPPDATA%\\UnboundPlayer\\{safe_id}\"\r\n\
-  ) else (\r\n\
-    set \"PROJECT_DATA=%TEMP%\\unbound-player-{safe_id}\"\r\n\
-  )\r\n\
-) else (\r\n\
-  set \"PROJECT_DATA=%UNBOUND_PROJECT_DATA%\"\r\n\
-)\r\n\
-if not exist \"%PROJECT_DATA%\" mkdir \"%PROJECT_DATA%\"\r\n\
-\"%SCRIPT_DIR%unbound-player.exe\" --project-data \"%PROJECT_DATA%\" run --project \"%SCRIPT_DIR%Game\" --target Standalone --player --no-watch %*\r\n"
-    )
-}
-
-/// Builds a standalone desktop player package for the native host OS.
+/// Builds a self-contained standalone desktop player package for the native host OS.
 pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     build_desktop_with_runtime(
         args,
@@ -534,6 +503,7 @@ pub(crate) fn build_desktop_with_runtime(
 
     let is_dev = args.development || !args.release;
     let config_label = if is_dev { "Development" } else { "Release" };
+    let device = args.target.graphics_device();
 
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
@@ -667,9 +637,6 @@ pub(crate) fn build_desktop_with_runtime(
     let paths = resolve_desktop_output_paths(args.target, &args.out, &product_name)?;
     validate_output_not_inside_project_sources(&project_root, &paths.bundle_root)?;
 
-    // Prepare and invoke Editor preprocess build callbacks (BuildPlayerProcessor +
-    // IPreprocessBuildWithReport / IPreprocessBuild) before asset discovery so any assets or
-    // StreamingAssets generated by callbacks are included in the standalone player.
     let callback_platform = match args.target {
         DesktopTarget::Macos => "StandaloneOSX",
         DesktopTarget::Linux => "StandaloneLinux64",
@@ -726,7 +693,7 @@ pub(crate) fn build_desktop_with_runtime(
     }
 
     println!(
-        "Building standalone {} player ({config_label}) for '{}' ({bundle_id}) -> {}",
+        "Building standalone {} player ({config_label}, {DESKTOP_STANDALONE_FORMAT}) for '{}' ({bundle_id}) -> {}",
         args.target.as_str(),
         product_name,
         paths.bundle_root.display()
@@ -750,13 +717,14 @@ pub(crate) fn build_desktop_with_runtime(
     if let Some(parent) = paths.executable_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::create_dir_all(&paths.managed_dir)?;
-    fs::create_dir_all(&paths.assemblies_dir)?;
-    fs::create_dir_all(&paths.game_dir)?;
     fs::create_dir_all(&paths.data_dir)?;
+    fs::create_dir_all(&paths.managed_dir)?;
+    fs::create_dir_all(&paths.facades_dir)?;
+    fs::create_dir_all(&paths.assemblies_dir)?;
+    fs::create_dir_all(&paths.plugins_dir)?;
+    fs::create_dir_all(&paths.streaming_assets_dir)?;
 
-    // 1. Resolve explicit --scene overrides BEFORE asset discovery so transitive GUID reachability
-    //    follows the exact scenes being built (not excluded EditorBuildSettings scenes).
+    // 1. Resolve scenes & discover all reachable runtime assets (including UPM packages).
     let asset_db = project.asset_db();
     let explicit_resolved = if !args.scenes.is_empty() {
         Some(resolve_explicit_scenes(
@@ -779,7 +747,7 @@ pub(crate) fn build_desktop_with_runtime(
         &project,
         &asset_db,
         AssetDiscoveryOptions {
-            exclude_builtin_packages: true,
+            exclude_builtin_packages: false,
             exclude_samples: true,
             seed_shaders: true,
             seed_streaming_assets: true,
@@ -788,8 +756,8 @@ pub(crate) fn build_desktop_with_runtime(
         override_discovery_scenes.as_deref(),
     );
 
-    let (resolved_scenes, rewrite_build_settings) = match explicit_resolved {
-        Some(scenes) => (scenes, true),
+    let resolved_scenes = match explicit_resolved {
+        Some(scenes) => scenes,
         None => {
             resolve_default_build_scenes(&project_root, &project, &asset_db, &discovered.scenes)
         }
@@ -801,104 +769,206 @@ pub(crate) fn build_desktop_with_runtime(
         );
     }
 
-    // 2. Stage standalone Game/ directory (ProjectSettings, reachable assets, shaders,
-    //    StreamingAssets, runtime scripts, non-builtin packages).
-    let mut packed_assets = stage_desktop_game_project(
-        &project_root,
+    // 2. Precompile shaders into `<Data>/shaders.ushader` (v3) targeting the desktop GPU backend.
+    let extra_shader_files: Vec<PathBuf> = discovered
+        .all_reachable_files
+        .iter()
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "shader" | "shadergraph" | "compute"
+                    )
+                })
+        })
+        .cloned()
+        .collect();
+    let shader_bundle_path = paths.data_dir.join("shaders.ushader");
+    let shader_summary = precompile_project_shaders(
         &project,
-        &discovered.all_reachable_files,
-        &resolved_scenes,
-        rewrite_build_settings,
-        &paths.game_dir,
+        &PrecompileTarget {
+            target_name: "Standalone",
+            device,
+            extra_shader_files,
+        },
+        &shader_bundle_path,
     )?;
-
-    // 2b. Stage additional StreamingAssets registered by BuildPlayerProcessor callbacks (e.g.
-    //     Addressables) or prebuilt in Unbound's Library/com.unity.addressables/aa/<Target>.
-    let streaming_dst = paths.game_dir.join("Assets/StreamingAssets");
-    let extra_staged = crate::build_callbacks::stage_additional_streaming_assets(
-        &additional_streaming_assets,
-        &streaming_dst,
-    )?;
-    if extra_staged > 0 {
-        packed_assets += extra_staged;
-        println!("Staged {extra_staged} additional StreamingAssets file(s) from build processors");
-    }
-    if !streaming_dst.join("aa/settings.json").is_file() {
-        let aa_sub = match args.target {
-            DesktopTarget::Macos => "OSX",
-            DesktopTarget::Linux => "Linux",
-            DesktopTarget::Windows => "Windows",
-        };
-        let fallback_candidates = [
-            project
-                .unbound_dir()
-                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
-            project
-                .root
-                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
-        ];
-        if let Some(src) = fallback_candidates
-            .into_iter()
-            .find(|p| p.join("settings.json").is_file())
-        {
-            let aa_copied = crate::build_callbacks::stage_additional_streaming_assets(
-                &[crate::build_callbacks::AdditionalStreamingAsset {
-                    source_path: src,
-                    target_relative_path: "aa".to_string(),
-                }],
-                &streaming_dst,
-            )?;
-            packed_assets += aa_copied;
+    println!(
+        "Precompiled {} desktop shader(s) ({} variant(s), {} compute kernel(s), {:.2} MB{})",
+        shader_summary.shader_count,
+        shader_summary.variant_count,
+        shader_summary.compute_kernel_count,
+        shader_summary.bundle_bytes as f64 / (1024.0 * 1024.0),
+        if shader_summary.from_cache {
+            ", cached"
+        } else {
+            ""
         }
-    }
+    );
 
-    // 3. Compile managed scripts for the staged standalone player (CompileMode::Player, Standalone)
-    //    and stage compiled .dll (+ .pdb in development builds) into Assemblies/.
-    let compiled_assemblies = if args.skip_scripts {
-        Vec::new()
+    // 3. Compile managed player scripts, stage UnityEngine facades + precompiled desktop managed
+    //    plugins, apply Cecil IL passes, and collect prebaked assembly & initializer metadata.
+    let (
+        desktop_assemblies,
+        compiled_assemblies,
+        has_runtime_initializer_manifest,
+        runtime_initializers,
+        native_plugins,
+        preloaded_native_plugins,
+    ) = if args.skip_scripts {
+        (
+            Vec::new(),
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
     } else {
-        compile_and_stage_desktop_scripts(
-            &paths.game_dir,
-            &paths.assemblies_dir,
+        compile_and_stage_desktop_managed(
+            &project,
+            &asset_db,
+            args.target,
             is_dev,
             &args.extra_scripting_defines,
+            &paths,
             &mut managed_runtime,
         )?
     };
 
-    // 4. Copy host `unbound` runtime binary and `managed/` engine runtime files into the bundle.
-    stage_runtime_binary_and_managed(&paths)?;
+    // 4. Pack reachable scenes & assets into `<Data>/`:
+    //    - scenes -> `<Data>/scenes/<idx>.unity.udoc` (LZ4)
+    //    - models (.fbx/.obj/.dae) -> `.umesh` v3 (UMB1)
+    //    - YAML (.prefab/.mat/.asset/...) -> `.udoc` (LZ4)
+    //    - textures -> `.utex` v3 (BC1/BC3/Rgba16F/Rgba8)
+    //    - shaders -> metadata-only entries (no raw `.shader` sources)
+    //    - audio/fonts/text/raw -> packed directly
+    let mut pack_result = pack_desktop_scenes_and_assets(
+        &project,
+        &asset_db,
+        &discovered,
+        &resolved_scenes,
+        &paths.data_dir,
+    )?;
+    merge_precompiled_shader_headers(&shader_bundle_path, &mut pack_result.shader_headers)?;
 
-    // 5. Stage macOS app icon (if configured in PlayerSettings) and write bundle metadata & launcher.
+    // 4b. Bake `ProjectSettings/*.asset` into `<Data>/ProjectSettings/*.asset.udoc`.
+    let project_settings_docs = bake_project_settings_docs(&project_root, &paths.data_dir)?;
+
+    // 4c. Bake built-in `LegacyRuntime.ttf` into `<Data>/Resources/LegacyRuntime.ttf`.
+    stage_builtin_legacy_font(&project, &paths.data_dir)?;
+
+    // 4d. Stage StreamingAssets (project + build processor callbacks + Addressables).
+    let streaming_count = stage_desktop_streaming_assets(
+        &project_root,
+        &project,
+        args.target,
+        &additional_streaming_assets,
+        &paths.streaming_assets_dir,
+    )?;
+
+    // 5. Write `<Data>/pack_index.json` and binary `<Data>/boot.ubc` (`UBC1` v100).
+    let audio_settings = DesktopAudioSettings::from(
+        &unbound_runtime::audio::ProjectAudioSettings::read(&project_root),
+    );
+    let pack_index = DesktopPackIndex {
+        format_version: DESKTOP_PACK_INDEX_VERSION,
+        unity_version: project.version.to_string(),
+        scenes: pack_result.scenes.clone(),
+        assets: pack_result.assets.clone(),
+        project_settings_docs,
+        audio_settings,
+        shader_headers: pack_result.shader_headers.clone(),
+    };
+    fs::write(
+        paths.data_dir.join("pack_index.json"),
+        serde_json::to_vec(&pack_index)?,
+    )?;
+
+    let mut boot_cfg = DesktopBootConfig {
+        target_os: args.target.as_str().to_string(),
+        product_name: product_name.clone(),
+        bundle_id: bundle_id.clone(),
+        version: version.clone(),
+        is_development_build: is_dev,
+        first_scene: resolved_scenes[0].0.clone(),
+        build_scenes: resolved_scenes.clone(),
+        disabled_modules: Vec::new(),
+        shader_guids: pack_result.shader_guids.into_iter().collect(),
+        shader_headers: pack_result.shader_headers.into_iter().collect(),
+        assemblies: desktop_assemblies,
+        has_runtime_initializer_manifest,
+        runtime_initializers,
+        native_plugins,
+        preloaded_native_plugins,
+        ..Default::default()
+    };
+    unbound_runtime::config::populate_desktop_boot_config(
+        &project,
+        "Standalone",
+        device,
+        &mut boot_cfg,
+    );
+    // Ensure Standalone OS & build-mode scripting defines match the compiled player assemblies.
+    ensure_define(&mut boot_cfg.scripting_defines, "UNITY_STANDALONE");
+    ensure_define(
+        &mut boot_cfg.scripting_defines,
+        args.target.standalone_os_define(),
+    );
+    if is_dev {
+        ensure_define(&mut boot_cfg.scripting_defines, "DEVELOPMENT_BUILD");
+        ensure_define(&mut boot_cfg.scripting_defines, "DEBUG");
+    } else {
+        boot_cfg
+            .scripting_defines
+            .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+    }
+    for extra in &args.extra_scripting_defines {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            ensure_define(&mut boot_cfg.scripting_defines, trimmed);
+        }
+    }
+    fs::write(paths.data_dir.join("boot.ubc"), boot_cfg.encode_ubc1())?;
+
+    // 6. Stage slim native `unbound-player` binary directly as `<ProductName>[.exe]` (stripping
+    //    debug info in release builds), slim `managed-player/`, and self-contained CoreCLR `dotnet/`.
+    stage_player_binary(&paths, is_dev)?;
+    stage_managed_player(&paths, is_dev)?;
+    stage_bundled_dotnet(&paths.dotnet_dir)?;
+
+    // 7. Stage window/app icon and macOS `.app` bundle metadata (zero wrapper scripts!).
+    stage_window_icon(&project_root, &project, &paths.data_dir);
     let icon_file = if args.target == DesktopTarget::Macos {
         stage_macos_app_icon(&project_root, &project, &paths.resources_dir)
     } else {
         None
     };
-
-    write_bundle_metadata_and_launcher(
-        args.target,
-        &paths,
-        &MacosPlistMetadata {
-            product_name: product_name.clone(),
-            executable_name: paths.executable_name.clone(),
-            bundle_id: bundle_id.clone(),
-            version: version.clone(),
-            min_macos_version,
-            icon_file,
-        },
-        is_dev,
-    )?;
+    if args.target == DesktopTarget::Macos {
+        write_macos_bundle_metadata(
+            &paths,
+            &MacosPlistMetadata {
+                product_name: product_name.clone(),
+                executable_name: paths.executable_name.clone(),
+                bundle_id: bundle_id.clone(),
+                version: version.clone(),
+                min_macos_version,
+                icon_file,
+            },
+        )?;
+    }
 
     let artifact_path =
         fs::canonicalize(&paths.bundle_root).unwrap_or_else(|_| paths.bundle_root.clone());
     let executable_path =
         fs::canonicalize(&paths.executable_path).unwrap_or_else(|_| paths.executable_path.clone());
     let scene_paths: Vec<String> = resolved_scenes.iter().map(|(p, _)| p.clone()).collect();
+    let packed_assets = pack_index.scenes.len() + pack_index.assets.len() + streaming_count;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let manifest = json!({
-        "format": "unbound-desktop-standalone-v1",
+        "format": DESKTOP_STANDALONE_FORMAT,
         "target": args.target.as_str(),
         "productName": product_name,
         "bundleId": bundle_id,
@@ -908,6 +978,8 @@ pub(crate) fn build_desktop_with_runtime(
         "scenes": scene_paths,
         "compiledAssemblies": compiled_assemblies,
         "packedAssets": packed_assets,
+        "shaderCount": shader_summary.shader_count,
+        "shaderVariantCount": shader_summary.variant_count,
         "executable": paths.executable_name,
     });
     fs::write(
@@ -936,7 +1008,7 @@ pub(crate) fn build_desktop_with_runtime(
     }
 
     println!(
-        "Built standalone {} player in {:.2}s ({} scene(s), {} assembly(ies), {} asset file(s))",
+        "Built standalone {} player in {:.2}s ({} scene(s), {} assembly(ies), {} packed item(s))",
         args.target.as_str(),
         duration_ms as f64 / 1000.0,
         scene_paths.len(),
@@ -958,6 +1030,12 @@ pub(crate) fn build_desktop_with_runtime(
         packed_assets,
         duration_ms,
     })
+}
+
+fn ensure_define(defines: &mut Vec<String>, name: &str) {
+    if !defines.iter().any(|d| d == name) {
+        defines.push(name.to_string());
+    }
 }
 
 fn resolve_explicit_scenes(
@@ -1001,7 +1079,7 @@ fn resolve_default_build_scenes(
     project: &Project,
     asset_db: &unbound_project::AssetDb,
     discovered_scenes: &[(String, PathBuf)],
-) -> (Vec<(String, String)>, bool) {
+) -> Vec<(String, String)> {
     let enabled_from_settings: Vec<(String, String)> = project
         .settings
         .build_scenes
@@ -1010,10 +1088,10 @@ fn resolve_default_build_scenes(
         .map(|s| (s.path.replace('\\', "/"), s.guid.to_string()))
         .collect();
     if !enabled_from_settings.is_empty() {
-        return (enabled_from_settings, false);
+        return enabled_from_settings;
     }
 
-    let fallback: Vec<(String, String)> = discovered_scenes
+    discovered_scenes
         .iter()
         .map(|(unity_path, abs)| {
             let guid = asset_db
@@ -1026,8 +1104,7 @@ fn resolve_default_build_scenes(
                 .unwrap_or_else(|| synthetic_guid_for_path(unity_path));
             (unity_path.clone(), guid)
         })
-        .collect();
-    (fallback, true)
+        .collect()
 }
 
 fn validate_relative_unity_path(raw: &str) -> Result<String> {
@@ -1061,289 +1138,6 @@ fn synthetic_guid_for_path(unity_path: &str) -> String {
     s
 }
 
-fn format_editor_build_settings_yaml(scenes: &[(String, String)]) -> String {
-    let mut out = String::from(
-        "%YAML 1.1\n\
-%TAG !u! tag:unity3d.com,2011:\n\
---- !u!1045 &1\n\
-EditorBuildSettings:\n\
-  m_ObjectHideFlags: 0\n\
-  serializedVersion: 2\n\
-  m_Scenes:\n",
-    );
-    for (path, guid) in scenes {
-        let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-        out.push_str(&format!(
-            "  - enabled: 1\n    path: \"{escaped}\"\n    guid: {guid}\n"
-        ));
-    }
-    out.push_str("  m_configObjects: {}\n");
-    out
-}
-
-fn stage_desktop_game_project(
-    project_root: &Path,
-    project: &Project,
-    reachable_files: &[PathBuf],
-    resolved_scenes: &[(String, String)],
-    rewrite_build_settings: bool,
-    game_dir: &Path,
-) -> Result<usize> {
-    let project_root =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let project_root = project_root.as_path();
-    let mut copied_files: BTreeSet<PathBuf> = BTreeSet::new();
-
-    // 1. Copy ProjectSettings/ (always needed by Project::open and runtime settings).
-    let ps_src = project_root.join("ProjectSettings");
-    let ps_dst = game_dir.join("ProjectSettings");
-    if ps_src.is_dir() {
-        copy_tree_filtered(project_root, &ps_src, &ps_dst, false, &mut copied_files)?;
-    } else {
-        bail!(
-            "ProjectSettings directory is missing at {}",
-            ps_src.display()
-        );
-    }
-    if rewrite_build_settings {
-        fs::write(
-            ps_dst.join("EditorBuildSettings.asset"),
-            format_editor_build_settings_yaml(resolved_scenes),
-        )?;
-    }
-
-    // 2. Copy all resolved scenes and reachable runtime assets (plus their .meta files).
-    for (scene_rel, _) in resolved_scenes {
-        let src = project_root.join(scene_rel);
-        if src.is_file() {
-            copy_project_file_with_meta(project_root, &src, game_dir, &mut copied_files)?;
-        }
-    }
-    for file in reachable_files {
-        if let Ok(rel) = file.strip_prefix(project_root) {
-            if is_inside_excluded_desktop_dir(rel) {
-                continue;
-            }
-            copy_project_file_with_meta(project_root, file, game_dir, &mut copied_files)?;
-        }
-    }
-
-    // 3. Copy runtime C# scripts, asmdefs, response files, shaders/includes, and desktop plugins
-    //    (including macOS `.bundle` / `.framework` / `.plugin` directory bundles) under Assets/
-    //    (skipping Editor/, Tests/, Test/, Samples~/, mobile-only Plugins/).
-    let assets_dir = project_root.join("Assets");
-    if assets_dir.is_dir() {
-        let mut walk = WalkDir::new(&assets_dir).follow_links(false).into_iter();
-        while let Some(Ok(entry)) = walk.next() {
-            let path = entry.path();
-            let Ok(rel) = path.strip_prefix(project_root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if has_editor_segment(&rel_str)
-                || has_test_segment(&rel_str, true)
-                || is_mobile_only_plugin_path(&rel_str)
-            {
-                if entry.file_type().is_dir() {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-
-            if entry.file_type().is_dir() {
-                if matches!(ext.as_str(), "bundle" | "framework" | "plugin") {
-                    ensure_safe_relative_path(rel)?;
-                    copy_tree_filtered(
-                        project_root,
-                        path,
-                        &game_dir.join(rel),
-                        false,
-                        &mut copied_files,
-                    )?;
-                    copy_companion_and_ancestor_metas(
-                        project_root,
-                        path,
-                        rel,
-                        game_dir,
-                        &mut copied_files,
-                    )?;
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if matches!(
-                ext.as_str(),
-                "cs" | "asmdef"
-                    | "asmref"
-                    | "rsp"
-                    | "shader"
-                    | "shadergraph"
-                    | "shadersubgraph"
-                    | "cginc"
-                    | "hlsl"
-                    | "glslinc"
-                    | "compute"
-                    | "raytrace"
-                    | "dll"
-                    | "dylib"
-                    | "so"
-                    | "bundle"
-            ) {
-                copy_project_file_with_meta(project_root, path, game_dir, &mut copied_files)?;
-            }
-        }
-    }
-
-    // 4. Copy StreamingAssets verbatim if present.
-    let streaming_src = project_root.join("Assets/StreamingAssets");
-    if streaming_src.is_dir() {
-        copy_tree_filtered(
-            project_root,
-            &streaming_src,
-            &game_dir.join("Assets/StreamingAssets"),
-            false,
-            &mut copied_files,
-        )?;
-    }
-
-    // 5. Stage Packages/ manifest, lockfile, and non-builtin resolved packages so the staged
-    //    Game/ project opens completely offline without referencing the source checkout.
-    stage_desktop_packages(project_root, project, game_dir, &mut copied_files)?;
-
-    // Ensure Assets/ exists even in an empty/minimal project.
-    fs::create_dir_all(game_dir.join("Assets"))?;
-
-    Ok(copied_files.len())
-}
-
-fn is_inside_excluded_desktop_dir(rel: &Path) -> bool {
-    let s = rel.to_string_lossy().replace('\\', "/");
-    has_editor_segment(&s)
-        || has_test_segment(&s, true)
-        || is_mobile_only_plugin_path(&s)
-        || s.starts_with("Library/")
-}
-
-fn is_mobile_only_plugin_path(unity_path: &str) -> bool {
-    let lower = unity_path.to_ascii_lowercase();
-    lower.contains("/plugins/android/")
-        || lower.contains("/plugins/ios/")
-        || lower.starts_with("assets/plugins/android/")
-        || lower.starts_with("assets/plugins/ios/")
-}
-
-fn copy_project_file_with_meta(
-    project_root: &Path,
-    src: &Path,
-    game_dir: &Path,
-    copied: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    let rel = src
-        .strip_prefix(project_root)
-        .with_context(|| format!("{} is outside {}", src.display(), project_root.display()))?;
-    ensure_safe_relative_path(rel)?;
-    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    if let Ok(canon_src) = fs::canonicalize(src)
-        && !canon_src.starts_with(&canon_root)
-    {
-        return Ok(());
-    }
-    let dst = game_dir.join(rel);
-    copy_single_file_if_new(src, &dst, copied)?;
-    copy_companion_and_ancestor_metas(project_root, src, rel, game_dir, copied)?;
-    Ok(())
-}
-
-fn copy_companion_and_ancestor_metas(
-    project_root: &Path,
-    src: &Path,
-    rel: &Path,
-    game_dir: &Path,
-    copied: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let meta_src = PathBuf::from(format!("{}.meta", src.display()));
-    if meta_src.is_file() && fs::canonicalize(&meta_src).is_ok_and(|c| c.starts_with(&canon_root)) {
-        let meta_dst = PathBuf::from(format!("{}.meta", game_dir.join(rel).display()));
-        copy_single_file_if_new(&meta_src, &meta_dst, copied)?;
-    }
-
-    // Copy ancestor folder `.meta` files inside Assets/ so Unity folder GUIDs stay intact.
-    let mut cur = rel.parent();
-    while let Some(dir_rel) = cur {
-        if dir_rel.as_os_str().is_empty() || dir_rel == Path::new("Assets") {
-            break;
-        }
-        let dir_meta_src = PathBuf::from(format!("{}.meta", project_root.join(dir_rel).display()));
-        if dir_meta_src.is_file()
-            && fs::canonicalize(&dir_meta_src).is_ok_and(|c| c.starts_with(&canon_root))
-        {
-            let dir_meta_dst = PathBuf::from(format!("{}.meta", game_dir.join(dir_rel).display()));
-            copy_single_file_if_new(&dir_meta_src, &dir_meta_dst, copied)?;
-        }
-        cur = dir_rel.parent();
-    }
-    Ok(())
-}
-
-fn copy_single_file_if_new(src: &Path, dst: &Path, copied: &mut BTreeSet<PathBuf>) -> Result<()> {
-    if !copied.insert(dst.to_path_buf()) {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(src, dst)
-        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
-    Ok(())
-}
-
-fn copy_tree_filtered(
-    allowed_root: &Path,
-    src_dir: &Path,
-    dst_dir: &Path,
-    skip_editor_and_tests: bool,
-    copied: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    let canon_root = fs::canonicalize(allowed_root).unwrap_or_else(|_| allowed_root.to_path_buf());
-    for entry in WalkDir::new(src_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(rel) = path.strip_prefix(src_dir) else {
-            continue;
-        };
-        ensure_safe_relative_path(rel)?;
-        if skip_editor_and_tests {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if has_editor_segment(&rel_str) || has_test_segment(&rel_str, true) {
-                continue;
-            }
-        }
-        if let Ok(canon_file) = fs::canonicalize(path)
-            && !canon_file.starts_with(&canon_root)
-        {
-            continue;
-        }
-        copy_single_file_if_new(path, &dst_dir.join(rel), copied)?;
-    }
-    Ok(())
-}
-
 fn ensure_safe_relative_path(rel: &Path) -> Result<()> {
     for comp in rel.components() {
         if matches!(
@@ -1359,216 +1153,1619 @@ fn ensure_safe_relative_path(rel: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_desktop_packages(
-    project_root: &Path,
+fn is_desktop_source_only_asset(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "cs" | "asmdef"
+            | "asmref"
+            | "rsp"
+            | "meta"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "bundle"
+            | "a"
+            | "lib"
+            | "pdb"
+            | "mdb"
+            | "cginc"
+            | "hlsl"
+            | "glslinc"
+            | "shadersubgraph"
+            | "raytrace"
+    )
+}
+
+fn is_desktop_shader_source(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "shader" | "shadergraph" | "compute")
+}
+
+struct DesktopPackResult {
+    scenes: Vec<DesktopPackedScene>,
+    assets: Vec<DesktopPackedAsset>,
+    shader_guids: BTreeMap<String, String>,
+    shader_headers: BTreeMap<String, String>,
+}
+
+fn pack_desktop_scenes_and_assets(
     project: &Project,
-    game_dir: &Path,
-    copied: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    let packages_src = project_root.join("Packages");
-    let packages_dst = game_dir.join("Packages");
-    fs::create_dir_all(&packages_dst)?;
+    asset_db: &unbound_project::AssetDb,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    resolved_scenes: &[(String, String)],
+    data_dir: &Path,
+) -> Result<DesktopPackResult> {
+    let scenes_dir = data_dir.join("scenes");
+    fs::create_dir_all(&scenes_dir)?;
 
-    let mut embedded_overrides: BTreeSet<String> = BTreeSet::new();
+    let mut packed_scenes = Vec::with_capacity(resolved_scenes.len());
+    let mut scene_file_set = BTreeSet::new();
+    for (idx, (unity_path, guid)) in resolved_scenes.iter().enumerate() {
+        let src = project.root.join(unity_path);
+        if !src.is_file() {
+            bail!("build scene '{unity_path}' does not exist");
+        }
+        scene_file_set.insert(src.clone());
+        let pack_rel = format!("scenes/{idx}.unity");
+        fs::copy(&src, data_dir.join(&pack_rel))
+            .with_context(|| format!("staging scene {}", src.display()))?;
+        packed_scenes.push(DesktopPackedScene {
+            build_index: idx,
+            unity_path: unity_path.clone(),
+            pack_path: pack_rel,
+            guid: guid.clone(),
+        });
+    }
 
-    for pkg in &project.packages {
-        if pkg.source == PackageSource::BuiltIn || !pkg.root.is_dir() {
+    let standalone_lighting = project.settings.lighting_encodings("Standalone");
+    let mut assets = Vec::new();
+    let mut shader_guids: BTreeMap<String, String> = BTreeMap::new();
+    let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_guids = BTreeSet::new();
+
+    for asset_path in &discovered.all_reachable_files {
+        if scene_file_set.contains(asset_path) || !asset_path.is_file() {
             continue;
         }
-        if let Ok(rel) = pkg.root.strip_prefix(project_root) {
-            ensure_safe_relative_path(rel)?;
-            let dst = game_dir.join(rel);
-            copy_tree_filtered(project_root, &pkg.root, &dst, true, copied)?;
-        } else {
-            // External local/cache package: embed directly into Game/Packages/<name> so the
-            // standalone bundle never depends on external directories on the host machine.
-            let safe_pkg = sanitize_bundle_name(&pkg.name);
-            let dst = packages_dst.join(&safe_pkg);
-            copy_tree_filtered(&pkg.root, &pkg.root, &dst, true, copied)?;
-            embedded_overrides.insert(pkg.name.clone());
+        if is_excluded_runtime_asset(asset_path) || is_desktop_source_only_asset(asset_path) {
+            continue;
         }
-    }
-
-    let manifest_src = packages_src.join("manifest.json");
-    if manifest_src.is_file() {
-        if embedded_overrides.is_empty() {
-            copy_single_file_if_new(&manifest_src, &packages_dst.join("manifest.json"), copied)?;
-        } else if let Ok(text) = fs::read_to_string(&manifest_src)
-            && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&text)
+        let unity_path = if let Some(u) = discovered.path_to_unity.get(asset_path) {
+            u.clone()
+        } else if let Ok(rel) = asset_path.strip_prefix(&project.root) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            continue;
+        };
+        if has_editor_segment(&unity_path)
+            || has_test_segment(&unity_path, true)
+            || has_native_bundle_segment(&unity_path)
+            || unity_path.starts_with("Assets/StreamingAssets/")
         {
-            if let Some(deps) = parsed
-                .get_mut("dependencies")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                for name in &embedded_overrides {
-                    deps.remove(name);
+            continue;
+        }
+        let Some(guid) = discovered.path_to_guid.get(asset_path) else {
+            continue;
+        };
+        let guid_str = guid.to_string();
+        if !seen_guids.insert(guid_str.clone()) {
+            continue;
+        }
+
+        // Shader & compute sources are never written as raw files into `<Data>/`; their names,
+        // GUIDs, and stripped ShaderLab headers are stored in `boot.ubc` / `pack_index.json`,
+        // while compiled WGSL programs live in `shaders.ushader`.
+        if is_desktop_shader_source(asset_path) {
+            let ext = asset_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "compute" {
+                assets.push(DesktopPackedAsset {
+                    guid: guid_str,
+                    unity_path,
+                    pack_path: String::new(),
+                    kind: "compute".to_string(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                });
+            } else {
+                let shader_name = extract_packed_shader_metadata(asset_path, &mut shader_headers);
+                if let Some(ref sname) = shader_name {
+                    shader_guids.insert(guid_str.clone(), sname.clone());
                 }
+                assets.push(DesktopPackedAsset {
+                    guid: guid_str,
+                    unity_path,
+                    pack_path: String::new(),
+                    kind: "shader".to_string(),
+                    main_file_id: 4800000,
+                    main_name: shader_name.clone(),
+                    shader_name,
+                    texture: None,
+                });
             }
-            let dst = packages_dst.join("manifest.json");
-            fs::write(&dst, serde_json::to_string_pretty(&parsed)?)?;
-            copied.insert(dst);
+            continue;
+        }
+
+        let mut kind = packed_asset_kind(asset_path);
+        if kind == "unknown" && is_scripted_importer_meta(asset_path) {
+            kind = "text";
+        }
+
+        let pack_rel = format!("assets/{unity_path}");
+        ensure_safe_relative_path(Path::new(&pack_rel))?;
+
+        // Models and textures are baked directly from their source paths into `.umesh`/`.utex`
+        // (never leaving raw `.fbx`/`.psd`/image copies behind); all other assets copy to `<Data>/`.
+        let deferred_bake = matches!(kind, "model" | "texture");
+        if !deferred_bake {
+            let dest = data_dir.join(&pack_rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(asset_path, &dest)
+                .with_context(|| format!("packing asset {}", asset_path.display()))?;
+        }
+
+        let texture = if kind == "texture" {
+            parse_desktop_texture_meta(asset_path, standalone_lighting)
         } else {
-            copy_single_file_if_new(&manifest_src, &packages_dst.join("manifest.json"), copied)?;
+            None
+        };
+        let main_file_id = if kind == "yaml" {
+            read_yaml_first_file_id(asset_path)
+        } else {
+            0
+        };
+
+        assets.push(DesktopPackedAsset {
+            guid: guid_str,
+            unity_path,
+            pack_path: pack_rel,
+            kind: kind.to_string(),
+            main_file_id,
+            main_name: None,
+            shader_name: None,
+            texture,
+        });
+    }
+
+    assets.sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+
+    // Bake models (.fbx/.obj/.dae) -> `.umesh` v3 (UMB1) first so YAML baking can resolve
+    // model sub-documents via the `.umesh` synthesizer.
+    bake_desktop_models(project, asset_db, data_dir, &mut assets)?;
+
+    // Pre-flatten and compress scenes & YAML assets -> `.udoc` (LZ4 `UDZ1`) and delete raw YAML.
+    bake_desktop_yaml_documents(data_dir, &mut packed_scenes, &mut assets)?;
+
+    // Host-import and BCn/HDR-compress textures -> `.utex` v3.
+    bake_desktop_textures(project, data_dir, &mut assets)?;
+
+    Ok(DesktopPackResult {
+        scenes: packed_scenes,
+        assets,
+        shader_guids,
+        shader_headers,
+    })
+}
+
+fn parse_desktop_texture_meta(
+    asset_path: &Path,
+    lighting: unbound_compat::LightingEncodings,
+) -> Option<DesktopPackedTextureMeta> {
+    let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
+    let meta_text = fs::read_to_string(&meta_path).ok()?;
+    let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
+    let settings = unbound_assets::texture::TextureSettings::read(&meta, "Standalone");
+    let mut sprites = Vec::new();
+    if let Some(imp) = meta.get("TextureImporter")
+        && settings.texture_type == unbound_assets::texture::TextureType::Sprite
+    {
+        let dims = fs::read(asset_path)
+            .ok()
+            .and_then(|bytes| unbound_assets::texture::guid_only_image_size(asset_path, &bytes))
+            .unwrap_or((1, 1));
+        let tex_name = asset_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let defs =
+            unbound_assets::sprite::read_sprites(imp, &settings.sprite, tex_name, dims, dims);
+        let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
+        sprites.reserve(defs.len());
+        for d in defs {
+            sprites.push(DesktopPackedSpriteMeta {
+                file_id: d.file_id,
+                name: d.name,
+                sprite_id: d.sprite_id,
+                rect: [d.rect.x, d.rect.y, d.rect.width, d.rect.height],
+                pivot: d.pivot,
+                border: d.border,
+                pixels_per_unit: d.pixels_per_unit,
+                mesh_type: d.mesh_type as i32,
+                polygon: is_polygon,
+            });
         }
     }
+    let is_cubemap = settings.shape == unbound_assets::texture::TextureShape::Cube;
+    let hdr_encoding = settings.resolve_hdr_encoding(lighting);
+    let is_hdr_source = asset_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr") || e.eq_ignore_ascii_case("hdr"));
+    let usage_mode = match settings.texture_type {
+        unbound_assets::texture::TextureType::NormalMap => {
+            unbound_assets::texture::usage_mode::NORMALMAP_DXT5NM
+        }
+        unbound_assets::texture::TextureType::Lightmap => match hdr_encoding {
+            unbound_compat::HdrEncoding::DoubleLdr => {
+                unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
+            }
+            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::LIGHTMAP_RGBM,
+            unbound_compat::HdrEncoding::Native => 0,
+        },
+        _ if is_cubemap && is_hdr_source => match hdr_encoding {
+            unbound_compat::HdrEncoding::DoubleLdr => {
+                unbound_assets::texture::usage_mode::DOUBLE_LDR
+            }
+            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::RGBM,
+            unbound_compat::HdrEncoding::Native => 0,
+        },
+        _ => 0,
+    };
+    Some(DesktopPackedTextureMeta {
+        srgb: settings.srgb,
+        filter_mode: settings.filter as i32,
+        wrap_u: settings.wrap_u as i32,
+        wrap_v: settings.wrap_v as i32,
+        wrap_w: settings.wrap_w as i32,
+        aniso_level: settings.aniso,
+        readable: settings.is_readable,
+        alpha_is_transparency: settings.alpha_is_transparency
+            && settings.format_alpha != Some(false),
+        is_cubemap,
+        usage_mode,
+        ignore_mipmap_limit: settings.ignore_mipmap_limit,
+        sprites,
+    })
+}
 
-    let lock_src = packages_src.join("packages-lock.json");
-    if lock_src.is_file() && embedded_overrides.is_empty() {
-        copy_single_file_if_new(&lock_src, &packages_dst.join("packages-lock.json"), copied)?;
+fn bake_desktop_models(
+    project: &Project,
+    db: &unbound_project::AssetDb,
+    data_dir: &Path,
+    assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    use unbound_assets::Importer as _;
+
+    struct ModelJob {
+        index: usize,
+        guid: Guid,
+        unity_path: String,
+        old_pack_path: String,
+        source_path: PathBuf,
     }
 
+    let mut jobs = Vec::new();
+    for (idx, entry) in assets.iter().enumerate() {
+        if entry.kind != "model" {
+            continue;
+        }
+        let Some(guid) = Guid::parse(&entry.guid) else {
+            continue;
+        };
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        if !source_path.is_file() {
+            continue;
+        }
+        jobs.push(ModelJob {
+            index: idx,
+            guid,
+            unity_path: entry.unity_path.clone(),
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let cache_dir = project.unbound_dir().join("desktop-model-cache");
+    fs::create_dir_all(&cache_dir)?;
+    let project_version = project.version.to_string();
+    let db_fingerprint = {
+        let mut entries: Vec<(&str, String)> = db
+            .iter()
+            .filter(|a| !a.is_folder)
+            .map(|a| (a.path.as_str(), a.guid.to_string()))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut h = blake3::Hasher::new();
+        for (p, g) in entries {
+            h.update(p.as_bytes());
+            h.update(b"\0");
+            h.update(g.as_bytes());
+            h.update(b"\0");
+        }
+        *h.finalize().as_bytes()
+    };
+    let importer = unbound_assets::ModelImporter::for_release(&project.version);
+    let cached_hits = AtomicUsize::new(0);
+
+    let results: Vec<Result<(usize, String, Vec<u8>)>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let source_bytes = fs::read(&job.source_path)
+                .with_context(|| format!("reading model {}", job.source_path.display()))?;
+            let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
+            let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&DESKTOP_UMESH_CACHE_VERSION.to_le_bytes());
+            hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
+            hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
+            hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+            hasher.update(project_version.as_bytes());
+            hasher.update(&db_fingerprint);
+            hasher.update(job.unity_path.as_bytes());
+            hasher.update(job.guid.to_string().as_bytes());
+            hasher.update(&source_bytes);
+            hasher.update(&meta_bytes);
+            let cache_file = cache_dir.join(format!("{}.umesh", hasher.finalize().to_hex()));
+
+            let umesh_bytes = if let Ok(hit) = fs::read(&cache_file)
+                && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                hit
+            } else {
+                let meta_val = std::str::from_utf8(&meta_bytes)
+                    .ok()
+                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
+                    .unwrap_or(unbound_yaml::Value::Null);
+                let imported = importer
+                    .import(&job.source_path, &source_bytes, &meta_val)
+                    .with_context(|| format!("importing model {}", job.unity_path))?;
+                let docs =
+                    unbound_runtime::models::documents(job.guid, &job.unity_path, &imported, db);
+                let main_file_id = docs
+                    .iter()
+                    .find(|d| d.class_id == 1)
+                    .or_else(|| docs.first())
+                    .map(|d| d.file_id)
+                    .unwrap_or(919132149155446097);
+                let docs_blob = unbound_scene::encode_documents(&docs);
+                let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
+                for mesh in &imported.meshes {
+                    let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
+                        mesh,
+                        imported.settings.is_readable,
+                    ))?;
+                    let payload = unbound_bundle::umesh::encode_binary_mesh(
+                        &unbound_bundle::umesh::BinaryMeshInput {
+                            positions: &mesh.positions,
+                            normals: &mesh.normals,
+                            tangents: &mesh.tangents,
+                            colors: &mesh.colors,
+                            uvs: &mesh.uvs,
+                            submeshes: &mesh.submeshes,
+                            meta_json: &meta_json,
+                        },
+                    )?;
+                    mesh_payloads.push(payload);
+                }
+                let encoded =
+                    unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
+                let tmp = PathBuf::from(format!(
+                    "{}.{}.{}.tmp",
+                    cache_file.display(),
+                    std::process::id(),
+                    job.index
+                ));
+                if fs::write(&tmp, &encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_file);
+                }
+                encoded
+            };
+            let new_pack_path = format!("{}.umesh", job.old_pack_path);
+            Ok((job.index, new_pack_path, umesh_bytes))
+        })
+        .collect();
+
+    let mut baked = 0usize;
+    for res in results {
+        match res {
+            Ok((idx, new_pack, bytes)) => {
+                let new_file = data_dir.join(&new_pack);
+                if let Some(parent) = new_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&new_file, &bytes)?;
+                assets[idx].pack_path = new_pack;
+                if let Ok(fid) = unbound_bundle::umesh::read_main_file_id(&bytes) {
+                    assets[idx].main_file_id = fid;
+                }
+                baked += 1;
+            }
+            Err(err) => {
+                tracing::warn!("desktop model bake skipped: {err:#}");
+            }
+        }
+    }
+    if baked > 0 {
+        println!(
+            "Baked {baked} model(s) into .umesh v3 blobs ({} cached)",
+            cached_hits.load(Ordering::Relaxed)
+        );
+    }
     Ok(())
 }
 
-fn compile_and_stage_desktop_scripts(
-    staged_game_dir: &Path,
-    assemblies_dir: &Path,
+fn bake_desktop_yaml_documents(
+    data_dir: &Path,
+    packed_scenes: &mut [DesktopPackedScene],
+    assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    let mut by_guid: HashMap<Guid, PathBuf> = HashMap::with_capacity(assets.len());
+    for entry in assets.iter() {
+        if !entry.pack_path.is_empty()
+            && let Some(guid) = Guid::parse(&entry.guid)
+        {
+            by_guid.insert(guid, data_dir.join(&entry.pack_path));
+        }
+    }
+    let by_guid = Arc::new(by_guid);
+    let loader = {
+        let map = by_guid.clone();
+        unbound_scene::DocumentLoader::new(move |g: Guid| map.get(&g).cloned()).with_synthesizer(
+            Box::new(|_g: Guid, file: &Path| {
+                if !file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+                {
+                    return None;
+                }
+                Some(
+                    unbound_bundle::umesh::read_docs_blob_from_file(file)
+                        .and_then(|blob| unbound_scene::decode_documents(&blob)),
+                )
+            }),
+        )
+    };
+
+    // 1. Pre-flatten and encode scenes into `.udoc` while all `.prefab` YAML sources are still present.
+    let scene_results: Vec<Option<(usize, String, String, Vec<u8>)>> = packed_scenes
+        .par_iter()
+        .enumerate()
+        .map(|(idx, scene)| {
+            let src = data_dir.join(&scene.pack_path);
+            let docs = loader
+                .load(&src)
+                .ok()
+                .filter(|d| !d.is_empty())
+                .or_else(|| unbound_scene::read_documents(&src).ok())?;
+            if docs.is_empty() {
+                return None;
+            }
+            let encoded =
+                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+            let new_pack = format!("{}.udoc", scene.pack_path);
+            Some((idx, scene.pack_path.clone(), new_pack, encoded))
+        })
+        .collect();
+
+    // 2. Pre-flatten and encode YAML assets and prefabs in parallel.
+    let asset_jobs: Vec<(usize, String, String, String, PathBuf)> = assets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
+                return None;
+            }
+            if entry.pack_path.is_empty()
+                || entry.pack_path.ends_with(".udoc")
+                || entry.pack_path.ends_with(".umesh")
+            {
+                return None;
+            }
+            let src = data_dir.join(&entry.pack_path);
+            if !src.is_file() {
+                return None;
+            }
+            Some((
+                idx,
+                entry.kind.clone(),
+                entry.unity_path.clone(),
+                entry.pack_path.clone(),
+                src,
+            ))
+        })
+        .collect();
+
+    struct BakedAssetResult {
+        idx: usize,
+        old_pack: String,
+        new_pack: String,
+        bytes: Vec<u8>,
+        prefab_root_id: i64,
+        prefab_root_name: Option<String>,
+    }
+
+    let asset_results: Vec<Option<BakedAssetResult>> = asset_jobs
+        .into_par_iter()
+        .map(|(idx, kind, unity_path, old_pack, src)| {
+            let docs = loader
+                .load(&src)
+                .ok()
+                .filter(|d| !d.is_empty())
+                .or_else(|| unbound_scene::read_documents(&src).ok())?;
+            if docs.is_empty() {
+                return None;
+            }
+            // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML/binary so the
+            // `lighting-data` native RPC parses them directly.
+            if docs.iter().any(|d| {
+                d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                    || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+            }) {
+                return None;
+            }
+            let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
+                if let Some((fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
+                    let stem = Path::new(&unity_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let custom_name =
+                        (!root_name.is_empty() && root_name != stem).then(|| root_name.to_string());
+                    (fid, custom_name)
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            };
+            let encoded =
+                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+            let new_pack = format!("{old_pack}.udoc");
+            Some(BakedAssetResult {
+                idx,
+                old_pack,
+                new_pack,
+                bytes: encoded,
+                prefab_root_id,
+                prefab_root_name,
+            })
+        })
+        .collect();
+
+    let mut baked_scenes = 0usize;
+    for (idx, old_pack, new_pack, bytes) in scene_results.into_iter().flatten() {
+        let old_file = data_dir.join(&old_pack);
+        let new_file = data_dir.join(&new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&new_file, &bytes)?;
+        let _ = fs::remove_file(&old_file);
+        packed_scenes[idx].pack_path = new_pack;
+        baked_scenes += 1;
+    }
+
+    let mut baked_assets = 0usize;
+    for item in asset_results.into_iter().flatten() {
+        let old_file = data_dir.join(&item.old_pack);
+        let new_file = data_dir.join(&item.new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&new_file, &item.bytes)?;
+        let _ = fs::remove_file(&old_file);
+        assets[item.idx].pack_path = item.new_pack;
+        if item.prefab_root_id != 0 {
+            assets[item.idx].main_file_id = item.prefab_root_id;
+            assets[item.idx].main_name = item.prefab_root_name;
+        }
+        baked_assets += 1;
+    }
+    if baked_scenes > 0 || baked_assets > 0 {
+        println!(
+            "Baked {baked_scenes} scene(s) and {baked_assets} YAML asset(s) into .udoc binaries"
+        );
+    }
+    Ok(())
+}
+
+fn bake_desktop_textures(
+    project: &Project,
+    data_dir: &Path,
+    assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    use unbound_assets::texture::{BlockFormat, TextureFormat, TextureSettings, TextureType};
+    use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
+
+    let lighting = project.settings.lighting_encodings("Standalone");
+    let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
+        match enc {
+            unbound_compat::HdrEncoding::Native => 0,
+            unbound_compat::HdrEncoding::DoubleLdr => 1,
+            unbound_compat::HdrEncoding::Rgbm => 2,
+        }
+    };
+
+    struct TexJob {
+        index: usize,
+        old_pack_path: String,
+        source_path: PathBuf,
+    }
+
+    let mut jobs = Vec::new();
+    for (idx, entry) in assets.iter().enumerate() {
+        if entry.kind != "texture" {
+            continue;
+        }
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        if !source_path.is_file() {
+            continue;
+        }
+        jobs.push(TexJob {
+            index: idx,
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let cache_dir = project.unbound_dir().join("desktop-tex-cache");
+    fs::create_dir_all(&cache_dir)?;
+    let cached_hits = AtomicUsize::new(0);
+    let total_rgba_bytes = AtomicUsize::new(0);
+    let total_packed_bytes = AtomicUsize::new(0);
+
+    let results: Vec<Option<(usize, String, Vec<u8>)>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let source_bytes = fs::read(&job.source_path).ok()?;
+            let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
+            let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&DESKTOP_UTEX_CACHE_VERSION.to_le_bytes());
+            hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
+            hasher.update(&[
+                hdr_encoding_tag(lighting.lightmap),
+                hdr_encoding_tag(lighting.cubemap),
+            ]);
+            hasher.update(&source_bytes);
+            if !meta_bytes.is_empty() {
+                hasher.update(b"\0meta\0");
+                hasher.update(&meta_bytes);
+            }
+            let cache_file = cache_dir.join(format!("{}.utex", hasher.finalize().to_hex()));
+
+            let utex_bytes = if let Ok(hit) = fs::read(&cache_file)
+                && unbound_bundle::utex::is_utex(&hit)
+                && let Ok(parsed) = unbound_bundle::utex::decode(&hit)
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                total_rgba_bytes.fetch_add(
+                    (parsed.width as usize) * (parsed.height as usize) * 4,
+                    Ordering::Relaxed,
+                );
+                total_packed_bytes.fetch_add(hit.len(), Ordering::Relaxed);
+                hit
+            } else {
+                let meta_val = std::str::from_utf8(&meta_bytes)
+                    .ok()
+                    .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+                    .unwrap_or(unbound_yaml::Value::Null);
+                let mut settings = TextureSettings::read(&meta_val, "Standalone");
+                settings.uncompressed = true;
+                settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
+                let is_normal_map = settings.texture_type == TextureType::NormalMap;
+                let allow_compression = !TextureSettings::read(&meta_val, "Standalone")
+                    .uncompressed
+                    && settings.compression != 0;
+
+                let mut imported = match unbound_assets::texture::import_texture(
+                    &job.source_path,
+                    &source_bytes,
+                    &meta_val,
+                    settings,
+                ) {
+                    Ok(img) => img,
+                    Err(err) => {
+                        tracing::warn!(
+                            "desktop .utex import failed for {}: {err:#}",
+                            job.source_path.display()
+                        );
+                        return None;
+                    }
+                };
+                unbound_assets::texture::encode_lighting(&mut imported);
+                let top = imported.mips.first()?;
+                let tw = top.width.max(1);
+                let th = top.height.max(1);
+                let (dim, layer_count, mip_count, flat_subs) =
+                    match crate::build_ios_assets::flatten_imported_subresources(&imported) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                "desktop .utex layout failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            return None;
+                        }
+                    };
+                let wrap_u = imported.wrap_u as u32;
+                let wrap_v = imported.wrap_v as u32;
+                let wrap_w = imported.wrap_w as u32;
+                let filter_mode = imported.filter as u32;
+
+                let encoded = if imported.format == TextureFormat::Rgba32F {
+                    let mut subs = Vec::with_capacity(flat_subs.len());
+                    for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+                        subs.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(slice_data)));
+                    }
+                    total_rgba_bytes.fetch_add(
+                        (tw as usize) * (th as usize) * 8 * (layer_count as usize),
+                        Ordering::Relaxed,
+                    );
+                    unbound_bundle::utex::encode_layered(
+                        UtexFormat::Rgba16F,
+                        false,
+                        dim,
+                        tw,
+                        th,
+                        layer_count,
+                        mip_count,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &subs,
+                    )
+                    .ok()?
+                } else {
+                    let opaque = !is_normal_map
+                        && flat_subs
+                            .iter()
+                            .all(|&(_, _, _, d)| d.chunks_exact(4).all(|p| p[3] == 255));
+                    let can_bcn = dim != UtexDimension::Tex3D
+                        && allow_compression
+                        && !imported.is_readable
+                        && tw >= 4
+                        && th >= 4
+                        && tw % 4 == 0
+                        && th % 4 == 0;
+                    let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) = if can_bcn {
+                        let (block_fmt, utex_fmt) = if is_normal_map || !opaque {
+                            (BlockFormat::Bc3, UtexFormat::Bc3)
+                        } else {
+                            (BlockFormat::Bc1, UtexFormat::Bc1)
+                        };
+                        let flip_cube = dim == UtexDimension::Cube;
+                        let mut out_subs = Vec::with_capacity(flat_subs.len());
+                        for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+                            let compressed = if flip_cube && mh > 1 {
+                                let mut flipped = slice_data.to_vec();
+                                let row = flipped.len() / mh as usize;
+                                unbound_assets::texture::flip_rows(&mut flipped, row);
+                                unbound_assets::texture::compress_bcn_level(
+                                    &flipped, mw, mh, block_fmt,
+                                )?
+                            } else {
+                                unbound_assets::texture::compress_bcn_level(
+                                    slice_data, mw, mh, block_fmt,
+                                )?
+                            };
+                            out_subs.push((mw, mh, compressed));
+                        }
+                        (utex_fmt, out_subs)
+                    } else {
+                        let out_subs = flat_subs
+                            .iter()
+                            .map(|&(mw, mh, _, d)| (mw, mh, d.to_vec()))
+                            .collect();
+                        (UtexFormat::Rgba8, out_subs)
+                    };
+                    total_rgba_bytes.fetch_add(
+                        (tw as usize) * (th as usize) * 4 * (layer_count as usize),
+                        Ordering::Relaxed,
+                    );
+                    unbound_bundle::utex::encode_layered(
+                        fmt,
+                        imported.srgb,
+                        dim,
+                        tw,
+                        th,
+                        layer_count,
+                        mip_count,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &subs,
+                    )
+                    .ok()?
+                };
+
+                total_packed_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+                let tmp = PathBuf::from(format!(
+                    "{}.{}.{}.tmp",
+                    cache_file.display(),
+                    std::process::id(),
+                    job.index
+                ));
+                if fs::write(&tmp, &encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_file);
+                }
+                encoded
+            };
+            let new_pack_path = format!("{}.utex", job.old_pack_path);
+            Some((job.index, new_pack_path, utex_bytes))
+        })
+        .collect();
+
+    let mut baked = 0usize;
+    for (idx, new_pack, bytes) in results.into_iter().flatten() {
+        let new_file = data_dir.join(&new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&new_file, &bytes)?;
+        assets[idx].pack_path = new_pack;
+        baked += 1;
+    }
+    if baked > 0 {
+        let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let packed_mb = total_packed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Baked {baked} desktop texture(s) into .utex v3 ({packed_mb:.1} MB packed vs {rgba_mb:.1} MB RGBA, {} cached)",
+            cached_hits.load(Ordering::Relaxed)
+        );
+    }
+    Ok(())
+}
+
+fn bake_project_settings_docs(
+    project_root: &Path,
+    data_dir: &Path,
+) -> Result<BTreeMap<String, String>> {
+    const FILES: &[&str] = &[
+        "TagManager.asset",
+        "Physics2DSettings.asset",
+        "DynamicsManager.asset",
+        "AudioManager.asset",
+        "TimeManager.asset",
+        "GraphicsSettings.asset",
+        "QualitySettings.asset",
+        "InputManager.asset",
+        "ProjectSettings.asset",
+    ];
+    let src_dir = project_root.join("ProjectSettings");
+    let dst_dir = data_dir.join("ProjectSettings");
+    fs::create_dir_all(&dst_dir)?;
+    let mut map = BTreeMap::new();
+    for name in FILES {
+        let src = src_dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let Ok(docs) = unbound_scene::read_documents(&src) else {
+            continue;
+        };
+        if docs.is_empty() {
+            continue;
+        }
+        let encoded = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+        let rel = format!("ProjectSettings/{name}.udoc");
+        fs::write(data_dir.join(&rel), &encoded)?;
+        map.insert((*name).to_string(), rel);
+    }
+    Ok(map)
+}
+
+fn stage_builtin_legacy_font(project: &Project, data_dir: &Path) -> Result<()> {
+    if let Some(bytes) =
+        unbound_runtime::fonts::extract_builtin_legacy_runtime_ttf(&project.install.data)
+    {
+        let dst = data_dir.join("Resources/LegacyRuntime.ttf");
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, &bytes)?;
+    }
+    Ok(())
+}
+
+fn stage_desktop_streaming_assets(
+    project_root: &Path,
+    project: &Project,
+    target: DesktopTarget,
+    additional: &[crate::build_callbacks::AdditionalStreamingAsset],
+    streaming_dst: &Path,
+) -> Result<usize> {
+    let mut copied = BTreeSet::new();
+    let streaming_src = project_root.join("Assets/StreamingAssets");
+    if streaming_src.is_dir() {
+        copy_tree_filtered(
+            project_root,
+            &streaming_src,
+            streaming_dst,
+            false,
+            true,
+            &mut copied,
+        )?;
+    }
+    let mut count = copied.len();
+    let extra =
+        crate::build_callbacks::stage_additional_streaming_assets(additional, streaming_dst)?;
+    if extra > 0 {
+        println!("Staged {extra} additional StreamingAssets file(s) from build processors");
+        count += extra;
+    }
+    if !streaming_dst.join("aa/settings.json").is_file() {
+        let aa_sub = target.addressables_subdir();
+        let fallback_candidates = [
+            project
+                .unbound_dir()
+                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
+            project
+                .root
+                .join(format!("Library/com.unity.addressables/aa/{aa_sub}")),
+        ];
+        if let Some(src) = fallback_candidates
+            .into_iter()
+            .find(|p| p.join("settings.json").is_file())
+        {
+            count += crate::build_callbacks::stage_additional_streaming_assets(
+                &[crate::build_callbacks::AdditionalStreamingAsset {
+                    source_path: src,
+                    target_relative_path: "aa".to_string(),
+                }],
+                streaming_dst,
+            )?;
+        }
+    }
+    Ok(count)
+}
+
+fn compile_and_stage_desktop_managed(
+    project: &Project,
+    asset_db: &unbound_project::AssetDb,
+    target: DesktopTarget,
     development: bool,
     extra_scripting_defines: &[String],
+    paths: &DesktopOutputPaths,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
-) -> Result<Vec<String>> {
-    let staged_project = Project::open(staged_game_dir).with_context(|| {
-        format!(
-            "opening staged standalone project at {}",
-            staged_game_dir.display()
-        )
-    })?;
-    let plugins = unbound_runtime::prepare_plugins(&staged_project);
-    let graph =
-        staged_project.script_graph_with_plugins(CompileMode::Player, "Standalone", &plugins)?;
+) -> Result<(
+    Vec<DesktopAssemblyEntry>,
+    Vec<String>,
+    bool,
+    Vec<(String, String, String)>,
+    Vec<String>,
+    Vec<String>,
+)> {
+    let plugins = unbound_runtime::prepare_plugins(project);
+    let graph = project.script_graph_with_plugins(CompileMode::Player, "Standalone", &plugins)?;
+    let runtime = managed_runtime
+        .get_or_init()
+        .context("starting CoreCLR to compile standalone player scripts")?;
 
-    let mut request = staged_project.compile_request(
-        &graph,
-        CompileMode::Player,
-        false,
-        if development {
-            CodeOptimization::Debug
-        } else {
-            CodeOptimization::Release
-        },
-    );
-    for asm in &mut request.assemblies {
-        if development {
-            if !asm.defines.iter().any(|d| d == "DEVELOPMENT_BUILD") {
-                asm.defines.push("DEVELOPMENT_BUILD".into());
+    // 1. Stage UnityEngine module facades (`<Data>/facades/`).
+    let mut facade_cache_dir = None;
+    if let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime) {
+        facade_cache_dir = Some(facades.output_dir.clone());
+        fs::create_dir_all(&paths.facades_dir)?;
+        for entry in fs::read_dir(&facades.output_dir)?.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
             }
-            if !asm.defines.iter().any(|d| d == "DEBUG") {
-                asm.defines.push("DEBUG".into());
-            }
-        } else {
-            asm.defines
-                .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
-        }
-        for define in extra_scripting_defines {
-            let trimmed = define.trim();
-            if !trimmed.is_empty() && !asm.defines.iter().any(|d| d == trimmed) {
-                asm.defines.push(trimmed.to_string());
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".dll")
+                && (name.starts_with("UnityEngine") || name == "netstandard.dll")
+                && name != "UnityEngine.CoreModule.dll"
+            {
+                fs::copy(&p, paths.facades_dir.join(name))?;
             }
         }
     }
 
-    if request.assemblies.is_empty() {
-        cleanup_staged_unbound_dir(staged_game_dir, &staged_project);
-        return Ok(Vec::new());
-    }
-
-    let temp_cache = std::env::temp_dir().join(format!(
-        "unbound-desktop-compile-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&temp_cache)?;
-    request.cache_dir = temp_cache.clone();
-
-    println!(
-        "Compiling {} managed player assembly(ies) for Standalone...",
-        request.assemblies.len()
-    );
-    let compile_result = (|| -> Result<Vec<String>> {
-        let runtime = managed_runtime
-            .get_or_init()
-            .context("starting CoreCLR to compile standalone player scripts")?;
-        let compiled: CompileResponse = runtime.call("compile", &request)?;
-        if compiled.failed > 0 {
-            let mut message = String::new();
-            for asm in compiled.assemblies.iter().filter(|a| a.status == "failed") {
-                message.push_str(&format!("\n{}:", asm.name));
-                for err in asm.errors.iter().take(12) {
-                    message.push_str(&format!("\n  {err}"));
+    // 2. Compile game script assemblies for Standalone Player mode.
+    let mut desktop_assemblies: Vec<DesktopAssemblyEntry> = Vec::new();
+    let mut compiled_names: Vec<String> = Vec::new();
+    if !graph.assemblies.is_empty() {
+        let mut request = project.compile_request(
+            &graph,
+            CompileMode::Player,
+            false,
+            if development {
+                CodeOptimization::Debug
+            } else {
+                CodeOptimization::Release
+            },
+        );
+        for asm in &mut request.assemblies {
+            ensure_define(&mut asm.defines, "UNITY_STANDALONE");
+            ensure_define(&mut asm.defines, target.standalone_os_define());
+            if development {
+                ensure_define(&mut asm.defines, "DEVELOPMENT_BUILD");
+                ensure_define(&mut asm.defines, "DEBUG");
+            } else {
+                asm.defines
+                    .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+            }
+            // Player compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on
+            // Unbound's `UnityEngine.CoreModule.dll`), both of which define
+            // `ENABLE_UNITY_COLLECTIONS_CHECKS` (`NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle)`).
+            ensure_define(&mut asm.defines, "ENABLE_UNITY_COLLECTIONS_CHECKS");
+            for define in extra_scripting_defines {
+                let trimmed = define.trim();
+                if !trimmed.is_empty() {
+                    ensure_define(&mut asm.defines, trimmed);
                 }
             }
-            bail!("standalone player script compilation failed:{message}");
         }
 
-        let mut names = Vec::new();
-        for asm in &compiled.assemblies {
-            let safe_asm = sanitize_bundle_name(&asm.name);
-            if let Some(dll) = &asm.dll
-                && dll.is_file()
-            {
-                fs::copy(dll, assemblies_dir.join(format!("{safe_asm}.dll")))?;
-                names.push(asm.name.clone());
+        if !request.assemblies.is_empty() {
+            let compile_cache = project
+                .unbound_dir()
+                .join("DesktopPlayerScriptAssemblies")
+                .join(if development { "dev" } else { "release" });
+            fs::create_dir_all(&compile_cache)?;
+            request.cache_dir = compile_cache;
+
+            println!(
+                "Compiling {} managed player assembly(ies) for {}...",
+                request.assemblies.len(),
+                target.as_str()
+            );
+            let compiled: CompileResponse = runtime.call("compile", &request)?;
+            if compiled.failed > 0 {
+                let mut message = String::new();
+                for asm in compiled.assemblies.iter().filter(|a| a.status == "failed") {
+                    message.push_str(&format!("\n{}:", asm.name));
+                    for err in asm.errors.iter().take(12) {
+                        message.push_str(&format!("\n  {err}"));
+                    }
+                }
+                bail!("standalone player script compilation failed:{message}");
             }
-            if development
-                && let Some(pdb) = &asm.pdb
-                && pdb.is_file()
-            {
-                let _ = fs::copy(pdb, assemblies_dir.join(format!("{safe_asm}.pdb")));
+
+            let editor_only_assemblies: BTreeSet<String> = graph
+                .assemblies
+                .iter()
+                .filter(|a| a.editor_only)
+                .map(|a| a.name.to_ascii_lowercase())
+                .collect();
+
+            for asm in &compiled.assemblies {
+                let simple = asm.name.trim_end_matches(".dll");
+                if is_excluded_player_assembly(simple)
+                    || editor_only_assemblies.contains(&simple.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                let Some(dll) = &asm.dll else {
+                    continue;
+                };
+                if !dll.is_file() {
+                    continue;
+                }
+                let file_name = if asm.name.ends_with(".dll") {
+                    asm.name.clone()
+                } else {
+                    format!("{}.dll", asm.name)
+                };
+                fs::copy(dll, paths.assemblies_dir.join(&file_name))?;
+                if development
+                    && let Some(pdb) = &asm.pdb
+                    && pdb.is_file()
+                {
+                    let pdb_name = format!("{}.pdb", file_name.trim_end_matches(".dll"));
+                    let _ = fs::copy(pdb, paths.assemblies_dir.join(pdb_name));
+                }
+                compiled_names.push(asm.name.clone());
+
+                let mut scripts = Vec::new();
+                if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
+                    for src in &graph_asm.sources {
+                        let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+                        let meta_text = fs::read_to_string(&meta_path).ok();
+                        let Some(guid) = meta_text.as_deref().and_then(parse_meta_guid) else {
+                            continue;
+                        };
+                        let execution_order = meta_text
+                            .as_deref()
+                            .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+                            .and_then(|v| {
+                                v.get("MonoImporter")
+                                    .and_then(|m| m.get("executionOrder"))
+                                    .and_then(|x| x.as_i64())
+                                    .map(|n| n as i32)
+                            })
+                            .unwrap_or(0);
+                        let class = unbound_project::script_class::read_source_text(&src.file)
+                            .and_then(|text| {
+                                unbound_project::script_class::script_class(&text, stem)
+                            });
+                        let (namespace, class_name) = match class {
+                            Some((ns, name)) => (Some(ns), name),
+                            None => (None, stem.to_string()),
+                        };
+                        scripts.push(DesktopScriptEntry {
+                            file_name: stem.to_string(),
+                            class_name: Some(class_name),
+                            guid: guid.to_string(),
+                            namespace,
+                            execution_order,
+                        });
+                    }
+                }
+                desktop_assemblies.push(DesktopAssemblyEntry {
+                    name: asm.name.clone(),
+                    dll_file_name: file_name,
+                    plugin_guid: None,
+                    has_prebaked_identity: false,
+                    identity_name: String::new(),
+                    identity_version: String::new(),
+                    is_reference_assembly: false,
+                    scripts,
+                    has_prebaked_plugin_scripts: false,
+                    plugin_scripts: Vec::new(),
+                });
             }
         }
-        Ok(names)
-    })();
-
-    let _ = fs::remove_dir_all(&temp_cache);
-    cleanup_staged_unbound_dir(staged_game_dir, &staged_project);
-    compile_result
-}
-
-/// Removes any per-project Unbound data directory created when opening the staged `Game/` project,
-/// and removes its parent directory if it is now empty (leaving any `PackageCache` untouched).
-fn cleanup_staged_unbound_dir(staged_game_dir: &Path, staged_project: &Project) {
-    let default_dir = unbound_project::unbound_dir_at(staged_game_dir, None);
-    let project_dir = staged_project.unbound_dir();
-    if project_dir.starts_with(staged_game_dir) {
-        let _ = fs::remove_dir_all(&project_dir);
     }
-    if default_dir.starts_with(staged_game_dir) {
-        let _ = fs::remove_dir_all(&default_dir);
-        if let Some(parent) = default_dir.parent()
-            && parent != staged_game_dir
+
+    // 3. Stage desktop-compatible precompiled managed plugin DLLs.
+    let plugin_platform = target.plugin_platform();
+    let eligible_managed_plugins: Vec<&unbound_project::plugins::Plugin> = plugins
+        .iter()
+        .filter(|plugin| {
+            if plugin.analyzer
+                || !plugin.compatible_with(plugin_platform)
+                || is_editor_path(&plugin.file)
+                || !plugin.file.is_file()
+                || !plugin
+                    .file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                return false;
+            }
+            let file_name = plugin.file_name();
+            let asm_stem = file_name.trim_end_matches(".dll");
+            !file_name.is_empty() && !is_excluded_player_assembly(asm_stem)
+        })
+        .collect();
+    let selected_managed = unbound_project::assemblies::select_staged_plugins(
+        eligible_managed_plugins,
+        &graph,
+        &project.profile,
+    );
+    let mut plugin_dll_names = Vec::new();
+    for plugin in selected_managed {
+        let name_str = plugin.file_name().to_string();
+        let asm_name = name_str.trim_end_matches(".dll").to_string();
+        fs::copy(&plugin.file, paths.assemblies_dir.join(&name_str))?;
+        plugin_dll_names.push(name_str.clone());
+        let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
+        let plugin_guid = fs::read_to_string(&plugin_meta)
+            .ok()
+            .and_then(|t| parse_meta_guid(&t))
+            .map(|g| g.to_string());
+        if !desktop_assemblies.iter().any(|a| a.name == asm_name) {
+            desktop_assemblies.push(DesktopAssemblyEntry {
+                name: asm_name,
+                dll_file_name: name_str,
+                plugin_guid,
+                has_prebaked_identity: false,
+                identity_name: String::new(),
+                identity_version: String::new(),
+                is_reference_assembly: false,
+                scripts: Vec::new(),
+                has_prebaked_plugin_scripts: false,
+                plugin_scripts: Vec::new(),
+            });
+        }
+    }
+
+    // 4. Apply Cecil IL passes + extract prebaked identity/plugin-script/RuntimeInitializer metadata.
+    let mut has_boot_meta = false;
+    let mut runtime_initializers: Vec<(String, String, String)> = Vec::new();
+    let mut search_dirs = vec![paths.facades_dir.clone()];
+    if let Some(ref fdir) = facade_cache_dir {
+        search_dirs.push(fdir.clone());
+    }
+    if let Ok(managed_player) = unbound_host::player_managed_dir() {
+        search_dirs.push(managed_player);
+    }
+    let report = crate::il_passes::rewrite_mobile_assemblies(
+        runtime,
+        target.as_str(),
+        &paths.assemblies_dir,
+        facade_cache_dir.as_deref(),
+        &project.version.to_string(),
+        &search_dirs,
+        &plugin_dll_names,
+    )?;
+    if let Some(engine_math_file) = report.engine_math_dll {
+        let name = engine_math_file.trim_end_matches(".dll").to_string();
+        if !desktop_assemblies.iter().any(|a| a.name == name) {
+            desktop_assemblies.push(DesktopAssemblyEntry {
+                name,
+                dll_file_name: engine_math_file,
+                plugin_guid: None,
+                has_prebaked_identity: false,
+                identity_name: String::new(),
+                identity_version: String::new(),
+                is_reference_assembly: false,
+                scripts: Vec::new(),
+                has_prebaked_plugin_scripts: false,
+                plugin_scripts: Vec::new(),
+            });
+        }
+    }
+    if report.has_boot_metadata {
+        has_boot_meta = true;
+        let mut meta_by_lower: HashMap<String, &crate::il_passes::MobileAssemblyBootMetadata> =
+            HashMap::with_capacity(report.assembly_metadata.len());
+        for (fname, meta) in &report.assembly_metadata {
+            meta_by_lower.insert(fname.to_ascii_lowercase(), meta);
+        }
+        for asm in &mut desktop_assemblies {
+            if let Some(meta) = meta_by_lower.get(&asm.dll_file_name.to_ascii_lowercase()) {
+                if !meta.identity_name.is_empty() {
+                    asm.has_prebaked_identity = true;
+                    asm.identity_name = meta.identity_name.clone();
+                    asm.identity_version = meta.identity_version.clone();
+                }
+                asm.is_reference_assembly = meta.is_reference_assembly;
+                if asm.plugin_guid.is_some() {
+                    asm.has_prebaked_plugin_scripts = true;
+                    asm.plugin_scripts = meta
+                        .plugin_scripts
+                        .iter()
+                        .map(|ps| DesktopPluginScriptEntry {
+                            file_id: ps.file_id,
+                            type_full_name: ps.type_full_name.clone(),
+                            is_script_class: ps.is_script_class,
+                            is_plugin_asset: ps.is_plugin_asset,
+                            is_nested: ps.is_nested,
+                        })
+                        .collect();
+                }
+            }
+        }
+        for init in &report.runtime_init_methods {
+            let asm_name = meta_by_lower
+                .get(&init.assembly_file_name.to_ascii_lowercase())
+                .filter(|m| !m.identity_name.is_empty())
+                .map(|m| m.identity_name.clone())
+                .unwrap_or_else(|| init.assembly_file_name.trim_end_matches(".dll").to_string());
+            runtime_initializers.push((
+                asm_name,
+                init.type_full_name.clone(),
+                init.method_name.clone(),
+            ));
+        }
+    }
+
+    let _ = normalize_staged_game_dlls(&paths.assemblies_dir, target.pe_machine());
+
+    // 5. Stage desktop native plugins (`.so` / `.dylib` / `.bundle` / native `.dll`).
+    let mut native_plugins = Vec::new();
+    let mut preloaded_native_plugins = Vec::new();
+    let mut copied_native = BTreeSet::new();
+    for asset in asset_db.iter() {
+        if asset.is_root() {
+            continue;
+        }
+        let path = asset.file.as_path();
+        let is_native_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| unbound_project::plugins::NATIVE_EXTENSIONS.contains(&e));
+        if !is_native_ext || is_editor_path(path) {
+            continue;
+        }
+        let inside_native_bundle = Path::new(&asset.path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .any(|ancestor| {
+                ancestor
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| unbound_project::plugins::NATIVE_EXTENSIONS.contains(&e))
+            });
+        if inside_native_bundle
+            || unbound_project::assetdb::is_special_default_imported_folder(&asset.path)
         {
-            // `remove_dir` only removes an empty directory, so `PackageCache` stays intact.
-            let _ = fs::remove_dir(parent);
+            continue;
+        }
+        let Some(plugin) = unbound_project::plugins::native_plugin(path, &asset.path) else {
+            continue;
+        };
+        if !plugin.compatible_with(plugin_platform) {
+            continue;
+        }
+        let Some(library) = unbound_project::plugins::native_library_file(path) else {
+            continue;
+        };
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            let dst_dir = paths.plugins_dir.join(file_name);
+            copy_tree_filtered(path, path, &dst_dir, false, true, &mut copied_native)?;
+            let rel_lib = library
+                .strip_prefix(path)
+                .map(|r| Path::new(file_name).join(r))
+                .unwrap_or_else(|_| PathBuf::from(file_name));
+            let rel_str = rel_lib.to_string_lossy().replace('\\', "/");
+            if !native_plugins.contains(&rel_str) {
+                native_plugins.push(rel_str.clone());
+            }
+            if plugin.is_preloaded() && !preloaded_native_plugins.contains(&rel_str) {
+                preloaded_native_plugins.push(rel_str);
+            }
+        } else if path.is_file() {
+            let dst = paths.plugins_dir.join(file_name);
+            fs::copy(path, &dst)?;
+            let rel_str = file_name.to_string();
+            if !native_plugins.contains(&rel_str) {
+                native_plugins.push(rel_str.clone());
+            }
+            if plugin.is_preloaded() && !preloaded_native_plugins.contains(&rel_str) {
+                preloaded_native_plugins.push(rel_str);
+            }
         }
     }
+
+    Ok((
+        desktop_assemblies,
+        compiled_names,
+        has_boot_meta,
+        runtime_initializers,
+        native_plugins,
+        preloaded_native_plugins,
+    ))
 }
 
-fn stage_runtime_binary_and_managed(paths: &DesktopOutputPaths) -> Result<()> {
-    let host_exe = std::env::current_exe().context("locating unbound executable")?;
-    let host_exe = fs::canonicalize(&host_exe).unwrap_or(host_exe);
-    fs::copy(&host_exe, &paths.runtime_binary_path).with_context(|| {
+fn locate_player_binary() -> Result<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "unbound-player.exe"
+    } else {
+        "unbound-player"
+    };
+    if let Some(explicit) = std::env::var_os("UNBOUND_PLAYER_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+        bail!(
+            "UNBOUND_PLAYER_BIN points to '{}', which does not exist",
+            p.display()
+        );
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+            candidates.push(dir.join("../Resources").join(bin_name));
+        }
+        if let Ok(canon) = fs::canonicalize(&exe)
+            && canon != exe
+            && let Some(dir) = canon.parent()
+        {
+            candidates.push(dir.join(bin_name));
+            candidates.push(dir.join("../Resources").join(bin_name));
+        }
+    }
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let t = PathBuf::from(target_dir);
+        candidates.push(t.join("release").join(bin_name));
+        candidates.push(t.join("debug").join(bin_name));
+    }
+    let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    candidates.push(workspace_target.join("release").join(bin_name));
+    candidates.push(workspace_target.join("debug").join(bin_name));
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .with_context(|| {
+            format!(
+                "slim standalone player binary '{bin_name}' was not found next to `unbound`; \
+                 build it with `cargo build --release -p unbound-player` or set UNBOUND_PLAYER_BIN"
+            )
+        })
+}
+
+fn stage_player_binary(paths: &DesktopOutputPaths, development: bool) -> Result<()> {
+    let player_src = locate_player_binary()?;
+    let player_src = fs::canonicalize(&player_src).unwrap_or(player_src);
+    if let Some(parent) = paths.executable_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&player_src, &paths.executable_path).with_context(|| {
         format!(
-            "copying unbound player runtime {} -> {}",
-            host_exe.display(),
-            paths.runtime_binary_path.display()
+            "copying slim player binary {} -> {}",
+            player_src.display(),
+            paths.executable_path.display()
         )
     })?;
-    set_executable(&paths.runtime_binary_path)?;
+    set_executable(&paths.executable_path)?;
 
-    let managed_src = unbound_host::managed_dir()
-        .context("locating Unbound managed runtime directory (Unbound.Host.dll)")?;
+    // Strip debug info on the staged release player binary so standalone output stays lean.
+    if !development {
+        strip_staged_binary(&paths.executable_path);
+    }
+    Ok(())
+}
+
+fn strip_staged_binary(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("strip").arg("-x").arg(path).status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let ok = Command::new("strip")
+            .arg("-s")
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = Command::new("llvm-strip").arg("-s").arg(path).status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+    }
+}
+
+fn stage_managed_player(paths: &DesktopOutputPaths, development: bool) -> Result<()> {
+    let managed_src = unbound_host::player_managed_dir()
+        .context("locating slim standalone managed host (Unbound.PlayerHost.dll)")?;
     let mut copied = BTreeSet::new();
     copy_tree_filtered(
         &managed_src,
         &managed_src,
         &paths.managed_dir,
         false,
+        !development,
         &mut copied,
     )?;
+    if !paths.managed_dir.join("Unbound.PlayerHost.dll").is_file() {
+        bail!(
+            "staged managed directory '{}' is missing Unbound.PlayerHost.dll",
+            paths.managed_dir.display()
+        );
+    }
     Ok(())
+}
+
+fn pick_latest_semver_subdir(parent: &Path) -> Result<(String, PathBuf)> {
+    let mut versions: Vec<(Vec<u32>, String, PathBuf)> = fs::read_dir(parent)
+        .with_context(|| format!("reading {}", parent.display()))?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let nums: Vec<u32> = name
+                .split(['.', '-'])
+                .map_while(|p| p.parse::<u32>().ok())
+                .collect();
+            (nums, name, e.path())
+        })
+        .collect();
+    versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let (_, name, path) = versions
+        .pop()
+        .with_context(|| format!("no runtime version directory found in {}", parent.display()))?;
+    Ok((name, path))
+}
+
+fn is_skippable_dotnet_runtime_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "createdump"
+        || lower == "createdump.exe"
+        || lower.starts_with("libmscordaccore.")
+        || lower == "mscordaccore.dll"
+        || lower.starts_with("libmscordbi.")
+        || lower == "mscordbi.dll"
+        || lower.starts_with("libcoreclrtraceptprovider.")
+        || lower.ends_with(".pdb")
+        || lower.ends_with(".xml")
+        || lower.ends_with(".dbg")
+        || lower.ends_with(".dwarf")
+}
+
+/// Stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
+/// `shared/Microsoft.NETCore.App/<ver>/`) into `<Data>/dotnet/` so built standalone players boot
+/// cleanly even when `DOTNET_ROOT` is unset or invalid.
+fn stage_bundled_dotnet(dotnet_dst: &Path) -> Result<()> {
+    let dotnet_src = unbound_host::dotnet_root()
+        .context("locating host .NET runtime to bundle into standalone player")?;
+    let (fxr_ver, fxr_src) = pick_latest_semver_subdir(&dotnet_src.join("host/fxr"))?;
+    let (app_ver, app_src) =
+        pick_latest_semver_subdir(&dotnet_src.join("shared/Microsoft.NETCore.App"))?;
+
+    let fxr_dst = dotnet_dst.join("host/fxr").join(&fxr_ver);
+    let app_dst = dotnet_dst
+        .join("shared/Microsoft.NETCore.App")
+        .join(&app_ver);
+    fs::create_dir_all(&fxr_dst)?;
+    fs::create_dir_all(&app_dst)?;
+
+    for entry in fs::read_dir(&fxr_src)?.flatten() {
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_skippable_dotnet_runtime_file(name) {
+            continue;
+        }
+        fs::copy(&src, fxr_dst.join(name))?;
+    }
+
+    for entry in fs::read_dir(&app_src)?.flatten() {
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_skippable_dotnet_runtime_file(name) {
+            continue;
+        }
+        fs::copy(&src, app_dst.join(name))?;
+    }
+    Ok(())
+}
+
+fn stage_window_icon(project_root: &Path, project: &Project, data_dir: &Path) {
+    let Some(guid) = project.settings.default_icon_guid.as_deref() else {
+        return;
+    };
+    let Some(src_icon) = resolve_icon_path_by_guid(project_root, guid) else {
+        return;
+    };
+    let _ = resize_icon_to_png(&src_icon, &data_dir.join("app_icon.png"), 256, false);
 }
 
 fn stage_macos_app_icon(
@@ -1583,7 +2780,6 @@ fn stage_macos_app_icon(
         return None;
     }
 
-    // Prefer a proper Apple `.icns` archive when `iconutil` is available on macOS.
     let iconset_dir = resources_dir.join(".AppIcon.iconset");
     let icns_path = resources_dir.join("AppIcon.icns");
     let build_icns = (|| -> Result<()> {
@@ -1623,49 +2819,78 @@ fn stage_macos_app_icon(
     }
 }
 
-/// Writes bundle metadata (`Info.plist`, `PkgInfo` on macOS) and the platform launcher script.
-pub fn write_bundle_metadata_and_launcher(
-    target: DesktopTarget,
+/// Writes macOS `.app` bundle metadata (`Contents/Info.plist` and `Contents/PkgInfo`).
+pub fn write_macos_bundle_metadata(
     paths: &DesktopOutputPaths,
     plist_meta: &MacosPlistMetadata,
-    development: bool,
 ) -> Result<()> {
-    match target {
-        DesktopTarget::Macos => {
-            let contents = paths
-                .contents_dir
-                .as_ref()
-                .ok_or_else(|| anyhow!("missing Contents directory for macOS bundle"))?;
-            fs::create_dir_all(contents)?;
-            fs::write(
-                contents.join("Info.plist"),
-                generate_macos_info_plist(plist_meta),
-            )?;
-            fs::write(contents.join("PkgInfo"), b"APPL????")?;
-            if let Some(parent) = paths.executable_path.parent() {
-                fs::create_dir_all(parent)?;
+    let contents = paths
+        .contents_dir
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing Contents directory for macOS bundle"))?;
+    fs::create_dir_all(contents)?;
+    fs::write(
+        contents.join("Info.plist"),
+        generate_macos_info_plist(plist_meta),
+    )?;
+    fs::write(contents.join("PkgInfo"), b"APPL????")?;
+    Ok(())
+}
+
+fn copy_single_file_if_new(src: &Path, dst: &Path, copied: &mut BTreeSet<PathBuf>) -> Result<()> {
+    if !copied.insert(dst.to_path_buf()) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dst)
+        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+    Ok(())
+}
+
+fn copy_tree_filtered(
+    allowed_root: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+    skip_editor_and_tests: bool,
+    skip_meta_and_pdb: bool,
+    copied: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let canon_root = fs::canonicalize(allowed_root).unwrap_or_else(|_| allowed_root.to_path_buf());
+    for entry in WalkDir::new(src_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(src_dir) else {
+            continue;
+        };
+        ensure_safe_relative_path(rel)?;
+        if skip_meta_and_pdb
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta") || e.eq_ignore_ascii_case("pdb"))
+        {
+            continue;
+        }
+        if skip_editor_and_tests {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if has_editor_segment(&rel_str) || has_test_segment(&rel_str, true) {
+                continue;
             }
-            fs::write(
-                &paths.executable_path,
-                generate_unix_launcher_script(target, &plist_meta.bundle_id, development),
-            )?;
-            set_executable(&paths.executable_path)?;
         }
-        DesktopTarget::Linux => {
-            fs::create_dir_all(&paths.bundle_root)?;
-            fs::write(
-                &paths.executable_path,
-                generate_unix_launcher_script(target, &plist_meta.bundle_id, development),
-            )?;
-            set_executable(&paths.executable_path)?;
+        if let Ok(canon_file) = fs::canonicalize(path)
+            && !canon_file.starts_with(&canon_root)
+        {
+            continue;
         }
-        DesktopTarget::Windows => {
-            fs::create_dir_all(&paths.bundle_root)?;
-            fs::write(
-                &paths.executable_path,
-                generate_windows_launcher_script(&plist_meta.bundle_id, development),
-            )?;
-        }
+        copy_single_file_if_new(path, &dst_dir.join(rel), copied)?;
     }
     Ok(())
 }
@@ -1685,14 +2910,33 @@ fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Helper used by tests or tooling to inspect a staged bundle's `Data/manifest.json`.
+/// Helper used by tests or tooling to inspect a staged bundle's `manifest.json`.
 pub fn read_bundle_manifest(
     bundle_root: &Path,
     target: DesktopTarget,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
     let manifest_path = match target {
         DesktopTarget::Macos => bundle_root.join("Contents/Resources/Data/manifest.json"),
-        DesktopTarget::Linux | DesktopTarget::Windows => bundle_root.join("Data/manifest.json"),
+        DesktopTarget::Linux | DesktopTarget::Windows => {
+            let mut found = None;
+            if let Ok(entries) = fs::read_dir(bundle_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with("_Data"))
+                    {
+                        let cand = p.join("manifest.json");
+                        if cand.is_file() {
+                            found = Some(cand);
+                            break;
+                        }
+                    }
+                }
+            }
+            found.unwrap_or_else(|| bundle_root.join("Data/manifest.json"))
+        }
     };
     let text = fs::read_to_string(&manifest_path)?;
     Ok(serde_json::from_str(&text)?)
@@ -1776,7 +3020,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_output_paths_matches_macos_linux_and_windows_layouts() {
+    fn resolve_output_paths_matches_v2_native_unity_layouts() {
         let mac_dir =
             resolve_desktop_output_paths(DesktopTarget::Macos, Path::new("/tmp/out"), "My Game")
                 .unwrap();
@@ -1786,20 +3030,20 @@ mod tests {
             PathBuf::from("/tmp/out/My Game.app/Contents/MacOS/My-Game")
         );
         assert_eq!(
-            mac_dir.runtime_binary_path,
-            PathBuf::from("/tmp/out/My Game.app/Contents/MacOS/unbound-player")
+            mac_dir.data_dir,
+            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Data")
         );
         assert_eq!(
             mac_dir.managed_dir,
-            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/managed")
+            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Data/managed")
         );
         assert_eq!(
             mac_dir.assemblies_dir,
-            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Assemblies")
+            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Data/Assemblies")
         );
         assert_eq!(
-            mac_dir.game_dir,
-            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Game")
+            mac_dir.dotnet_dir,
+            PathBuf::from("/tmp/out/My Game.app/Contents/Resources/Data/dotnet")
         );
 
         let mac_explicit = resolve_desktop_output_paths(
@@ -1822,10 +3066,17 @@ mod tests {
             PathBuf::from("/tmp/out/My Game/My-Game")
         );
         assert_eq!(
-            linux.runtime_binary_path,
-            PathBuf::from("/tmp/out/My Game/unbound-player")
+            linux.data_dir,
+            PathBuf::from("/tmp/out/My Game/My-Game_Data")
         );
-        assert_eq!(linux.managed_dir, PathBuf::from("/tmp/out/My Game/managed"));
+        assert_eq!(
+            linux.managed_dir,
+            PathBuf::from("/tmp/out/My Game/My-Game_Data/managed")
+        );
+        assert_eq!(
+            linux.dotnet_dir,
+            PathBuf::from("/tmp/out/My Game/My-Game_Data/dotnet")
+        );
 
         let win =
             resolve_desktop_output_paths(DesktopTarget::Windows, Path::new("/tmp/out"), "My Game")
@@ -1833,58 +3084,39 @@ mod tests {
         assert_eq!(win.bundle_root, PathBuf::from("/tmp/out/My Game"));
         assert_eq!(
             win.executable_path,
-            PathBuf::from("/tmp/out/My Game/My-Game.cmd")
+            PathBuf::from("/tmp/out/My Game/My-Game.exe")
         );
-        assert_eq!(
-            win.runtime_binary_path,
-            PathBuf::from("/tmp/out/My Game/unbound-player.exe")
-        );
+        assert_eq!(win.data_dir, PathBuf::from("/tmp/out/My Game/My-Game_Data"));
     }
 
     #[test]
-    fn write_bundle_metadata_and_launcher_creates_complete_layouts() {
+    fn write_macos_bundle_metadata_creates_plist_and_pkginfo() {
         let base = std::env::temp_dir().join(format!(
-            "unbound-desktop-layout-test-{}",
+            "unbound-desktop-v2-layout-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        for target in [
-            DesktopTarget::Macos,
-            DesktopTarget::Linux,
-            DesktopTarget::Windows,
-        ] {
-            let out_dir = base.join(target.as_str());
-            let paths = resolve_desktop_output_paths(target, &out_dir, "Test Game").unwrap();
-            let meta = MacosPlistMetadata {
-                product_name: "Test Game".into(),
-                executable_name: paths.executable_name.clone(),
-                bundle_id: "com.unbound.testgame".into(),
-                version: "1.2.0".into(),
-                min_macos_version: "13.0".into(),
-                icon_file: None,
-            };
-            write_bundle_metadata_and_launcher(target, &paths, &meta, false).unwrap();
+        let paths = resolve_desktop_output_paths(DesktopTarget::Macos, &base, "Test Game").unwrap();
+        let meta = MacosPlistMetadata {
+            product_name: "Test Game".into(),
+            executable_name: paths.executable_name.clone(),
+            bundle_id: "com.unbound.testgame".into(),
+            version: "1.2.0".into(),
+            min_macos_version: "13.0".into(),
+            icon_file: None,
+        };
+        write_macos_bundle_metadata(&paths, &meta).unwrap();
 
-            assert!(paths.executable_path.is_file());
-            let launcher = fs::read_to_string(&paths.executable_path).unwrap();
-            assert!(launcher.contains("--player"));
-            assert!(launcher.contains("--no-watch"));
-            assert!(launcher.contains("--target Standalone"));
-
-            if target == DesktopTarget::Macos {
-                let plist =
-                    fs::read_to_string(paths.contents_dir.as_ref().unwrap().join("Info.plist"))
-                        .unwrap();
-                assert!(plist.contains("com.unbound.testgame"));
-                assert!(plist.contains("Test-Game"));
-                assert_eq!(
-                    fs::read(paths.contents_dir.as_ref().unwrap().join("PkgInfo")).unwrap(),
-                    b"APPL????"
-                );
-            }
-        }
+        let plist =
+            fs::read_to_string(paths.contents_dir.as_ref().unwrap().join("Info.plist")).unwrap();
+        assert!(plist.contains("com.unbound.testgame"));
+        assert!(plist.contains("Test-Game"));
+        assert_eq!(
+            fs::read(paths.contents_dir.as_ref().unwrap().join("PkgInfo")).unwrap(),
+            b"APPL????"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1954,17 +3186,47 @@ mod tests {
     }
 
     #[test]
-    fn scene_override_discovery_and_bundle_plugin_staging_work() {
+    fn scene_override_validation_rejects_traversal() {
+        assert!(validate_relative_unity_path("../Secret.unity").is_err());
+        assert!(validate_relative_unity_path("/etc/passwd").is_err());
+        assert!(validate_relative_unity_path("").is_err());
+        assert_eq!(
+            validate_relative_unity_path("Assets\\Scenes\\Main.unity").unwrap(),
+            "Assets/Scenes/Main.unity"
+        );
+    }
+
+    #[test]
+    fn skippable_dotnet_runtime_files_excludes_diagnostics_and_keeps_coreclr() {
+        assert!(is_skippable_dotnet_runtime_file("createdump"));
+        assert!(is_skippable_dotnet_runtime_file("libmscordaccore.so"));
+        assert!(is_skippable_dotnet_runtime_file("libmscordbi.so"));
+        assert!(is_skippable_dotnet_runtime_file(
+            "libcoreclrtraceptprovider.so"
+        ));
+        assert!(is_skippable_dotnet_runtime_file(
+            "System.Private.CoreLib.pdb"
+        ));
+        assert!(!is_skippable_dotnet_runtime_file("libcoreclr.so"));
+        assert!(!is_skippable_dotnet_runtime_file("libclrjit.so"));
+        assert!(!is_skippable_dotnet_runtime_file(
+            "System.Private.CoreLib.dll"
+        ));
+        assert!(!is_skippable_dotnet_runtime_file("libhostfxr.so"));
+    }
+
+    #[test]
+    fn desktop_pack_excludes_raw_sources_and_bakes_udoc() {
         let base = std::env::temp_dir().join(format!(
-            "unbound-desktop-scene-override-test-{}",
+            "unbound-desktop-v2-pack-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
         let proj_dir = base.join("Proj");
         fs::create_dir_all(proj_dir.join("Assets/Scenes")).unwrap();
         fs::create_dir_all(proj_dir.join("Assets/Materials")).unwrap();
-        fs::create_dir_all(proj_dir.join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS"))
-            .unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Shaders")).unwrap();
         fs::create_dir_all(proj_dir.join("Packages")).unwrap();
         fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
 
@@ -1979,128 +3241,110 @@ mod tests {
         )
         .unwrap();
 
-        let guid_scene_a = "11111111111111111111111111111111";
-        let guid_scene_b = "22222222222222222222222222222222";
-        let guid_mat_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let guid_mat_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let guid_scene = "11111111111111111111111111111111";
+        let guid_mat = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let guid_shader = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let guid_script = "cccccccccccccccccccccccccccccccc";
 
         fs::write(
             proj_dir.join("ProjectSettings/EditorBuildSettings.asset"),
             format!(
-                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/SceneA.unity\n    guid: {guid_scene_a}\n"
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {guid_scene}\n"
             ),
         )
         .unwrap();
-
         fs::write(
-            proj_dir.join("Assets/Scenes/SceneA.unity"),
-            format!("m_Material: {{fileID: 2100000, guid: {guid_mat_a}, type: 2}}\n"),
+            proj_dir.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: Root\n  m_Material: {{fileID: 2100000, guid: {guid_mat}, type: 2}}\n  m_Script: {{fileID: 11500000, guid: {guid_script}, type: 3}}\n"
+            ),
         )
         .unwrap();
         fs::write(
-            proj_dir.join("Assets/Scenes/SceneA.unity.meta"),
-            format!("fileFormatVersion: 2\nguid: {guid_scene_a}\n"),
+            proj_dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_scene}\n"),
         )
         .unwrap();
         fs::write(
-            proj_dir.join("Assets/Scenes/SceneB.unity"),
-            format!("m_Material: {{fileID: 2100000, guid: {guid_mat_b}, type: 2}}\n"),
+            proj_dir.join("Assets/Materials/Demo.mat"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: Demo\n  m_Shader: {{fileID: 4800000, guid: {guid_shader}, type: 3}}\n"
+            ),
         )
         .unwrap();
         fs::write(
-            proj_dir.join("Assets/Scenes/SceneB.unity.meta"),
-            format!("fileFormatVersion: 2\nguid: {guid_scene_b}\n"),
-        )
-        .unwrap();
-        fs::write(proj_dir.join("Assets/Materials/MatA.mat"), "Material: A\n").unwrap();
-        fs::write(
-            proj_dir.join("Assets/Materials/MatA.mat.meta"),
-            format!("fileFormatVersion: 2\nguid: {guid_mat_a}\n"),
-        )
-        .unwrap();
-        fs::write(proj_dir.join("Assets/Materials/MatB.mat"), "Material: B\n").unwrap();
-        fs::write(
-            proj_dir.join("Assets/Materials/MatB.mat.meta"),
-            format!("fileFormatVersion: 2\nguid: {guid_mat_b}\n"),
-        )
-        .unwrap();
-
-        // Synthetic macOS `.bundle` directory plugin + companion `.meta`.
-        fs::write(
-            proj_dir.join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS/Native"),
-            b"fake-macho",
+            proj_dir.join("Assets/Materials/Demo.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_mat}\n"),
         )
         .unwrap();
         fs::write(
-            proj_dir.join("Assets/Plugins/macOS/Native.bundle.meta"),
-            "fileFormatVersion: 2\nguid: cccccccccccccccccccccccccccccccc\n",
+            proj_dir.join("Assets/Shaders/Demo.shader"),
+            "Shader \"Custom/Demo\" { Properties {} SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Shaders/Demo.shader.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_shader}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scripts/Demo.cs"),
+            "public class Demo : UnityEngine.MonoBehaviour {}\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scripts/Demo.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_script}\n"),
         )
         .unwrap();
 
         let project = Project::open(&proj_dir).unwrap();
         let asset_db = project.asset_db();
-        let explicit =
-            resolve_explicit_scenes(&proj_dir, &asset_db, &["Assets/Scenes/SceneB.unity".into()])
-                .unwrap();
-        let override_paths: Vec<(String, PathBuf)> = explicit
-            .iter()
-            .map(|(rel, _)| (rel.clone(), proj_dir.join(rel)))
-            .collect();
         let discovered = discover_mobile_assets_with_scenes(
             &project,
             &asset_db,
             AssetDiscoveryOptions {
-                exclude_builtin_packages: true,
+                exclude_builtin_packages: false,
                 exclude_samples: true,
                 seed_shaders: true,
                 seed_streaming_assets: true,
                 seed_project_settings: true,
             },
-            Some(&override_paths),
+            None,
         );
+        let scenes =
+            resolve_default_build_scenes(&proj_dir, &project, &asset_db, &discovered.scenes);
+        let data_dir = base.join("Data");
+        fs::create_dir_all(&data_dir).unwrap();
 
-        let game_dir = base.join("StagedGame");
-        fs::create_dir_all(&game_dir).unwrap();
-        stage_desktop_game_project(
-            &proj_dir,
-            &project,
-            &discovered.all_reachable_files,
-            &explicit,
-            true,
-            &game_dir,
-        )
-        .unwrap();
+        let packed =
+            pack_desktop_scenes_and_assets(&project, &asset_db, &discovered, &scenes, &data_dir)
+                .unwrap();
 
-        // Control: SceneB and its transitive MatB MUST be staged; SceneA's MatA MUST NOT be staged.
-        assert!(game_dir.join("Assets/Scenes/SceneB.unity").is_file());
-        assert!(game_dir.join("Assets/Materials/MatB.mat").is_file());
-        assert!(
-            !game_dir.join("Assets/Materials/MatA.mat").exists(),
-            "excluded EditorBuildSettings scene asset MatA should not be staged when --scene overrides it"
+        assert_eq!(packed.scenes.len(), 1);
+        assert!(packed.scenes[0].pack_path.ends_with(".unity.udoc"));
+        assert!(data_dir.join(&packed.scenes[0].pack_path).is_file());
+        assert!(!data_dir.join("scenes/0.unity").exists());
+
+        let mat = packed
+            .assets
+            .iter()
+            .find(|a| a.guid == guid_mat)
+            .expect("material packed");
+        assert!(mat.pack_path.ends_with(".mat.udoc"));
+        assert!(data_dir.join(&mat.pack_path).is_file());
+        assert!(!data_dir.join("assets/Assets/Materials/Demo.mat").exists());
+
+        // Shader metadata is preserved while raw .shader source is never written.
+        assert_eq!(
+            packed.shader_guids.get(guid_shader).map(String::as_str),
+            Some("Custom/Demo")
         );
-        // Directory `.bundle` plugin and its `.meta` MUST be staged intact.
-        assert!(
-            game_dir
-                .join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS/Native")
-                .is_file()
-        );
-        assert!(
-            game_dir
-                .join("Assets/Plugins/macOS/Native.bundle.meta")
-                .is_file()
-        );
+        assert!(!data_dir.join("assets/Assets/Shaders/Demo.shader").exists());
+
+        // Raw .cs scripts are never written into `<Data>/`.
+        assert!(!data_dir.join("assets/Assets/Scripts/Demo.cs").exists());
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn scene_override_validation_rejects_traversal() {
-        assert!(validate_relative_unity_path("../Secret.unity").is_err());
-        assert!(validate_relative_unity_path("/etc/passwd").is_err());
-        assert!(validate_relative_unity_path("").is_err());
-        assert_eq!(
-            validate_relative_unity_path("Assets\\Scenes\\Main.unity").unwrap(),
-            "Assets/Scenes/Main.unity"
-        );
     }
 }

@@ -1796,7 +1796,7 @@ fn build_owned_texture_from_utex(
         _ => utex.mips.iter().map(|m| m.data.len()).sum(),
     };
     let mut data = Vec::with_capacity(total_bytes);
-    let flip_uncompressed_cube = dimension == 4 && !utex.format.is_block_compressed();
+    let flip_uncompressed_cube = dimension == 4 && !utex.format.is_compressed();
     for mip in &utex.mips {
         let start = data.len();
         match utex.format {

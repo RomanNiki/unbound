@@ -2892,7 +2892,10 @@ fn compile_android_scripts_and_facades(
 
 /// Normalize IL-only managed PE images in `game_dir` so 64-bit CoreCLR can load them directly
 /// from disk without rejecting 32-bit-flagged or other-architecture IL-only plugin DLLs.
-fn normalize_staged_game_dlls(game_dir: &Path, target_machine: Option<u16>) -> Result<usize> {
+pub(crate) fn normalize_staged_game_dlls(
+    game_dir: &Path,
+    target_machine: Option<u16>,
+) -> Result<usize> {
     if !game_dir.is_dir() {
         return Ok(0);
     }
@@ -3168,7 +3171,7 @@ fn pack_reachable_scenes_and_assets(
 
 /// Reads the first `--- !u!<class> &<fileID>` header from a Unity YAML file (scanning only the
 /// leading 8 KiB) so Android does not need to open or parse every packed YAML file at startup.
-fn read_yaml_first_file_id(path: &Path) -> i64 {
+pub(crate) fn read_yaml_first_file_id(path: &Path) -> i64 {
     use std::io::Read;
     let Ok(mut file) = fs::File::open(path) else {
         return 0;
@@ -3194,7 +3197,7 @@ fn read_yaml_first_file_id(path: &Path) -> i64 {
 
 /// Extracts the declared shader name and compact ShaderLab header from a `.shader` or
 /// `.shadergraph` source file, storing the header in `shader_headers`.
-fn extract_packed_shader_metadata(
+pub(crate) fn extract_packed_shader_metadata(
     asset_path: &Path,
     shader_headers: &mut BTreeMap<String, String>,
 ) -> Option<String> {
@@ -3236,7 +3239,7 @@ fn extract_packed_shader_metadata(
 /// precompiled built-in and package shaders stored in `shaders.ushader` so Android's managed
 /// `Shader` objects expose their declared properties (e.g. `_SrcBlend`/`_DstBlend` on deferred
 /// shaders) without shipping full shader source trees.
-fn merge_precompiled_shader_headers(
+pub(crate) fn merge_precompiled_shader_headers(
     shader_bundle_path: &Path,
     shader_headers: &mut BTreeMap<String, String>,
 ) -> Result<()> {
@@ -3258,7 +3261,7 @@ fn merge_precompiled_shader_headers(
 
 /// Excludes Editor-only and test-framework assemblies from Android player builds so runtime
 /// reflection does not trip on missing `nunit.framework` or `UnityEditor` dependencies.
-fn is_excluded_player_assembly(name: &str) -> bool {
+pub(crate) fn is_excluded_player_assembly(name: &str) -> bool {
     let lower = name.trim_end_matches(".dll").to_ascii_lowercase();
     lower == "nunit.framework"
         || lower == "unityengine.testrunner"
@@ -4269,7 +4272,7 @@ fn compress_android_textures(
 }
 
 /// Resolves a Unity asset path (`Assets/...` or `Packages/<name>/...`) to its source file on disk.
-fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
+pub(crate) fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
     if let Some(rest) = unity_path.strip_prefix("Packages/")
         && let Some((pkg_name, rel)) = rest.split_once('/')
         && let Some(pkg) = project.packages.iter().find(|p| {
@@ -4380,7 +4383,7 @@ fn stage_addressables(
 
 /// Returns true when `<asset>.meta` declares a `ScriptedImporter` (commonly used for custom
 /// text/certificate/config extensions that emit a `TextAsset` or `ScriptableObject` in Unity builds).
-fn is_scripted_importer_meta(asset_path: &Path) -> bool {
+pub(crate) fn is_scripted_importer_meta(asset_path: &Path) -> bool {
     let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
     fs::read_to_string(&meta_path)
         .ok()
@@ -4675,7 +4678,7 @@ fn stage_project_settings(
     Ok(out)
 }
 
-fn packed_asset_kind(path: &Path) -> &'static str {
+pub(crate) fn packed_asset_kind(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -4716,7 +4719,7 @@ fn packed_asset_kind(path: &Path) -> &'static str {
     }
 }
 
-fn is_editor_path(path: &Path) -> bool {
+pub(crate) fn is_editor_path(path: &Path) -> bool {
     path.components().any(|c| {
         c.as_os_str()
             .to_str()
@@ -4724,7 +4727,7 @@ fn is_editor_path(path: &Path) -> bool {
     })
 }
 
-fn parse_meta_guid(meta_text: &str) -> Option<Guid> {
+pub(crate) fn parse_meta_guid(meta_text: &str) -> Option<Guid> {
     for line in meta_text.lines() {
         if let Some(rest) = line.trim().strip_prefix("guid:") {
             return Guid::parse(rest.trim());

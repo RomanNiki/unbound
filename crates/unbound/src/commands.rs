@@ -1741,6 +1741,7 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
                     ime_supported,
                     metal_packed_measured: project.version.measured_family()
                         == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                    ..Default::default()
                 },
             )?;
             let code = *exit.lock().unwrap();
@@ -2136,6 +2137,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             ime_supported,
             metal_packed_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            ..Default::default()
         },
     )
 }
@@ -2841,6 +2843,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             ime_supported,
             metal_packed_measured: project.version.measured_family()
                 == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+            ..Default::default()
         },
         Box::new(editor_overlay),
     )?;
