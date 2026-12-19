@@ -78,6 +78,24 @@ opt-level = 3
 [profile.android-release.package.unbound-jobs]
 opt-level = 3
 
+[profile.android-release.package.unbound-mobile-runtime]
+opt-level = 3
+
+[profile.android-release.package.unbound-shaders]
+opt-level = 3
+
+[profile.android-release.package.wgpu]
+opt-level = 3
+
+[profile.android-release.package.wgpu-core]
+opt-level = 3
+
+[profile.android-release.package.wgpu-hal]
+opt-level = 3
+
+[profile.android-release.package.glow]
+opt-level = 3
+
 # Size-optimized mobile release profile for iOS `libunbound_ios.a`.
 [profile.ios-release]
 inherits = "release"
@@ -98,6 +116,21 @@ opt-level = 3
 opt-level = 3
 
 [profile.ios-release.package.unbound-jobs]
+opt-level = 3
+
+[profile.ios-release.package.unbound-mobile-runtime]
+opt-level = 3
+
+[profile.ios-release.package.unbound-shaders]
+opt-level = 3
+
+[profile.ios-release.package.wgpu]
+opt-level = 3
+
+[profile.ios-release.package.wgpu-core]
+opt-level = 3
+
+[profile.ios-release.package.wgpu-hal]
 opt-level = 3
 
 # Native sampler LOD bias, retaining the pinned backend ownership and cache.
