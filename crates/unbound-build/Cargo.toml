@@ -8,11 +8,14 @@ description = "Standalone mobile player builders (Android APK/AAB and iOS Xcode/
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif"] }
 libc = "0.2"
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 tracing.workspace = true
 walkdir.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
