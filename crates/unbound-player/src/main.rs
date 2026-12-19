@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn cli_parses_unity_standalone_flags_and_strips_macos_psn() {
         let args: Vec<String> = [
-            "/Applications/Skybell.app/Contents/MacOS/Skybell",
+            "/Applications/SampleGame.app/Contents/MacOS/SampleGame",
             "-psn_0_123456",
             "-batchmode",
             "-screen-width",
@@ -674,10 +674,10 @@ mod tests {
 
     #[test]
     fn default_persistent_data_path_contains_company_and_product() {
-        let p = default_persistent_data_path("Unbound", "Skybell");
+        let p = default_persistent_data_path("Unbound", "SampleGame");
         let s = p.to_string_lossy().replace('\\', "/");
         assert!(
-            s.ends_with("/Unbound/Skybell"),
+            s.ends_with("/Unbound/SampleGame"),
             "unexpected persistentDataPath: {s}"
         );
     }
